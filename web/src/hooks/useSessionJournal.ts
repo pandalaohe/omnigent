@@ -23,6 +23,7 @@ import {
   sessionJournalKey,
   type JournalEntry,
   type JournalPage,
+  type LinkedSessionSummaryWire,
 } from "@/lib/sessionJournal";
 import { isSessionStreamOpen, subscribeSessionStreams } from "@/lib/sessionStreamSignals";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -131,6 +132,8 @@ export interface SessionJournalView {
   hydrated?: boolean;
   /** Position order, oldest first. */
   entries: JournalEntry[];
+  /** Live/archived summaries hydrated by GET /journal for referenced session IDs. */
+  linkedSessions?: Record<string, LinkedSessionSummaryWire>;
   isLoading: boolean;
   error: Error | null;
   hasOlder: boolean;
@@ -245,7 +248,12 @@ export function useSessionJournal(
           }),
         ),
       );
-      return [plan, ...statuses];
+      const dispatches = await fetchJournalPage(conversationId!, {
+        kind: "dispatch",
+        order: "desc",
+        limit: PAGE_SIZE,
+      });
+      return [plan, ...statuses, dispatches];
     },
     enabled: active && olderExist,
     staleTime: Number.POSITIVE_INFINITY,
@@ -298,12 +306,21 @@ export function useSessionJournal(
     () => mergeJournalEntries(journalEntries, runBoundary.data ?? []),
     [journalEntries, runBoundary.data],
   );
+  const linkedSessions = useMemo(() => {
+    const merged: Record<string, LinkedSessionSummaryWire> = {};
+    const ordered = [...(extraPages ?? []), ...(pages ? [...pages].reverse() : [])];
+    for (const page of ordered) {
+      if (page.linked_sessions) Object.assign(merged, page.linked_sessions);
+    }
+    return merged;
+  }, [pages, extraPages]);
   const error =
     query.error ??
     (olderExist ? planAndStatuses.error : null) ??
     (readBoundary ? runBoundary.error : null);
   return {
     entries: error ? [] : entries,
+    linkedSessions: error ? {} : linkedSessions,
     hydrated:
       active &&
       query.isSuccess &&

@@ -7,6 +7,7 @@ import {
   currentPlan,
   failedUpstream,
   finishedTaskCount,
+  hasAnyStepLink,
   isClearedPlan,
   isPlanComplete,
   isRestart,
@@ -19,6 +20,7 @@ import {
   planSteps,
   planTally,
   planWorkflowId,
+  resolveStepLinks,
   sessionTaskList,
   stepProgress,
   stepsWithoutPlan,
@@ -26,6 +28,7 @@ import {
   taskPreviewLead,
   taskPreviewText,
   type JournalEntry,
+  type LinkedSessionLive,
   type NativeTask,
 } from "./sessionJournal";
 
@@ -746,5 +749,183 @@ describe("fetchJournalEntryPosition", () => {
     await expect(fetchJournalEntryPosition("session", "elsewhere")).resolves.toBeNull();
     respond({ error: { code: "server_error", message: "Try again" } }, 500);
     await expect(fetchJournalEntryPosition("session", "entry")).rejects.toThrow("500");
+  });
+});
+
+describe("motherPlan step links and 5-state derivation", () => {
+  const link = (position: number, step: string, sid: string) =>
+    journalEntry(position, {
+      kind: "dispatch",
+      step,
+      author: { type: "omnigent" },
+      content: { session_id: sid },
+    });
+
+  it("resolves dispatch links, manual relinks, clears, and run resets", () => {
+    const entries = [
+      link(1, "build", "c1"),
+      link(2, "build", "c2"),
+      link(3, "build", "c1"),
+      status(4, "build", "started"),
+      status(5, "build", "queued", {
+        content: { status: "queued", text: "Swap", linked_sessions: ["c3"] },
+      }),
+      status(6, "build", "started"),
+      link(7, "deploy", "c4"),
+      status(8, "deploy", "started", {
+        content: { status: "started", text: null, linked_sessions: [] },
+      }),
+    ];
+    const links = resolveStepLinks(entries);
+    expect(links.get("build")).toEqual(["c3"]);
+    expect(links.get("deploy")).toEqual([]);
+    expect(hasAnyStepLink(entries)).toBe(true);
+
+    const nextRun = [
+      ...entries,
+      journalEntry(9, { kind: "plan_status", content: { status: "started" } }),
+    ];
+    expect(resolveStepLinks(nextRun).size).toBe(0);
+    expect(hasAnyStepLink(nextRun)).toBe(false);
+  });
+
+  it("derives strictly the 5 mother-plan states and honors precedence rules", () => {
+    const steps = planSteps(
+      plan(
+        0,
+        ["running-step"],
+        ["waiting-step"],
+        ["idle-with-started"],
+        ["idle-with-queued"],
+        ["idle-bare"],
+        ["archived-step"],
+        ["bare-no-child"],
+        ["dep-pending", ["bare-no-child"]],
+        ["done-override"],
+        ["failed-override"],
+        ["mother-offered-window"],
+        ["unlinked-started"],
+      ),
+    );
+    const entries = [
+      link(1, "running-step", "c-run"),
+      link(2, "waiting-step", "c-run"),
+      link(3, "waiting-step", "c-wait"),
+      link(4, "idle-with-started", "c-idle"),
+      status(5, "idle-with-started", "started", {
+        content: { status: "started", text: "Verifying PR diff" },
+      }),
+      link(6, "idle-with-queued", "c-idle"),
+      status(7, "idle-with-queued", "queued", {
+        content: { status: "queued", text: "Waiting for fn queue" },
+      }),
+      link(8, "idle-bare", "c-idle"),
+      link(9, "archived-step", "c-arch"),
+      link(10, "done-override", "c-run"),
+      status(11, "done-override", "done", { content: { status: "done", text: "Accepted" } }),
+      link(12, "failed-override", "c-wait"),
+      status(13, "failed-override", "failed", { content: { status: "failed", text: "Aborted" } }),
+      link(14, "mother-offered-window", "c-offered"),
+      status(15, "unlinked-started", "started", {
+        content: { status: "started", text: "Drafting release" },
+      }),
+    ];
+    const linkedSessions = new Map<string, LinkedSessionLive>([
+      ["c-run", { id: "c-run", title: "worker:run", busy: true, pending_elicitations_count: 0 }],
+      ["c-wait", { id: "c-wait", title: "worker:wait", busy: true, pending_elicitations_count: 1 }],
+      [
+        "c-idle",
+        { id: "c-idle", title: "worker:idle", busy: false, pending_elicitations_count: 0 },
+      ],
+      [
+        "c-arch",
+        {
+          id: "c-arch",
+          title: "worker:arch",
+          busy: false,
+          archived: true,
+          pending_elicitations_count: 0,
+        },
+      ],
+      // Mother 30-min triage offer: server display_count is 0 while child is busy running -> running (在做)!
+      [
+        "c-offered",
+        { id: "c-offered", title: "worker:offered", busy: true, pending_elicitations_count: 0 },
+      ],
+    ]);
+
+    const progress = stepProgress(steps, entries, true, false, {
+      motherPlan: true,
+      selfWorking: false,
+      linkedSessions,
+    });
+    const byId = Object.fromEntries(progress.map((item) => [item.step.id, item]));
+
+    // Never emits ready, waiting, or stopped on mother plans.
+    for (const item of progress) {
+      expect(["running", "needs_input", "queued", "done", "failed"]).toContain(item.state);
+    }
+
+    expect(byId["running-step"].state).toBe("running");
+    expect(byId["waiting-step"].state).toBe("needs_input");
+    expect(byId["waiting-step"].derivedChildWait).toEqual({
+      sessionId: "c-wait",
+      label: "worker:wait",
+    });
+    expect(byId["idle-with-started"].state).toBe("running");
+    expect(byId["idle-with-started"].status?.content.text).toBe("Verifying PR diff");
+    expect(byId["idle-with-queued"].state).toBe("queued");
+    expect(byId["idle-with-queued"].status?.content.text).toBe("Waiting for fn queue");
+    expect(byId["idle-bare"].state).toBe("running");
+    expect(byId["idle-bare"].derivedReason).toBe("Linked session idle, awaiting parent");
+    expect(byId["archived-step"].state).toBe("queued");
+    expect(byId["archived-step"].derivedReason).toBe("Linked session archived");
+    expect(byId["bare-no-child"].state).toBe("queued");
+    expect(byId["bare-no-child"].derivedReason).toBe("Waiting for a session");
+    expect(byId["dep-pending"].state).toBe("queued");
+    expect(byId["dep-pending"].derivedReason).toBe("Waiting for bare-no-child to finish");
+    expect(byId["done-override"].state).toBe("done");
+    expect(byId["done-override"].linkedSessions).toHaveLength(1);
+    expect(byId["failed-override"].state).toBe("failed");
+    expect(byId["mother-offered-window"].state).toBe("running");
+    // Unlinked started step stays queued when only sibling workers run (selfWorking=false).
+    expect(byId["unlinked-started"].state).toBe("queued");
+    expect(pausedLabel(progress, entries, false, undefined, true)).toBeNull();
+    expect(taskPreviewText(progress, null)).toBe("Waiting for you: waiting-step");
+
+    // Ordinary non-mother session still computes ready / waiting / stopped / Paused unchanged.
+    const ordinary = stepProgress(
+      planSteps(plan(0, ["a"], ["b", ["a"]])),
+      [status(1, "a", "started")],
+      false,
+    );
+    expect(ordinary.map((item) => item.state)).toEqual(["stopped", "waiting"]);
+    expect(pausedLabel(ordinary, [status(1, "a", "started")], false)).toBe("Paused");
+  });
+
+  it("derives queued or running on unavailable linked sessions without falsely reporting idle", () => {
+    const steps = planSteps(plan(0, ["unavail-bare"], ["unavail-started"]));
+    const entries = [
+      link(1, "unavail-bare", "c-missing-1"),
+      link(2, "unavail-started", "c-missing-2"),
+      status(3, "unavail-started", "started", { content: { status: "started", text: null } }),
+    ];
+    const progress = stepProgress(steps, entries, false, false, {
+      motherPlan: true,
+      selfWorking: false,
+      linkedSessions: new Map(),
+    });
+    const byId = Object.fromEntries(progress.map((item) => [item.step.id, item]));
+    expect(byId["unavail-bare"].state).toBe("queued");
+    expect(byId["unavail-bare"].derivedReason).toBe("Linked session unavailable");
+    expect(byId["unavail-started"].state).toBe("running");
+    expect(byId["unavail-started"].derivedReason).toBe("Linked session unavailable");
+
+    // Native task fallback never inherits motherPlan=true even when options pass motherPlan.
+    const nativeList = sessionTaskList([], [TODOS[2]!], false, false, {
+      motherPlan: true,
+    });
+    expect(nativeList.native).toBe(true);
+    expect(nativeList.motherPlan).toBeUndefined();
   });
 });

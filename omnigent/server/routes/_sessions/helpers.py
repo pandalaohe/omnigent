@@ -330,6 +330,7 @@ from omnigent.server.schemas import (
     CreatedSessionResponse,
     ErrorDetail,
     ErrorEvent,
+    LinkedSessionSummary,
     McpServerStartup,
     ModelUsage,
     NativeModelOption,
@@ -16409,6 +16410,82 @@ def _live_run_supersedes_terminal(conv: Conversation, live_status: str | None) -
     return live_status in ("running", "waiting") and not _is_harness_subagent_mirror(conv)
 
 
+def _session_summary_status(
+    conv: Conversation,
+    labels: Mapping[str, str],
+    *,
+    cached_status: str | None = None,
+) -> tuple[bool, bool, str | None, dict[str, str] | None, int]:
+    """Compute linked-session status fields for a conversation summary.
+
+    Uses :func:`pending_elicitations.display_count` so approvals offered to the
+    parent within the 30-min triage window stay hidden from user-waiting counts.
+    """
+    durable_status = labels.get(_SUBAGENT_TERMINAL_STATUS_LABEL_KEY)
+    live = cached_status if cached_status is not None else _session_status_cache.get(conv.id)
+    if durable_status in ("completed", "failed", "stopped", "killed") and not (
+        _live_run_supersedes_terminal(conv, live)
+    ):
+        resolved_status = durable_status
+    else:
+        resolved_status = live
+        if resolved_status is None and conv.live_status in (
+            "idle",
+            "running",
+            "waiting",
+            "failed",
+        ):
+            resolved_status = conv.live_status
+    busy = resolved_status in ("running", "waiting")
+    activity_unverified = durable_status not in ("completed", "failed", "stopped", "killed") and (
+        resolved_status == "activity_unverified"
+        or labels.get(_SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY) == "true"
+    )
+    if activity_unverified:
+        busy = False
+        # Durable quarantine wins after restart even if live_status is stale.
+        resolved_status = "activity_unverified"
+    last_task_error = _last_task_error_from_labels(labels)
+    current_task_status = _child_session_current_task_status_from_cached_status(resolved_status)
+    if last_task_error is not None:
+        current_task_status = "failed"
+    pending_count = pending_elicitations.display_count(
+        conv.id, pending_elicitations.count_for(conv.id)
+    )
+    return busy, activity_unverified, current_task_status, last_task_error, pending_count
+
+
+def linked_session_summary_from_conversation(
+    conv: Conversation,
+    *,
+    conv_store: ConversationStore | None = None,
+) -> LinkedSessionSummary:
+    """Build a :class:`LinkedSessionSummary` for a child or peer session."""
+    display_title = title_without_closed_marker(conv.title)
+    raw_labels = drop_server_secret_labels(conv.labels)
+    labels = labels_with_closed_status(raw_labels, conv.title)
+    busy, activity_unverified, current_task_status, last_task_error, pending_count = (
+        _session_summary_status(conv, labels)
+    )
+    inherited = (
+        _inherited_placement(conv_store, conv.parent_conversation_id)
+        if conv_store is not None and conv.parent_conversation_id
+        else Placement(None, None, None)
+    )
+    placement = _effective_placement(conv, inherited)
+    return LinkedSessionSummary(
+        id=conv.id,
+        title=display_title or None,
+        archived=bool(conv.archived),
+        busy=busy,
+        current_task_status=current_task_status,
+        pending_elicitations_count=pending_count,
+        last_task_error=last_task_error,
+        activity_unverified=activity_unverified,
+        host_id=placement.host_id,
+    )
+
+
 def _child_session_summary_from_conversation(
     conv: Conversation,
     parent_session_id: str,
@@ -16523,32 +16600,9 @@ def _child_session_summary_from_conversation(
     # A terminal label is stronger than quarantine and transient cache/live
     # state for a one-shot harness sub-agent mirror; a reusable child's live
     # run beats the label its last dispatch left.
-    durable_status = labels.get(_SUBAGENT_TERMINAL_STATUS_LABEL_KEY)
-    live = cached_status if cached_status is not None else _session_status_cache.get(conv.id)
-    if durable_status in ("completed", "failed", "stopped", "killed") and not (
-        _live_run_supersedes_terminal(conv, live)
-    ):
-        cached_status = durable_status
-    else:
-        cached_status = live
-        if cached_status is None and conv.live_status in ("idle", "running", "waiting", "failed"):
-            cached_status = conv.live_status
-    if cached_status in ("running", "waiting"):
-        busy = True
-    else:
-        busy = False
-    activity_unverified = durable_status not in ("completed", "failed", "stopped", "killed") and (
-        cached_status == "activity_unverified"
-        or labels.get(_SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY) == "true"
+    busy, activity_unverified, current_task_status, last_task_error, pending_count = (
+        _session_summary_status(conv, labels, cached_status=cached_status)
     )
-    if activity_unverified:
-        busy = False
-        # Durable quarantine wins after restart even if live_status is stale.
-        cached_status = "activity_unverified"
-    last_task_error = _last_task_error_from_labels(labels)
-    current_task_status = _child_session_current_task_status_from_cached_status(cached_status)
-    if last_task_error is not None:
-        current_task_status = "failed"
 
     # For Codex children, fall back to the prompt label as preview when the
     # real transcript has not arrived yet — avoids synthesizing a user message
@@ -16604,9 +16658,7 @@ def _child_session_summary_from_conversation(
         # Surface the sub-agent's parked-elicitation count from the same
         # in-memory index that feeds the sidebar badge, so the Agents
         # rail can flag a child that's awaiting user input.
-        pending_elicitations_count=pending_elicitations.display_count(
-            conv.id, pending_elicitations.count_for(conv.id)
-        ),
+        pending_elicitations_count=pending_count,
         # The model routing picked for this child, reported only when a
         # decision actually produced it: a user-pinned model_override is not a
         # routed model, and reporting one with a null decision id makes the

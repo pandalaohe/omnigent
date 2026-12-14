@@ -18,6 +18,7 @@ from tests.browser_ui.chat._geometry_helpers import open_live
 from tests.browser_ui.chat.conftest import chat_session_contract as chat_session_contract
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
+    install_chat_session_routes,
     list_payload,
     message_item,
 )
@@ -4807,3 +4808,438 @@ def test_tasks_tab_rendering_layout(
     expect(panel.get_by_test_id("tasks-row").nth(7)).to_have_attribute("data-step-id", "fetch")
     folded.click()
     expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_mother_plan_child_status_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Mother plan shows strictly 5 states derived from linked sessions at desktop and phone."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    now_epoch = int(time.time())
+    chat.seed_transcript(1)
+    chat.update_session(status="idle")
+
+    waiting_child_id = "mother-child-waiting"
+    waiting_child = ChatSessionContract(
+        page=page,
+        contract=chat.contract,
+        stream=chat.stream,
+        session_id=waiting_child_id,
+    )
+    waiting_child.seed_transcript(1)
+    waiting_child.update_session(
+        title="worker:approve-cutover",
+        status="idle",
+        parent_session_id=sid,
+    )
+    install_chat_session_routes(waiting_child)
+
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json(
+        "/v1/sessions",
+        lambda _request: list_payload([chat._session(), waiting_child._session()]),
+    )
+    chat.contract.json(
+        "/health",
+        {
+            "sessions": {
+                sid: {"runner_online": True, "host_online": True},
+                waiting_child_id: {"runner_online": True, "host_online": True},
+            }
+        },
+    )
+    for session_target in (sid, waiting_child_id):
+        chat.contract.json(f"/v1/sessions/{session_target}/policies", list_payload([]))
+        chat.contract.json(f"/v1/sessions/{session_target}/owner", {"owner": None})
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json("/v1/workflows", list_payload([]))
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(waiting_child_id)}/journal(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": [],
+            "first_id": None,
+            "last_id": None,
+            "has_more": False,
+            "linked_sessions": {},
+        },
+    )
+
+    entries = [
+        {
+            "id": "m0",
+            "position": 0,
+            "created_at": now_epoch - 600,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {
+                "name": "Coordinate release rollout",
+                "version": 1,
+                "source": "agent",
+                "steps": [
+                    {
+                        "id": "design-review",
+                        "name": "Approve architecture notes",
+                        "goal": "Confirm module boundaries",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "impl-api",
+                        "name": "Implement API endpoints",
+                        "goal": "Build server handlers and tests",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "fn-gate",
+                        "name": "Wait on fn test gate",
+                        "goal": "Monitor remote integration run",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "approve-cutover",
+                        "name": "Confirm staging cutover",
+                        "goal": "Collect user go-ahead on target host",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "old-attempt",
+                        "name": "Retry superseded draft",
+                        "goal": "Hand off from previous worker",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "release-notes",
+                        "name": "Draft release summary",
+                        "goal": "Wait for API endpoint implementation",
+                        "depends_on": ["impl-api"],
+                    },
+                ],
+            },
+        },
+        {
+            "id": "m1",
+            "position": 1,
+            "created_at": now_epoch - 540,
+            "scheduled_task_run_id": None,
+            "step": "design-review",
+            "author": {"type": "omnigent"},
+            "kind": "dispatch",
+            "content": {"session_id": "mother-child-done"},
+        },
+        {
+            "id": "m2",
+            "position": 2,
+            "created_at": now_epoch - 500,
+            "scheduled_task_run_id": None,
+            "step": "design-review",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "done", "text": "Design signed off"},
+        },
+        {
+            "id": "m3",
+            "position": 3,
+            "created_at": now_epoch - 460,
+            "scheduled_task_run_id": None,
+            "step": "impl-api",
+            "author": {"type": "omnigent"},
+            "kind": "dispatch",
+            "content": {"session_id": "mother-child-running"},
+        },
+        {
+            "id": "m4",
+            "position": 4,
+            "created_at": now_epoch - 420,
+            "scheduled_task_run_id": None,
+            "step": "fn-gate",
+            "author": {"type": "omnigent"},
+            "kind": "dispatch",
+            "content": {"session_id": "mother-child-idle"},
+        },
+        {
+            "id": "m5",
+            "position": 5,
+            "created_at": now_epoch - 380,
+            "scheduled_task_run_id": None,
+            "step": "approve-cutover",
+            "author": {"type": "omnigent"},
+            "kind": "dispatch",
+            "content": {"session_id": waiting_child_id},
+        },
+        {
+            "id": "m6",
+            "position": 6,
+            "created_at": now_epoch - 340,
+            "scheduled_task_run_id": None,
+            "step": "old-attempt",
+            "author": {"type": "omnigent"},
+            "kind": "dispatch",
+            "content": {"session_id": "mother-child-archived"},
+        },
+        {
+            "id": "m7",
+            "position": 7,
+            "created_at": now_epoch - 300,
+            "scheduled_task_run_id": None,
+            "step": "old-attempt",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "started", "text": "Old attempt"},
+        },
+    ]
+
+    linked_sessions = {
+        "mother-child-done": {
+            "id": "mother-child-done",
+            "title": "worker:design-review",
+            "archived": False,
+            "busy": False,
+            "current_task_status": "completed",
+            "pending_elicitations_count": 0,
+            "last_task_error": None,
+            "activity_unverified": False,
+            "host_id": chat.host_id,
+        },
+        "mother-child-running": {
+            "id": "mother-child-running",
+            "title": "worker:impl-api",
+            "archived": False,
+            "busy": True,
+            "current_task_status": "in_progress",
+            "pending_elicitations_count": 0,
+            "last_task_error": None,
+            "activity_unverified": False,
+            "host_id": chat.host_id,
+        },
+        "mother-child-idle": {
+            "id": "mother-child-idle",
+            "title": "worker:fn-gate",
+            "archived": False,
+            "busy": False,
+            "current_task_status": "completed",
+            "pending_elicitations_count": 0,
+            "last_task_error": None,
+            "activity_unverified": False,
+            "host_id": chat.host_id,
+        },
+        waiting_child_id: {
+            "id": waiting_child_id,
+            "title": "worker:approve-cutover",
+            "archived": False,
+            "busy": False,
+            "current_task_status": "waiting",
+            "pending_elicitations_count": 1,
+            "last_task_error": None,
+            "activity_unverified": False,
+            "host_id": chat.host_id,
+        },
+        "mother-child-archived": {
+            "id": "mother-child-archived",
+            "title": "worker:old-attempt",
+            "archived": True,
+            "busy": False,
+            "current_task_status": "completed",
+            "pending_elicitations_count": 0,
+            "last_task_error": None,
+            "activity_unverified": False,
+            "host_id": chat.host_id,
+        },
+    }
+
+    active_children = [
+        {
+            "id": "mother-child-done",
+            "title": "worker:design-review",
+            "session_name": "design-review",
+            "tool": "worker",
+            "busy": False,
+            "current_task_status": "completed",
+            "last_message_preview": "Notes approved",
+            "pending_elicitations_count": 0,
+            "host_id": chat.host_id,
+        },
+        {
+            "id": "mother-child-running",
+            "title": "worker:impl-api",
+            "session_name": "impl-api",
+            "tool": "worker",
+            "busy": True,
+            "current_task_status": "in_progress",
+            "last_message_preview": "Writing handlers",
+            "pending_elicitations_count": 0,
+            "host_id": chat.host_id,
+        },
+        {
+            "id": "mother-child-idle",
+            "title": "worker:fn-gate",
+            "session_name": "fn-gate",
+            "tool": "worker",
+            "busy": False,
+            "current_task_status": "completed",
+            "last_message_preview": "Waiting on fn gate",
+            "pending_elicitations_count": 0,
+            "host_id": chat.host_id,
+        },
+        {
+            "id": waiting_child_id,
+            "title": "worker:approve-cutover",
+            "session_name": "approve-cutover",
+            "tool": "worker",
+            "busy": False,
+            "current_task_status": "waiting",
+            "last_message_preview": "Need confirmation",
+            "pending_elicitations_count": 1,
+            "host_id": chat.host_id,
+        },
+    ]
+
+    def serve_journal(route: Route) -> None:
+        qs = parse_qs(urlparse(route.request.url).query)
+        kind_filter = (qs.get("kind") or [None])[0]
+        order = (qs.get("order") or ["asc"])[0]
+        filtered = [
+            entry for entry in entries if kind_filter is None or entry["kind"] == kind_filter
+        ]
+        if order == "desc":
+            filtered = list(reversed(filtered))
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "object": "list",
+                    "data": filtered,
+                    "first_id": filtered[0]["id"] if filtered else None,
+                    "last_id": filtered[-1]["id"] if filtered else None,
+                    "has_more": False,
+                    "linked_sessions": linked_sessions,
+                }
+            ),
+        )
+
+    chat.contract.route(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        serve_journal,
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/child_sessions",
+        list_payload(active_children),
+    )
+    chat.contract.json(
+        re.compile(r"/v1/sessions/mother-child-[^/]+/child_sessions(?:\?.*)?$"),
+        list_payload([]),
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    expect(preview).not_to_contain_text("Paused")
+    expect(preview).not_to_contain_text("Ready to start")
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+
+    expect(panel.get_by_test_id("tasks-summary")).to_have_text("1 / 6 completed")
+    expect(panel.get_by_test_id("tasks-paused")).to_have_count(0)
+    expect(panel.get_by_text("Ready to start")).to_have_count(0)
+    expect(panel.get_by_text("Paused")).to_have_count(0)
+    expect(panel.get_by_text("I've handled this")).to_have_count(0)
+
+    rows = panel.get_by_test_id("tasks-row")
+    expect(rows).to_have_count(6)
+    expect(rows.first).to_have_attribute("data-step-id", "approve-cutover")
+    expect(rows.first).to_have_attribute("data-state", "needs_input")
+    expect(rows.first).to_contain_text("Waiting for you")
+    expect(rows.first).to_contain_text("Waiting on linked session")
+    open_button = rows.first.get_by_test_id("tasks-row-open-linked-session")
+    expect(open_button).to_be_visible()
+
+    expect(panel.locator('[data-step-id="impl-api"]')).to_have_attribute("data-state", "running")
+    expect(panel.locator('[data-step-id="fn-gate"]')).to_have_attribute("data-state", "running")
+    expect(panel.locator('[data-step-id="fn-gate"]')).to_contain_text(
+        "Linked session idle, awaiting parent"
+    )
+    archived_row = panel.locator('[data-step-id="old-attempt"]')
+    expect(archived_row).to_have_attribute("data-state", "queued")
+    expect(archived_row).to_contain_text("Linked session archived")
+    expect(archived_row).not_to_contain_text("Old attempt")
+    expect(panel.locator('[data-step-id="release-notes"]')).to_have_attribute(
+        "data-state", "queued"
+    )
+    expect(panel.locator('[data-step-id="release-notes"]')).to_contain_text(
+        "Waiting for Implement API endpoints to finish"
+    )
+    done_row = panel.locator('[data-step-id="design-review"]')
+    expect(done_row).to_have_attribute("data-state", "done")
+    expect(done_row.get_by_test_id("tasks-linked-session-chip")).to_be_visible()
+
+    expect(panel.get_by_test_id("tasks-linked-session-chip")).to_have_count(5)
+    assert_layout(panel, f"mother-tasks-tab-{width}", shots)
+    page.screenshot(path=str(shots / f"mother-tasks-tab-{width}.png"), full_page=False)
+    page.screenshot(path=str(shots / f"mother-tasks-page-{width}.png"), full_page=True)
+
+    legend_trigger = panel.get_by_test_id("tasks-legend-trigger")
+    legend_trigger.click()
+    legend = page.get_by_test_id("tasks-legend-popover")
+    expect(legend).to_be_visible()
+    for allowed_label in ("In progress", "Waiting for you", "Queued", "Completed", "Failed"):
+        expect(legend.get_by_text(allowed_label, exact=True)).to_be_visible()
+    for forbidden_label in ("Ready", "Not started", "Paused", "Can't start"):
+        expect(legend.get_by_text(forbidden_label, exact=True)).to_have_count(0)
+    legend_box = legend.bounding_box()
+    assert legend_box is not None
+    assert legend_box["x"] >= 0
+    assert legend_box["x"] + legend_box["width"] <= width
+    assert legend_box["y"] >= 0
+    assert legend_box["y"] + legend_box["height"] <= height
+    page.screenshot(path=str(shots / f"mother-tasks-legend-{width}.png"), full_page=False)
+    page.keyboard.press("Escape")
+    expect(legend).to_have_count(0)
+
+    open_button.click()
+    expect(page).to_have_url(f"{chat.base_url}/c/{waiting_child_id}")

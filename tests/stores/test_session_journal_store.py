@@ -1400,3 +1400,134 @@ def test_explicit_plan_clear_atomically_resets_persisted_native_todos(
     assert [t["content"] for t in conversations.get_conversation(SESSION).session_todos] == [
         "Fresh native todo"
     ]
+
+
+def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
+    conversations: SqlAlchemyConversationStore,
+    journal: SessionJournalStore,
+) -> None:
+    # A dispatch entry may be written before a plan exists or while upstream steps are incomplete.
+    pre_plan = journal.append(
+        SESSION,
+        "dispatch",
+        {"session_id": "conv_child_early"},
+        idempotency_key="dispatch:early",
+        step="build",
+    )
+    assert pre_plan.created is True
+    assert pre_plan.entry.kind == "dispatch"
+    assert pre_plan.entry.step == "build"
+    assert pre_plan.entry.content == {"session_id": "conv_child_early"}
+    assert (
+        journal.append(
+            SESSION,
+            "dispatch",
+            {"session_id": "conv_child_early"},
+            idempotency_key="dispatch:early",
+            step="build",
+        ).created
+        is False
+    )
+    with pytest.raises(InvalidJournalEntryError, match="dispatch requires a step"):
+        journal.append(
+            SESSION,
+            "dispatch",
+            {"session_id": "conv_child_missing"},
+            idempotency_key="dispatch:no-step",
+        )
+
+    plan = {
+        "name": "Mother plan",
+        "steps": [
+            {"id": "explore", "name": "Explore", "depends_on": []},
+            {"id": "build", "name": "Build", "depends_on": ["explore"]},
+        ],
+    }
+    journal.append(SESSION, "plan", plan, idempotency_key="plan-1")
+    # Dispatch on step "build" succeeds even though "explore" is not done yet.
+    journal.append(
+        SESSION,
+        "dispatch",
+        {"session_id": "conv_child_build"},
+        idempotency_key="dispatch:build",
+        step="build",
+    )
+
+    # Pure dispatch-only steps do not inject linked_sessions into normal status writes.
+    plain_status = journal.append(
+        SESSION,
+        "status",
+        {"status": "started", "text": "Dispatched explore"},
+        idempotency_key="s-explore",
+        step="explore",
+    ).entry
+    assert "linked_sessions" not in plain_status.content
+
+    # Manual linked_sessions carries forward across status writes and merges newer dispatches.
+    relinked = journal.append(
+        SESSION,
+        "status",
+        {"status": "needs_input", "text": "Confirm target", "linked_sessions": ["conv_manual_1"]},
+        idempotency_key="s-explore-relink",
+        step="explore",
+    ).entry
+    assert relinked.content["linked_sessions"] == ["conv_manual_1"]
+
+    # Idempotent recheck_of replay ignores carried-forward fields when checking equivalence.
+    recheck = journal.append(
+        SESSION,
+        "status",
+        {"status": "started", "recheck_of": relinked.id},
+        idempotency_key="recheck-1",
+        step="explore",
+    ).entry
+    assert recheck.content["linked_sessions"] == ["conv_manual_1"]
+    replay = journal.append(
+        SESSION,
+        "status",
+        {"status": "started", "recheck_of": relinked.id},
+        idempotency_key="recheck-other-tool-id",
+        step="explore",
+    )
+    assert replay.created is False
+    assert replay.entry == recheck
+
+    # A newer dispatch after manual relink appends on top during subsequent status carry-forward.
+    journal.append(
+        SESSION,
+        "dispatch",
+        {"session_id": "conv_extra_2"},
+        idempotency_key="dispatch:extra2",
+        step="explore",
+    )
+    follow_up = journal.append(
+        SESSION,
+        "status",
+        {"status": "queued", "text": "Waiting on worker"},
+        idempotency_key="s-explore-follow",
+        step="explore",
+    ).entry
+    assert follow_up.content["linked_sessions"] == ["conv_manual_1", "conv_extra_2"]
+
+    # Explicit empty linked_sessions clears carried links across later statuses.
+    cleared = journal.append(
+        SESSION,
+        "status",
+        {"status": "started", "text": "Reassigned", "linked_sessions": []},
+        idempotency_key="s-explore-clear",
+        step="explore",
+    ).entry
+    assert cleared.content["linked_sessions"] == []
+    after_clear = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Done directly"},
+        idempotency_key="s-explore-done",
+        step="explore",
+    ).entry
+    assert after_clear.content["linked_sessions"] == []
+
+    # Forking a session leaves dispatch entries behind.
+    fork = conversations.fork_conversation(SESSION)
+    assert journal.list_entries(fork.id, kind="dispatch").entries == []
+    assert any(entry.kind == "status" for entry in journal.list_entries(fork.id).entries)

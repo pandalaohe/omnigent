@@ -179,4 +179,50 @@ describe("ChatTasksPreview", () => {
     expect(preview.textContent).toBe("Tasks0/1·Queued: hold");
     expect(preview.querySelector("svg.lucide-clock")).not.toBeNull();
   });
+
+  it("shows derived mother-plan states and never displays Ready to start or Paused", () => {
+    const plan = journalPlan(0, ["build"], ["review"], ["bare"]);
+    const entries = [
+      journalEntry(1, {
+        kind: "dispatch",
+        step: "build",
+        author: { type: "omnigent" },
+        content: { session_id: "c-run" },
+      }),
+      journalEntry(2, {
+        kind: "dispatch",
+        step: "review",
+        author: { type: "omnigent" },
+        content: { session_id: "c-wait" },
+      }),
+    ];
+    const progress = stepProgress(planSteps(plan), entries, false, false, {
+      motherPlan: true,
+      selfWorking: false,
+      linkedSessions: new Map([
+        ["c-run", { id: "c-run", title: "worker:build", busy: true }],
+        [
+          "c-wait",
+          { id: "c-wait", title: "worker:review", busy: true, pending_elicitations_count: 1 },
+        ],
+      ]),
+    });
+    render(
+      <ChatTasksPreview
+        conversationId="c"
+        tasks={view([], {
+          plan,
+          progress,
+          native: false,
+          motherPlan: true,
+          sessionWorking: false,
+          paused: null,
+        })}
+      />,
+    );
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview.textContent).toBe("Tasks0/3·Waiting for you: review");
+    expect(preview.textContent).not.toContain("Ready");
+    expect(preview.textContent).not.toContain("Paused");
+  });
 });

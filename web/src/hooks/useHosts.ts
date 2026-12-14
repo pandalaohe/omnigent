@@ -1,11 +1,12 @@
 import {
+  QueryClient,
+  QueryClientContext,
   useMutation,
   useMutationState,
   useQuery,
   useQueryClient,
-  type QueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect } from "react";
+import { useCallback, useContext, useEffect } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { isSandboxHostChoice, readLastHostChoice } from "@/lib/hostPreferences";
 import { canonicalNativeHarness, harnessAccountKey } from "@/lib/nativeHarnessModes";
@@ -367,6 +368,28 @@ export function useHosts(options: UseHostsOptions = {}) {
     refetchOnWindowFocus: refetchOnFocus,
     refetchInterval: enabled ? 60_000 : false,
   });
+}
+
+const NO_HOSTS_QUERY_CLIENT = new QueryClient();
+
+/**
+ * Read hosts when a QueryClientProvider is mounted, else stay idle without throwing.
+ * Lets shared hooks (e.g. ``useSessionTasks``) work inside minimal component tests
+ * that omit ``QueryClientProvider``.
+ */
+export function useOptionalHosts() {
+  const client = useContext(QueryClientContext);
+  return useQuery<Host[]>(
+    {
+      queryKey: HOSTS_QUERY_KEY,
+      queryFn: () => fetchHosts(true),
+      enabled: client !== undefined,
+      staleTime: 30_000,
+      refetchOnWindowFocus: false,
+      refetchInterval: client !== undefined ? 60_000 : false,
+    },
+    client ?? NO_HOSTS_QUERY_CLIENT,
+  );
 }
 
 export const hostCliRetentionQueryKey = (hostId: string | null) =>

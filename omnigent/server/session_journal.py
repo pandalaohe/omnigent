@@ -44,6 +44,8 @@ from omnigent.entities.session_journal import (
     is_cleared_plan,
     normalize_content,
     normalize_description,
+    normalize_linked_sessions,
+    normalize_session_id,
     normalize_status,
     normalize_step_id,
 )
@@ -67,6 +69,7 @@ from omnigent.server.journal_markers import (
     record_plan_marker,
     record_status_marker,
 )
+from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level
 from omnigent.server.routes._errors import session_not_found
 from omnigent.server.routes.workflow_permissions import readable_workflow
@@ -74,8 +77,10 @@ from omnigent.server.schemas import (
     ElicitationRequestEvent,
     ElicitationRequestParams,
     JournalEntryKind,
+    LinkedSessionSummary,
     SessionJournalAppendRequest,
     SessionJournalAuthor,
+    SessionJournalDispatchRequest,
     SessionJournalEntry,
     SessionJournalInputRequest,
     SessionJournalInputRequested,
@@ -421,6 +426,50 @@ async def _observe_entry(
         _logger.warning("Could not mark %s in the chat of %s", entry.id, session_id, exc_info=True)
 
 
+def _referenced_session_ids(entries: Sequence[JournalEntry]) -> list[str]:
+    """Collect unique referenced session IDs in *entries*, preserving appearance order."""
+    ordered: dict[str, None] = {}
+    for entry in entries:
+        if entry.kind == "dispatch":
+            sid = entry.content.get("session_id")
+            if isinstance(sid, str) and sid:
+                ordered.setdefault(sid, None)
+        elif entry.kind == "status":
+            links = entry.content.get("linked_sessions")
+            if isinstance(links, list):
+                for sid in links:
+                    if isinstance(sid, str) and sid:
+                        ordered.setdefault(sid, None)
+    return list(ordered)
+
+
+def _hydrate_linked_sessions(
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    user_id: str | None,
+    entries: Sequence[JournalEntry],
+) -> dict[str, LinkedSessionSummary]:
+    """Resolve readable live/archived summaries for sessions named in *entries*."""
+    ids = _referenced_session_ids(entries)
+    if not ids:
+        return {}
+    from omnigent.server.routes._sessions.helpers import linked_session_summary_from_conversation
+
+    hydrated: dict[str, LinkedSessionSummary] = {}
+    for target_id in ids:
+        if permission_store is not None and not check_session_access(
+            user_id, target_id, LEVEL_READ, permission_store, conversation_store
+        ):
+            continue
+        conv = conversation_store.get_conversation(target_id)
+        if conv is None:
+            continue
+        hydrated[target_id] = linked_session_summary_from_conversation(
+            conv, conv_store=conversation_store
+        )
+    return hydrated
+
+
 def _entries_to_responses(
     store: SessionJournalStore, entries: Sequence[JournalEntry]
 ) -> list[SessionJournalEntry]:
@@ -501,11 +550,20 @@ def create_session_journal_router(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         data = await asyncio.to_thread(_entries_to_responses, store, page.entries)
+        user_id = get_user_id(request, auth_provider)
+        linked_sessions = await asyncio.to_thread(
+            _hydrate_linked_sessions,
+            conversation_store,
+            permission_store,
+            user_id,
+            page.entries,
+        )
         return SessionJournalPage(
             data=data,
             first_id=data[0].id if data else None,
             last_id=data[-1].id if data else None,
             has_more=page.has_more,
+            linked_sessions=linked_sessions,
         )
 
     @router.get(
@@ -615,6 +673,15 @@ def create_session_journal_router(
                     "and optionally description",
                     code=ErrorCode.INVALID_INPUT,
                 )
+        if body.kind == "status" and body.content.get("linked_sessions") is not None:
+            with _journal_errors():
+                links = normalize_linked_sessions(body.content["linked_sessions"])
+            for sid in links:
+                if _same_session(sid, session.id):
+                    raise OmnigentError(
+                        "invalid_entry: linked_sessions cannot reference the current session",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
         description = body.content.get("description") if body.kind == "plan" else None
         if isinstance(description, str) and description.strip():
             await asyncio.to_thread(_check_proposed_description, conversation_store, description)
@@ -631,6 +698,31 @@ def create_session_journal_router(
             start_run=body.start_run,
         )
         return (await asyncio.to_thread(_entries_to_responses, _store(), [entry]))[0]
+
+    @router.post("/sessions/{session_id}/journal/dispatches", response_model=SessionJournalEntry)
+    async def append_session_journal_dispatch(
+        request: Request, session_id: str, body: SessionJournalDispatchRequest
+    ) -> SessionJournalEntry:
+        """Append an Omnigent-authored dispatch link for a plan step."""
+        session = await _agent_session(request, session_id)
+        with _journal_errors():
+            step = normalize_step_id(body.step)
+            target_id = normalize_session_id(body.session_id)
+            if _same_session(target_id, session.id):
+                raise OmnigentError(
+                    "invalid_entry: linked_sessions cannot reference the current session",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        await _session(request, target_id, LEVEL_READ)
+        entry = await _append(
+            session,
+            "dispatch",
+            {"session_id": target_id},
+            idempotency_key=body.idempotency_key,
+            step=step,
+            user_id=get_user_id(request, auth_provider),
+        )
+        return entry_to_response(entry)
 
     async def _require_workflow(request: Request, kind: str, workflow_id: str) -> None:
         """Refuse a workflow on anything but a plan, or one the caller can't run."""

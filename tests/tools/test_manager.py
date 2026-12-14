@@ -772,6 +772,7 @@ def test_session_send_schema_drops_named_mode_without_sub_agents() -> None:
         "delivery",
         "wait_seconds",
         "wait_for_reply_seconds",
+        "plan_step",
     }
 
     spec = AgentSpec(
@@ -793,6 +794,7 @@ def test_session_send_schema_drops_named_mode_without_sub_agents() -> None:
         "delivery",
         "wait_seconds",
         "wait_for_reply_seconds",
+        "plan_step",
     }
     # The enum carries exactly the declared sub-agent names.
     assert named_params["properties"]["agent"]["enum"] == ["researcher"]

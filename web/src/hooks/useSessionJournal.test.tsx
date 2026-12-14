@@ -7,6 +7,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import {
   planGraphRevision,
   planWorkflowId,
+  resolveStepLinks,
   sessionJournalKey,
   sessionTaskList,
   type JournalPage,
@@ -109,6 +110,7 @@ describe("useSessionJournal", () => {
       { kind: "plan", order: "desc", limit: "1" },
       { kind: "status", step: "a", order: "desc", limit: "1" },
       { kind: "status", step: "b", order: "desc", limit: "1" },
+      { kind: "dispatch", order: "desc", limit: "100" },
       { kind: "plan_status", order: "desc", limit: "1" },
       { kind: "plan", order: "asc", after: "e0", limit: "1" },
     ]);
@@ -116,8 +118,42 @@ describe("useSessionJournal", () => {
     respond(journalPage(busy.slice(1, 101), { has_more: true }));
     act(() => result.current.loadOlder());
     await waitFor(() => expect(result.current.entries).toHaveLength(105));
-    expect(requestedQueries()[6].get("after")).toBe("e1004");
+    expect(requestedQueries()[7].get("after")).toBe("e1004");
     expect(result.current.entries).toContainEqual(done);
+  });
+
+  it("loads dispatch entries and hydrated linkedSessions even across pagination (>100 entries)", async () => {
+    const plan = journalPlan(0, ["inspect"]);
+    const dispatch = journalEntry(1, {
+      kind: "dispatch",
+      step: "inspect",
+      author: { type: "omnigent" },
+      content: { session_id: "conv_child_old" },
+    });
+    const busy = Array.from({ length: 105 }, (_, index) =>
+      journalEntry(index + 2, { kind: "status", step: "inspect", content: { status: "started" } }),
+    ).reverse();
+    byKind = {
+      plan: journalPage([plan]),
+      "status:inspect": journalPage([busy[0]]),
+      dispatch: {
+        ...journalPage([dispatch]),
+        linked_sessions: {
+          conv_child_old: {
+            id: "conv_child_old",
+            title: "worker:inspect",
+            busy: true,
+            pending_elicitations_count: 0,
+          },
+        },
+      },
+      plan_status: journalPage([]),
+    };
+    respond(journalPage([busy[0]], { has_more: true }));
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(resolveStepLinks(result.current.entries).get("inspect")).toEqual(["conv_child_old"]);
+    expect(result.current.linkedSessions?.conv_child_old?.title).toBe("worker:inspect");
   });
 
   it("reads no run boundary when the loaded entries reach the journal's start", async () => {

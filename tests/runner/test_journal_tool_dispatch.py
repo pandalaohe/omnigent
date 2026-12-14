@@ -1232,3 +1232,100 @@ async def test_an_older_server_without_workflows_says_so() -> None:
     assert save["error"] == "sys_workflow_save: this Omnigent server has no saved workflows"
     assert load["error"] == "sys_workflow_load: this Omnigent server has no saved workflows"
     assert listed["error"] == "sys_workflow_list: this Omnigent server has no saved workflows"
+
+
+def test_write_status_advertises_linked_sessions_and_formats_dispatch_lines() -> None:
+    from omnigent.runner.journal_tools import _line, _write_request
+    from omnigent.tools.builtins.journal import SysJournalWriteStatusTool
+
+    schema = SysJournalWriteStatusTool().get_schema()["function"]
+    props = schema["parameters"]["properties"]
+    assert props["linked_sessions"]["type"] == "array"
+    assert props["linked_sessions"]["maxItems"] == 16
+
+    body = _write_request(
+        "sys_journal_write_status",
+        {"step": "build", "status": "started", "linked_sessions": ["conv_a", "conv_a", "conv_b"]},
+    )
+    assert body["content"] == {
+        "status": "started",
+        "text": None,
+        "linked_sessions": ["conv_a", "conv_b"],
+    }
+    status_line = _line(
+        {**_ENTRY, "kind": "status", "step": "build", "content": body["content"]}, {}
+    )
+    assert status_line.endswith("· status [build] ▶ started [linked: conv_a, conv_b]")
+
+    cleared_line = _line(
+        {
+            **_ENTRY,
+            "kind": "status",
+            "step": "build",
+            "content": {"status": "started", "text": None, "linked_sessions": []},
+        },
+        {},
+    )
+    assert cleared_line.endswith("[linked: none]")
+
+    dispatch_line = _line(
+        {**_ENTRY, "kind": "dispatch", "step": "build", "content": {"session_id": "conv_a"}}, {}
+    )
+    assert dispatch_line.endswith("· dispatch [build] → conv_a")
+
+
+async def test_record_plan_step_dispatch_retries_publishes_and_degrades_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.journal_tools import record_plan_step_dispatch
+
+    monkeypatch.setattr("omnigent.runner.journal_tools._sleep", _no_sleep)
+    attempts: list[httpx.Request] = []
+    dispatch_entry = {
+        **_ENTRY,
+        "kind": "dispatch",
+        "step": "build",
+        "author": {"type": "omnigent"},
+        "content": {"session_id": "conv_child_1"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        if len(attempts) == 1:
+            return httpx.Response(503, json={"error": {"code": "busy", "message": "retry"}})
+        return httpx.Response(200, json=dispatch_entry)
+
+    published: list[dict[str, object]] = []
+    async with _client(handler) as client:
+        entry, warn = await record_plan_step_dispatch(
+            client,
+            conversation_id=SESSION,
+            step="build",
+            target_session_id="conv_child_1",
+            idempotency_key="dispatch:call_1",
+            publish_event=lambda _sid, evt: published.append(evt),
+        )
+    assert warn is None and entry == dispatch_entry
+    assert len(attempts) == 2
+    assert attempts[0].url.path == f"/v1/sessions/{SESSION}/journal/dispatches"
+    assert json.loads(attempts[0].content) == {
+        "step": "build",
+        "session_id": "conv_child_1",
+        "idempotency_key": "dispatch:call_1",
+    }
+    assert published == [
+        {"type": "session.journal.appended", "conversation_id": SESSION, "entry": dispatch_entry}
+    ]
+
+    # Permanent refusal returns warning without raising.
+    async with _client(
+        lambda _req: httpx.Response(404, json={"error": {"message": "no"}})
+    ) as client:
+        entry2, warn2 = await record_plan_step_dispatch(
+            client,
+            conversation_id=SESSION,
+            step="build",
+            target_session_id="conv_missing",
+            idempotency_key="dispatch:call_2",
+        )
+    assert entry2 is None and warn2 == "no"

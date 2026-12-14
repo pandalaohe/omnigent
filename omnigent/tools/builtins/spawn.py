@@ -423,6 +423,17 @@ def _build_sys_session_send_schema(
                             "default behaviour."
                         ),
                     },
+                    "plan_step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": (
+                            "Optional plan step ID in your session's journal. "
+                            "When given, Omnigent records a dispatch link from "
+                            "that step to the target session so the Tasks tab "
+                            "tracks its status automatically."
+                        ),
+                    },
                     "args": {
                         "anyOf": [
                             {"type": "string"},
@@ -1491,6 +1502,17 @@ class SysSessionCreateTool(Tool):
                                 "steps as its plan, and the workflow's page lists the run. "
                                 "Still give it a message asking it to run the workflow "
                                 "with the workflow skill."
+                            ),
+                        },
+                        "plan_step": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "description": (
+                                "Optional plan step ID in your session's journal. "
+                                "When given, Omnigent records a dispatch link from "
+                                "that step to the created session so the Tasks tab "
+                                "tracks its status automatically."
                             ),
                         },
                     },

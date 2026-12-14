@@ -70,12 +70,51 @@ export interface JournalEntry {
   workflow_id?: string | null;
 }
 
+export interface LinkedSessionSummaryWire {
+  id: string;
+  title?: string | null;
+  archived?: boolean;
+  busy?: boolean;
+  current_task_status?: string | null;
+  pending_elicitations_count?: number;
+  last_task_error?: { code?: string; message?: string } | null;
+  activity_unverified?: boolean;
+  host_id?: string | null;
+}
+
+export type LinkedSessionStatus =
+  | "running"
+  | "waiting_user"
+  | "idle"
+  | "failed"
+  | "offline"
+  | "unverified"
+  | "archived"
+  | "unavailable";
+
+export interface LinkedSessionChip {
+  id: string;
+  label: string;
+  fullLabel: string;
+  status: LinkedSessionStatus;
+  archived: boolean;
+  waitingUser: boolean;
+  available: boolean;
+}
+
+export interface LinkedSessionLive extends LinkedSessionSummaryWire {
+  hostOffline?: boolean;
+  sessionName?: string | null;
+  tool?: string | null;
+}
+
 export interface JournalPage {
   object: "list";
   data: JournalEntry[];
   first_id: string | null;
   last_id: string | null;
   has_more: boolean;
+  linked_sessions?: Record<string, LinkedSessionSummaryWire>;
 }
 
 export function sessionJournalKey(conversationId: string | undefined) {
@@ -249,7 +288,7 @@ export function planWorkflowId(entries: readonly JournalEntry[]): string | null 
 export type StepState =
   "waiting" | "ready" | "running" | "stopped" | "queued" | "needs_input" | "done" | "failed";
 
-/** One task, a plan step or an item of the agent's own task list, and where it stands. */
+/** What a task, a plan step or an item of the agent's own task list, holds. */
 export interface StepProgress {
   step: JournalPlanStep;
   state: StepState;
@@ -261,6 +300,101 @@ export interface StepProgress {
   native: boolean;
   /** What the agent says it's doing while an item of its own list is in progress. */
   activeForm: string | null;
+  /** Linked child/peer sessions resolved for this step in the current run. */
+  linkedSessions?: LinkedSessionChip[];
+  /** Present when ``needs_input`` was derived from a linked waiting child session. */
+  derivedChildWait?: { sessionId: string; label: string } | null;
+  /** Derived status reason on a mother plan when not directly repeating status.text. */
+  derivedReason?: string | null;
+}
+
+const LINKED_SESSIONS_MAX = 16;
+
+function shortSessionId(id: string): string {
+  if (id.startsWith("conv_") && id.length > 11) return id.slice(0, 11);
+  return id.length > 8 ? id.slice(0, 8) : id;
+}
+
+/**
+ * Resolve each step's active linked session IDs in the current run.
+ *
+ * ``dispatch`` entries append unique session IDs in order; a ``status`` entry
+ * that includes ``linked_sessions`` replaces the step's list (``[]`` clears);
+ * a ``status`` entry omitting ``linked_sessions`` leaves active links intact.
+ */
+export function resolveStepLinks(entries: readonly JournalEntry[]): Map<string, string[]> {
+  const links = new Map<string, string[]>();
+  for (const entry of currentRunEntries(entries)) {
+    if (!entry.step) continue;
+    if (entry.kind === "dispatch") {
+      const sid = entry.content.session_id;
+      if (typeof sid !== "string" || !sid.trim()) continue;
+      const list = links.get(entry.step) ?? [];
+      if (!list.includes(sid) && list.length < LINKED_SESSIONS_MAX) {
+        links.set(entry.step, [...list, sid]);
+      }
+    } else if (entry.kind === "status" && Array.isArray(entry.content.linked_sessions)) {
+      const next: string[] = [];
+      for (const raw of entry.content.linked_sessions) {
+        if (typeof raw === "string" && raw.trim() && !next.includes(raw)) {
+          next.push(raw);
+          if (next.length >= LINKED_SESSIONS_MAX) break;
+        }
+      }
+      links.set(entry.step, next);
+    }
+  }
+  return links;
+}
+
+/** Whether any step in the current run has linked session references. */
+export function hasAnyStepLink(entries: readonly JournalEntry[]): boolean {
+  for (const list of resolveStepLinks(entries).values()) {
+    if (list.length > 0) return true;
+  }
+  return false;
+}
+
+/** Classify a linked session ID using live child/peer/journal summary metadata. */
+export function classifyLinkedSession(
+  id: string,
+  live: LinkedSessionLive | undefined,
+): LinkedSessionChip {
+  const fallback = shortSessionId(id);
+  if (!live) {
+    return {
+      id,
+      label: fallback,
+      fullLabel: id,
+      status: "unavailable",
+      archived: false,
+      waitingUser: false,
+      available: false,
+    };
+  }
+  const rawTitle = live.title?.trim() || null;
+  const sessionName = live.sessionName?.trim() || null;
+  const label = sessionName || rawTitle || fallback;
+  const fullLabel =
+    rawTitle && rawTitle !== id ? `${rawTitle} (${id})` : label !== id ? `${label} (${id})` : id;
+  let status: LinkedSessionStatus = "idle";
+  const archived = live.archived === true;
+  const waitingUser = !archived && (live.pending_elicitations_count ?? 0) > 0;
+  if (archived) status = "archived";
+  else if (waitingUser) status = "waiting_user";
+  else if (live.activity_unverified) status = "unverified";
+  else if (live.hostOffline) status = "offline";
+  else if (live.busy || live.current_task_status === "launching") status = "running";
+  else if (live.last_task_error || live.current_task_status === "failed") status = "failed";
+  return {
+    id,
+    label,
+    fullLabel,
+    status,
+    archived,
+    waitingUser,
+    available: true,
+  };
 }
 
 /**
@@ -296,19 +430,34 @@ export function isRestart(entry: JournalEntry, earlier: readonly JournalEntry[])
   return status === "done" || status === "failed";
 }
 
+export interface StepProgressOptions {
+  /** Render using mother-plan 5-state derivation (no ready / waiting / stopped). */
+  motherPlan?: boolean;
+  /** Whether the session's own loop is busy, isolated from sibling children. */
+  selfWorking?: boolean;
+  /** Live + journal-hydrated summaries keyed by session ID. */
+  linkedSessions?: ReadonlyMap<string, LinkedSessionLive>;
+}
+
 /**
  * Where each step stands, in the given order.
  *
  * @param entries - Loaded entries in position order.
  * @param sessionWorking - Whether the session is working now.
  * @param awaitingUser - Whether a question or permission prompt waits for the user.
+ * @param options - Mother-plan & linked-session options.
  */
 export function stepProgress(
   steps: readonly JournalPlanStep[],
   entries: readonly JournalEntry[],
   sessionWorking: boolean,
   awaitingUser = false,
+  options?: StepProgressOptions,
 ): StepProgress[] {
+  const motherPlan = options?.motherPlan ?? false;
+  const selfWorking = options?.selfWorking ?? sessionWorking;
+  const linkedMap = options?.linkedSessions;
+  const stepLinks = resolveStepLinks(entries);
   const statuses = new Map<string, JournalEntry[]>();
   for (const entry of entries) {
     if (entry.kind === "plan_status" || isClearedPlan(entry)) {
@@ -324,10 +473,80 @@ export function stepProgress(
     const history = statuses.get(step.id) ?? [];
     const status = history.at(-1) ?? null;
     const label = status ? statusOf(status) : null;
-    let state: StepState = "waiting";
-    if (label === "started") {
-      state = awaitingUser ? "needs_input" : sessionWorking ? "running" : "stopped";
-    } else if (label) state = label;
+    const rawText = status ? textOf(status) : null;
+    const linkIds = stepLinks.get(step.id) ?? [];
+    const chips = linkIds.map((id) => classifyLinkedSession(id, linkedMap?.get(id)));
+
+    if (!motherPlan) {
+      let state: StepState = "waiting";
+      if (label === "started") {
+        state = awaitingUser ? "needs_input" : sessionWorking ? "running" : "stopped";
+      } else if (label) state = label;
+      return {
+        step,
+        state,
+        status,
+        startedAt: attemptStart(history)?.created_at ?? null,
+        native: false,
+        activeForm: null,
+        ...(chips.length > 0 ? { linkedSessions: chips } : {}),
+      };
+    }
+
+    let state: StepState;
+    let derivedChildWait: { sessionId: string; label: string } | null = null;
+    let derivedReason: string | null = null;
+
+    if (label === "done" || label === "failed") {
+      state = label;
+    } else if (label === "needs_input") {
+      state = "needs_input";
+    } else if (chips.length > 0) {
+      const waitingChild = chips.find((chip) => !chip.archived && chip.status === "waiting_user");
+      if (waitingChild) {
+        state = "needs_input";
+        derivedChildWait = { sessionId: waitingChild.id, label: waitingChild.label };
+        derivedReason = "Waiting on linked session";
+      } else if (chips.some((chip) => !chip.archived && chip.status === "running")) {
+        state = "running";
+      } else if (chips.every((chip) => chip.available && chip.archived)) {
+        state = "queued";
+        if (!(label === "queued" && rawText)) derivedReason = "Linked session archived";
+      } else if (chips.every((chip) => !chip.available || chip.archived)) {
+        if (label === "started") {
+          state = "running";
+          if (!rawText) derivedReason = "Linked session unavailable";
+        } else {
+          state = "queued";
+          if (!(label === "queued" && rawText)) derivedReason = "Linked session unavailable";
+        }
+      } else if (label === "started") {
+        state = "running";
+        if (!rawText) derivedReason = "Linked session idle, awaiting parent";
+      } else if (label === "queued") {
+        state = "queued";
+        if (!rawText) derivedReason = "Waiting for a session";
+      } else {
+        state = "running";
+        derivedReason = "Linked session idle, awaiting parent";
+      }
+    } else if (label === "queued") {
+      state = "queued";
+      if (!rawText) derivedReason = "Waiting for a session";
+    } else if (label === "started") {
+      if (awaitingUser) {
+        state = "needs_input";
+      } else if (selfWorking) {
+        state = "running";
+      } else {
+        state = "queued";
+        if (!rawText) derivedReason = "Waiting to continue";
+      }
+    } else {
+      state = "queued";
+      derivedReason = "Waiting for a session";
+    }
+
     return {
       step,
       state,
@@ -335,24 +554,53 @@ export function stepProgress(
       startedAt: attemptStart(history)?.created_at ?? null,
       native: false,
       activeForm: null,
+      ...(chips.length > 0 ? { linkedSessions: chips } : {}),
+      ...(derivedChildWait ? { derivedChildWait } : {}),
+      ...(derivedReason ? { derivedReason } : {}),
     };
   });
-  const done = new Set(
-    progress.filter((item) => item.state === "done").map((item) => item.step.id),
-  );
-  for (const item of progress) {
-    if (item.state === "waiting" && item.step.depends_on.every((id) => done.has(id))) {
-      item.state = "ready";
+  if (!motherPlan) {
+    const done = new Set(
+      progress.filter((item) => item.state === "done").map((item) => item.step.id),
+    );
+    for (const item of progress) {
+      if (item.state === "waiting" && item.step.depends_on.every((id) => done.has(id))) {
+        item.state = "ready";
+      }
+    }
+  } else {
+    const byId = new Map(progress.map((item) => [item.step.id, item]));
+    const joinNames = (names: readonly string[]) =>
+      names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+    for (const item of progress) {
+      if (
+        !item.status &&
+        !(item.linkedSessions && item.linkedSessions.length > 0) &&
+        item.step.depends_on.length > 0
+      ) {
+        const failedNames: string[] = [];
+        const pendingNames: string[] = [];
+        for (const depId of item.step.depends_on) {
+          const dep = byId.get(depId);
+          if (dep?.state === "failed") failedNames.push(dep.step.name);
+          else if (dep && dep.state !== "done") pendingNames.push(dep.step.name);
+        }
+        if (failedNames.length > 0) {
+          item.derivedReason = `Waiting · ${joinNames(failedNames)} failed`;
+        } else if (pendingNames.length > 0) {
+          item.derivedReason = `Waiting for ${joinNames(pendingNames)} to finish`;
+        }
+      }
     }
   }
   return progress;
 }
 
-/** The steps to show when the agent wrote statuses but no plan: one per step it named. */
+/** The steps to show when the agent wrote statuses or dispatches without a plan. */
 export function stepsWithoutPlan(entries: readonly JournalEntry[]): JournalPlanStep[] {
   const ids = new Set<string>();
   for (const entry of currentRunEntries(entries)) {
-    if (entry.kind === "status" && entry.step) ids.add(entry.step);
+    if ((entry.kind === "status" || entry.kind === "dispatch") && entry.step) ids.add(entry.step);
   }
   return [...ids].map((id) => ({ id, name: id, goal: null, depends_on: [] }));
 }
@@ -489,6 +737,8 @@ export interface SessionTaskList {
   progress: StepProgress[];
   /** True when the tasks are the agent's own list. */
   native: boolean;
+  /** True when rendered under mother-plan 5-state semantics. */
+  motherPlan?: boolean;
 }
 
 /**
@@ -503,25 +753,27 @@ export function sessionTaskList(
   nativeTasks: readonly NativeTask[],
   sessionWorking: boolean,
   awaitingUser = false,
+  options?: StepProgressOptions,
 ): SessionTaskList {
+  const motherPlan = options?.motherPlan ?? false;
   const plan = currentPlan(entries);
   if (plan && isClearedPlan(plan)) {
     const afterClear = entries.filter((entry) => entry.position > plan.position);
     const steps = stepsWithoutPlan(afterClear);
     if (steps.length > 0) {
-      const progress = stepProgress(steps, afterClear, sessionWorking, awaitingUser);
-      return { plan: null, progress, native: false };
+      const progress = stepProgress(steps, afterClear, sessionWorking, awaitingUser, options);
+      return { plan: null, progress, native: false, ...(motherPlan ? { motherPlan } : {}) };
     }
     if (nativeTasks.length > 0) {
       const progress = nativeTaskProgress(nativeTasks, sessionWorking, awaitingUser);
       return { plan: null, progress, native: true };
     }
-    return { plan: null, progress: [], native: false };
+    return { plan: null, progress: [], native: false, ...(motherPlan ? { motherPlan } : {}) };
   }
   const steps = plan ? planSteps(plan) : stepsWithoutPlan(entries);
   if (steps.length > 0) {
-    const progress = stepProgress(steps, entries, sessionWorking, awaitingUser);
-    return { plan, progress, native: false };
+    const progress = stepProgress(steps, entries, sessionWorking, awaitingUser, options);
+    return { plan, progress, native: false, ...(motherPlan ? { motherPlan } : {}) };
   }
   const progress = nativeTaskProgress(nativeTasks, sessionWorking, awaitingUser);
   return { plan: null, progress, native: true };
@@ -533,15 +785,18 @@ export type PausedLabel = "Paused" | "Run ended";
 /**
  * What an idle list says when it has tasks the agent could run and none waits
  * for the user, so it never looks about to run: "Run ended" when an automation
- * run wrote the newest entry, else "Paused". Null while the session works.
+ * run wrote the newest entry, else "Paused". Null while the session works or on
+ * mother plans (which never show Paused).
  */
 export function pausedLabel(
   progress: readonly StepProgress[],
   entries: readonly JournalEntry[],
   sessionWorking: boolean,
   planRevision = planGraphRevision(entries),
+  motherPlan = false,
 ): PausedLabel | null {
   if (
+    motherPlan ||
     sessionWorking ||
     (planRevision !== undefined && isPlanComplete(progress, planRevision)) ||
     progress.some((item) => item.state === "needs_input")

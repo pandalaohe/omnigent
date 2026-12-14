@@ -8597,6 +8597,88 @@
         "title": "LaunchRunnerRequest",
         "type": "object"
       },
+      "LinkedSessionSummary": {
+        "description": "Live/archived status summary for a session referenced by a journal page.\n\nPopulated by `GET /v1/sessions/{id}/journal` for sessions the caller has\nread access to so linked tasks still show accurate status when a child is\narchived or outside `child_sessions`.",
+        "properties": {
+          "activity_unverified": {
+            "default": false,
+            "title": "Activity Unverified",
+            "type": "boolean"
+          },
+          "archived": {
+            "default": false,
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "busy": {
+            "default": false,
+            "title": "Busy",
+            "type": "boolean"
+          },
+          "current_task_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Task Status"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_task_error": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Task Error"
+          },
+          "pending_elicitations_count": {
+            "default": 0,
+            "format": "int64",
+            "title": "Pending Elicitations Count",
+            "type": "integer"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "LinkedSessionSummary",
+        "type": "object"
+      },
       "LiveMCPServerStatus": {
         "description": "One MCP server's connection inside a session's running harness.",
         "properties": {
@@ -18843,6 +18925,37 @@
         "title": "SessionJournalAuthor",
         "type": "object"
       },
+      "SessionJournalDispatchRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/sessions/{id}/journal/dispatches`, sent by the runner.\n\nAppends an Omnigent-authored `dispatch` entry linking *step* to\n*session_id* when `sys_session_create` or `sys_session_send` is called\nwith `plan_step`.",
+        "properties": {
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          },
+          "step": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Step",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "session_id",
+          "idempotency_key"
+        ],
+        "title": "SessionJournalDispatchRequest",
+        "type": "object"
+      },
       "SessionJournalEntry": {
         "description": "One entry of a session's journal.",
         "properties": {
@@ -19023,6 +19136,13 @@
               }
             ],
             "title": "Last Id"
+          },
+          "linked_sessions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/LinkedSessionSummary"
+            },
+            "title": "Linked Sessions",
+            "type": "object"
           },
           "object": {
             "const": "list",
@@ -54061,6 +54181,59 @@
           }
         },
         "summary": "Append Session Journal Entry",
+        "tags": [
+          "session_journal"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/journal/dispatches": {
+      "post": {
+        "description": "Append an Omnigent-authored dispatch link for a plan step.",
+        "operationId": "append_session_journal_dispatch_v1_sessions__session_id__journal_dispatches_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionJournalDispatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionJournalEntry"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Append Session Journal Dispatch",
         "tags": [
           "session_journal"
         ]

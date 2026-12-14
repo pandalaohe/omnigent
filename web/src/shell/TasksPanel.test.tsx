@@ -1921,4 +1921,175 @@ describe("TasksPanel", () => {
       withdraw();
     }
   });
+
+  it("renders mother plans strictly in 5 states with clickable linked chips, pinned child waits, and +N overflow", () => {
+    const child = (
+      id: string,
+      session_name: string,
+      overrides: Partial<ChildSessionInfo> = {},
+    ): ChildSessionInfo => ({
+      id,
+      title: `worker:${session_name}`,
+      task_summary: null,
+      tool: "worker",
+      session_name,
+      current_task_status: "completed",
+      busy: false,
+      last_message_preview: null,
+      pending_elicitations_count: 0,
+      ...overrides,
+    });
+    const dispatch = (position: number, step: string, sid: string) =>
+      journalEntry(position, {
+        kind: "dispatch",
+        step,
+        author: { type: "omnigent" },
+        content: { session_id: sid },
+      });
+
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        child("c-run", "build-worker", { busy: true, current_task_status: "in_progress" }),
+        child("c-idle", "gate-worker", { busy: false }),
+        child("c-wait", "review-worker", { busy: true, pending_elicitations_count: 1 }),
+        child("c-arch", "old-worker", { busy: false, archived: true }),
+        child("c-extra-1", "extra-1", { busy: true }),
+        child("c-extra-2", "extra-2", { busy: true }),
+      ],
+    } as never);
+
+    showJournal(
+      [
+        journalPlan(
+          0,
+          ["build"],
+          ["gate"],
+          ["review"],
+          ["arch"],
+          ["unlinked"],
+          ["multi"],
+          ["done-step"],
+        ),
+        dispatch(1, "build", "c-run"),
+        dispatch(2, "gate", "c-idle"),
+        dispatch(3, "review", "c-wait"),
+        dispatch(4, "arch", "c-arch"),
+        dispatch(5, "multi", "c-run"),
+        dispatch(6, "multi", "c-extra-1"),
+        dispatch(7, "multi", "c-extra-2"),
+        status(8, "done-step", "done", "Verified output"),
+      ],
+      {
+        linkedSessions: {
+          "c-arch": { id: "c-arch", title: "worker:old-worker", archived: true, busy: false },
+        },
+      },
+    );
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+
+    const rows = screen.getAllByTestId("tasks-row");
+    // Derived child wait row ("review") is pinned first!
+    expect(rows[0]).toHaveAttribute("data-step-id", "review");
+    expect(rows[0]).toHaveAttribute("data-state", "needs_input");
+    expect(rows[0]).toHaveTextContent("Waiting for you · Waiting on linked session");
+    // Open session button rendered directly instead of I've handled this.
+    expect(within(rows[0]).getByTestId("tasks-row-open-linked-session")).toBeInTheDocument();
+    expect(within(rows[0]).queryByText("I've handled this")).toBeNull();
+
+    const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+    expect(byStep.build).toHaveAttribute("data-state", "running");
+    expect(byStep.gate).toHaveAttribute("data-state", "running");
+    expect(byStep.gate).toHaveTextContent("Linked session idle, awaiting parent");
+    expect(byStep.arch).toHaveAttribute("data-state", "queued");
+    expect(byStep.arch).toHaveTextContent("Linked session archived");
+    expect(byStep.unlinked).toHaveAttribute("data-state", "queued");
+    expect(byStep.unlinked).toHaveTextContent("Waiting for a session");
+    expect(byStep["done-step"]).toHaveAttribute("data-state", "done");
+
+    // Never shows Ready to start or Paused on mother plan.
+    expect(screen.queryByText("Ready to start")).toBeNull();
+    expect(screen.queryByTestId("tasks-paused")).toBeNull();
+
+    // Multi-session overflow +1 expands inline; clicking chip navigates to /c/<id>.
+    const multiRow = byStep.multi!;
+    expect(within(multiRow).getAllByTestId("tasks-linked-session-chip")).toHaveLength(2);
+    fireEvent.click(within(multiRow).getByTestId("tasks-linked-session-overflow"));
+    expect(within(multiRow).getAllByTestId("tasks-linked-session-chip")).toHaveLength(3);
+
+    fireEvent.click(within(rows[0]).getByTestId("tasks-row-open-linked-session"));
+    expect(screen.getByTestId("search")).toHaveAttribute("data-pathname", "/c/c-wait");
+
+    fireEvent.click(within(byStep.build!).getByTestId("tasks-linked-session-chip"));
+    expect(screen.getByTestId("search")).toHaveAttribute("data-pathname", "/c/c-run");
+
+    // Legend shows ONLY the 5 mother-plan states.
+    fireEvent.click(screen.getByTestId("tasks-legend-trigger"));
+    const legend = screen.getByTestId("tasks-legend-popover");
+    for (const allowed of ["In progress", "Waiting for you", "Queued", "Completed", "Failed"]) {
+      expect(within(legend).getByText(allowed)).toBeInTheDocument();
+    }
+    for (const forbidden of ["Ready", "Not started", "Paused", "Can't start"]) {
+      expect(within(legend).queryByText(forbidden)).toBeNull();
+    }
+  });
+
+  it("ignores stale status text when derived mother-plan state supersedes it", () => {
+    const dispatch = (position: number, step: string, sid: string) =>
+      journalEntry(position, {
+        kind: "dispatch",
+        step,
+        author: { type: "omnigent" },
+        content: { session_id: sid },
+      });
+
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "c-run",
+          title: "worker:runner",
+          task_summary: null,
+          tool: "worker",
+          session_name: "runner",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+        {
+          id: "c-arch",
+          title: "worker:archived",
+          task_summary: null,
+          tool: "worker",
+          session_name: "archived",
+          current_task_status: "completed",
+          busy: false,
+          archived: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+
+    showJournal([
+      journalPlan(0, ["arch-stale"], ["run-stale"]),
+      dispatch(1, "arch-stale", "c-arch"),
+      status(2, "arch-stale", "started", "Running tests"),
+      dispatch(3, "run-stale", "c-run"),
+      status(4, "run-stale", "queued", "Waiting for slot"),
+    ]);
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+
+    const rows = screen.getAllByTestId("tasks-row");
+    const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+
+    expect(byStep["arch-stale"]).toHaveAttribute("data-state", "queued");
+    expect(byStep["arch-stale"]).toHaveTextContent("Linked session archived");
+    expect(byStep["arch-stale"]).not.toHaveTextContent("Running tests");
+
+    expect(byStep["run-stale"]).toHaveAttribute("data-state", "running");
+    expect(byStep["run-stale"]).toHaveTextContent("In progress");
+    expect(byStep["run-stale"]).not.toHaveTextContent("Waiting for slot");
+  });
 });

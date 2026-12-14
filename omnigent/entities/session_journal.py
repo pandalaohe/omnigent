@@ -55,6 +55,9 @@ PLAN_NAME_MAX_CHARS = 80
 # A workflow planning chat's proposal carries the description Save plan stores with it.
 PLAN_DESCRIPTION_MAX_CHARS = 2000
 PLAN_SOURCES: tuple[str, ...] = ("agent", "workflow")
+# Linked session IDs attached to a plan step (manual relink / dispatch entries).
+LINKED_SESSIONS_MAX = 16
+LINKED_SESSION_ID_MAX = 128
 # Names the write that appended an entry, e.g. "tool:<tool call ID>".
 IDEMPOTENCY_KEY_MAX_CHARS = 128
 # One page of a journal read; the agent's tool reads at most 100 entries at a time.
@@ -230,6 +233,53 @@ def normalize_step_id(step: object) -> str:
     return value
 
 
+_UNSET: Any = object()
+
+
+def normalize_session_id(value: object, *, field: str = "session_id") -> str:
+    """Check a linked session ID and return it trimmed.
+
+    :param value: Candidate session ID string, e.g. ``"0123…cdef"``.
+    :param field: Field name for error messages.
+    :raises InvalidJournalEntryError: If empty, non-string, oversized, or
+        contains control characters.
+    """
+    text = _text(field, value).strip()
+    if not text:
+        raise InvalidJournalEntryError(f"{field} must not be empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise InvalidJournalEntryError(f"{field} must not contain control characters")
+    if len(text) > LINKED_SESSION_ID_MAX:
+        raise InvalidJournalEntryError(
+            f"{field} must be at most {LINKED_SESSION_ID_MAX} characters"
+        )
+    return text
+
+
+def normalize_linked_sessions(raw: object) -> list[str]:
+    """Validate and deduplicate ``linked_sessions`` while preserving order.
+
+    An empty list is valid and clears manual links for the step.
+    """
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise InvalidJournalEntryError("linked_sessions must be a list of session IDs")
+    deduped = list(
+        dict.fromkeys(normalize_session_id(item, field="linked_sessions") for item in raw)
+    )
+    if len(deduped) > LINKED_SESSIONS_MAX:
+        raise InvalidJournalEntryError(
+            f"linked_sessions may reference at most {LINKED_SESSIONS_MAX} sessions"
+        )
+    return deduped
+
+
+def normalize_dispatch(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Check an Omnigent ``dispatch`` entry's fields."""
+    if set(content) != {"session_id"}:
+        raise InvalidJournalEntryError("a dispatch entry has one field, session_id")
+    return {"session_id": normalize_session_id(content.get("session_id"))}
+
+
 def normalize_status(
     status: object,
     *,
@@ -237,6 +287,7 @@ def normalize_status(
     user_action: object = None,
     message_id: object = None,
     recheck_of: object = None,
+    linked_sessions: object = _UNSET,
 ) -> dict[str, Any]:
     """Check a step status and return its content.
 
@@ -250,6 +301,8 @@ def normalize_status(
         wait can link to it. Requires ``user_action``.
     :param recheck_of: The wait ID a recheck result resolves: the current
         ``needs_input`` status entry for this session, run and step.
+    :param linked_sessions: Optional replacement list of session IDs linked to
+        this step (empty list unlinks; omitted/``None`` leaves existing links).
     :returns: ``{"status": …, "text": … | None}``, plus any given fields.
     :raises InvalidJournalEntryError: If a field is invalid.
     """
@@ -277,6 +330,8 @@ def normalize_status(
         if not _WAIT_ID.fullmatch(wait_id):
             raise InvalidJournalEntryError("recheck_of must be a wait entry ID")
         content["recheck_of"] = wait_id
+    if linked_sessions is not _UNSET and linked_sessions is not None:
+        content["linked_sessions"] = normalize_linked_sessions(linked_sessions)
     return content
 
 
@@ -418,7 +473,14 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
         or a field is invalid.
     """
     if kind == "status":
-        unknown = set(content) - {"status", "text", "user_action", "message_id", "recheck_of"}
+        unknown = set(content) - {
+            "status",
+            "text",
+            "user_action",
+            "message_id",
+            "recheck_of",
+            "linked_sessions",
+        }
         if unknown:
             raise InvalidJournalEntryError(f"unknown status fields: {', '.join(sorted(unknown))}")
         return normalize_status(
@@ -427,7 +489,10 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             user_action=content.get("user_action"),
             message_id=content.get("message_id"),
             recheck_of=content.get("recheck_of"),
+            linked_sessions=content.get("linked_sessions", _UNSET),
         )
+    if kind == "dispatch":
+        return normalize_dispatch(content)
     if kind == "note":
         if set(content) != {"body"}:
             raise InvalidJournalEntryError("a note has exactly one field, body")

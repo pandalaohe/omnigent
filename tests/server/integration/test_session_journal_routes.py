@@ -2264,3 +2264,180 @@ async def test_queued_status_contract_and_workflow_run_counts(
         "needs_input": 0,
         "failed": 0,
     }
+
+
+async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    parent_id = _session(db_uri, title="Mother coordinator")
+    running_child = _session(
+        db_uri,
+        title="researcher:auth",
+        parent_conversation_id=parent_id,
+    )
+    waiting_child = _session(
+        db_uri,
+        title="reviewer:api",
+        parent_conversation_id=parent_id,
+    )
+    archived_child = _session(
+        db_uri,
+        title="coder:old-pass",
+        parent_conversation_id=parent_id,
+    )
+    peer_session = _session(db_uri, title="Peer investigator")
+    bobs_session = _session(db_uri, title="Bob secret session", owner=BOB)
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.update_conversation(archived_child, archived=True)
+    _session_status_cache[running_child] = "running"
+
+    try:
+        # Offer an approval to mother first (30-min triage window): display_count stays 0!
+        pending_elicitations.record_publish(
+            waiting_child,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "elicit_triage_1",
+                "params": {
+                    "mode": "form",
+                    "message": "Approve command",
+                    "triage": {
+                        "offerId": "offer_1",
+                        "rootSessionId": parent_id,
+                        "mode": "answer",
+                        "state": "offered",
+                    },
+                },
+            },
+        )
+
+        # POST /journal refuses agent-written dispatch kind.
+        forbid_kind = await client.post(
+            f"/v1/sessions/{parent_id}/journal",
+            json={
+                "kind": "dispatch",
+                "step": "inspect",
+                "content": {"session_id": running_child},
+                "idempotency_key": "bad-kind",
+            },
+            headers=_runner(parent_id),
+        )
+        assert forbid_kind.status_code == 422
+
+        # POST /journal/dispatches checks runner auth, self-link, and unreadable target.
+        non_runner = await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={
+                "step": "inspect",
+                "session_id": running_child,
+                "idempotency_key": "d-non-runner",
+            },
+            headers=_headers(ALICE),
+        )
+        assert non_runner.status_code == 403
+
+        self_link = await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={"step": "inspect", "session_id": parent_id, "idempotency_key": "d-self"},
+            headers=_runner(parent_id),
+        )
+        assert self_link.status_code == 400
+        assert "cannot reference the current session" in self_link.text
+
+        unreadable_dispatch = await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={"step": "inspect", "session_id": bobs_session, "idempotency_key": "d-bob"},
+            headers=_runner(parent_id),
+        )
+        assert unreadable_dispatch.status_code in (403, 404)
+
+        status_self_link = await client.post(
+            f"/v1/sessions/{parent_id}/journal",
+            json=_write(
+                "status",
+                {"status": "started", "linked_sessions": [parent_id]},
+                "s-self",
+                step="inspect",
+            ),
+            headers=_runner(parent_id),
+        )
+        assert status_self_link.status_code == 400
+
+        # Valid dispatch entries record omnigent author and replay idempotently.
+        d1 = await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={"step": "inspect", "session_id": running_child, "idempotency_key": "d-run"},
+            headers=_runner(parent_id),
+        )
+        assert d1.status_code == 200, d1.text
+        assert d1.json()["author"] == {"type": "omnigent"}
+        assert d1.json()["kind"] == "dispatch"
+        d1_replay = await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={"step": "inspect", "session_id": running_child, "idempotency_key": "d-run"},
+            headers=_runner(parent_id),
+        )
+        assert d1_replay.status_code == 200 and d1_replay.json()["id"] == d1.json()["id"]
+
+        for key, step, sid in (
+            ("d-wait", "review", waiting_child),
+            ("d-arch", "cleanup", archived_child),
+            ("d-peer", "sync", peer_session),
+        ):
+            r = await client.post(
+                f"/v1/sessions/{parent_id}/journal/dispatches",
+                json={"step": step, "session_id": sid, "idempotency_key": key},
+                headers=_runner(parent_id),
+            )
+            assert r.status_code == 200, r.text
+
+        # Grant BOB read access to parent ONLY (not peer_session or Alice's other sessions).
+        # Parent child sessions inherit read from parent, while peer_session does NOT.
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, parent_id, LEVEL_READ)
+
+        alice_page = (
+            await client.get(f"/v1/sessions/{parent_id}/journal", headers=_headers(ALICE))
+        ).json()
+        linked = alice_page["linked_sessions"]
+        assert set(linked) == {running_child, waiting_child, archived_child, peer_session}
+        assert linked[running_child]["busy"] is True
+        assert linked[archived_child]["archived"] is True
+        # While triage.state == "offered", pending_elicitations_count stays 0!
+        assert linked[waiting_child]["pending_elicitations_count"] == 0
+
+        # Bob cannot see peer_session in parent_id's hydrated linked_sessions.
+        bob_page = (
+            await client.get(f"/v1/sessions/{parent_id}/journal", headers=_headers(BOB))
+        ).json()
+        assert peer_session not in bob_page["linked_sessions"]
+        assert running_child in bob_page["linked_sessions"]
+
+        # Once triage passes to the user (or another user-visible card parks), count > 0!
+        pending_elicitations.record_publish(
+            waiting_child,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "elicit_triage_1",
+                "params": {
+                    "mode": "form",
+                    "message": "Approve command",
+                    "triage": {
+                        "offerId": "offer_1",
+                        "rootSessionId": parent_id,
+                        "mode": "answer",
+                        "state": "passed",
+                    },
+                },
+            },
+        )
+        after_pass = (
+            await client.get(f"/v1/sessions/{parent_id}/journal", headers=_headers(ALICE))
+        ).json()["linked_sessions"]
+        assert after_pass[waiting_child]["pending_elicitations_count"] == 1
+    finally:
+        _session_status_cache.pop(running_child, None)
+        pending_elicitations.resolve(waiting_child, "elicit_triage_1")
