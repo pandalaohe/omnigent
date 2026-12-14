@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
@@ -1316,6 +1316,8 @@ def copy_journal_for_fork(
     fork_id: str,
     *,
     through_entry_ids: Sequence[str] | None = None,
+    decode_contents: Callable[[Sequence[bytes]], list[str]] | None = None,
+    encode_contents: Callable[[Sequence[str]], list[bytes]] | None = None,
 ) -> int:
     """Stage a fixed journal prefix in bounded transactions before publishing the fork.
 
@@ -1389,12 +1391,37 @@ def copy_journal_for_fork(
             )
         ).all()
         cursor, position = after, copied
+        kept: list[SqlSessionJournalEntry] = []
         for row in rows:
             if row.position != cursor + 1:
                 raise JournalSessionNotFoundError(source_id)
             cursor = row.position
-            if row.kind in _KINDS_A_FORK_LEAVES:
-                continue
+            if row.kind not in _KINDS_A_FORK_LEAVES:
+                kept.append(row)
+        status_rows = [row for row in kept if row.kind == _STATUS_KIND]
+        rewritten_status: dict[str, bytes] = {}
+        if status_rows:
+            decode_fn = decode_contents or (
+                lambda batch: [compression.decode(bytes(value)) or "" for value in batch]
+            )
+            encode_fn = encode_contents or (
+                lambda texts: [compression.encode(text) or b"" for text in texts]
+            )
+            decoded = decode_fn([row.content for row in status_rows])
+            to_encode_ids: list[str] = []
+            to_encode_texts: list[str] = []
+            for row, raw_json in zip(status_rows, decoded, strict=True):
+                content_obj = json.loads(raw_json)
+                if isinstance(content_obj, dict) and "linked_sessions" in content_obj:
+                    stripped = {k: v for k, v in content_obj.items() if k != "linked_sessions"}
+                    to_encode_ids.append(row.id)
+                    to_encode_texts.append(
+                        json.dumps(stripped, ensure_ascii=False, separators=(",", ":"))
+                    )
+            if to_encode_texts:
+                for row_id, encoded in zip(to_encode_ids, encode_fn(to_encode_texts), strict=True):
+                    rewritten_status[row_id] = encoded
+        for row in kept:
             session.add(
                 SqlSessionJournalEntry(
                     workspace_id=row.workspace_id,
@@ -1407,7 +1434,7 @@ def copy_journal_for_fork(
                     workflow_id=None,
                     step=row.step,
                     idempotency_key=row.idempotency_key,
-                    content=row.content,
+                    content=rewritten_status.get(row.id, row.content),
                 )
             )
             position += 1

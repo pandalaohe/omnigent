@@ -25,6 +25,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.util.uuid import parse_uuid
+
 JOURNAL_KINDS: tuple[str, ...] = (
     "status",
     "note",
@@ -237,12 +239,12 @@ _UNSET: Any = object()
 
 
 def normalize_session_id(value: object, *, field: str = "session_id") -> str:
-    """Check a linked session ID and return it trimmed.
+    """Check a linked session ID and return its canonical lowercase 32-hex UUID.
 
-    :param value: Candidate session ID string, e.g. ``"0123…cdef"``.
+    :param value: Candidate session ID string (32-hex, dashed UUID, or ``conv_`` prefix).
     :param field: Field name for error messages.
-    :raises InvalidJournalEntryError: If empty, non-string, oversized, or
-        contains control characters.
+    :raises InvalidJournalEntryError: If empty, non-string, oversized,
+        contains control characters, or is not a valid session UUID.
     """
     text = _text(field, value).strip()
     if not text:
@@ -253,7 +255,10 @@ def normalize_session_id(value: object, *, field: str = "session_id") -> str:
         raise InvalidJournalEntryError(
             f"{field} must be at most {LINKED_SESSION_ID_MAX} characters"
         )
-    return text
+    canonical = parse_uuid(text)
+    if canonical is None:
+        raise InvalidJournalEntryError(f"{field} must be a valid session ID")
+    return canonical
 
 
 def normalize_linked_sessions(raw: object) -> list[str]:

@@ -2395,6 +2395,87 @@ async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
             )
             assert r.status_code == 200, r.text
 
+        # Dashed/bare self-link and malformed linked_sessions IDs are rejected with 400.
+        import uuid
+
+        dashed_parent = str(uuid.UUID(parent_id))
+        assert (
+            await client.post(
+                f"/v1/sessions/{parent_id}/journal",
+                json={
+                    "kind": "status",
+                    "step": "inspect",
+                    "content": {"status": "started", "linked_sessions": [dashed_parent]},
+                    "idempotency_key": "self-dashed-status",
+                },
+                headers=_runner(parent_id),
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                f"/v1/sessions/{parent_id}/journal",
+                json={
+                    "kind": "status",
+                    "step": "inspect",
+                    "content": {"status": "started", "linked_sessions": ["not-a-uuid"]},
+                    "idempotency_key": "bad-uuid-status",
+                },
+                headers=_runner(parent_id),
+            )
+        ).status_code == 400
+
+        # Explicit empty relink clear preserves empty list without redaction markers.
+        assert (
+            await client.post(
+                f"/v1/sessions/{parent_id}/journal",
+                json={
+                    "kind": "status",
+                    "step": "arch",
+                    "content": {"status": "queued", "text": "Cleared", "linked_sessions": []},
+                    "idempotency_key": "clear-arch",
+                },
+                headers=_runner(parent_id),
+            )
+        ).status_code == 200
+
+        # Legacy malformed ID in stored journal entries never aborts GET /journal with 404.
+        from types import SimpleNamespace
+        from typing import cast
+
+        from fastapi import Request
+        from sqlalchemy import func, select
+
+        from omnigent.db.db_models import SqlSessionJournalEntry, current_workspace_id
+        from omnigent.db.enum_codecs import encode_journal_entry_kind
+        from omnigent.server.routes._sessions.helpers import _redact_stream_journal_event
+        from omnigent.server.session_journal import open_store as open_journal_store
+
+        jstore = open_journal_store(conversations)
+        assert jstore is not None
+        with jstore._session("inject_malformed_link") as db_sess:
+            max_pos = db_sess.execute(
+                select(func.max(SqlSessionJournalEntry.position)).where(
+                    SqlSessionJournalEntry.workspace_id == current_workspace_id(),
+                    SqlSessionJournalEntry.conversation_id == parent_id,
+                )
+            ).scalar()
+            next_pos = (max_pos if max_pos is not None else -1) + 1
+            raw_bytes = jstore._encode_contents(['{"session_id":"legacy-bad-id"}'])[0]
+            db_sess.add(
+                SqlSessionJournalEntry(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=parent_id,
+                    position=next_pos,
+                    created_at=0,
+                    id="f" * 32,
+                    kind=encode_journal_entry_kind("dispatch"),
+                    step="legacy",
+                    idempotency_key="legacy-bad-1",
+                    content=raw_bytes,
+                )
+            )
+            jstore._set_next_position(db_sess, parent_id, next_pos + 1)
+
         # Grant BOB read access to parent ONLY (not peer_session or Alice's other sessions).
         # Parent child sessions inherit read from parent, while peer_session does NOT.
         SqlAlchemyPermissionStore(db_uri).grant(BOB, parent_id, LEVEL_READ)
@@ -2409,12 +2490,78 @@ async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
         # While triage.state == "offered", pending_elicitations_count stays 0!
         assert linked[waiting_child]["pending_elicitations_count"] == 0
 
-        # Bob cannot see peer_session in parent_id's hydrated linked_sessions.
-        bob_page = (
-            await client.get(f"/v1/sessions/{parent_id}/journal", headers=_headers(BOB))
-        ).json()
+        # Bob cannot see peer_session in parent_id's hydrated linked_sessions OR entry payloads,
+        # while empty clear [] remains intact without redaction markers.
+        bob_resp = await client.get(f"/v1/sessions/{parent_id}/journal", headers=_headers(BOB))
+        assert bob_resp.status_code == 200, bob_resp.text
+        bob_page = bob_resp.json()
         assert peer_session not in bob_page["linked_sessions"]
         assert running_child in bob_page["linked_sessions"]
+        assert peer_session not in json.dumps(bob_page["data"])
+        peer_entries = [e for e in bob_page["data"] if e["step"] == "peer"]
+        assert any(
+            e["kind"] == "dispatch" and e["content"] == {"redacted": True} for e in peer_entries
+        )
+        arch_clear = next(
+            e
+            for e in bob_page["data"]
+            if e["step"] == "arch"
+            and e["kind"] == "status"
+            and e["content"].get("text") == "Cleared"
+        )
+        assert arch_clear["content"]["linked_sessions"] == []
+        assert "redacted_links" not in arch_clear["content"]
+
+        # Stream delivery redacts unreadable target IDs without mutating the shared event dict.
+        fake_req = cast(Request, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())))
+        perm_store = SqlAlchemyPermissionStore(db_uri)
+        stream_dispatch = {
+            "type": "session.journal.appended",
+            "conversation_id": parent_id,
+            "entry": {
+                "id": "e1" + "0" * 30,
+                "position": 1,
+                "kind": "dispatch",
+                "step": "peer",
+                "content": {"session_id": peer_session},
+            },
+        }
+        stream_status = {
+            "type": "session.journal.appended",
+            "conversation_id": parent_id,
+            "entry": {
+                "id": "e2" + "0" * 30,
+                "position": 2,
+                "kind": "status",
+                "step": "peer",
+                "content": {
+                    "status": "started",
+                    "linked_sessions": [running_child, peer_session],
+                },
+            },
+        }
+        bob_evt_dispatch = await _redact_stream_journal_event(
+            fake_req,
+            stream_dispatch,
+            user_id=BOB,
+            permission_store=perm_store,
+            conversation_store=conversations,
+        )
+        assert bob_evt_dispatch["entry"]["content"] == {"redacted": True}
+        assert stream_dispatch["entry"]["content"] == {"session_id": peer_session}
+        bob_evt_status = await _redact_stream_journal_event(
+            fake_req,
+            stream_status,
+            user_id=BOB,
+            permission_store=perm_store,
+            conversation_store=conversations,
+        )
+        assert bob_evt_status["entry"]["content"]["linked_sessions"] == [running_child]
+        assert bob_evt_status["entry"]["content"]["redacted_links"] == 1
+        assert stream_status["entry"]["content"]["linked_sessions"] == [
+            running_child,
+            peer_session,
+        ]
 
         # Once triage passes to the user (or another user-visible card parks), count > 0!
         pending_elicitations.record_publish(

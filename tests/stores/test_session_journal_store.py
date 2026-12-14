@@ -1443,12 +1443,15 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
             {"id": "build", "name": "Build", "depends_on": ["explore"]},
         ],
     }
+    child_build = "a" * 32
+    manual_1 = "b" * 32
+    extra_2 = "c" * 32
     journal.append(SESSION, "plan", plan, idempotency_key="plan-1")
     # Dispatch on step "build" succeeds even though "explore" is not done yet.
     journal.append(
         SESSION,
         "dispatch",
-        {"session_id": "conv_child_build"},
+        {"session_id": child_build},
         idempotency_key="dispatch:build",
         step="build",
     )
@@ -1467,11 +1470,11 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
     relinked = journal.append(
         SESSION,
         "status",
-        {"status": "needs_input", "text": "Confirm target", "linked_sessions": ["conv_manual_1"]},
+        {"status": "needs_input", "text": "Confirm target", "linked_sessions": [manual_1]},
         idempotency_key="s-explore-relink",
         step="explore",
     ).entry
-    assert relinked.content["linked_sessions"] == ["conv_manual_1"]
+    assert relinked.content["linked_sessions"] == [manual_1]
 
     # Idempotent recheck_of replay ignores carried-forward fields when checking equivalence.
     recheck = journal.append(
@@ -1481,7 +1484,7 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
         idempotency_key="recheck-1",
         step="explore",
     ).entry
-    assert recheck.content["linked_sessions"] == ["conv_manual_1"]
+    assert recheck.content["linked_sessions"] == [manual_1]
     replay = journal.append(
         SESSION,
         "status",
@@ -1496,7 +1499,7 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
     journal.append(
         SESSION,
         "dispatch",
-        {"session_id": "conv_extra_2"},
+        {"session_id": extra_2},
         idempotency_key="dispatch:extra2",
         step="explore",
     )
@@ -1507,7 +1510,7 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
         idempotency_key="s-explore-follow",
         step="explore",
     ).entry
-    assert follow_up.content["linked_sessions"] == ["conv_manual_1", "conv_extra_2"]
+    assert follow_up.content["linked_sessions"] == [manual_1, extra_2]
 
     # Explicit empty linked_sessions clears carried links across later statuses.
     cleared = journal.append(
@@ -1527,7 +1530,10 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
     ).entry
     assert after_clear.content["linked_sessions"] == []
 
-    # Forking a session leaves dispatch entries behind.
+    # Forking a session drops dispatch entries and strips linked_sessions from copied statuses.
     fork = conversations.fork_conversation(SESSION)
     assert journal.list_entries(fork.id, kind="dispatch").entries == []
-    assert any(entry.kind == "status" for entry in journal.list_entries(fork.id).entries)
+    fork_statuses = journal.list_entries(fork.id, kind="status").entries
+    assert fork_statuses
+    assert all("linked_sessions" not in entry.content for entry in fork_statuses)
+    assert any(entry.content.get("text") == "Confirm target" for entry in fork_statuses)

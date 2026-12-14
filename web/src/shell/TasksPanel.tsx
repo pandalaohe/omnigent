@@ -686,11 +686,22 @@ function LinkedSessionChips({
   onOpenSession: (sessionId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const focusRevealedRef = useRef(false);
+  useEffect(() => {
+    if (!expanded || !focusRevealedRef.current) return;
+    focusRevealedRef.current = false;
+    const revealed = containerRef.current?.querySelectorAll<HTMLElement>(
+      '[data-testid="tasks-linked-session-chip"]',
+    )[2];
+    revealed?.focus();
+  }, [expanded]);
   if (chips.length === 0) return null;
   const visible = expanded ? chips : chips.slice(0, 2);
   const hiddenCount = chips.length - visible.length;
   return (
     <div
+      ref={containerRef}
       className="mt-1 flex flex-wrap items-center gap-1.5 pb-1 pl-[38px]"
       data-testid="tasks-linked-sessions"
     >
@@ -729,8 +740,12 @@ function LinkedSessionChips({
         ) : (
           <span
             key={chip.id}
+            tabIndex={-1}
             title={chipTitle}
-            className={chipClass}
+            className={cn(
+              chipClass,
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            )}
             data-testid="tasks-linked-session-chip"
             data-session-id={chip.id}
             data-session-status={chip.status}
@@ -744,6 +759,7 @@ function LinkedSessionChips({
           type="button"
           onClick={(event) => {
             event.stopPropagation();
+            focusRevealedRef.current = true;
             setExpanded(true);
           }}
           aria-label={`Show ${hiddenCount} more linked sessions`}
@@ -764,6 +780,7 @@ const ROW_ICON_BUTTON =
 function StepRow({
   item,
   wait,
+  motherPlan,
   last,
   entries,
   names,
@@ -777,6 +794,7 @@ function StepRow({
 }: {
   item: StepProgress;
   wait?: TaskWait;
+  motherPlan?: boolean;
   last: boolean;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
@@ -938,7 +956,7 @@ function StepRow({
       )}
       {wait && !reviewing && (
         <div className="flex flex-wrap items-center gap-2 pl-[38px] text-sm">
-          {wait.report && (
+          {wait.report && !motherPlan && (
             <Button
               variant="outline"
               size="sm"
@@ -1059,7 +1077,9 @@ export function TaskCardDetails({
       ? statusKind === "started" || !item.linkedSessions?.length
       : item.state === "queued"
         ? statusKind === "queued"
-        : true;
+        : item.state === "needs_input"
+          ? statusKind === "needs_input"
+          : true;
   const detail =
     item.state === "waiting" || item.state === "ready"
       ? item.step.goal
@@ -1644,6 +1664,7 @@ function TasksHeader({
 function TaskList({
   progress,
   waits,
+  motherPlan,
   fold,
   expanded,
   onToggle,
@@ -1657,6 +1678,7 @@ function TaskList({
 }: {
   progress: readonly StepProgress[];
   waits: Map<string, TaskWait>;
+  motherPlan: boolean;
   fold: "none" | "inline" | "end";
   expanded: boolean;
   onToggle: () => void;
@@ -1688,6 +1710,7 @@ function TaskList({
         key={item.step.id}
         item={item}
         wait={waits.get(item.step.id)}
+        motherPlan={motherPlan}
         last={index === items.length - 1}
         entries={entries}
         names={names}
@@ -1979,6 +2002,7 @@ export function TasksPanel({
             <TaskList
               progress={progress}
               waits={waits}
+              motherPlan={Boolean(tasks.motherPlan)}
               fold={fold}
               expanded={expanded}
               onToggle={() => setExpandedGroup(expanded ? null : group)}

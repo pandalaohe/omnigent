@@ -392,8 +392,37 @@ async def record_plan_step_dispatch(
             reason,
         )
         return None, reason
-    entry = response.json()
-    _publish(publish_event, conversation_id, entry)
+    try:
+        entry = response.json()
+    except (ValueError, TypeError) as exc:
+        _logger.warning(
+            "Invalid dispatch link response for %s[%s] -> %s: %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+            exc,
+        )
+        return None, f"invalid dispatch response: {exc}"
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        _logger.warning(
+            "Malformed dispatch link payload for %s[%s] -> %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+        )
+        return None, "invalid dispatch response: missing entry id"
+    try:
+        _publish(publish_event, conversation_id, entry)
+    except Exception as exc:
+        _logger.warning(
+            "Dispatch link recorded for %s[%s] -> %s, but stream publish failed: %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+            exc,
+            exc_info=True,
+        )
+        return entry, f"stream publish failed: {exc}"
     return entry, None
 
 

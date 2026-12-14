@@ -18,9 +18,12 @@ import {
   fetchJournalEntryPosition,
   fetchJournalPage,
   currentPlan,
+  currentRunEntries,
   mergeJournalEntries,
   planSteps,
+  resolveStepLinks,
   sessionJournalKey,
+  statusOf,
   type JournalEntry,
   type JournalPage,
   type LinkedSessionSummaryWire,
@@ -31,13 +34,43 @@ import { isTempConvId } from "@/lib/tempConversationId";
 const PAGE_SIZE = "100";
 /** How often the tab catches up while its stream is down or synchronization failed. */
 export const JOURNAL_FALLBACK_REFETCH_MS = 30_000;
+/** How often active non-child linked peers refresh their status summaries while visible. */
+export const LINKED_SUMMARY_POLL_MS = 15_000;
 // A catch-up reads at most this many pages; past that the tab refetches instead.
 const CATCH_UP_MAX_PAGES = 5;
+// Cursor cap for step dispatch history beyond the initial page.
+const DISPATCH_MAX_PAGES = 10;
 
 type JournalData = InfiniteData<JournalPage, string | null>;
 // A response can predate live events received during its fetch. Keep those
 // events until the response is installed; query GC releases abandoned buffers.
 const liveEntriesDuringFetch = new WeakMap<Query, Map<string, JournalEntry>>();
+// Live SSE entries that introduced unhydrated linked session IDs awaiting one summary fetch.
+const liveLinkedEntriesPendingHydration = new WeakMap<Query, Set<string>>();
+
+function referencedSessionIds(entry: JournalEntry): string[] {
+  if (entry.kind === "dispatch") {
+    const sid = entry.content.session_id;
+    return typeof sid === "string" && sid.trim() ? [sid] : [];
+  }
+  if (entry.kind === "status" && Array.isArray(entry.content.linked_sessions)) {
+    return entry.content.linked_sessions.filter(
+      (sid): sid is string => typeof sid === "string" && sid.trim().length > 0,
+    );
+  }
+  return [];
+}
+
+function mergeLinkedMaps(
+  pages: readonly JournalPage[] | undefined,
+): Record<string, LinkedSessionSummaryWire> {
+  const merged: Record<string, LinkedSessionSummaryWire> = {};
+  if (!pages) return merged;
+  for (const page of [...pages].reverse()) {
+    if (page.linked_sessions) Object.assign(merged, page.linked_sessions);
+  }
+  return merged;
+}
 
 function newestEntry(data: JournalData | undefined): JournalEntry | undefined {
   let newest: JournalEntry | undefined;
@@ -61,14 +94,28 @@ function holdsJournalThrough(entries: readonly JournalEntry[], position: number)
   return true;
 }
 
-function withEntries(data: JournalData, entries: JournalEntry[]): JournalData {
+function withEntries(
+  data: JournalData,
+  entries: JournalEntry[],
+  linkedSessions?: Record<string, LinkedSessionSummaryWire>,
+): JournalData {
   const known = new Set(data.pages.flatMap((page) => page.data.map((entry) => entry.id)));
   const fresh = entries.filter((entry) => !known.has(entry.id));
-  if (fresh.length === 0) return data;
+  const hasLinked = linkedSessions !== undefined && Object.keys(linkedSessions).length > 0;
+  if (fresh.length === 0 && !hasLinked) return data;
   const [first, ...rest] = data.pages;
   // Pages are newest first, so new entries go to the front of the first page.
-  const data0 = mergeJournalEntries(first.data, fresh).reverse();
-  return { ...data, pages: [{ ...first, data: data0 }, ...rest] };
+  const data0 = fresh.length > 0 ? mergeJournalEntries(first.data, fresh).reverse() : first.data;
+  const mergedLinked = hasLinked
+    ? { ...(first.linked_sessions ?? {}), ...linkedSessions }
+    : first.linked_sessions;
+  return {
+    ...data,
+    pages: [
+      { ...first, data: data0, ...(mergedLinked ? { linked_sessions: mergedLinked } : {}) },
+      ...rest,
+    ],
+  };
 }
 
 /** Start over from the newest page, dropping older pages the user had loaded. */
@@ -84,12 +131,21 @@ export function applyJournalEntry(
 ): void {
   const key = sessionJournalKey(conversationId);
   const query = queryClient.getQueryCache().find({ queryKey: key, exact: true });
+  const data = queryClient.getQueryData<JournalData>(key);
+  const refs = referencedSessionIds(entry);
+  if (query && refs.length > 0) {
+    const knownSummaries = data ? mergeLinkedMaps(data.pages) : {};
+    if (refs.some((id) => !Object.hasOwn(knownSummaries, id))) {
+      const pendingIds = liveLinkedEntriesPendingHydration.get(query) ?? new Set<string>();
+      pendingIds.add(entry.id);
+      liveLinkedEntriesPendingHydration.set(query, pendingIds);
+    }
+  }
   if (query?.state.fetchStatus === "fetching") {
     const pending = liveEntriesDuringFetch.get(query) ?? new Map<string, JournalEntry>();
     pending.set(entry.id, entry);
     liveEntriesDuringFetch.set(query, pending);
   }
-  const data = queryClient.getQueryData<JournalData>(key);
   if (!data || data.pages.length === 0) return;
   queryClient.setQueryData<JournalData>(key, withEntries(data, [entry]));
 }
@@ -106,6 +162,7 @@ export async function catchUpSessionJournal(
     return;
   }
   const entries: JournalEntry[] = [];
+  const mergedLinked: Record<string, LinkedSessionSummaryWire> = {};
   let cursor = after.id;
   /* oxlint-disable no-await-in-loop -- each page needs the previous page's last entry */
   for (let page = 0; page < CATCH_UP_MAX_PAGES; page += 1) {
@@ -115,9 +172,11 @@ export async function catchUpSessionJournal(
       limit: PAGE_SIZE,
     });
     entries.push(...next.data);
+    if (next.linked_sessions) Object.assign(mergedLinked, next.linked_sessions);
     if (!next.has_more || !next.last_id) {
       const data = queryClient.getQueryData<JournalData>(key);
-      if (data) queryClient.setQueryData<JournalData>(key, withEntries(data, entries));
+      if (data)
+        queryClient.setQueryData<JournalData>(key, withEntries(data, entries, mergedLinked));
       return;
     }
     cursor = next.last_id;
@@ -150,6 +209,7 @@ export interface SessionJournalView {
 export function useSessionJournal(
   rawConversationId: string | undefined,
   enabled: boolean,
+  options?: { liveChildIds?: ReadonlySet<string> },
 ): SessionJournalView {
   const queryClient = useQueryClient();
   const conversationId =
@@ -237,9 +297,11 @@ export function useSessionJournal(
         order: "desc",
         limit: "1",
       });
-      // A busy step must not crowd another step's last status out of a global page.
+      // A busy step must not crowd another step's last status or dispatch links out.
+      const steps = plan.data[0] ? planSteps(plan.data[0]) : [];
+      const planPos = plan.data[0]?.position ?? -1;
       const statuses = await Promise.all(
-        (plan.data[0] ? planSteps(plan.data[0]) : []).map(({ id }) =>
+        steps.map(({ id }) =>
           fetchJournalPage(conversationId!, {
             kind: "status",
             step: id,
@@ -248,12 +310,38 @@ export function useSessionJournal(
           }),
         ),
       );
-      const dispatches = await fetchJournalPage(conversationId!, {
-        kind: "dispatch",
-        order: "desc",
-        limit: PAGE_SIZE,
-      });
-      return [plan, ...statuses, dispatches];
+      const fetchDispatches = async (stepId?: string): Promise<JournalPage[]> => {
+        const collected: JournalPage[] = [];
+        let cursor: string | null = null;
+        /* oxlint-disable no-await-in-loop -- cursor pagination requires each page's last_id */
+        for (let pageIndex = 0; pageIndex < DISPATCH_MAX_PAGES; pageIndex += 1) {
+          const page = await fetchJournalPage(conversationId!, {
+            kind: "dispatch",
+            ...(stepId ? { step: stepId } : {}),
+            order: "desc",
+            limit: PAGE_SIZE,
+            ...(cursor ? { after: cursor } : {}),
+          });
+          collected.push(page);
+          const oldest = page.data.at(-1);
+          if (
+            !page.has_more ||
+            !page.last_id ||
+            !oldest ||
+            (planPos >= 0 && oldest.position <= planPos)
+          ) {
+            break;
+          }
+          cursor = page.last_id;
+        }
+        /* oxlint-enable no-await-in-loop */
+        return collected;
+      };
+      const dispatchPages =
+        steps.length > 0
+          ? (await Promise.all(steps.map(({ id }) => fetchDispatches(id)))).flat()
+          : await fetchDispatches();
+      return [plan, ...statuses, ...dispatchPages];
     },
     enabled: active && olderExist,
     staleTime: Number.POSITIVE_INFINITY,
@@ -314,6 +402,107 @@ export function useSessionJournal(
     }
     return merged;
   }, [pages, extraPages]);
+
+  const cachedJournalQuery = queryClient.getQueryCache().find({
+    queryKey: sessionJournalKey(conversationId),
+    exact: true,
+  });
+  const pendingHydrationSet = cachedJournalQuery
+    ? liveLinkedEntriesPendingHydration.get(cachedJournalQuery)
+    : undefined;
+  const liveHydrationKey =
+    pendingHydrationSet && pendingHydrationSet.size > 0
+      ? [...pendingHydrationSet].sort().join(",")
+      : "";
+  useQuery({
+    queryKey: [...sessionJournalKey(conversationId), "hydrate-live", liveHydrationKey],
+    queryFn: async () => {
+      const page = await fetchJournalPage(conversationId!, {
+        order: "desc",
+        limit: PAGE_SIZE,
+      });
+      const currentData = queryClient.getQueryData<JournalData>(sessionJournalKey(conversationId));
+      if (currentData) {
+        queryClient.setQueryData<JournalData>(
+          sessionJournalKey(conversationId),
+          withEntries(currentData, page.data, page.linked_sessions),
+        );
+      }
+      const targetQuery = queryClient.getQueryCache().find({
+        queryKey: sessionJournalKey(conversationId),
+        exact: true,
+      });
+      const targetSet = targetQuery && liveLinkedEntriesPendingHydration.get(targetQuery);
+      if (targetSet) {
+        for (const entryId of liveHydrationKey.split(",")) targetSet.delete(entryId);
+        if (targetSet.size === 0) liveLinkedEntriesPendingHydration.delete(targetQuery);
+      }
+      return true;
+    },
+    enabled: active && query.status === "success" && liveHydrationKey.length > 0,
+    staleTime: Number.POSITIVE_INFINITY,
+    refetchOnWindowFocus: false,
+  });
+
+  const hasActiveExternalLinks = useMemo(() => {
+    const liveChildren = options?.liveChildIds;
+    const runEntries = currentRunEntries(entries);
+    const stepLinks = resolveStepLinks(runEntries);
+    if (stepLinks.size === 0) return false;
+    const activeStepIds = plan ? new Set(planSteps(plan).map((step) => step.id)) : null;
+    const latestStepStatus = new Map<string, string>();
+    for (const entry of runEntries) {
+      if (entry.kind === "status" && entry.step) {
+        const st = statusOf(entry);
+        if (st) latestStepStatus.set(entry.step, st);
+      }
+    }
+    for (const [stepId, ids] of stepLinks) {
+      if (activeStepIds && !activeStepIds.has(stepId)) continue;
+      const st = latestStepStatus.get(stepId);
+      if (st === "done" || st === "failed") continue;
+      for (const sid of ids) {
+        if (sid.startsWith("redacted:")) continue;
+        if (liveChildren?.has(sid)) continue;
+        if (linkedSessions[sid]?.archived === true) continue;
+        return true;
+      }
+    }
+    return false;
+  }, [entries, plan, linkedSessions, options?.liveChildIds]);
+
+  useEffect(() => {
+    if (!active || !hasActiveExternalLinks || query.status !== "success") return;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
+        return;
+      }
+      inFlight = true;
+      void (async () => {
+        try {
+          const page = await fetchJournalPage(conversationId!, {
+            order: "desc",
+            limit: PAGE_SIZE,
+          });
+          const key = sessionJournalKey(conversationId);
+          queryClient.setQueryData<JournalData>(key, (prev) =>
+            prev ? withEntries(prev, page.data, page.linked_sessions) : prev,
+          );
+          if (olderExist) {
+            await queryClient.invalidateQueries({
+              queryKey: [...key, "plan-and-statuses"],
+            });
+          }
+        } catch {
+          // Best-effort linked peer summary refresh; next tick retries.
+        } finally {
+          inFlight = false;
+        }
+      })();
+    }, LINKED_SUMMARY_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [active, hasActiveExternalLinks, query.status, conversationId, queryClient, olderExist]);
   const error =
     query.error ??
     (olderExist ? planAndStatuses.error : null) ??

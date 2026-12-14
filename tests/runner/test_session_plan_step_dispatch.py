@@ -237,3 +237,54 @@ async def test_dispatch_link_failure_preserves_session_handle_with_warning(
     assert result["conversation_id"] == _TARGET
     assert result["plan_step_link_warning"] == "journal busy"
     assert "plan_step" not in result
+
+    # Malformed HTTP 200 JSON or failing publish_event must keep the created session handle.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, content=b"<html>bad</html>")
+        ),
+        base_url="http://server.test",
+    ) as bad_json_client:
+        bad_json = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"plan_step": "step-a"}),
+                server_client=bad_json_client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                call_id="c_bad_json",
+            )
+        )
+    assert bad_json["conversation_id"] == _TARGET
+    assert "invalid dispatch response" in bad_json["plan_step_link_warning"]
+    assert "plan_step" not in bad_json
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "id": "e1",
+                    "position": 0,
+                    "kind": "dispatch",
+                    "step": "step-a",
+                    "content": {"session_id": _TARGET},
+                },
+            )
+        ),
+        base_url="http://server.test",
+    ) as ok_client:
+        pub_fail = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"plan_step": "step-a"}),
+                server_client=ok_client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                call_id="c_pub_fail",
+                publish_event=lambda _sid, _evt: (_ for _ in ()).throw(RuntimeError("pub boom")),
+            )
+        )
+    assert pub_fail["conversation_id"] == _TARGET
+    assert pub_fail["plan_step"] == "step-a"
+    assert "stream publish failed" in pub_fail["plan_step_link_warning"]

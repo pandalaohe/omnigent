@@ -4,6 +4,7 @@ import type * as UseSessionJournalModule from "@/hooks/useSessionJournal";
 import type * as SidebarDataModule from "@/hooks/useSidebarData";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -2011,11 +2012,15 @@ describe("TasksPanel", () => {
     expect(screen.queryByText("Ready to start")).toBeNull();
     expect(screen.queryByTestId("tasks-paused")).toBeNull();
 
-    // Multi-session overflow +1 expands inline; clicking chip navigates to /c/<id>.
+    // Multi-session overflow +1 expands inline and moves focus to the newly revealed chip; clicking chip navigates to /c/<id>.
     const multiRow = byStep.multi!;
     expect(within(multiRow).getAllByTestId("tasks-linked-session-chip")).toHaveLength(2);
-    fireEvent.click(within(multiRow).getByTestId("tasks-linked-session-overflow"));
-    expect(within(multiRow).getAllByTestId("tasks-linked-session-chip")).toHaveLength(3);
+    const overflowBtn = within(multiRow).getByTestId("tasks-linked-session-overflow");
+    overflowBtn.focus();
+    fireEvent.click(overflowBtn);
+    const revealedChips = within(multiRow).getAllByTestId("tasks-linked-session-chip");
+    expect(revealedChips).toHaveLength(3);
+    expect(revealedChips[2]).toHaveFocus();
 
     fireEvent.click(within(rows[0]).getByTestId("tasks-row-open-linked-session"));
     expect(screen.getByTestId("search")).toHaveAttribute("data-pathname", "/c/c-wait");
@@ -2091,5 +2096,133 @@ describe("TasksPanel", () => {
     expect(byStep["run-stale"]).toHaveAttribute("data-state", "running");
     expect(byStep["run-stale"]).toHaveTextContent("In progress");
     expect(byStep["run-stale"]).not.toHaveTextContent("Waiting for slot");
+  });
+
+  it("limits mother detection to current steps and known top-level identity, separates unlinked worker activity, and omits manual receipt", async () => {
+    const dispatch = (position: number, step: string, sid: string) =>
+      journalEntry(position, {
+        kind: "dispatch",
+        step,
+        author: { type: "omnigent" },
+        content: { session_id: sid },
+      });
+
+    // Replanned-away dispatch on old step never triggers motherPlan on current plan steps.
+    showJournal([journalPlan(0, ["old"]), dispatch(1, "old", "c-old"), journalPlan(2, ["fresh"])]);
+    setSession({ sessionStatus: "idle" });
+    const replanView = renderPanel();
+    expect(screen.getByText("Ready to start")).toBeInTheDocument();
+    replanView.unmount();
+
+    // Under QueryClientProvider, unloaded ["session", id] waits before resolving motherPlan.
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    showJournal([journalPlan(0, ["fresh"]), dispatch(1, "fresh", "c-1")]);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/c/conv"]}>
+          <TasksPanel conversationId="conv" active />
+          <SearchProbe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText("Ready to start")).toBeInTheDocument();
+    act(() => {
+      qc.setQueryData(["session", "conv"], { id: "conv", parentSessionId: null });
+    });
+    expect(await screen.findByText("Queued")).toBeInTheDocument();
+    cleanup();
+
+    // Busy child alone keeps unlinked mother started step queued, and mother manual_receipt hides "I've handled this".
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "c-worker",
+          title: "worker:bg",
+          task_summary: null,
+          tool: "worker",
+          session_name: "bg",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+    const manualWait = status(2, "manual", "needs_input", "Confirm manually");
+    Object.assign(manualWait.content, { user_action: "manual_receipt", message_id: "msg-1" });
+    showJournal([
+      {
+        ...journalPlan(0, ["unlinked"], ["manual"]),
+        content: {
+          name: "Plan",
+          steps: [
+            { id: "unlinked", name: "unlinked", goal: "Wait turn", depends_on: [] },
+            { id: "manual", name: "manual", goal: "Manual check", depends_on: [] },
+          ],
+        },
+      },
+      status(1, "unlinked", "started", "Started earlier"),
+      manualWait,
+    ]);
+    const send = vi.fn().mockResolvedValue(true);
+    let withdraw!: () => void;
+    act(() => {
+      withdraw = registerTaskReceipt("conv", send);
+    });
+    onTestFinished(() => act(withdraw));
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+    const rows = screen.getAllByTestId("tasks-row");
+    const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+    expect(byStep.manual).toHaveAttribute("data-state", "needs_input");
+    expect(byStep.unlinked).toHaveAttribute("data-state", "queued");
+    expect(screen.queryByText("I've handled this")).toBeNull();
+  });
+
+  it("hides stale started text from HoverCard when unlinked mother step waits on a live prompt", async () => {
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "c-child",
+          title: "worker:step",
+          task_summary: null,
+          tool: "worker",
+          session_name: "step",
+          current_task_status: null,
+          busy: false,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+    showJournal([
+      {
+        ...journalPlan(0, ["build"]),
+        content: {
+          name: "Plan",
+          steps: [{ id: "build", name: "build", goal: "Ship binary", depends_on: [] }],
+        },
+      },
+      status(1, "build", "started", "Working on build"),
+    ]);
+    setSession({
+      sessionStatus: "idle",
+      blocks: [
+        {
+          type: "elicitation",
+          elicitationId: "own-prompt",
+          status: "pending",
+          message: "Confirm?",
+        },
+      ] as unknown as ConversationState["blocks"],
+    });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row).toHaveAttribute("data-state", "needs_input");
+    fireEvent.focus(screen.getByTestId("tasks-progress-segment"));
+    const card = await screen.findByTestId("tasks-progress-card");
+    expect(card).toHaveTextContent("Waiting for you");
+    expect(card).toHaveTextContent("Ship binary");
+    expect(card).not.toHaveTextContent("Working on build");
   });
 });

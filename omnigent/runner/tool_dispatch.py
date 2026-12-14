@@ -2817,14 +2817,25 @@ async def _attach_plan_step_dispatch(
     if target_sid is None:
         return output
     idem = _dispatch_link_idempotency_key(call_id, conversation_id, plan_step, target_sid)
-    entry, warn = await record_plan_step_dispatch(
-        server_client,
-        conversation_id=conversation_id,
-        step=plan_step,
-        target_session_id=target_sid,
-        idempotency_key=idem,
-        publish_event=publish_event,
-    )
+    try:
+        entry, warn = await record_plan_step_dispatch(
+            server_client,
+            conversation_id=conversation_id,
+            step=plan_step,
+            target_session_id=target_sid,
+            idempotency_key=idem,
+            publish_event=publish_event,
+        )
+    except Exception as exc:
+        _logger.warning(
+            "Unexpected failure recording dispatch link for %s[%s] -> %s: %s",
+            conversation_id,
+            plan_step,
+            target_sid,
+            exc,
+            exc_info=True,
+        )
+        entry, warn = None, str(exc)
     payload = json.loads(output)
     if entry is not None:
         payload["plan_step"] = plan_step

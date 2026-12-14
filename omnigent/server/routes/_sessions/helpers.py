@@ -183,6 +183,7 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
 )
+from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -431,6 +432,7 @@ from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import parse_uuid
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
@@ -13237,6 +13239,97 @@ async def _evaluate_output_policy(
     }
 
 
+async def _can_read_stream_target(
+    request: Request,
+    target_id: str,
+    *,
+    user_id: str | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
+) -> bool:
+    """Whether the stream viewer may observe *target_id* in a journal entry."""
+    canonical = parse_uuid(target_id)
+    if canonical is None:
+        return False
+    if permission_store is not None and conversation_store is not None:
+        try:
+            allowed = await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                canonical,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+            )
+        except ValueError:
+            return False
+        except OmnigentError as error:
+            if error.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.INVALID_INPUT}:
+                return False
+            raise
+        if not allowed:
+            return False
+    try:
+        await require_session_scope(request, canonical, "read")
+    except OmnigentError as error:
+        if error.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.INVALID_INPUT}:
+            return False
+        raise
+    return True
+
+
+async def _redact_stream_journal_event(
+    request: Request,
+    payload: dict[str, Any],
+    *,
+    user_id: str | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
+) -> dict[str, Any]:
+    """Redact unreadable target IDs from a serialized ``session.journal.appended`` event."""
+    entry = payload.get("entry")
+    if not isinstance(entry, dict):
+        return payload
+    kind = entry.get("kind")
+    content = entry.get("content")
+    if not isinstance(content, dict):
+        return payload
+    if permission_store is None:
+        permission_store = getattr(request.app.state, "permission_store", None)
+    if conversation_store is None:
+        conversation_store = getattr(request.app.state, "conversation_store", None)
+    if kind == "dispatch":
+        sid = content.get("session_id")
+        if isinstance(sid, str) and not await _can_read_stream_target(
+            request,
+            sid,
+            user_id=user_id,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        ):
+            return {**payload, "entry": {**entry, "content": {"redacted": True}}}
+        return payload
+    if kind == "status":
+        links = content.get("linked_sessions")
+        if not isinstance(links, list) or not links:
+            return payload
+        filtered: list[str] = []
+        for sid in links:
+            if isinstance(sid, str) and await _can_read_stream_target(
+                request,
+                sid,
+                user_id=user_id,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ):
+                filtered.append(sid)
+        dropped = len(links) - len(filtered)
+        if dropped > 0:
+            new_content = {**content, "linked_sessions": filtered, "redacted_links": dropped}
+            return {**payload, "entry": {**entry, "content": new_content}}
+    return payload
+
+
 async def _stream_live_events(
     request: Request,
     session_id: str,
@@ -13244,6 +13337,10 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    *,
+    stream_user_id: str | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -13357,6 +13454,14 @@ async def _stream_live_events(
                             continue
                         raise
                 payload = validated.model_dump()
+                if event_type == "session.journal.appended":
+                    payload = await _redact_stream_journal_event(
+                        request,
+                        payload,
+                        user_id=stream_user_id if stream_user_id is not None else viewer_user_id,
+                        permission_store=permission_store,
+                        conversation_store=conversation_store,
+                    )
                 if isinstance(validated, SessionCodexApprovalModeEvent):
                     # The typed model re-materializes absent optional fields as null;
                     # only the published keys decide presence on the wire.
@@ -17898,6 +18003,7 @@ __all__ = [
     "_record_project_usage",
     "_record_usage_hours",
     "_recorded_token_total",
+    "_redact_stream_journal_event",
     "_registered_runner_id",
     "_reject_model_resolution_label_seed",
     "_reject_reserved_cost_control_label_seed",

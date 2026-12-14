@@ -95,7 +95,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_journal_store import JournalSessionNotFoundError, SessionJournalStore
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, parse_uuid, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -443,6 +443,47 @@ def _referenced_session_ids(entries: Sequence[JournalEntry]) -> list[str]:
     return list(ordered)
 
 
+def _resolve_readable_linked_sessions(
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    user_id: str | None,
+    entries: Sequence[JournalEntry],
+) -> tuple[dict[str, LinkedSessionSummary], set[str] | None]:
+    """Resolve readable live/archived summaries and authorized IDs for *entries*."""
+    ids = _referenced_session_ids(entries)
+    if not ids:
+        return {}, set() if permission_store is not None else None
+    from omnigent.server.routes._sessions.helpers import linked_session_summary_from_conversation
+
+    hydrated: dict[str, LinkedSessionSummary] = {}
+    readable_ids: set[str] | None = set() if permission_store is not None else None
+    for target_id in ids:
+        canonical = parse_uuid(target_id)
+        if canonical is None:
+            continue
+        try:
+            if permission_store is not None:
+                if not check_session_access(
+                    user_id, canonical, LEVEL_READ, permission_store, conversation_store
+                ):
+                    continue
+                if readable_ids is not None:
+                    readable_ids.add(target_id)
+            conv = conversation_store.get_conversation(canonical)
+        except (InvalidUuidError, ValueError):
+            continue
+        except OmnigentError as exc:
+            if exc.code in {ErrorCode.NOT_FOUND, ErrorCode.INVALID_INPUT, ErrorCode.FORBIDDEN}:
+                continue
+            raise
+        if conv is None:
+            continue
+        hydrated[target_id] = linked_session_summary_from_conversation(
+            conv, conv_store=conversation_store
+        )
+    return hydrated, readable_ids
+
+
 def _hydrate_linked_sessions(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
@@ -450,31 +491,47 @@ def _hydrate_linked_sessions(
     entries: Sequence[JournalEntry],
 ) -> dict[str, LinkedSessionSummary]:
     """Resolve readable live/archived summaries for sessions named in *entries*."""
-    ids = _referenced_session_ids(entries)
-    if not ids:
-        return {}
-    from omnigent.server.routes._sessions.helpers import linked_session_summary_from_conversation
-
-    hydrated: dict[str, LinkedSessionSummary] = {}
-    for target_id in ids:
-        if permission_store is not None and not check_session_access(
-            user_id, target_id, LEVEL_READ, permission_store, conversation_store
-        ):
-            continue
-        conv = conversation_store.get_conversation(target_id)
-        if conv is None:
-            continue
-        hydrated[target_id] = linked_session_summary_from_conversation(
-            conv, conv_store=conversation_store
-        )
+    hydrated, _ = _resolve_readable_linked_sessions(
+        conversation_store, permission_store, user_id, entries
+    )
     return hydrated
 
 
+def _redact_unreadable_links(
+    responses: list[SessionJournalEntry],
+    readable_ids: set[str] | None,
+) -> list[SessionJournalEntry]:
+    """Strip linked session IDs a viewer lacks read access to, preserving ``[]`` clears."""
+    if readable_ids is None:
+        return responses
+    for response in responses:
+        if response.kind == "dispatch":
+            sid = response.content.get("session_id")
+            if isinstance(sid, str) and sid not in readable_ids:
+                response.content = {"redacted": True}
+        elif response.kind == "status":
+            links = response.content.get("linked_sessions")
+            if isinstance(links, list) and links:
+                filtered = [sid for sid in links if isinstance(sid, str) and sid in readable_ids]
+                dropped = len(links) - len(filtered)
+                if dropped > 0:
+                    response.content = {
+                        **response.content,
+                        "linked_sessions": filtered,
+                        "redacted_links": dropped,
+                    }
+    return responses
+
+
 def _entries_to_responses(
-    store: SessionJournalStore, entries: Sequence[JournalEntry]
+    store: SessionJournalStore,
+    entries: Sequence[JournalEntry],
+    readable_ids: set[str] | None = None,
 ) -> list[SessionJournalEntry]:
     """Include authoritative legacy graph context even when the page omits replans."""
-    responses = [entry_to_response(entry) for entry in entries]
+    responses = _redact_unreadable_links(
+        [entry_to_response(entry) for entry in entries], readable_ids
+    )
     latest = max(
         (entry for entry in entries if entry.kind == "plan"),
         key=lambda entry: entry.position,
@@ -549,15 +606,15 @@ def create_session_journal_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        data = await asyncio.to_thread(_entries_to_responses, store, page.entries)
         user_id = get_user_id(request, auth_provider)
-        linked_sessions = await asyncio.to_thread(
-            _hydrate_linked_sessions,
+        linked_sessions, readable_ids = await asyncio.to_thread(
+            _resolve_readable_linked_sessions,
             conversation_store,
             permission_store,
             user_id,
             page.entries,
         )
+        data = await asyncio.to_thread(_entries_to_responses, store, page.entries, readable_ids)
         return SessionJournalPage(
             data=data,
             first_id=data[0].id if data else None,
@@ -682,6 +739,7 @@ def create_session_journal_router(
                         "invalid_entry: linked_sessions cannot reference the current session",
                         code=ErrorCode.INVALID_INPUT,
                     )
+            body.content["linked_sessions"] = links
         description = body.content.get("description") if body.kind == "plan" else None
         if isinstance(description, str) and description.strip():
             await asyncio.to_thread(_check_proposed_description, conversation_store, description)

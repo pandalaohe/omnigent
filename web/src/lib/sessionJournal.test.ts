@@ -3,6 +3,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import type * as IdentityModule from "@/lib/identity";
 import { journalEntry, journalPlan as plan } from "@/test/journalFixtures";
 import {
+  classifyLinkedSession,
   fetchJournalEntryPosition,
   currentPlan,
   failedUpstream,
@@ -918,8 +919,42 @@ describe("motherPlan step links and 5-state derivation", () => {
     const byId = Object.fromEntries(progress.map((item) => [item.step.id, item]));
     expect(byId["unavail-bare"].state).toBe("queued");
     expect(byId["unavail-bare"].derivedReason).toBe("Linked session unavailable");
+    expect(byId["unavail-bare"].linkedSessions?.[0]).toMatchObject({
+      label: "c-missin",
+      fullLabel: "Linked session unavailable",
+      status: "unavailable",
+      available: false,
+    });
     expect(byId["unavail-started"].state).toBe("running");
     expect(byId["unavail-started"].derivedReason).toBe("Linked session unavailable");
+
+    // Redacted links keep unavailable chip without leaking raw IDs; genuine [] still clears.
+    const secretId = "9".repeat(32);
+    const redactEntries = [
+      plan(0, ["redacted-dispatch"], ["redacted-relink"], ["explicit-clear"]),
+      {
+        ...link(1, "redacted-dispatch", secretId),
+        content: { redacted: true },
+      },
+      status(2, "redacted-relink", "started", {
+        content: { status: "started", text: null, linked_sessions: [], redacted_links: 1 },
+      }),
+      link(3, "explicit-clear", "c-old"),
+      status(4, "explicit-clear", "queued", {
+        content: { status: "queued", text: "Cleared", linked_sessions: [] },
+      }),
+    ];
+    const resolvedRedact = resolveStepLinks(redactEntries);
+    expect(resolvedRedact.get("redacted-dispatch")).toEqual(["redacted:e1"]);
+    expect(resolvedRedact.get("redacted-relink")).toEqual(["redacted:e2"]);
+    expect(resolvedRedact.get("explicit-clear")).toEqual([]);
+    const redactedChip = classifyLinkedSession("redacted:e1", undefined);
+    expect(redactedChip).toMatchObject({
+      label: "—",
+      fullLabel: "Linked session unavailable",
+      status: "unavailable",
+      available: false,
+    });
 
     // Native task fallback never inherits motherPlan=true even when options pass motherPlan.
     const nativeList = sessionTaskList([], [TODOS[2]!], false, false, {

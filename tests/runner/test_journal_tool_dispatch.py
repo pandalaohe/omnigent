@@ -1238,6 +1238,8 @@ def test_write_status_advertises_linked_sessions_and_formats_dispatch_lines() ->
     from omnigent.runner.journal_tools import _line, _write_request
     from omnigent.tools.builtins.journal import SysJournalWriteStatusTool
 
+    sid_a = "1" * 32
+    sid_b = "2" * 32
     schema = SysJournalWriteStatusTool().get_schema()["function"]
     props = schema["parameters"]["properties"]
     assert props["linked_sessions"]["type"] == "array"
@@ -1245,17 +1247,17 @@ def test_write_status_advertises_linked_sessions_and_formats_dispatch_lines() ->
 
     body = _write_request(
         "sys_journal_write_status",
-        {"step": "build", "status": "started", "linked_sessions": ["conv_a", "conv_a", "conv_b"]},
+        {"step": "build", "status": "started", "linked_sessions": [sid_a, f"conv_{sid_a}", sid_b]},
     )
     assert body["content"] == {
         "status": "started",
         "text": None,
-        "linked_sessions": ["conv_a", "conv_b"],
+        "linked_sessions": [sid_a, sid_b],
     }
     status_line = _line(
         {**_ENTRY, "kind": "status", "step": "build", "content": body["content"]}, {}
     )
-    assert status_line.endswith("· status [build] ▶ started [linked: conv_a, conv_b]")
+    assert status_line.endswith(f"· status [build] ▶ started [linked: {sid_a}, {sid_b}]")
 
     cleared_line = _line(
         {
@@ -1269,9 +1271,9 @@ def test_write_status_advertises_linked_sessions_and_formats_dispatch_lines() ->
     assert cleared_line.endswith("[linked: none]")
 
     dispatch_line = _line(
-        {**_ENTRY, "kind": "dispatch", "step": "build", "content": {"session_id": "conv_a"}}, {}
+        {**_ENTRY, "kind": "dispatch", "step": "build", "content": {"session_id": sid_a}}, {}
     )
-    assert dispatch_line.endswith("· dispatch [build] → conv_a")
+    assert dispatch_line.endswith(f"· dispatch [build] → {sid_a}")
 
 
 async def test_record_plan_step_dispatch_retries_publishes_and_degrades_gracefully(
@@ -1281,12 +1283,14 @@ async def test_record_plan_step_dispatch_retries_publishes_and_degrades_graceful
 
     monkeypatch.setattr("omnigent.runner.journal_tools._sleep", _no_sleep)
     attempts: list[httpx.Request] = []
+    child_id = "c" * 32
+    missing_id = "d" * 32
     dispatch_entry = {
         **_ENTRY,
         "kind": "dispatch",
         "step": "build",
         "author": {"type": "omnigent"},
-        "content": {"session_id": "conv_child_1"},
+        "content": {"session_id": child_id},
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1301,7 +1305,7 @@ async def test_record_plan_step_dispatch_retries_publishes_and_degrades_graceful
             client,
             conversation_id=SESSION,
             step="build",
-            target_session_id="conv_child_1",
+            target_session_id=child_id,
             idempotency_key="dispatch:call_1",
             publish_event=lambda _sid, evt: published.append(evt),
         )
@@ -1310,7 +1314,7 @@ async def test_record_plan_step_dispatch_retries_publishes_and_degrades_graceful
     assert attempts[0].url.path == f"/v1/sessions/{SESSION}/journal/dispatches"
     assert json.loads(attempts[0].content) == {
         "step": "build",
-        "session_id": "conv_child_1",
+        "session_id": child_id,
         "idempotency_key": "dispatch:call_1",
     }
     assert published == [
@@ -1325,7 +1329,32 @@ async def test_record_plan_step_dispatch_retries_publishes_and_degrades_graceful
             client,
             conversation_id=SESSION,
             step="build",
-            target_session_id="conv_missing",
+            target_session_id=missing_id,
             idempotency_key="dispatch:call_2",
         )
     assert entry2 is None and warn2 == "no"
+
+    # Malformed HTTP 200 JSON or failing stream publisher still never raises.
+    async with _client(lambda _req: httpx.Response(200, content=b"not-json")) as client:
+        entry3, warn3 = await record_plan_step_dispatch(
+            client,
+            conversation_id=SESSION,
+            step="build",
+            target_session_id=child_id,
+            idempotency_key="dispatch:call_3",
+        )
+    assert entry3 is None and warn3 is not None and "invalid dispatch response" in warn3
+
+    def failing_publisher(_sid: str, _evt: dict[str, object]) -> None:
+        raise RuntimeError("stream closed")
+
+    async with _client(lambda _req: httpx.Response(200, json=dispatch_entry)) as client:
+        entry4, warn4 = await record_plan_step_dispatch(
+            client,
+            conversation_id=SESSION,
+            step="build",
+            target_session_id=child_id,
+            idempotency_key="dispatch:call_4",
+            publish_event=failing_publisher,
+        )
+    assert entry4 == dispatch_entry and warn4 is not None and "stream publish failed" in warn4

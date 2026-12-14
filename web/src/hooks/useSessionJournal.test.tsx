@@ -17,6 +17,7 @@ import { journalEntry, journalPage, journalPlan } from "@/test/journalFixtures";
 import {
   applyJournalEntry,
   JOURNAL_FALLBACK_REFETCH_MS,
+  LINKED_SUMMARY_POLL_MS,
   useSessionJournal,
 } from "./useSessionJournal";
 
@@ -368,5 +369,192 @@ describe("useSessionJournal", () => {
     renderHook(() => useSessionJournal("temp:pending", true), { wrapper });
     expect(authenticatedFetch).not.toHaveBeenCalled();
     expect(queryClient.getQueryData(sessionJournalKey(SESSION))).toBeUndefined();
+  });
+
+  it("merges catch-up linked_sessions and hydrates live SSE dispatch links", async () => {
+    noteSessionStreamOpen(SESSION, false);
+    const plan = journalPlan(0, ["build"]);
+    respond(journalPage([plan], { linked_sessions: {} }));
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.entries).toHaveLength(1));
+
+    // Catch-up merges linked_sessions even when new entries arrive over after-cursor sync.
+    act(() => noteSessionStreamClosed(SESSION));
+    respond(
+      journalPage(
+        [
+          journalEntry(1, {
+            kind: "dispatch",
+            step: "build",
+            author: { type: "omnigent" },
+            content: { session_id: "peer-catchup" },
+          }),
+        ],
+        {
+          linked_sessions: {
+            "peer-catchup": {
+              id: "peer-catchup",
+              title: "Catchup Worker",
+              busy: true,
+              pending_elicitations_count: 0,
+            },
+          },
+        },
+      ),
+    );
+    act(() => noteSessionStreamOpen(SESSION, false));
+    await waitFor(() =>
+      expect(result.current.linkedSessions?.["peer-catchup"]?.title).toBe("Catchup Worker"),
+    );
+
+    // Live SSE dispatch entry lacking a summary triggers one hydration fetch.
+    const liveDispatch = journalEntry(2, {
+      kind: "dispatch",
+      step: "build",
+      author: { type: "omnigent" },
+      content: { session_id: "peer-live" },
+    });
+    respond(
+      journalPage([liveDispatch], {
+        linked_sessions: {
+          "peer-live": {
+            id: "peer-live",
+            title: "Live Peer",
+            busy: true,
+            pending_elicitations_count: 0,
+          },
+        },
+      }),
+    );
+    act(() => applyJournalEntry(queryClient, SESSION, liveDispatch));
+    await waitFor(() =>
+      expect(result.current.linkedSessions?.["peer-live"]?.title).toBe("Live Peer"),
+    );
+  });
+
+  it("polls active non-child linked peers until archived or done", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    noteSessionStreamOpen(SESSION, false);
+    const plan = journalPlan(0, ["deploy"]);
+    const linkEntry = journalEntry(1, {
+      kind: "dispatch",
+      step: "deploy",
+      author: { type: "omnigent" },
+      content: { session_id: "peer-ext" },
+    });
+    respond(
+      journalPage([linkEntry, plan], {
+        linked_sessions: {
+          "peer-ext": {
+            id: "peer-ext",
+            title: "External Peer",
+            busy: true,
+            pending_elicitations_count: 0,
+          },
+        },
+      }),
+    );
+    const { result } = renderHook(
+      () => useSessionJournal(SESSION, true, { liveChildIds: new Set() }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.linkedSessions?.["peer-ext"]?.busy).toBe(true));
+
+    // Next poll sees peer transition to waiting_user.
+    respond(
+      journalPage([linkEntry, plan], {
+        linked_sessions: {
+          "peer-ext": {
+            id: "peer-ext",
+            title: "External Peer",
+            busy: false,
+            pending_elicitations_count: 1,
+          },
+        },
+      }),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS));
+    await waitFor(() =>
+      expect(result.current.linkedSessions?.["peer-ext"]?.pending_elicitations_count).toBe(1),
+    );
+
+    // Once archived, external polling stops cleanly.
+    respond(
+      journalPage([linkEntry, plan], {
+        linked_sessions: {
+          "peer-ext": {
+            id: "peer-ext",
+            title: "External Peer",
+            busy: false,
+            archived: true,
+            pending_elicitations_count: 0,
+          },
+        },
+      }),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS));
+    await waitFor(() => expect(result.current.linkedSessions?.["peer-ext"]?.archived).toBe(true));
+    const countAfterArchive = vi.mocked(authenticatedFetch).mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS * 2));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(countAfterArchive);
+  });
+
+  it("follows dispatch cursor pages so quiet steps keep links past 100 busy dispatches", async () => {
+    const plan = journalPlan(0, ["quiet"], ["busy"]);
+    const quietDispatch = journalEntry(1, {
+      kind: "dispatch",
+      step: "quiet",
+      author: { type: "omnigent" },
+      content: { session_id: "child-quiet" },
+    });
+    const busyPage1 = journalEntry(102, {
+      kind: "dispatch",
+      step: "busy",
+      author: { type: "omnigent" },
+      content: { session_id: "child-busy-new" },
+    });
+    const busyPage2 = journalEntry(5, {
+      kind: "dispatch",
+      step: "busy",
+      author: { type: "omnigent" },
+      content: { session_id: "child-busy-old" },
+    });
+    const newest = journalPage([journalEntry(150)], { has_more: true });
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const params = new URL(String(url), "http://test").searchParams;
+      const kind = params.get("kind");
+      const step = params.get("step");
+      const after = params.get("after");
+      if (!kind) return new Response(JSON.stringify(newest));
+      if (kind === "plan") return new Response(JSON.stringify(journalPage([plan])));
+      if (kind === "status") return new Response(JSON.stringify(journalPage([])));
+      if (kind === "dispatch" && step === "quiet") {
+        return new Response(
+          JSON.stringify(
+            journalPage([quietDispatch], {
+              linked_sessions: {
+                "child-quiet": { id: "child-quiet", busy: true, pending_elicitations_count: 0 },
+              },
+            }),
+          ),
+        );
+      }
+      if (kind === "dispatch" && step === "busy" && !after) {
+        return new Response(
+          JSON.stringify(journalPage([busyPage1], { has_more: true, last_id: "e102" })),
+        );
+      }
+      if (kind === "dispatch" && step === "busy" && after === "e102") {
+        return new Response(JSON.stringify(journalPage([busyPage2], { has_more: false })));
+      }
+      return new Response(JSON.stringify(journalPage([])));
+    });
+
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() =>
+      expect(resolveStepLinks(result.current.entries).get("quiet")).toEqual(["child-quiet"]),
+    );
+    expect(result.current.linkedSessions?.["child-quiet"]?.busy).toBe(true);
   });
 });

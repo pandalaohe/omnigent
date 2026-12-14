@@ -15,7 +15,9 @@ import { hasPendingOwnElicitation } from "@/lib/blocks";
 import { nativeCodingAgentForSubagentWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 import { parentIdFromLabels } from "@/lib/sessionHost";
 import {
+  currentPlan,
   pausedLabel,
+  planSteps,
   planWorkflowId,
   resolveStepLinks,
   sessionTaskList,
@@ -63,7 +65,11 @@ export function useSessionTasks(
   const workflowsEnabled = isFeatureEnabled(serverInfo, "workflows");
   const journalSupported =
     workflowsEnabled && serverInfo !== "loading" && serverInfo.session_journal === true;
-  const journal = useSessionJournal(conversationId, enabled && journalSupported);
+  const { children } = useChildSessions(conversationId ?? null);
+  const childIds = useMemo(() => new Set(children.map((child) => child.id)), [children]);
+  const journal = useSessionJournal(conversationId, enabled && journalSupported, {
+    liveChildIds: childIds,
+  });
   const queryClient = useContext(QueryClientContext);
   const { data: currentSession } = useQuery<Session>(
     {
@@ -75,7 +81,6 @@ export function useSessionTasks(
   );
   const nativeTasks = useConversationEntryValue(conversationId ?? null, (state) => state.todos);
   // The same list the Agents rail reads. A side chat isn't delegated work.
-  const { children } = useChildSessions(conversationId ?? null);
   const loadedPages = useOptionalLoadedConversations();
   const { data: hosts } = useOptionalHosts();
   const workersRunning = children.some(
@@ -95,27 +100,33 @@ export function useSessionTasks(
   );
   const entries = journalSupported ? journal.entries : NO_ENTRIES;
   const journalLinked = journalSupported ? journal.linkedSessions : undefined;
+  const plan = useMemo(() => currentPlan(entries), [entries]);
+  const activeStepIds = useMemo(
+    () => (plan ? new Set(planSteps(plan).map((step) => step.id)) : null),
+    [plan],
+  );
   const stepLinks = useMemo(() => resolveStepLinks(entries), [entries]);
   const allLinkedIds = useMemo(() => {
     const set = new Set<string>();
-    for (const ids of stepLinks.values()) {
+    for (const [stepId, ids] of stepLinks) {
+      if (activeStepIds && !activeStepIds.has(stepId)) continue;
       for (const id of ids) set.add(id);
     }
     return set;
-  }, [stepLinks]);
-  const unlinkedWorkersRunning = children.some(
-    (child) =>
-      child.busy && parentIdFromLabels(child.labels) === null && !allLinkedIds.has(child.id),
-  );
+  }, [stepLinks, activeStepIds]);
   const hasDelegatedChildren = children.some(
     (child) =>
       nativeCodingAgentForSubagentWrapper(child.labels?.[WRAPPER_LABEL_KEY]) == null &&
       parentIdFromLabels(child.labels) === null,
   );
+  const parentIdentityKnown = queryClient === null || currentSession !== undefined;
   const isChildSession = Boolean(currentSession?.parentSessionId);
   const isWorkflowPlan = Boolean(planWorkflowId(entries));
   const motherPlan =
-    !isChildSession && !isWorkflowPlan && (hasDelegatedChildren || allLinkedIds.size > 0);
+    parentIdentityKnown &&
+    !isChildSession &&
+    !isWorkflowPlan &&
+    (hasDelegatedChildren || allLinkedIds.size > 0);
 
   const linkedSessions = useMemo(() => {
     const map = new Map<string, LinkedSessionLive>();
@@ -145,13 +156,13 @@ export function useSessionTasks(
         tool: child.tool,
       });
     }
-    const childIds = new Set(children.map((child) => child.id));
+    const childIdsLocal = childIds;
     if (allLinkedIds.size > 0 && loadedPages) {
       for (const page of loadedPages.pages) {
         for (const conv of page.data) {
           if (!allLinkedIds.has(conv.id)) continue;
           const prev = map.get(conv.id);
-          if (childIds.has(conv.id)) {
+          if (childIdsLocal.has(conv.id)) {
             if (conv.host_online === false && prev) {
               map.set(conv.id, { ...prev, hostOffline: true });
             }
@@ -180,7 +191,7 @@ export function useSessionTasks(
       }
     }
     return map;
-  }, [journalLinked, children, loadedPages, hosts, allLinkedIds]);
+  }, [journalLinked, children, childIds, loadedPages, hosts, allLinkedIds]);
 
   const tasks = sessionTaskList(
     entries,
@@ -189,7 +200,7 @@ export function useSessionTasks(
     awaitingUser,
     {
       motherPlan,
-      selfWorking: selfWorking || unlinkedWorkersRunning,
+      selfWorking,
       linkedSessions,
     },
   );

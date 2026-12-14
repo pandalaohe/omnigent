@@ -327,6 +327,14 @@ export function resolveStepLinks(entries: readonly JournalEntry[]): Map<string, 
   for (const entry of currentRunEntries(entries)) {
     if (!entry.step) continue;
     if (entry.kind === "dispatch") {
+      if (entry.content.redacted === true) {
+        const redactedId = `redacted:${entry.id}`;
+        const list = links.get(entry.step) ?? [];
+        if (!list.includes(redactedId) && list.length < LINKED_SESSIONS_MAX) {
+          links.set(entry.step, [...list, redactedId]);
+        }
+        continue;
+      }
       const sid = entry.content.session_id;
       if (typeof sid !== "string" || !sid.trim()) continue;
       const list = links.get(entry.step) ?? [];
@@ -340,6 +348,13 @@ export function resolveStepLinks(entries: readonly JournalEntry[]): Map<string, 
           next.push(raw);
           if (next.length >= LINKED_SESSIONS_MAX) break;
         }
+      }
+      if (
+        typeof entry.content.redacted_links === "number" &&
+        entry.content.redacted_links > 0 &&
+        next.length < LINKED_SESSIONS_MAX
+      ) {
+        next.push(`redacted:${entry.id}`);
       }
       links.set(entry.step, next);
     }
@@ -360,12 +375,13 @@ export function classifyLinkedSession(
   id: string,
   live: LinkedSessionLive | undefined,
 ): LinkedSessionChip {
-  const fallback = shortSessionId(id);
+  const isRedacted = id.startsWith("redacted:");
+  const fallback = isRedacted ? "—" : shortSessionId(id);
   if (!live) {
     return {
       id,
       label: fallback,
-      fullLabel: id,
+      fullLabel: "Linked session unavailable",
       status: "unavailable",
       archived: false,
       waitingUser: false,

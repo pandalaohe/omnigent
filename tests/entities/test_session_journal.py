@@ -284,20 +284,23 @@ def test_explicit_plan_clear_and_validation() -> None:
 
 
 def test_dispatch_and_status_linked_sessions_validation() -> None:
-    assert normalize_session_id("  conv_abc123  ") == "conv_abc123"
-    assert normalize_dispatch({"session_id": " conv_child1 "}) == {"session_id": "conv_child1"}
-    assert normalize_content("dispatch", {"session_id": "conv_child1"}) == {
-        "session_id": "conv_child1"
-    }
-    assert normalize_linked_sessions(["s1", "s2", "s1"]) == ["s1", "s2"]
+    sid1 = "a" * 32
+    sid2 = "b" * 32
+    dashed_sid1 = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+    prefixed_sid1 = f"conv_{sid1}"
+    assert normalize_session_id(f"  {prefixed_sid1}  ") == sid1
+    assert normalize_session_id(dashed_sid1) == sid1
+    assert normalize_dispatch({"session_id": f" conv_{sid2} "}) == {"session_id": sid2}
+    assert normalize_content("dispatch", {"session_id": sid2}) == {"session_id": sid2}
+    assert normalize_linked_sessions([sid1, sid2, dashed_sid1, prefixed_sid1]) == [sid1, sid2]
     assert normalize_linked_sessions([]) == []
 
     # Omitting linked_sessions keeps status payloads free of an empty key.
     assert normalize_status("started") == {"status": "started", "text": None}
-    assert normalize_status("started", linked_sessions=["c1", "c1", "c2"]) == {
+    assert normalize_status("started", linked_sessions=[sid1, dashed_sid1, sid2]) == {
         "status": "started",
         "text": None,
-        "linked_sessions": ["c1", "c2"],
+        "linked_sessions": [sid1, sid2],
     }
     assert normalize_content(
         "status", {"status": "queued", "text": "Hold", "linked_sessions": []}
@@ -308,14 +311,18 @@ def test_dispatch_and_status_linked_sessions_validation() -> None:
     }
 
     with pytest.raises(InvalidJournalEntryError, match="one field, session_id"):
-        normalize_dispatch({"session_id": "s1", "extra": 1})
+        normalize_dispatch({"session_id": sid1, "extra": 1})
     with pytest.raises(InvalidJournalEntryError, match="must not be empty"):
         normalize_session_id("   ")
     with pytest.raises(InvalidJournalEntryError, match="control characters"):
-        normalize_session_id("conv_a\nb")
+        normalize_session_id(f"{sid1}\nb")
+    with pytest.raises(InvalidJournalEntryError, match="must be a valid session ID"):
+        normalize_session_id("not-a-uuid")
+    with pytest.raises(InvalidJournalEntryError, match="must be a valid session ID"):
+        normalize_session_id("conv_a")
     with pytest.raises(InvalidJournalEntryError, match=f"at most {LINKED_SESSION_ID_MAX}"):
         normalize_session_id("x" * (LINKED_SESSION_ID_MAX + 1))
     with pytest.raises(InvalidJournalEntryError, match="must be a list"):
-        normalize_linked_sessions("conv_a")
+        normalize_linked_sessions(sid1)
     with pytest.raises(InvalidJournalEntryError, match=f"at most {LINKED_SESSIONS_MAX}"):
-        normalize_linked_sessions([f"s{i}" for i in range(LINKED_SESSIONS_MAX + 1)])
+        normalize_linked_sessions([f"{i:032x}" for i in range(1, LINKED_SESSIONS_MAX + 2)])
