@@ -203,6 +203,40 @@ describe("StripTab icon and divider", () => {
 });
 
 describe("a pinned StripTab", () => {
+  it("keeps the long plan count readable when pinned", () => {
+    render(
+      <TooltipProvider>
+        <Tabs value="tasks" activationMode="manual">
+          <TabsList aria-label="Workspace tabs">
+            <StripTab
+              tabId="tasks"
+              index={0}
+              title={{
+                label: "Unfinished 0",
+                tooltip: "Unfinished 0",
+                icon: FileIcon,
+                connecting: false,
+                labelClass: "text-amber-700",
+              }}
+              pinned
+              selected
+              closable
+              width={160}
+              onClose={vi.fn()}
+              onKeyDown={vi.fn()}
+              menu={null}
+            />
+          </TabsList>
+        </Tabs>
+      </TooltipProvider>,
+    );
+    const label = screen.getByText("Unfinished 0");
+    expect(label).not.toHaveClass("sr-only");
+    expect(label).toHaveClass("text-amber-700");
+    expect(
+      label.closest<HTMLElement>("[data-tab-strip-entry]")!.style.getPropertyValue("--tab-width"),
+    ).toBe("112px");
+  });
   it("shows only its icon, keeps its title and count for screen readers, and has no ×", () => {
     const onClose = vi.fn();
     render(

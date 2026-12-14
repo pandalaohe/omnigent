@@ -78,6 +78,8 @@ from omnigent.db.db_models import (
     SqlHost,
     SqlPreference,
     SqlProject,
+    SqlScheduledTask,
+    SqlScheduledTaskRun,
     SqlSessionPermission,
     SqlSessionSuccession,
     SqlSubtreeCancelOp,
@@ -96,6 +98,8 @@ from omnigent.db.enum_codecs import (
     encode_device_grant_status,
     encode_item_status,
     encode_item_type,
+    encode_scheduled_task_run_status,
+    encode_scheduled_task_state,
     encode_session_live_status,
 )
 from omnigent.db.query_context import query_name_scope
@@ -188,6 +192,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    RETAIN_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     ROTATION_SUCCESSOR_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
@@ -221,6 +226,8 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
     DeletionClaimResult,
     DetachedCard,
+    IdleArchiveCandidate,
+    IdleArchiveOutcome,
     LabelGroupChange,
     LoopSessionSupersededError,
     NativeRecoveryItemSkipped,
@@ -308,6 +315,33 @@ _RECOVERY_LABEL_KEYS = tuple(
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
+
+# Idle auto-archive reads its exclusions for at most this many ids per query.
+_IDLE_ARCHIVE_CHUNK = 500
+# Mirrors ``omnigent.server.routes._sessions.common._KEEP_WARM_LABEL_KEY`` (a
+# test cross-checks the two). The episode label carries a compact JSON state;
+# ``"s":"w"`` marks a session the keep-warm sweeper is actively warming, which
+# must not be archived out from under it.
+_KEEP_WARM_LABEL_KEY = "omnigent.keep_warm"
+
+
+def _keep_warm_label_active(raw: str | None) -> bool:
+    """Whether a keep-warm episode label says the session is being warmed now.
+
+    The label is the keep-warm sweeper's compact JSON (``s`` = episode state,
+    ``a`` = in-flight ping attempt). A warming episode or any outstanding
+    attempt counts: either way a ping is in flight or about to be.
+    """
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("s") == "w" or data.get("a") is not None
+
 
 _BindingWrite = TypeVar("_BindingWrite", bound=Callable[..., Any])
 _UsageUpdateResult = TypeVar("_UsageUpdateResult")
@@ -3641,6 +3675,659 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stack.append((session_id, True))
                 stack.extend((child, False) for child in sorted(children.get(session_id, [])))
         return ordered
+
+    @staticmethod
+    def _idle_archive_workspaces_stmt(*, updated_before: int) -> Select:
+        """Build the cross-workspace discovery query (shared with the plan test).
+
+        A distinct walk of ``ix_conversations_archived_updated``: the index
+        carries ``workspace_id`` first, so this reads index entries only, one per
+        idle row in the eligible range, and never a conversation row.
+        """
+        return (
+            select(SqlConversation.workspace_id)
+            .where(
+                SqlConversation.archived.is_(False),
+                SqlConversation.updated_at < updated_before,
+            )
+            .distinct()
+            .order_by(SqlConversation.workspace_id)
+        )
+
+    def list_workspace_ids_with_unarchived_before(self, *, updated_before: int) -> list[int]:
+        """Find every tenant partition holding an unarchived session idle before a cutoff.
+
+        Privileged cross-workspace scan for the idle auto-archive sweep, which
+        runs in the lifespan's default workspace. Served by
+        ``ix_conversations_archived_updated``: a distinct walk of the index
+        range ``archived = false AND updated_at < cutoff``.
+
+        :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
+        :returns: Workspace ids in ascending order.
+        """
+        query = self._idle_archive_workspaces_stmt(updated_before=updated_before)
+        with self._conv_session("list_idle_unarchived_workspace_ids") as session:
+            return list(session.scalars(query))
+
+    @staticmethod
+    def _idle_archive_candidates_stmt(
+        *,
+        updated_before: int,
+        tier: Literal["top_level", "child"],
+        limit: int,
+        after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
+    ) -> Select:
+        """Build the candidate page query (shared with the plan-coverage test).
+
+        Without ``with_parent_state`` the statement is a plain index range so
+        the engine can walk ``ix_conversations_archived_updated`` in
+        ``(updated_at, id)`` order and stop at ``limit``. The parent join exists
+        only for the preview and the dry run, which report how many candidates
+        hang off an already archived parent; it would otherwise cost the sweep
+        an index-order-preserving plan.
+        """
+        if not with_parent_state:
+            query = select(
+                SqlConversation.id,
+                SqlConversation.title,
+                SqlConversation.parent_conversation_id,
+                SqlConversation.root_conversation_id,
+                SqlConversation.updated_at,
+                literal(False),
+            ).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                # A plain ``=`` keeps ``archived`` an index equality: MySQL reads
+                # ``archived IS false`` as a filter over the whole workspace
+                # partition and sorts every page, which loses the ordered seek.
+                SqlConversation.archived == literal(False),
+                SqlConversation.updated_at < updated_before,
+                SqlConversation.parent_conversation_id.is_(None)
+                if tier == "top_level"
+                else SqlConversation.parent_conversation_id.is_not(None),
+            )
+        else:
+            parent = aliased(SqlConversation)
+            query = (
+                select(
+                    SqlConversation.id,
+                    SqlConversation.title,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.updated_at,
+                    func.coalesce(parent.archived, False),
+                )
+                .select_from(SqlConversation)
+                .outerjoin(
+                    parent,
+                    and_(
+                        parent.workspace_id == SqlConversation.workspace_id,
+                        parent.id == SqlConversation.parent_conversation_id,
+                    ),
+                )
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.archived.is_(False),
+                    SqlConversation.updated_at < updated_before,
+                    SqlConversation.parent_conversation_id.is_(None)
+                    if tier == "top_level"
+                    else SqlConversation.parent_conversation_id.is_not(None),
+                )
+            )
+        if after is not None:
+            query = query.where(tuple_(SqlConversation.updated_at, SqlConversation.id) > after)
+        return query.order_by(SqlConversation.updated_at, SqlConversation.id).limit(limit)
+
+    def list_idle_archive_candidates(
+        self,
+        *,
+        updated_before: int,
+        tier: Literal["top_level", "child"],
+        limit: int,
+        after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
+    ) -> list[IdleArchiveCandidate]:
+        """Page unarchived sessions of one tier idle before a cutoff, oldest first.
+
+        Seeks ``ix_conversations_archived_updated`` in ``(updated_at, id)``
+        order so the scan walks only idle rows and stops at ``limit``.
+
+        :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
+        :param tier: ``top_level`` (no parent) or ``child`` rows only.
+        :param limit: Page size.
+        :param after: Keyset cursor ``(updated_at, id)`` of the previous page.
+        :param with_parent_state: Also report whether each row's parent is
+            archived (preview and dry run only; costs a join).
+        :returns: Candidate rows in ascending ``(updated_at, id)`` order.
+        """
+        query = self._idle_archive_candidates_stmt(
+            updated_before=updated_before,
+            tier=tier,
+            limit=limit,
+            after=after,
+            with_parent_state=with_parent_state,
+        )
+        with self._conv_session("list_idle_archive_candidates") as session:
+            rows = session.execute(query).all()
+        return [
+            IdleArchiveCandidate(
+                id=row[0],
+                title=row[1] or "",
+                parent_conversation_id=row[2],
+                root_conversation_id=row[3] or row[0],
+                updated_at=row[4],
+                parent_archived=bool(row[5]),
+            )
+            for row in rows
+        ]
+
+    def idle_archive_blockers(
+        self, session_ids: Sequence[str], *, idle_before: int, now: int
+    ) -> dict[str, IdleArchiveOutcome]:
+        """Classify scanned candidates by their database-visible protection.
+
+        Read-only bulk twin of the checks :meth:`archive_conversation_if_idle`
+        applies under lock, for the preview and the dry run. Protections are
+        read chunk-wise so a scan costs bounded queries, not one per row.
+
+        :param session_ids: Ids from :meth:`list_idle_archive_candidates`.
+        :param idle_before: Cutoff those rows were scanned with.
+        :param now: Epoch seconds to compare pending wake times against.
+        :returns: Reason per protected session id; absent means unclassified.
+        """
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return {}
+        workspace_id = current_workspace_id()
+        task_states = (
+            encode_scheduled_task_state("active"),
+            encode_scheduled_task_state("paused"),
+        )
+        run_states = (
+            encode_scheduled_task_run_status("scheduled"),
+            encode_scheduled_task_run_status("starting"),
+            encode_scheduled_task_run_status("running"),
+        )
+        busy_codes = (
+            encode_session_live_status("running"),
+            encode_session_live_status("waiting"),
+        )
+        reasons: dict[str, IdleArchiveOutcome] = {}
+        for offset in range(0, len(ids), _IDLE_ARCHIVE_CHUNK):
+            chunk = ids[offset : offset + _IDLE_ARCHIVE_CHUNK]
+            with self._conv_session("read_idle_archive_rows") as session:
+                current = {
+                    row[0]: row[1]
+                    for row in session.execute(
+                        select(SqlConversation.id, SqlConversation.updated_at).where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(chunk),
+                            SqlConversation.archived.is_(False),
+                        )
+                    )
+                }
+                carried = {
+                    row[0]
+                    for row in session.execute(
+                        select(SqlDetachedCard.session_id).where(
+                            SqlDetachedCard.workspace_id == workspace_id,
+                            SqlDetachedCard.session_id.in_(chunk),
+                            SqlDetachedCard.state.in_(("pending", "answered")),
+                        )
+                    )
+                }
+            for session_id in chunk:
+                updated_at = current.get(session_id)
+                if updated_at is None or updated_at >= idle_before:
+                    reasons[session_id] = "not_idle"
+                elif session_id in carried:
+                    reasons[session_id] = "pending_prompt"
+            with self._session("read_idle_archive_busy_state") as session:
+                for row in session.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.live_status,
+                        SqlConversationMetadata.background_work_running,
+                        SqlConversationMetadata.pending_elicitation_count,
+                        SqlConversationMetadata.next_wake_at,
+                        SqlConversationMetadata.liveness_pending_wake_at,
+                    ).where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.id.in_(chunk),
+                    )
+                ):
+                    if row[0] in reasons:
+                        continue
+                    if row[1] in busy_codes or row[2] is True:
+                        reasons[row[0]] = "busy"
+                    elif (row[3] or 0) > 0:
+                        reasons[row[0]] = "pending_prompt"
+                    elif (row[4] is not None and row[4] > now) or (
+                        row[5] is not None and row[5] > now
+                    ):
+                        reasons[row[0]] = "scheduled_or_timer"
+            with self._session("read_idle_archive_scheduled_state") as session:
+                bound: set[str] = {
+                    session_id
+                    for session_id in session.scalars(
+                        select(SqlScheduledTask.session_id).where(
+                            SqlScheduledTask.workspace_id == workspace_id,
+                            SqlScheduledTask.state.in_(task_states),
+                            SqlScheduledTask.session_id.in_(chunk),
+                        )
+                    )
+                    if session_id is not None
+                }
+                bound.update(
+                    session_id
+                    for session_id in session.scalars(
+                        select(SqlScheduledTask.source_session_id).where(
+                            SqlScheduledTask.workspace_id == workspace_id,
+                            SqlScheduledTask.state.in_(task_states),
+                            SqlScheduledTask.source_session_id.in_(chunk),
+                        )
+                    )
+                    if session_id is not None
+                )
+                bound.update(
+                    session_id
+                    for session_id in session.scalars(
+                        select(SqlScheduledTaskRun.conversation_id).where(
+                            SqlScheduledTaskRun.workspace_id == workspace_id,
+                            SqlScheduledTaskRun.conversation_id.in_(chunk),
+                            SqlScheduledTaskRun.status.in_(run_states),
+                        )
+                    )
+                    if session_id is not None
+                )
+            for session_id in bound:
+                reasons.setdefault(session_id, "scheduled_or_timer")
+            with self._conv_session("read_idle_archive_label_guards") as session:
+                for session_id, key, value in session.execute(
+                    select(
+                        SqlConversationLabel.conversation_id,
+                        SqlConversationLabel.key,
+                        SqlConversationLabel.value,
+                    ).where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id.in_(chunk),
+                        or_(
+                            SqlConversationLabel.key == PINNED_LABEL_KEY,
+                            SqlConversationLabel.key.startswith(
+                                PINNED_LABEL_KEY + ".", autoescape=True
+                            ),
+                            SqlConversationLabel.key.startswith(
+                                FAMILY_PIN_LABEL_PREFIX, autoescape=True
+                            ),
+                            SqlConversationLabel.key == RETAIN_LABEL_KEY,
+                            SqlConversationLabel.key == _KEEP_WARM_LABEL_KEY,
+                        ),
+                    )
+                ):
+                    if session_id in reasons:
+                        continue
+                    if key == _KEEP_WARM_LABEL_KEY:
+                        if _keep_warm_label_active(value):
+                            reasons[session_id] = "keep_warm"
+                    else:
+                        reasons[session_id] = "pinned"
+        return reasons
+
+    def idle_archive_parent_ids(self, session_ids: Sequence[str]) -> set[str]:
+        """Return which of *session_ids* still have a non-archived child."""
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return set()
+        workspace_id = current_workspace_id()
+        candidates = set(ids)
+        parents: set[str] = set()
+        for offset in range(0, len(ids), _IDLE_ARCHIVE_CHUNK):
+            chunk = ids[offset : offset + _IDLE_ARCHIVE_CHUNK]
+            with self._conv_session("read_idle_archive_parent_ids") as session:
+                parents.update(
+                    parent_id
+                    for parent_id in session.scalars(
+                        select(SqlConversation.parent_conversation_id)
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.archived.is_(False),
+                            SqlConversation.parent_conversation_id.in_(chunk),
+                        )
+                        .distinct()
+                    )
+                    if parent_id is not None
+                )
+        return parents & candidates
+
+    def _idle_archive_tree_blocker(self, session: Session, conversation_id: str) -> bool:
+        """Whole-subtree check: an archived parent may never hide a live descendant."""
+        workspace_id = current_workspace_id()
+        subtree = (
+            select(SqlConversation.id)
+            .where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.parent_conversation_id == conversation_id,
+            )
+            .cte("idle_archive_subtree", recursive=True)
+        )
+        subtree = subtree.union_all(
+            select(SqlConversation.id).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.parent_conversation_id == subtree.c.id,
+            )
+        )
+        query = (
+            select(subtree.c.id)
+            .select_from(subtree)
+            .join(
+                SqlConversation,
+                and_(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.id == subtree.c.id,
+                ),
+            )
+            .where(SqlConversation.archived.is_(False))
+            .limit(1)
+        )
+        return session.execute(query).first() is not None
+
+    def _idle_archive_label_blocker(
+        self, session: Session, conversation_id: str
+    ) -> IdleArchiveOutcome | None:
+        """Pins, family pins, retain and an active keep-warm episode, read under lock."""
+        rows = session.execute(
+            select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                or_(
+                    SqlConversationLabel.key == PINNED_LABEL_KEY,
+                    SqlConversationLabel.key.startswith(PINNED_LABEL_KEY + ".", autoescape=True),
+                    SqlConversationLabel.key.startswith(FAMILY_PIN_LABEL_PREFIX, autoescape=True),
+                    SqlConversationLabel.key == RETAIN_LABEL_KEY,
+                    SqlConversationLabel.key == _KEEP_WARM_LABEL_KEY,
+                ),
+            )
+        ).all()
+        pinned = False
+        for key, value in rows:
+            if key == _KEEP_WARM_LABEL_KEY:
+                if _keep_warm_label_active(value):
+                    return "keep_warm"
+            else:
+                pinned = True
+        return "pinned" if pinned else None
+
+    def _idle_archive_prompt_blocker(self, session: Session, conversation_id: str) -> bool:
+        """A pending or still-owed detached card keeps the session in place."""
+        return (
+            session.execute(
+                select(SqlDetachedCard.elicitation_id)
+                .where(
+                    SqlDetachedCard.workspace_id == current_workspace_id(),
+                    SqlDetachedCard.session_id == conversation_id,
+                    SqlDetachedCard.state.in_(("pending", "answered")),
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+    def _idle_archive_metadata_blocker(
+        self, session: Session, conversation_id: str, now: int, *, lock: bool
+    ) -> IdleArchiveOutcome | None:
+        """Live state, pending prompts, wakes and scheduled tasks.
+
+        Metadata and scheduled tasks share the Omnigent database, so one
+        transaction covers them together. ``lock`` takes the metadata row lock
+        (the split-database path, whose metadata transaction commits before the
+        conversation one); the unified path reads it without a lock after taking
+        the conversation row lock, which is what the scheduled-task writer takes
+        first — so nothing can commit a bind between the read and the archive.
+        """
+        workspace_id = current_workspace_id()
+        meta = session.get(
+            SqlConversationMetadata,
+            (workspace_id, conversation_id),
+            with_for_update=self._meta_supports_for_update and lock,
+        )
+        if meta is not None:
+            if (
+                meta.live_status
+                in (
+                    encode_session_live_status("running"),
+                    encode_session_live_status("waiting"),
+                )
+                or meta.background_work_running is True
+            ):
+                return "busy"
+            if (meta.pending_elicitation_count or 0) > 0:
+                return "pending_prompt"
+            if (meta.next_wake_at is not None and meta.next_wake_at > now) or (
+                meta.liveness_pending_wake_at is not None and meta.liveness_pending_wake_at > now
+            ):
+                return "scheduled_or_timer"
+        # Two separate lookups, each on its own access path: the ``continue``
+        # target uses ``ix_scheduled_tasks_session_wakes``, and the template
+        # source — which retention would otherwise pack away, pausing the
+        # automation with ``source_session_missing`` on its next fire — is read
+        # over the small active/paused set of the task table, never over the
+        # conversation history.
+        task_states = (
+            encode_scheduled_task_state("active"),
+            encode_scheduled_task_state("paused"),
+        )
+        bound = session.execute(
+            select(SqlScheduledTask.id)
+            .where(
+                SqlScheduledTask.workspace_id == workspace_id,
+                SqlScheduledTask.session_id == conversation_id,
+                SqlScheduledTask.state.in_(task_states),
+            )
+            .limit(1)
+        ).first()
+        if bound is None:
+            bound = session.execute(
+                select(SqlScheduledTask.id)
+                .where(
+                    SqlScheduledTask.workspace_id == workspace_id,
+                    SqlScheduledTask.source_session_id == conversation_id,
+                    SqlScheduledTask.state.in_(task_states),
+                )
+                .limit(1)
+            ).first()
+        if bound is not None:
+            return "scheduled_or_timer"
+        running = session.execute(
+            select(SqlScheduledTaskRun.id)
+            .where(
+                SqlScheduledTaskRun.workspace_id == workspace_id,
+                SqlScheduledTaskRun.conversation_id == conversation_id,
+                SqlScheduledTaskRun.status.in_(
+                    (
+                        encode_scheduled_task_run_status("scheduled"),
+                        encode_scheduled_task_run_status("starting"),
+                        encode_scheduled_task_run_status("running"),
+                    )
+                ),
+            )
+            .limit(1)
+        ).first()
+        return "scheduled_or_timer" if running is not None else None
+
+    def _apply_idle_archive(
+        self,
+        session: Session,
+        row: SqlConversation,
+        now: int,
+        provenance: Mapping[str, str],
+    ) -> None:
+        """Apply the ordinary archive transition, minus every teardown request."""
+        recovery = _read_session_recovery(session, row.id)
+        if recovery is not None:
+            _write_session_recovery(session, row.id, replace(recovery, phase="stopped"))
+        row.archived = True
+        row.archived_at = now
+        row.archive_revision += 1
+        row.updated_at = now
+        _upsert_labels(
+            session,
+            row.id,
+            {ARCHIVED_AT_LABEL_KEY: str(now), **provenance},
+            now,
+        )
+        session.execute(
+            delete(SqlConversationLabel).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == row.id,
+                SqlConversationLabel.key.in_(
+                    (ARTIFACT_LINK_KEY_LABEL, ARCHIVE_STOP_WHEN_IDLE_LABEL_KEY)
+                ),
+            )
+        )
+
+    def _close_idle_archive_work_spans(self, conversation_id: str, root_id: str, now: int) -> None:
+        """End the task-board work spans an archived session left open.
+
+        The hook runs in its own Omnigent-database transaction (the task board's
+        own store), so it works for unified and split conversation databases
+        alike; it reads only identity and archive time from the passed rows.
+        """
+        hook = self._task_board_archive_hook
+        if hook is None:
+            return
+        target = SqlConversation(
+            id=conversation_id,
+            root_conversation_id=root_id,
+            archived=False,
+            archived_at=None,
+        )
+        try:
+            run_write_transaction(
+                self._session_immediate,
+                "close_idle_archive_work_spans",
+                lambda meta_sess: hook(meta_sess, [target], now),
+                max_retries=0,
+            )
+        except Exception:
+            _logger.warning(
+                "Could not close task-board work spans for idle-archived session %s",
+                conversation_id,
+                exc_info=True,
+            )
+
+    def archive_conversation_if_idle(
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        now: int | None = None,
+        provenance: Mapping[str, str] | None = None,
+    ) -> IdleArchiveOutcome:
+        """Archive one idle session, or return the protection that kept it.
+
+        Every exclusion is rechecked inside the write transaction: metadata and
+        scheduled tasks first (Omnigent database), then the conversation row,
+        its labels and its whole subtree (conversation database), in the store's
+        usual lock order. A message, pin, scheduled-task bind or starting child
+        that lands after the sweep's scan therefore wins over the archive.
+
+        A session is never archived while any descendant is unarchived: a sweep
+        retires a tree leaf by leaf instead of hiding live children.
+
+        :param conversation_id: Session to archive.
+        :param idle_before: Epoch seconds the row's ``updated_at`` must be below.
+        :param now: Archive timestamp, default: the current epoch second.
+        :param provenance: Extra labels to write with the transition.
+        :returns: ``archived``, or the reason it was left alone.
+        """
+        now_ts = now_epoch() if now is None else now
+        labels = dict(provenance or {})
+        workspace_id = current_workspace_id()
+
+        def check_metadata(meta_sess: Session) -> IdleArchiveOutcome:
+            blocker = self._idle_archive_metadata_blocker(
+                meta_sess, conversation_id, now_ts, lock=True
+            )
+            return "archived" if blocker is None else blocker
+
+        def write(ap_sess: Session) -> tuple[IdleArchiveOutcome, str | None]:
+            query = select(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            row = ap_sess.scalar(query)
+            if row is None:
+                return "not_found", None
+            if row.archived:
+                return "already_archived", None
+            if row.updated_at >= idle_before:
+                return "not_idle", None
+            if self._idle_archive_prompt_blocker(ap_sess, conversation_id):
+                return "pending_prompt", None
+            if self._idle_archive_tree_blocker(ap_sess, conversation_id):
+                return "active_descendant", None
+            if self._conv_engine is self._engine:
+                # Row lock held: anything a writer serialized on it has committed
+                # already, and an unlocked read of the other database sees it.
+                blocker = self._idle_archive_metadata_blocker(
+                    ap_sess, conversation_id, now_ts, lock=False
+                )
+                if blocker is not None:
+                    return blocker, None
+            # Pins and the keep-warm episode are read last: a pin arrives from a
+            # label write that takes no conversation lock, so this is the closest
+            # a reader can get to the write.
+            blocker = self._idle_archive_label_blocker(ap_sess, conversation_id)
+            if blocker is not None:
+                return blocker, None
+            self._apply_idle_archive(ap_sess, row, now_ts, labels)
+            if self._conv_engine is self._engine and self._task_board_archive_hook is not None:
+                # Same transaction as the ordinary archive: a span close that
+                # fails rolls the archive back instead of leaving it stale.
+                self._task_board_archive_hook(ap_sess, [row], None)
+            return "archived", row.root_conversation_id
+
+        root_id: str | None = None
+        if self._conv_engine is self._engine:
+            outcome, root_id = run_write_transaction(
+                self._conv_session_immediate, "archive_idle_conversation", write
+            )
+        else:
+            # Split database: one immediate transaction proves metadata and
+            # scheduled tasks idle, then the conversation row is locked and
+            # rechecked in its own transaction. The row's own ``updated_at``
+            # check runs last, so a turn that starts in between still wins.
+            checked = run_write_transaction(
+                self._session_immediate, "check_idle_archive_exclusions", check_metadata
+            )
+            if checked != "archived":
+                return checked
+            outcome, root_id = run_write_transaction(
+                self._conv_session_immediate, "archive_idle_conversation", write
+            )
+        if outcome != "archived":
+            return outcome
+        from omnigent.server.session_live_state import note_liveness_edge
+
+        note_liveness_edge(conversation_id)
+        if self._conv_engine is not self._engine:
+            # Split databases cannot share the archive's transaction, so the
+            # task board's own store closes its spans afterwards.
+            self._close_idle_archive_work_spans(
+                conversation_id, root_id or conversation_id, now_ts
+            )
+        if self._post_archive_hook is not None:
+            try:
+                self._post_archive_hook([conversation_id])
+            except Exception:
+                _logger.warning(
+                    "Post-archive attention hook failed for idle-archived %s",
+                    conversation_id,
+                    exc_info=True,
+                )
+        return "archived"
 
     def has_unresolved_worktree_hold(self, session_id: str) -> bool:
         """Read the subtree hold gate before a route removes files or blobs."""

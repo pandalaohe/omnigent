@@ -1,3 +1,5 @@
+import { StatusBadge } from "@/components/StatusBlock";
+import { PriceFailure } from "./UsageStatus";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { HelpTip } from "@/components/HelpTip";
@@ -135,11 +137,15 @@ export function UsagePriceSourceSettings() {
       {current && current.source !== "builtin" ? (
         <p className="mt-1 text-xs text-muted-foreground">
           {t("priceSourceVersion", { version: current.version ?? t("paceUnknown") })} ·{" "}
-          {current.state === "fresh"
-            ? t("priceSourceFresh")
-            : current.state === "stale"
-              ? t("priceSourceStale")
-              : t("priceSourceUnavailable")}
+          <StatusBadge
+            state={current.state === "fresh" ? "ok" : current.state === "stale" ? "warn" : "alert"}
+          >
+            {current.state === "fresh"
+              ? t("priceSourceFresh")
+              : current.state === "stale"
+                ? t("priceSourceStale")
+                : t("priceSourceUnavailable")}
+          </StatusBadge>
         </p>
       ) : null}
       {message ? (
@@ -153,9 +159,15 @@ export function UsagePriceSourceSettings() {
         </p>
       ) : null}
       {(error && !adding) || current?.error || query.error ? (
-        <p role="alert" className="mt-1 text-xs text-destructive">
-          {error || current?.error || query.error?.message}
-        </p>
+        <div role="alert" className="mt-1">
+          {error && !adding ? (
+            error
+          ) : (
+            <PriceFailure
+              reason={current?.error || query.error?.message || t("priceSourceSaveError")}
+            />
+          )}
+        </div>
       ) : null}
       <Dialog
         open={adding}

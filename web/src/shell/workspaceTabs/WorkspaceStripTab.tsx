@@ -64,6 +64,7 @@ function TabIcon({ title }: { title: TabTitle }) {
 
 export interface TabTitle {
   label: string;
+  labelClass?: string;
   tooltip: string;
   icon: LucideIcon;
   /** A file tab's path; its file-type icon replaces `icon`. */
@@ -74,6 +75,7 @@ export interface TabTitle {
 
 /** A pinned tab's width: its icon only, as a browser's pinned tab. */
 export const PINNED_TAB_WIDTH = 28;
+export const PINNED_TASK_COUNT_WIDTH = 112;
 
 export function StripTab({
   tabId,
@@ -122,8 +124,10 @@ export function StripTab({
   // trigger removed while focused may never blur, so a tab that starts leaving forgets it.
   const [keyboardFocused, setKeyboardFocused] = useState(false);
   if (leaving && keyboardFocused) setKeyboardFocused(false);
-  const widthStyle = { "--tab-width": `${pinned ? PINNED_TAB_WIDTH : width}px` } as CSSProperties;
-  const labelClass = pinned ? "sr-only" : "min-w-0 truncate";
+  const iconOnly = pinned && !title.labelClass;
+  const tabWidth = iconOnly ? PINNED_TAB_WIDTH : pinned ? PINNED_TASK_COUNT_WIDTH : width;
+  const widthStyle = { "--tab-width": `${tabWidth}px` } as CSSProperties;
+  const labelClass = iconOnly ? "sr-only" : cn("min-w-0 truncate", title.labelClass);
   // An icon-only tab names itself, and says its count, as its title and pill would.
   const withCount = (text: string) =>
     pinned && title.badge !== undefined ? `${text} ${title.badge}` : text;

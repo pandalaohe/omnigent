@@ -1147,6 +1147,9 @@ export function TaskBoardSessions({
   const hostInfoBySession = { labels: hostLabels, fullNames: hostFullNames };
   const distinctHosts = [...distinctHostMap.entries()].sort((a, b) => a[1].localeCompare(b[1]));
 
+  const offlineHosts = new Set(
+    hosts.filter((host) => host.state === "offline").map((host) => host.host_id),
+  );
   const { families, counts } = sessionFamilyView(rows, asOf, {
     scope,
     query,
@@ -1158,6 +1161,7 @@ export function TaskBoardSessions({
     projectNames,
     hostLabels,
     hostIds,
+    offlineHosts,
     replyTiers,
     replyTierEnabled: replyTier,
   });
@@ -1426,9 +1430,6 @@ export function TaskBoardSessions({
       {details.some((detail) => detail.isError) && (
         <p role="status">{t("sessions.detailsFailed")}</p>
       )}
-      <p className="tb-s2-foot-hint">
-        {t(modern ? "sessions.livenessScopeHint" : "sessions.scopeHint")}
-      </p>
     </section>
   );
 }

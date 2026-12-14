@@ -991,6 +991,82 @@ def session_retention_dry_run() -> bool:
     return raw if isinstance(raw, bool) else True
 
 
+# Hard upper bound for an admin-configured idle auto-archive window (10 years).
+MAX_SESSION_AUTO_ARCHIVE_DAYS = 3650
+
+
+def _auto_archive_days_key(key: str) -> int:
+    """Read one idle auto-archive window from ``config.yaml``; ``0`` disables it.
+
+    A malformed or negative value reads as off so a typo can never start
+    archiving sessions with an unexpected window.
+    """
+    config = load_server_config()
+    raw = config.get(key)
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        logger.warning("server config %s=%r is not an integer — treating as off (0)", key, raw)
+        return 0
+    if raw < 0:
+        logger.warning("server config %s=%d is negative — treating as off (0)", key, raw)
+        return 0
+    return min(raw, MAX_SESSION_AUTO_ARCHIVE_DAYS)
+
+
+def session_auto_archive_days_config_default() -> int:
+    """Top-level idle days from ``config.yaml`` before auto-archive; ``0`` disables it."""
+    return _auto_archive_days_key("session_auto_archive_days")
+
+
+def session_auto_archive_child_days_config_default() -> int:
+    """Child-session idle days from ``config.yaml``; ``0`` disables that tier."""
+    return _auto_archive_days_key("session_auto_archive_child_days")
+
+
+def session_auto_archive_days() -> int:
+    """Effective top-level idle days before auto-archive (admin override, then config).
+
+    Re-read on every sweep, so the Admin page's override or a config edit lands
+    without a server restart. ``0`` disables the top-level tier.
+    """
+    from omnigent.server.sharing_settings import read_session_auto_archive_days_override
+
+    override = read_session_auto_archive_days_override()
+    if override is not None:
+        return override
+    return session_auto_archive_days_config_default()
+
+
+def session_auto_archive_child_days() -> int:
+    """Effective child idle days before auto-archive (admin override, then config)."""
+    from omnigent.server.sharing_settings import read_session_auto_archive_child_days_override
+
+    override = read_session_auto_archive_child_days_override()
+    if override is not None:
+        return override
+    return session_auto_archive_child_days_config_default()
+
+
+def session_auto_archive_dry_run() -> bool:
+    """Whether the idle auto-archive sweep only reports what it would archive.
+
+    Config only (``session_auto_archive_dry_run``), never web-editable: a
+    malformed value reads as ``True`` so a typo can never start archiving.
+    """
+    config = load_server_config()
+    if "session_auto_archive_dry_run" not in config:
+        return False
+    raw = config["session_auto_archive_dry_run"]
+    if not isinstance(raw, bool):
+        logger.warning(
+            "server config session_auto_archive_dry_run=%r is not a boolean — treating as on",
+            raw,
+        )
+        return True
+    return raw
+
+
 def attachment_archive_cleanup_days() -> int:
     """Days an archived session must stay archived before big originals go.
 

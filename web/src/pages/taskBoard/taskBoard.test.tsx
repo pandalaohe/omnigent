@@ -485,8 +485,8 @@ it("opens the former Log view as History on the Query tab without querying tasks
   expect(subTabs[0].getAttribute("aria-checked")).toBe("true");
   expect(subTabs[1].getAttribute("aria-checked")).toBe("false");
   expect(
-    screen.getByText("Nothing is loaded until you search or pick a common query."),
-  ).toBeTruthy();
+    screen.queryByText("Nothing is loaded until you search or pick a common query."),
+  ).toBeNull();
   const paths = () =>
     mocks.tasks.mock.calls.map(([path]) => new URL(path, "https://example.test").pathname);
   expect(paths().filter((p) => p === "/v1/me/tasks/search")).toHaveLength(0);
@@ -1745,21 +1745,121 @@ it("defaults to Overview with one task request and opens Timeline as a board tab
   expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
 });
 
+it("follows a connected task through the current card and keeps the selected time window", async () => {
+  enableBoard("timeline");
+  const now = Date.now();
+  const tasks: BoardTask[] = [
+    {
+      uid: "parent",
+      title: "Publish report",
+      "omnigent.ai:source": "tracker",
+      "omnigent.ai:group": { id: "main" },
+      updated: new Date(now - 3600000).toISOString(),
+      progress: "completed",
+      progressUpdated: new Date(now - 3600000).toISOString(),
+    },
+    {
+      uid: "child",
+      title: "Review totals",
+      "omnigent.ai:source": "tracker",
+      "omnigent.ai:group": { id: "review" },
+      updated: new Date(now - 1800000).toISOString(),
+      relatedTo: { parent: { relation: { parent: true } } },
+    },
+  ];
+  report(tasks);
+  renderBoard();
+  const map = await screen.findByRole("region", { name: "Task route map" });
+  await within(map).findByTitle("Review totals");
+  expect(map.querySelectorAll(".rt-connection")).toHaveLength(1);
+  fireEvent.click(within(map).getByRole("button", { name: "Zoom in" }));
+  const station = await within(map).findByTitle("Review totals");
+  fireEvent.click(station);
+  const dialog = await screen.findByRole("dialog", { name: "Selected item details" });
+  expect(
+    await within(dialog).findByRole("region", { name: "Details: Review totals" }),
+  ).toBeVisible();
+  tasks.unshift({
+    uid: "earlier",
+    title: "Earlier review",
+    "omnigent.ai:source": "tracker",
+    "omnigent.ai:group": { id: "review" },
+    updated: new Date(now - 6 * 3600000).toISOString(),
+  });
+  await act(async () => {
+    await clients.at(-1)!.invalidateQueries({ queryKey: ["taskBoard"] });
+  });
+  await within(map).findByTitle("Earlier review");
+  expect(within(map).getByTitle("Review totals")).toBe(station);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close details panel" }));
+  await waitFor(() => expect(station).toHaveFocus());
+  expect(within(map).getByRole("button", { name: "12h" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(map.querySelector(".rt-relations summary")!);
+  const linked = within(map.querySelector<HTMLElement>(".rt-relations")!).getByRole("button", {
+    name: "Review totals",
+  });
+  linked.focus();
+  fireEvent.click(linked);
+  const reopened = await screen.findByRole("dialog");
+  tasks.shift();
+  await act(async () => {
+    await clients.at(-1)!.invalidateQueries({ queryKey: ["taskBoard", "routeTasks"] });
+  });
+  await waitFor(() => expect(within(map).queryByTitle("Earlier review")).toBeNull());
+  fireEvent.click(within(reopened).getByRole("button", { name: "Close details panel" }));
+  await waitFor(() => expect(linked).toHaveFocus());
+});
+
+it("offers a retry instead of an empty timeline for incomplete source snapshots", async () => {
+  enableBoard("timeline");
+  report(
+    [],
+    [
+      {
+        id: "tracker",
+        name: "Tracker",
+        source: null,
+        snapshot: { id: null, sourceGeneration: "generation", phase: "staging", asOf: null },
+      },
+    ],
+  );
+  renderBoard();
+  const map = await screen.findByRole("region", { name: "Task route map" });
+  expect(await within(map).findByRole("button", { name: "Try again" })).toBeVisible();
+  expect(within(map).queryByText("No tasks in this time window.")).toBeNull();
+});
+
 it("opens the same stopped list from the Overview and the header on another tab", async () => {
   enableBoard("overview");
   const stopped: BoardSession = {
     id: "stopped-child",
     title: "Stopped child",
-    status: "idle",
-    liveness: "stopped",
+    status: "failed",
+    liveness: "failed",
+    parent_session_id: "parent",
+    last_message_preview: "Review could not finish",
   };
-  mocks.sessions = [stopped];
+  mocks.sessions = [
+    ...Array.from({ length: 52 }, (_, i): BoardSession => ({
+      id: "past-" + i,
+      title: "Past " + i,
+      status: "idle",
+      liveness: "stopped",
+    })),
+    {
+      id: "mirror",
+      title: "Internal mirror",
+      status: "failed",
+      liveness: "failed",
+      labels: { "omnigent.wrapper": "codex-native-ui-subagent" },
+    },
+  ];
   mocks.tasks.mockImplementation(async () =>
     Response.json({
       ...emptyOverviewPayload(),
       sessions: {
-        stopped: 1,
-        failed: 0,
+        stopped: 54,
+        failed: 1,
         moving: { running: 0, background: 0, timer: 0, stuck: 0 },
         by_project: [],
       },
@@ -1768,7 +1868,13 @@ it("opens the same stopped list from the Overview and the header on another tab"
   const original = mocks.fetch.getMockImplementation()!;
   mocks.fetch.mockImplementation((path: string, ...args: unknown[]) =>
     path.startsWith("/v1/me/sessions?liveness=stopped")
-      ? Promise.resolve(Response.json({ items: [stopped], next_cursor: null }))
+      ? Promise.resolve(
+          Response.json(
+            path.includes("cursor=next")
+              ? { items: [...mocks.sessions.slice(50), stopped], next_cursor: null }
+              : { items: mocks.sessions.slice(0, 50), next_cursor: "next" },
+          ),
+        )
       : original(path, ...args),
   );
   const scroll = vi.fn();
@@ -1778,10 +1884,21 @@ it("opens the same stopped list from the Overview and the header on another tab"
   const overview = await screen.findByRole("region", { name: "Overview" });
   const status = within(overview).getByRole("group", { name: "Status" });
   expect(within(status).getAllByRole("button")).toHaveLength(3);
-  fireEvent.click(within(status).getByRole("button", { name: /^Stopped 1/ }));
+  fireEvent.click(await within(status).findByRole("button", { name: /^Stopped 1/ }));
   expect(scroll).toHaveBeenCalled();
   Element.prototype.scrollIntoView = originalScroll;
   expect(await within(overview).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
+  expect(within(overview).getByText("Review could not finish")).toBeVisible();
+  const query = clients
+    .at(-1)!
+    .getQueryCache()
+    .find({ queryKey: ["taskBoard", "stoppedSessions"], exact: false });
+  expect(query?.getObserversCount()).toBe(1);
+  expect(query?.options).not.toHaveProperty("refetchInterval", expect.any(Number));
+  expect(within(overview).queryByText("Internal mirror")).toBeNull();
+  expect(within(overview).queryByText("Past 0")).toBeNull();
+  fireEvent.click(within(overview).getByText(/Stopped history/));
+  expect(await within(overview).findByText("Past 0")).toBeVisible();
 
   fireEvent.click(screen.getByRole("radio", { name: "History" }));
   fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));
@@ -2119,11 +2236,12 @@ it("keeps Timeline navigation available on direct-link failure and avoids infini
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  const panel = await screen.findByRole("dialog", { name: "Selected item details" });
+  expect(await within(panel).findByRole("alert")).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: "Close details panel" }));
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
   expect(within(tlPage).getByRole("combobox", { name: "Timeline project" })).toBeVisible();
   expect(screen.getByRole("radio", { name: "Overview" })).toBeVisible();
-  const panel = screen.getByRole("complementary", { name: "Selected item details" });
-  expect(await within(panel).findByRole("alert")).toBeVisible();
 });
 
 it("merges watched session WS frames in place without re-listing all sessions and fetches active delta on discovery", async () => {

@@ -2014,6 +2014,12 @@ def test_resource_snapshot_frame_round_trip_with_telemetry_and_hooks() -> None:
                 reason="user active",
                 since="2026-12-02T13:10:00+00:00",
                 expires_at="2026-12-02T13:20:00+00:00",
+                presentation={
+                    "label": {"en": "Queue", "zh-CN": "队列"},
+                    "state": "warn",
+                    "metrics": [{"label": "Wait", "value": 211, "unit": "s"}],
+                    "action": {"en": "Check capacity", "zh-CN": "检查容量"},
+                },
             )
         ],
     )
@@ -2024,11 +2030,14 @@ def test_resource_snapshot_frame_round_trip_with_telemetry_and_hooks() -> None:
     payload = json.loads(encode_host_frame(original))
     payload["machine"]["memory_pressure"] = "extreme"
     payload["load_level"]["decision_memory_pressure"] = "extreme"
+    payload["status_entries"][0]["presentation"]["state"] = "future"
     lenient = decode_host_frame(json.dumps(payload))
     assert isinstance(lenient, HostResourceSnapshotFrame)
     assert lenient.machine.memory_pressure is None
     assert lenient.load_level is not None
     assert lenient.load_level.decision_memory_pressure is None
+    assert lenient.status_entries[0].presentation is None
+    assert lenient.status_entries[0].value == "active · 1/2"
 
 
 def test_resource_snapshot_frame_without_started_at_decodes_none() -> None:

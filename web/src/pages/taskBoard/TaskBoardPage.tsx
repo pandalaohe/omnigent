@@ -26,7 +26,8 @@ import { toast } from "sonner";
 import { useLocation } from "@/lib/routing";
 import { isFramePath } from "@/lib/boardFrame";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { isOwnerLevel } from "@/lib/permissionsApi";
+import { useUnseenTick } from "@/hooks/useUnseenConversations";
+import { getCurrentUserId } from "@/lib/identity";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import {
@@ -95,19 +96,15 @@ import {
   TaskBoardOverviewWaitDrawer,
   TaskBoardUnattendedList,
   unattendedTaskRevision,
+  type MovingListProps,
 } from "./TaskBoardOverview";
 import {
   TaskBoardStoppedList,
   useBoardSessionActions,
   type StoppedListProps,
 } from "./TaskBoardStopped";
-import {
-  isStoppedState,
-  sessionActivityState,
-  useSessionHoldClock,
-  useStoppedSessions,
-} from "./taskBoardLiveness";
-import type { SessionScope } from "./taskBoardSessionData";
+import { splitStoppedSessions, useSessionHoldClock, useStoppedSessions } from "./taskBoardLiveness";
+import { isMovingBoardSession, type SessionScope } from "./taskBoardSessionData";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
 import { BoardTabState, useBoardTabMemory, useBoardTabState } from "./taskBoardTabState";
 import { BOARD_OPEN_ITEM_PARAM, BoardLayers } from "./taskBoardLayers";
@@ -317,59 +314,43 @@ function TaskBoardContent({
   const sources = tasksQuery.data?.sources ?? EMPTY_SOURCES;
   const sessions = sessionsQuery.data ?? EMPTY_SESSIONS;
   const sessionCounts = overviewQuery.data?.sessions;
-  const stoppedQuery = useStoppedSessions(
-    Boolean(sessionCounts) && (view === "overview" || stoppedPanel || view === "sessions"),
-    overviewQuery.dataUpdatedAt,
-  );
+  const stoppedQuery = useStoppedSessions(Boolean(sessionCounts));
   const activityNow = useSessionHoldClock(
     sessions,
-    view === "overview" || view === "sessions" || stoppedPanel,
+    Boolean(sessionCounts) || view === "overview" || view === "sessions",
   );
-  const stoppedRows = useMemo(() => {
-    const cached = new Map(sessions.map((row) => [row.id, row]));
-    const page = new Map(
-      (stoppedQuery.data?.pages ?? []).flatMap(({ items }) =>
-        items.map((row) => [row.id, row] as const),
-      ),
+  const readVersion = useUnseenTick(Boolean(sessionCounts));
+  const stopped = useMemo(() => {
+    void readVersion;
+    return splitStoppedSessions(
+      stoppedQuery.data ?? EMPTY_SESSIONS,
+      activityNow,
+      undefined,
+      sessions,
     );
-    const result = [...page.values()].flatMap((row) => {
-      const latest = cached.get(row.id);
-      if (!latest || (latest.updated_at ?? 0) < (row.updated_at ?? 0)) return [row];
-      const state = sessionActivityState(latest, activityNow);
-      if (state && !isStoppedState(state)) return [];
-      return [
-        {
-          ...row,
-          ...latest,
-          liveness: state ?? row.liveness,
-          linked_task: row.linked_task,
-          last_message_preview: row.last_message_preview ?? latest.last_message_preview,
-        },
-      ];
-    });
-    if (sessionCounts) {
-      for (const row of sessions) {
-        if (
-          !page.has(row.id) &&
-          isOwnerLevel(row.permission_level ?? null) &&
-          row.liveness === "settling" &&
-          sessionActivityState(row, activityNow) === "stopped"
-        )
-          result.push({ ...row, liveness: "stopped" });
-      }
-    }
-    return result;
-  }, [sessions, stoppedQuery.data, activityNow, sessionCounts]);
-  const stoppedById = useMemo(
-    () => new Map(stoppedRows.map((row) => [row.id, row])),
-    [stoppedRows],
+  }, [sessions, stoppedQuery.data, activityNow, readVersion]);
+  const allStopped = useMemo(() => [...stopped.attention, ...stopped.history], [stopped]);
+  const actionRows = useMemo(
+    () => new Map([...sessions, ...allStopped].map((row) => [row.id, row])),
+    [sessions, allStopped],
   );
-  const actionRows = useMemo(() => {
-    const rows = new Map(stoppedById);
-    for (const row of sessions) rows.set(row.id, row);
-    return rows;
-  }, [sessions, stoppedById]);
   const sessionActions = useBoardSessionActions(actionRows);
+  const stoppedRows = stopped.attention.filter((row) => !sessionActions.pending.has(row.id));
+  const failureCount = stoppedRows.filter(
+    (row) => row.liveness === "failed" || row.status === "failed",
+  ).length;
+  const viewerId = getCurrentUserId();
+  const movingRows = useMemo(() => {
+    const sessionMap = new Map(sessions.map((row) => [row.id, row]));
+    const offlineHosts = new Set(
+      (system.data?.hosts ?? []).filter((h) => h.state === "offline").map((h) => h.host_id),
+    );
+    const items = sessions.filter((row) =>
+      isMovingBoardSession(row, sessionMap, offlineHosts, viewerId, activityNow),
+    );
+    items.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
+    return items;
+  }, [sessions, system.data?.hosts, viewerId, activityNow]);
   const scheduledTasks = schedule.data?.scheduled_tasks ?? EMPTY_SCHEDULES;
 
   const sidePanelTasks = useMemo(() => {
@@ -624,27 +605,64 @@ function TaskBoardContent({
     switchTab("sessions");
   }
 
+  const overviewProjectNames = useMemo(
+    () => new Map((overviewQuery.data?.projects ?? []).map(({ key, name }) => [key, name ?? key])),
+    [overviewQuery.data?.projects],
+  );
+  const overviewHostNames = useMemo(
+    () =>
+      new Map((system.data?.hosts ?? []).map(({ host_id, name }) => [host_id, name || host_id])),
+    [system.data?.hosts],
+  );
+
   const stoppedList: StoppedListProps = {
     rows: stoppedRows,
-    count: sessionCounts?.stopped ?? 0,
+    history: stopped.history,
+    count: stoppedRows.length,
     now: activityNow,
-    loading: Boolean(sessionCounts) && stoppedQuery.isPending,
+    loading: stoppedQuery.isPending,
     failed: stoppedQuery.isError && !stoppedQuery.data,
     retry: () => void stoppedQuery.refetch(),
-    loadMore: stoppedQuery.hasNextPage ? () => void stoppedQuery.fetchNextPage() : undefined,
-    loadingMore: stoppedQuery.isFetchingNextPage,
     actions: sessionActions,
     askPrefixes: preferences.askPrefixes,
-    projectNames: new Map(
-      (overviewQuery.data?.projects ?? []).map(({ key, name }) => [key, name ?? key]),
-    ),
-    hostNames: new Map(
-      (system.data?.hosts ?? []).map(({ host_id, name }) => [host_id, name || host_id]),
-    ),
+    projectNames: overviewProjectNames,
+    hostNames: overviewHostNames,
     onSelectTask: openTaskRefInPanel,
     onSelectSession: openSessionInPanel,
     onOpenSessions: () => openSessionScope("stop"),
   };
+
+  const movingCounts = sessionCounts?.moving;
+  const movingList: MovingListProps = {
+    rows: movingRows,
+    count: movingCounts
+      ? movingCounts.running + movingCounts.background + movingCounts.timer
+      : (mergedOverview?.runningSessionCount ?? movingRows.length),
+    loading: sessionsQuery.isPending && sessions.length === 0,
+    failed: sessionsQuery.isError && sessions.length === 0,
+    retry: () => void sessionsQuery.refetch(),
+    now: activityNow,
+    projectNames: overviewProjectNames,
+    hostNames: overviewHostNames,
+    onSelectTask: openTaskRefInPanel,
+    onSelectSession: openSessionInPanel,
+    onOpenSessions: () => openSessionScope("move"),
+  };
+
+  const renderUnattendedActions = (task: OverviewTaskItem) => (
+    <>
+      <button className="tb-ov-btn" type="button" onClick={() => void markReportedTask(task, true)}>
+        {t("stopped.shelveTask")}
+      </button>
+      <button
+        className="tb-ov-btn"
+        type="button"
+        onClick={() => void markReportedTask(task, false)}
+      >
+        {t("stopped.closeTask")}
+      </button>
+    </>
+  );
 
   const openTimelinePage = useCallback(
     (project: string | null, series?: string | null) =>
@@ -752,7 +770,13 @@ function TaskBoardContent({
               className="tb-ov-btn"
               aria-label={t("overview.refreshNow")}
               title={t("overview.refreshNow")}
-              onClick={() => void overviewQuery.refetch()}
+              onClick={() => {
+                void overviewQuery.refetch();
+                void sessionsQuery.refetch();
+                void stoppedQuery.refetch();
+                if (isTimeline)
+                  void queryClient.invalidateQueries({ queryKey: ["taskBoard", "routeTasks"] });
+              }}
             >
               <RefreshCwIcon className="size-3.5" aria-hidden="true" />
             </button>
@@ -760,8 +784,9 @@ function TaskBoardContent({
           {sessionCounts && (
             <button
               type="button"
+              hidden={stoppedRows.length === 0}
               className="tb-ov-wait-chip tb-stopped-chip"
-              aria-label={t("stopped.count", { count: sessionCounts.stopped })}
+              aria-label={t("stopped.count", { count: stoppedRows.length })}
               aria-expanded={stoppedPanel}
               onClick={(event) => {
                 if (stoppedPanel) sidePanel.close();
@@ -769,10 +794,10 @@ function TaskBoardContent({
               }}
             >
               <SquareIcon className="size-3" fill="currentColor" aria-hidden />
-              {t("stopped.count", { count: sessionCounts.stopped })}
-              {sessionCounts.failed > 0 && (
+              {t("stopped.count", { count: stoppedRows.length })}
+              {failureCount > 0 && (
                 <span className="tb-stopped-chip-failed">
-                  {t("stopped.failCount", { count: sessionCounts.failed })}
+                  {t("stopped.failCount", { count: failureCount })}
                 </span>
               )}
             </button>
@@ -879,6 +904,8 @@ function TaskBoardContent({
       )}
       {isTimeline ? (
         <TaskBoardTimelinePage
+          sessions={sessions}
+          hiddenSources={preferences.hiddenSources}
           timeline={mergedOverview?.timeline ?? null}
           overview={overviewQuery.data}
           scopeTitle={scopeTitle}
@@ -903,9 +930,10 @@ function TaskBoardContent({
             hostsFailed={system.isError}
             onRetryHosts={() => void system.refetch()}
             stopped={stoppedList}
+            movingList={movingList}
+            unattendedTasks={visibleUnattended}
+            renderUnattendedActions={renderUnattendedActions}
             hiddenUnattended={unattended.length - visibleUnattended.length}
-            onOpenMoving={() => openSessionScope("move")}
-            onOpenStalled={() => sidePanel.open("overview:unattended")}
             updatePreferences={updatePreferences}
             saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
@@ -988,7 +1016,7 @@ function TaskBoardContent({
             <TaskBoardSessions
               sessions={sessions}
               activityNow={activityNow}
-              stoppedRows={stoppedRows}
+              stoppedRows={allStopped}
               modern={Boolean(sessionCounts)}
               selectedScope={sessionScope}
               onSelectScope={setSessionScope}
@@ -1030,6 +1058,7 @@ function TaskBoardContent({
         {board}
         <SidePanel
           controller={sidePanel}
+          popup={isTimeline && !!sidePanelTaskRef}
           title={t("sidePanel.title")}
           onStep={(direction) => {
             if (panelSessionId) {
@@ -1066,24 +1095,7 @@ function TaskBoardContent({
               onSelectTask={({ source, uid }) =>
                 sidePanel.openNested(JSON.stringify([source, uid]))
               }
-              renderActions={(task) => (
-                <>
-                  <button
-                    className="tb-ov-btn"
-                    type="button"
-                    onClick={() => void markReportedTask(task, true)}
-                  >
-                    {t("stopped.shelveTask")}
-                  </button>
-                  <button
-                    className="tb-ov-btn"
-                    type="button"
-                    onClick={() => void markReportedTask(task, false)}
-                  >
-                    {t("stopped.closeTask")}
-                  </button>
-                </>
-              )}
+              renderActions={renderUnattendedActions}
             />
           ) : overviewWaitKind && mergedOverview ? (
             <TaskBoardOverviewWaitDrawer
@@ -1117,7 +1129,7 @@ function TaskBoardContent({
             <TaskBoardSessionDetail
               sessionId={panelSessionId}
               sessions={prompts.sessions}
-              seed={stoppedById.get(panelSessionId)}
+              seed={actionRows.get(panelSessionId)}
               activityNow={activityNow}
               sessionActions={sessionCounts ? sessionActions : undefined}
               tasks={tasks}

@@ -364,9 +364,15 @@ _ARCHIVE_REASON_LABEL_KEY: str = "omnigent.archive_reason"
 
 _ARCHIVE_REASON_HOST_OFFLINE: str = "host_offline"
 
+# Provenance of the idle auto-archive sweep (session_auto_archive.py). A user
+# unarchive clears both keys so a restored session carries no stale provenance.
+_ARCHIVE_REASON_IDLE_AUTO_ARCHIVE: str = "idle_auto_archive"
+
 _ARCHIVED_BY_LABEL_KEY: str = "omnigent.archived_by"
 
 _ARCHIVED_BY_KEEP_WARM: str = "keep_warm"
+
+_ARCHIVED_BY_AUTO_ARCHIVE: str = "auto_archive"
 
 _ARCHIVE_EXEMPT_SINCE_LABEL_KEY: str = "omnigent.archive_exempt_since"
 
@@ -1326,10 +1332,12 @@ __all__ = [
     "_APPROVAL_TIMEOUT_RECORD_TTL_S",
     "_APPROVAL_TIMEOUT_SNAPSHOT_TTL_S",
     "_APPROVAL_TYPE",
+    "_ARCHIVED_BY_AUTO_ARCHIVE",
     "_ARCHIVED_BY_KEEP_WARM",
     "_ARCHIVED_BY_LABEL_KEY",
     "_ARCHIVE_EXEMPT_SINCE_LABEL_KEY",
     "_ARCHIVE_REASON_HOST_OFFLINE",
+    "_ARCHIVE_REASON_IDLE_AUTO_ARCHIVE",
     "_ARCHIVE_REASON_LABEL_KEY",
     "_ASSISTANT_TAIL_LIMIT",
     "_BROWSER_ACTION_AWAIT_S",

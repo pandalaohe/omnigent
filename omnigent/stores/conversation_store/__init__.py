@@ -138,6 +138,44 @@ class LabelGroupChange:
 DeletionClaimResult = Literal["claimed", "locked", "busy", "not_found"]
 ArchiveLockWriteResult = Literal["updated", "busy", "not_found"]
 ArchiveCloseClaimResult = Literal["claimed", "stale", "busy", "not_found"]
+# Why an idle auto-archive attempt left a session alone. ``archived`` is the
+# only success; every other value is the protection that won.
+IdleArchiveOutcome = Literal[
+    "archived",
+    "not_found",
+    "already_archived",
+    "not_idle",
+    "busy",
+    "pending_prompt",
+    "scheduled_or_timer",
+    "keep_warm",
+    "pinned",
+    "active_descendant",
+]
+# Reserved label that opts a session out of idle auto-archive permanently, for
+# a session its owner wants kept although nobody pinned it.
+RETAIN_LABEL_KEY = "omnigent.retain"
+
+
+@dataclass(frozen=True)
+class IdleArchiveCandidate:
+    """One unarchived session old enough for the idle auto-archive sweep."""
+
+    id: str
+    title: str
+    parent_conversation_id: str | None
+    root_conversation_id: str
+    updated_at: int
+    # Whether this row's parent (or, for a root, nothing) is already archived:
+    # the orphans no sidebar view can reach.
+    parent_archived: bool
+
+    @property
+    def tier(self) -> Literal["top_level", "child"]:
+        """Which auto-archive window governs this row."""
+        return "child" if self.parent_conversation_id is not None else "top_level"
+
+
 SubtreeCancelOpState = Literal["active", "completed", "partial"]
 SubtreeCancelTargetState = Literal[
     "pending",
@@ -2373,6 +2411,106 @@ class ConversationStore(ABC):
 
         :param archived_before: Exclusive epoch-seconds cutoff on ``archived_at``.
         :returns: Workspace ids in ascending order.
+        """
+        ...
+
+    @abstractmethod
+    def list_workspace_ids_with_unarchived_before(self, *, updated_before: int) -> list[int]:
+        """Return every workspace id holding an unarchived conversation idle before a cutoff.
+
+        Privileged cross-workspace scan for the idle auto-archive sweep, which
+        runs in the lifespan's default workspace and must reach every tenant
+        partition. Served by ``ix_conversations_archived_updated``; ids are
+        ordered so a sweep is deterministic.
+
+        :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
+        :returns: Workspace ids in ascending order.
+        """
+        ...
+
+    @abstractmethod
+    def list_idle_archive_candidates(
+        self,
+        *,
+        updated_before: int,
+        tier: Literal["top_level", "child"],
+        limit: int,
+        after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
+    ) -> list[IdleArchiveCandidate]:
+        """Page unarchived sessions of one tier idle before a cutoff, oldest first.
+
+        The scan seeks ``ix_conversations_archived_updated`` in
+        ``(updated_at, id)`` order, so its cost is proportional to the idle
+        rows it walks and never to the size of the conversations table.
+
+        :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
+        :param tier: ``top_level`` (no parent) or ``child`` rows only.
+        :param limit: Page size.
+        :param after: Keyset cursor ``(updated_at, id)`` of the previous page.
+        :param with_parent_state: Also report whether each row's parent is
+            archived; the preview and dry run ask for it, the sweep does not.
+        :returns: Candidate rows in ascending ``(updated_at, id)`` order.
+        """
+        ...
+
+    @abstractmethod
+    def idle_archive_blockers(
+        self, session_ids: Sequence[str], *, idle_before: int, now: int
+    ) -> dict[str, IdleArchiveOutcome]:
+        """Classify already-scanned candidates by their database-visible protection.
+
+        Read-only bulk form of the checks :meth:`archive_conversation_if_idle`
+        applies under lock, for the preview: a session absent from the result is
+        unclassified (it still needs the descendant check and the in-memory
+        checks).
+
+        :param session_ids: Candidate ids from :meth:`list_idle_archive_candidates`.
+        :param idle_before: Cutoff the rows were scanned with.
+        :param now: Epoch seconds to compare pending wake times against.
+        :returns: Reason per protected session id.
+        """
+        ...
+
+    @abstractmethod
+    def idle_archive_parent_ids(self, session_ids: Sequence[str]) -> set[str]:
+        """Return which of *session_ids* still have a non-archived child.
+
+        Bulk form of the sweep's subtree check for the preview and the dry run:
+        a session listed here is skipped this pass because archiving it would
+        hide a live descendant. :meth:`archive_conversation_if_idle` still
+        rechecks the whole subtree under lock before it writes.
+
+        :param session_ids: Candidate ids.
+        :returns: The subset that has at least one unarchived child.
+        """
+        ...
+
+    @abstractmethod
+    def archive_conversation_if_idle(
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        now: int | None = None,
+        provenance: Mapping[str, str] | None = None,
+    ) -> IdleArchiveOutcome:
+        """Archive one idle session, or return the protection that kept it.
+
+        Rechecks every exclusion inside the write transaction (metadata row
+        first, then the conversation row, in the store's usual lock order), so a
+        message, pin, scheduled-task bind or child starting between the sweep's
+        read and this call wins. The transition matches an ordinary archive:
+        ``archived``/``archived_at``/``archive_revision`` move, the archive
+        timestamp label is written, the artifact link is revoked, and the
+        caller's ``provenance`` labels land in the same commit. No teardown is
+        requested: worktrees, CLIs and pins are never touched.
+
+        :param conversation_id: Session to archive.
+        :param idle_before: Epoch seconds the row's ``updated_at`` must be below.
+        :param now: Archive timestamp, default: the current epoch second.
+        :param provenance: Extra labels to write with the transition.
+        :returns: ``archived``, or the reason it was left alone.
         """
         ...
 

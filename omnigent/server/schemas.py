@@ -4845,6 +4845,9 @@ class SessionMessageItem(_SessionItemCommon):
         for a recurring prompt; omitted when unset.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
+    :param workflow_run_id: Plan entry this message belongs to, when scoped.
+    :param workflow_receipt: Server-recorded journal entry and elicitation IDs
+        for an accepted workflow answer.
     :param interrupted: ``True`` for a partial assistant response from an
         interrupted turn; omitted when ``False``.
     :param stream_message_id: Native live-preview stream finalized by this
@@ -4866,10 +4869,12 @@ class SessionMessageItem(_SessionItemCommon):
     origin: str | None = None
     subagent_return_id: str | None = None
     peer_message_id: str | None = None
+    workflow_run_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
     phase: str | None = None
     web_stable_id: str | None = None
+    workflow_receipt: dict[str, str] | None = None
     startup_options: StartupInputOptions | None = None
 
 

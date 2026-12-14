@@ -808,7 +808,11 @@ class ChildIdleSweeper:
         }
         if not current and not followups:
             return
-        if current and now < min(state.queued for _, state in current) + settings.merge_window_s:
+        if (
+            not followups
+            and current
+            and now < min(state.queued for _, state in current) + settings.merge_window_s
+        ):
             return
         parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
         parent = await asyncio.to_thread(self._live_parent, parent)

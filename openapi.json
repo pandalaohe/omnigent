@@ -9641,6 +9641,20 @@
             ],
             "title": "Web Stable Id"
           },
+          "workflow_receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Receipt"
+          },
           "workflow_run_id": {
             "anyOf": [
               {
@@ -11426,6 +11440,46 @@
           "joined_at"
         ],
         "title": "PresenceViewer",
+        "type": "object"
+      },
+      "PreviewAutoArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/auto-archive-preview`.",
+        "properties": {
+          "child_days": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Child idle window to preview, or the configured one.",
+            "title": "Child Days"
+          },
+          "days": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Top-level idle window to preview, or the configured one.",
+            "title": "Days"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Most candidate sessions to list beside the counts.",
+            "format": "int64",
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "PreviewAutoArchiveRequest",
         "type": "object"
       },
       "PreviewCandidate": {
@@ -20165,6 +20219,33 @@
               }
             ],
             "title": "Web Stable Id"
+          },
+          "workflow_receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Server-recorded journal entry and elicitation IDs for an accepted workflow answer.",
+            "title": "Workflow Receipt"
+          },
+          "workflow_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plan entry this message belongs to, when scoped.",
+            "title": "Workflow Run Id"
           }
         },
         "required": [
@@ -24112,18 +24193,48 @@
         "type": "object"
       },
       "SetSessionArchiveRequest": {
-        "description": "Body for `PUT /v1/session-archive`.",
+        "description": "Body for `PUT /v1/session-archive`.\n\nEvery field is optional so the admin page can save one control without\nresending the others; at least one must be present.",
         "properties": {
+          "auto_archive_child_days": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Idle days before a child session is archived automatically (0 disables).",
+            "title": "Auto Archive Child Days"
+          },
+          "auto_archive_days": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Idle days before a top-level session is archived automatically (0 disables).",
+            "title": "Auto Archive Days"
+          },
           "retention_days": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "Rolling days to retain archived sessions in the live database before packing to cold storage (0 disables).",
-            "format": "int64",
-            "title": "Retention Days",
-            "type": "integer"
+            "title": "Retention Days"
           }
         },
-        "required": [
-          "retention_days"
-        ],
         "title": "SetSessionArchiveRequest",
         "type": "object"
       },
@@ -50273,7 +50384,7 @@
         ]
       },
       "put": {
-        "description": "Update the admin override for rolling retention days (0 = off).",
+        "description": "Update admin overrides: rolling retention days and/or the idle auto-archive windows.",
         "operationId": "put_session_archive_v1_session_archive_put",
         "requestBody": {
           "content": {
@@ -50310,6 +50421,57 @@
           }
         },
         "summary": "Put Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/auto-archive-preview": {
+      "post": {
+        "description": "Classify the idle backlog the auto-archive sweep would act on.\n\nRead-only: nothing is archived, and the same exclusions the sweep\nrechecks under lock decide each row's verdict.",
+        "operationId": "preview_auto_archive_v1_session_archive_auto_archive_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PreviewAutoArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Auto Archive V1 Session Archive Auto Archive Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Auto Archive",
         "tags": [
           "session_archive"
         ]

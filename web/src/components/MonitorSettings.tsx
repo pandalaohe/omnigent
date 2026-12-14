@@ -42,7 +42,7 @@ import {
 } from "@/hooks/useSystemStatus";
 import { resolveCallingDefaults } from "@/lib/callingDefaultsApi";
 import { listProjects } from "@/lib/projectsApi";
-import { formatBytes } from "@/shell/fileStatusUtils";
+import { statusBytes, statusText } from "@/lib/statusFormat";
 
 function formatPct(value: number, digits = 1): string {
   return `${value.toFixed(digits)}%`;
@@ -464,41 +464,48 @@ function MonitorOverheadTable({
   hostNames: Map<string, string>;
 }) {
   return (
-    <div className="mt-4 overflow-x-auto rounded-lg border">
+    <div className="mt-4 rounded-lg border">
       <table
-        className="w-full min-w-[480px] table-fixed text-sm"
+        className="w-full table-fixed text-xs wrap-anywhere sm:text-sm"
         data-testid="monitor-overhead-table"
       >
         <colgroup>
-          <col style={{ width: "40%" }} />
-          <col style={{ width: "20%" }} />
+          <col style={{ width: "34%" }} />
+          <col style={{ width: "26%" }} />
           <col style={{ width: "40%" }} />
         </colgroup>
         <thead>
           <tr className="border-b text-sm text-muted-foreground">
-            <th className="px-3 py-1.5 text-left font-medium">Process</th>
-            <th className="px-3 py-1.5 text-right font-medium">CPU</th>
-            <th className="px-3 py-1.5 text-right font-medium">Memory</th>
+            <th className="px-1.5 py-1.5 sm:px-3 text-left font-medium">Process</th>
+            <th className="px-1.5 py-1.5 sm:px-3 text-right font-medium">CPU</th>
+            <th className="px-1.5 py-1.5 sm:px-3 text-right font-medium">Memory</th>
           </tr>
         </thead>
         <tbody>
           <tr className="border-b last:border-b-0">
-            <td className="px-3 py-1.5">Server</td>
-            <td className="px-3 py-1.5 text-right tabular-nums">
+            <td className="px-1.5 py-1.5 sm:px-3">Server</td>
+            <td className="px-1.5 py-1.5 sm:px-3 text-right tabular-nums">
               {formatPct(overhead.server.cpu_pct, 2)}
             </td>
-            <td className="px-3 py-1.5 text-right tabular-nums">
-              {formatBytes(overhead.server.mem_estimate_bytes)} (estimate)
+            <td className="px-1.5 py-1.5 sm:px-3 text-right tabular-nums">
+              {statusBytes(overhead.server.mem_estimate_bytes)}{" "}
+              {statusText("(estimate)", "（估算）")}
             </td>
           </tr>
           {Object.entries(overhead.hosts).map(([hostId, cost]) => (
             <tr key={hostId} className="border-b last:border-b-0">
-              <td className="truncate px-3 py-1.5" title={hostNames.get(hostId) ?? hostId}>
+              <td
+                className="truncate px-1.5 py-1.5 sm:px-3"
+                title={hostNames.get(hostId) ?? hostId}
+              >
                 {hostNames.get(hostId) ?? hostId}
               </td>
-              <td className="px-3 py-1.5 text-right tabular-nums">{formatPct(cost.cpu_pct, 2)}</td>
-              <td className="px-3 py-1.5 text-right tabular-nums">
-                {formatBytes(cost.rss_delta)} below start
+              <td className="px-1.5 py-1.5 sm:px-3 text-right tabular-nums">
+                {formatPct(cost.cpu_pct, 2)}
+              </td>
+              <td className="px-1.5 py-1.5 sm:px-3 text-right tabular-nums">
+                {cost.rss_delta > 0 ? "+" : cost.rss_delta < 0 ? "−" : ""}
+                {statusBytes(Math.abs(cost.rss_delta))} {statusText("change", "变化量")}
               </td>
             </tr>
           ))}

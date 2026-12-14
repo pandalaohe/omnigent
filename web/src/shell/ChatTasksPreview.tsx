@@ -1,6 +1,7 @@
 import { ChevronRightIcon, ListTodoIcon } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { SessionTasksView } from "@/hooks/useSessionTasks";
+import { TASK_COUNT_COLOR, unfinishedLabel } from "@/hooks/useTaskCount";
 import {
   finishedTaskCount,
   planGraphRevision,
@@ -40,6 +41,7 @@ export function ChatTasksPreview({
   if (!hasTaskPreview(tasks)) return null;
   const { progress } = tasks;
   const finished = finishedTaskCount(progress);
+  const short = unfinishedLabel(tasks);
   const revision = planGraphRevision(tasks.journal.entries);
   const text = taskPreviewText(progress, tasks.paused, revision);
   const lead = taskPreviewLead(progress, revision);
@@ -50,7 +52,10 @@ export function ChatTasksPreview({
       type="button"
       data-testid="tasks-preview"
       onClick={() => openTasksTab(conversationId)}
-      aria-label={`Tasks${name ? ` for ${name}` : ""}, ${finished} of ${progress.length} finished${text ? `: ${text}` : ""}. Open the Tasks tab`}
+      aria-label={
+        short ??
+        `Tasks${name ? ` for ${name}` : ""}, ${finished} of ${progress.length} finished${text ? `: ${text}` : ""}. Open the Tasks tab`
+      }
       className={cn(
         "group mx-auto mb-1 flex w-full max-w-3xl cursor-pointer items-center gap-2 overflow-hidden rounded-xl border border-accent-foreground/20 bg-accent px-3 py-2 text-left text-ui text-accent-foreground shadow-sm transition-colors",
         "hover:border-accent-foreground/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
@@ -62,10 +67,10 @@ export function ChatTasksPreview({
         <ListTodoIcon aria-hidden className="size-4 shrink-0" />
       )}
       <span className="shrink-0 font-medium">Tasks</span>
-      <span className="shrink-0 tabular-nums opacity-70">
-        {finished}/{progress.length}
+      <span className={cn("shrink-0 tabular-nums", short ? TASK_COUNT_COLOR : "opacity-70")}>
+        {short ?? `${finished}/${progress.length}`}
       </span>
-      {text && (
+      {!short && text && (
         <>
           <span aria-hidden className="shrink-0 opacity-40">
             ·

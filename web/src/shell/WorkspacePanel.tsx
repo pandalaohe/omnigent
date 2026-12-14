@@ -140,6 +140,7 @@ import { ContentSearchPanel } from "./ContentSearchPanel";
 import { FileViewer } from "./FileViewer";
 import { ResponsiveViewerSlot } from "./ResponsiveViewerSlot";
 import { TasksPanel } from "./TasksPanel";
+import { TASK_COUNT_COLOR, useTaskCount } from "@/hooks/useTaskCount";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { PullRequestPanel } from "./PullRequestPanel";
 import type { ChangedSort } from "./FlatFileList";
@@ -2285,6 +2286,7 @@ function WorkspacePanelImpl({
       disabled: false,
     })),
   ];
+  const taskCount = useTaskCount(conversationId);
   const renderTabTrigger = (tab: WorkspacePanelTab) => {
     const presentation = workspacePanelTabPresentation(WORKSPACE_PANEL_TABS[tab], {
       contentSearchShortcutKeys: contentSearchShortcut.keys,
@@ -2301,19 +2303,26 @@ function WorkspacePanelImpl({
       digitAriaShortcut: tabAriaShortcut(tab),
     });
     if (presentation === null) return null;
-    const { label, icon: Icon, badge } = presentation;
+    const { icon: Icon, badge } = presentation;
+    const summary = tab === "tasks" ? taskCount : null;
+    const label = summary ?? presentation.label;
     return (
       <WorkspaceTabTooltip key={tab} label={label} shortcut={presentation.tooltipShortcut}>
         <TabsTrigger
           value={tab}
-          aria-label={presentation.ariaLabel}
+          aria-label={summary ?? presentation.ariaLabel}
           aria-keyshortcuts={presentation.ariaKeyShortcuts}
           data-workspace-tab={tab}
           disabled={pending}
-          className="size-6 shrink-0 p-0 hover:border-1 hover:border-muted rounded-md!"
+          className={cn(
+            "h-6 shrink-0 p-0 hover:border-1 hover:border-muted rounded-md!",
+            summary ? "w-auto px-1" : "w-6",
+          )}
         >
           <Icon />
-          <span className="sr-only">{label}</span>
+          <span className={summary ? cn("text-xs font-medium", TASK_COUNT_COLOR) : "sr-only"}>
+            {label}
+          </span>
           {badge && <span className={badge.className}>{badge.text}</span>}
         </TabsTrigger>
       </WorkspaceTabTooltip>

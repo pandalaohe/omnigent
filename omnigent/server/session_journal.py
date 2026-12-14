@@ -32,7 +32,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, MessageData
 from omnigent.entities.session_journal import (
     JOURNAL_PAGE_MAX,
     InvalidJournalEntryError,
@@ -42,6 +42,7 @@ from omnigent.entities.session_journal import (
     JournalFullError,
     StepNotReadyError,
     is_cleared_plan,
+    normalize_content,
     normalize_description,
     normalize_status,
     normalize_step_id,
@@ -557,6 +558,22 @@ def create_session_journal_router(
         if kind == "status" and content.get("status") == "needs_input":
             await asyncio.to_thread(_require_attended_session, conversation_store, session)
         with _journal_errors():
+            if kind == "status" and content.get("message_id") is not None:
+                # Only a persisted, visible message of this session can be a wait anchor.
+                content = normalize_content(kind, content)
+                anchor = content["message_id"]
+                item = None
+                if (
+                    isinstance(anchor, str)
+                    and len(anchor) == 32
+                    and all(c in "0123456789abcdef" for c in anchor)
+                ):
+                    item = await asyncio.to_thread(conversation_store.get_item, session.id, anchor)
+                if item is None or not isinstance(item.data, MessageData) or item.data.is_meta:
+                    raise InvalidJournalEntryError(
+                        "message_id must identify a visible message in this session"
+                    )
+
             appended = await asyncio.to_thread(
                 lambda: store.append(
                     session.id,
@@ -688,6 +705,7 @@ def create_session_journal_router(
                 phase="workflow_request_input",
                 ask_user_question=question_form(questions),
                 journal_step=step,
+                journal_entry_id=entry.id,
             ),
         ).model_dump()
         # Through the session stream, so the pending index puts it in the Inbox.

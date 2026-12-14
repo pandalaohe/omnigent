@@ -233,6 +233,7 @@ class ResourceSampler:
                         reason=entry.reason,
                         since=entry.since,
                         expires_at=entry.expires_at,
+                        presentation=entry.presentation,
                     )
                     for entry in read_status_hooks(self._data_dir, now=now_wall)
                 ]

@@ -5,6 +5,7 @@ import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
+import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { PALETTES, PALETTE_TOKEN_CSS_NAMES } from "@/lib/themePalette";
 import {
   boardDefaults,
@@ -17,7 +18,12 @@ import type { TaskSource } from "./taskBoardData";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { formatDate, t } from "./taskBoardText";
 import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
-import { moveQuotaOrder, QuotaMoveButtons, quotaAccounts } from "./TaskBoardQuota";
+import {
+  moveQuotaOrder,
+  QuotaMoveButtons,
+  quotaAccounts,
+  railEligibleAccounts,
+} from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
 
@@ -150,7 +156,8 @@ export function TaskBoardDisplaySettings({
   accounts: UsageAccountView[];
   hosts?: SystemStatusHost[];
 }) {
-  const ordered = quotaAccounts(accounts, preferences.quotaOrder);
+  const usageBoard = useUsageContextPreferences().board;
+  const ordered = quotaAccounts(railEligibleAccounts(accounts, usageBoard), preferences.quotaOrder);
   const pick = (
     key: "lodStation" | "lodPhase" | "boardHours" | "watch",
     options: number[],

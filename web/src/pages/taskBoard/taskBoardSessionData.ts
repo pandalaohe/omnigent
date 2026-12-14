@@ -6,7 +6,7 @@ import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 import { MAX_DISPLAY_COLUMNS, clipDisplayWidth } from "./taskBoardWidth";
-import { isMovingState, isStoppedState, sessionActivityState } from "./taskBoardLiveness";
+import { isMovingState, visibleStoppedSession, sessionActivityState } from "./taskBoardLiveness";
 
 export type SessionScope = "move" | "stop" | "all" | "archived";
 type LegacySessionScope = "run" | "alive" | "me";
@@ -126,6 +126,22 @@ export function isSessionOffline(
   if (live === "offline") return true;
   if (live === "live") return false;
   return session.runner_online === false || session.host_online === false;
+}
+
+export function isMovingBoardSession(
+  row: BoardSession,
+  rows: ReadonlyMap<string, BoardSession>,
+  offlineHosts: ReadonlySet<string>,
+  viewerId: string | null | undefined,
+  now = Date.now(),
+): boolean {
+  if (row.owner != null && row.owner !== viewerId) return false;
+  const state = sessionActivityState(row, now);
+  if (state) return isMovingState(state);
+  const hid = row.effective_host_id ?? row.host_id;
+  if (hid && offlineHosts.has(hid)) return false;
+  if (isSessionOffline(row, rows)) return false;
+  return !row.archived && row.status !== "archived" && row.status === "running";
 }
 
 export interface SessionRow {
@@ -398,7 +414,10 @@ export interface SessionFilterOptions {
   now?: number;
   viewer?: string | null;
   legacy?: boolean;
+  offlineHosts?: ReadonlySet<string>;
 }
+
+const EMPTY_HOST_SET: ReadonlySet<string> = new Set();
 
 export function sessionFamilyView(
   rows: SessionRow[],
@@ -420,20 +439,27 @@ export function sessionFamilyView(
       .filter((row) => row.session.status !== "archived" && !offlineIds.has(row.session.id))
       .map((row) => row.session.id),
   );
-  const activity = new Map(
-    rows.map((row) => [row.session.id, sessionActivityState(row.native, options.now)]),
-  );
   const belongsToViewer = (row: SessionRow) =>
     row.native?.owner == null || row.native.owner === options.viewer;
+  const offlineHosts = options.offlineHosts ?? EMPTY_HOST_SET;
   const moving = (row: SessionRow) => {
-    if (!belongsToViewer(row)) return false;
-    const state = activity.get(row.session.id);
-    return state
-      ? isMovingState(state)
-      : onlineIds.has(row.session.id) && row.session.status === "running";
+    if (row.native) {
+      return isMovingBoardSession(
+        row.native,
+        nativeById,
+        offlineHosts,
+        options.viewer,
+        options.now,
+      );
+    }
+    return (
+      belongsToViewer(row) && onlineIds.has(row.session.id) && row.session.status === "running"
+    );
   };
   const stopped = (row: SessionRow) =>
-    belongsToViewer(row) && isStoppedState(activity.get(row.session.id));
+    belongsToViewer(row) &&
+    !!row.native &&
+    visibleStoppedSession(row.native, options.now ?? Date.now());
   const archived = (row: SessionRow) => !unarchivedIds.has(row.session.id);
   const replyTierEnabled = options.replyTierEnabled ?? true;
   const waitingById = new Map(

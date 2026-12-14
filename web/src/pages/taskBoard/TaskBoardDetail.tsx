@@ -1,5 +1,4 @@
 import {
-  hasActiveTaskWaitingNote,
   normalizeOmnigentSessionId,
   routeState,
   sessionEffectiveLiveness,
@@ -630,7 +629,6 @@ export function TaskBoardDetail({
       ? current["omnigent.ai:waiting"]
       : undefined;
   const canClearWaitingNote = current["omnigent.ai:source"] === "native";
-  const noteCounted = state === "user" && hasActiveTaskWaitingNote(current, detailNow);
   const liveNeed = isOpenTask(current)
     ? (live?.need ??
       (live?.questions?.length ? live.questions.map((q) => q.text).join("；") : undefined))
@@ -994,9 +992,6 @@ export function TaskBoardDetail({
                 )}
                 {(!hasLiveOrStoppedSession || canClearWaitingNote) && (
                   <div className="space-y-1.5 pt-1 text-xs">
-                    {!hasLiveOrStoppedSession && !noteCounted && (
-                      <p className="text-muted-foreground">{t("card.waitingNotCounted")}</p>
-                    )}
                     <div className="flex flex-wrap items-center gap-2">
                       {!hasLiveOrStoppedSession && (
                         <TaskBoardActions

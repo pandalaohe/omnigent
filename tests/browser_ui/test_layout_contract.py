@@ -386,6 +386,7 @@ def test_task_board_status_and_detail_layout(
     continue_requests: list[str] = []
     stopped_session = {
         "id": "stopped-review",
+        "reply_state": "needs_reply",
         "title": "Stopped retry review",
         "status": "idle",
         "foreground_status": "idle",
@@ -422,7 +423,13 @@ def test_task_board_status_and_detail_layout(
                     }
                 ]
                 if "archived_only=true" in request.url
-                else [stopped_session]
+                else [
+                    {
+                        key: value
+                        for key, value in stopped_session.items()
+                        if key not in ("linked_task", "last_message_preview")
+                    }
+                ]
             ),
             "has_more": False,
             "last_id": None,
@@ -599,16 +606,14 @@ def test_task_board_status_and_detail_layout(
         path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
     )
     tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
-    side_tl = page.get_by_role("complementary", name="Selected item details")
+    side_tl = page.get_by_role("dialog", name="Selected item details")
     expect(side_tl).to_be_visible()
     assert "#tab=tl" in page.url
     details_box = side_tl.bounding_box()
     assert details_box
-    assert abs(details_box["y"] + details_box["height"] - height) <= 1, details_box
-    if width > 760:
-        header_box = page.locator(".tb-page-header").bounding_box()
-        assert header_box
-        assert details_box["y"] >= header_box["y"] + header_box["height"] - 1
+    assert details_box["y"] >= 0 and details_box["y"] + details_box["height"] <= height + 1
+    assert details_box["x"] >= 0 and details_box["x"] + details_box["width"] <= width + 1
+    assert side_tl.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     side_tl.get_by_role("button", name="Close details panel", exact=True).click()
     assert "#tab=tl" in page.url
     expect(page.get_by_role("radio", name="Timeline", exact=True)).to_be_checked()
@@ -652,7 +657,19 @@ def test_task_board_status_and_detail_layout(
     expect(detail).to_have_count(0)
     expect(stopped_chip).to_be_focused()
 
-    overview_region.get_by_role("button", name=re.compile(r"^Moving 0")).click()
+    unattended_tile = overview_region.get_by_role("button", name=re.compile(r"^Nobody working "))
+    unattended_tile.click()
+    expect(unattended_tile).to_have_attribute("aria-pressed", "true")
+    expect(overview_region.get_by_role("region", name="Nobody working")).to_be_visible()
+    expect(page.get_by_role("complementary", name="Selected item details")).to_have_count(0)
+
+    moving_tile = overview_region.get_by_role("button", name=re.compile(r"^Moving 0"))
+    moving_tile.click()
+    expect(moving_tile).to_have_attribute("aria-pressed", "true")
+    moving_region = overview_region.get_by_role("region", name="Moving")
+    expect(moving_region).to_be_visible()
+    expect(overview_region).to_be_visible()
+    moving_region.get_by_role("button", name="View in Sessions", exact=True).click()
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     scopes = sessions_region.get_by_role("group", name="Session scope")
     expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
@@ -1167,7 +1184,13 @@ def test_task_board_sessions_and_hosts_layout(
 
 
 def _rail_usage_account(
-    index: int, name: str, percent: float | None, now_epoch: float
+    index: int,
+    name: str,
+    percent: float | None,
+    now_epoch: float,
+    *,
+    has_windows: bool = True,
+    state: str | None = None,
 ) -> dict[str, Any]:
     def window(window_id: str, used: float | None, minutes: int) -> dict[str, Any]:
         return {
@@ -1181,12 +1204,13 @@ def _rail_usage_account(
             "resets_at": int(now_epoch + 3 * 3600),
             "time_left_s": 3 * 3600,
             "pace_pct": None,
-            "state": "ok",
+            "state": "ok" if used is not None else "stale",
             "ahead_pts": None,
             "used_value": None,
         }
 
-    fresh = percent is not None
+    fresh = percent is not None and (state is None or state == "ok")
+    effective_state = state if state is not None else ("ok" if fresh else "stale")
     return {
         "id": f"account-{index}",
         "kind": "native",
@@ -1196,8 +1220,10 @@ def _rail_usage_account(
         "product": "codex",
         "details_url": None,
         "renews_at": None,
-        "state": "ok" if fresh else "stale",
-        "reason": None if fresh else "stale_report",
+        "state": effective_state,
+        "reason": "silent_account"
+        if effective_state == "disabled"
+        else (None if fresh else "stale_report"),
         "deciding_window": "7d",
         "pace_pct": None,
         "read_at": int(now_epoch - 60),
@@ -1205,7 +1231,13 @@ def _rail_usage_account(
         "freshness": "fresh" if fresh else "old",
         "mark": None,
         "period": None,
-        "windows": [window("7d", percent, 10_080), window("5h", 9.0, 300)] if fresh else [],
+        "windows": (
+            [window("7d", percent, 10_080), window("5h", 9.0, 300)]
+            if fresh
+            else [window("7d", None, 10_080)]
+        )
+        if has_windows
+        else [],
         "hosts": [],
     }
 
@@ -1343,6 +1375,11 @@ def test_task_board_overview_rail_squeeze_and_account_order(
         for index, name in enumerate(names)
     ]
     accounts.append(_rail_usage_account(7, "Stale example", None, now_epoch))
+    accounts.append(_rail_usage_account(8, "Hidden example", 52.0, now_epoch))
+    accounts.append(
+        _rail_usage_account(9, "Cost only gateway", None, now_epoch, has_windows=False)
+    )
+    accounts.append(_rail_usage_account(10, "Silent disabled", None, now_epoch, state="disabled"))
     browser_contract.json(
         "/v1/me/usage",
         {
@@ -1355,12 +1392,29 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     )
     # The account order is stored with the board preferences on the server.
     stored: dict[str, Any] = {"defaultView": "overview"}
+    usage_context: dict[str, Any] = {
+        "version": 6,
+        "showProviderUsageLimits": True,
+        "overrides": {},
+        "lastProviderUsageLimits": {},
+        "board": {
+            "enabled": True,
+            "density": "std",
+            "bands": [],
+            "windows": {},
+            "renewals": {},
+            "hidden": ["account-8"],
+        },
+    }
 
     def me(_request: Any) -> dict[str, Any]:
         return {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+            "preferences": {
+                "version": 1,
+                "settings": {"task_board": dict(stored), "usage_context": usage_context},
+            },
         }
 
     def save(request: Any) -> dict[str, Any]:
@@ -1396,9 +1450,15 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     expect(rail.get_by_role("link")).to_have_count(0)
     host_toggle = rail.get_by_role("button", name=re.compile("3 more hosts"))
     expect(host_toggle).to_have_attribute("aria-expanded", "false")
-    expect(host_toggle).to_contain_text("usage steps aside while open")
     usage_toggle = rail.get_by_role("button", name=re.compile("2 more accounts"))
     expect(usage_toggle).to_contain_text("1 without a reading")
+    no_reading_folded = usage.get_by_role("button", name="No reading 1")
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "false")
+    no_reading_folded.click()
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "true")
+    expect(usage.get_by_text("Stale example", exact=True)).to_be_visible()
+    no_reading_folded.click()
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "false")
     toggle_box_ok("3 more hosts")
     toggle_box_ok("2 more accounts")
     assert_layout(rail, f"task-board-rail-folded-{width}", shots)
@@ -1419,11 +1479,23 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     rail.get_by_role("button", name=re.compile("2 more accounts")).click()
     expect(hosts).to_have_count(0)
     expect(usage.get_by_role("listitem")).to_have_count(7)
-    expect(usage.get_by_text(re.compile("No reading: Stale example"))).to_be_visible()
+    expect(usage.get_by_text("Hidden example")).to_have_count(0)
+    expect(usage.get_by_text("Cost only gateway")).to_have_count(0)
+    expect(usage.get_by_text("Silent disabled")).to_have_count(0)
+    no_reading_toggle = usage.get_by_role("button", name="No reading 1")
+    expect(no_reading_toggle).to_have_attribute("aria-expanded", "false")
+    expect(usage.get_by_text("Stale example")).to_have_count(0)
     fold_usage = rail.get_by_role("button", name=re.compile("Fold usage"))
     expect(fold_usage).to_be_focused()
     assert_layout(rail, f"task-board-rail-usage-open-{width}", shots)
     shoot("usage-open")
+    no_reading_toggle.click()
+    expect(no_reading_toggle).to_have_attribute("aria-expanded", "true")
+    expect(usage.get_by_text("Stale example", exact=True)).to_be_visible()
+    reason_re = re.compile(r"expired|unavailable|paused", re.IGNORECASE)
+    expect(usage.get_by_text(reason_re)).to_have_count(0)
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    assert_layout(rail, f"task-board-rail-usage-unreadable-{width}", shots)
     fold_usage.click()
     expect(hosts).to_be_visible()
 
@@ -1657,6 +1729,19 @@ def test_layout_probe_checks_text_on_an_intentional_hit_area(page: Page, output_
     assert 'button "More actions" ↔ text "Open a session"' in str(outcome.value)
 
 
+def _inside_card(control: Any, card: dict[str, float]) -> bool:
+    """Whether *control* sits horizontally inside *card* (no phone overflow)."""
+    return bool(
+        control.evaluate(
+            """(element, box) => {
+                const row = element.getBoundingClientRect();
+                return row.left >= box.x - 1 && row.right <= box.x + box.width + 1;
+            }""",
+            card,
+        )
+    )
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 @pytest.mark.parametrize("section", _SETTINGS)
 def test_settings_layout(
@@ -1772,6 +1857,22 @@ def test_settings_layout(
             "cutoff": 1790812800,
             "cutoff_iso": "2026-10-01T00:00:00Z",
             "last_run": {"mode": "dry-run", "trees_packed": 0, "sessions_deleted": 0, "errors": 0},
+            "auto_archive": {
+                "days": 7,
+                "days_config_default": 7,
+                "days_override": None,
+                "child_days": 7,
+                "child_days_config_default": 7,
+                "child_days_override": None,
+                "max_days": 3650,
+                "dry_run": True,
+                "state": "dry-run",
+                "last_run": {
+                    "mode": "dry-run",
+                    "would_archive": 12,
+                    "excluded_counts": {"busy": 2, "pinned": 1},
+                },
+            },
             "months": [
                 {
                     "month": "2026-09",
@@ -1782,6 +1883,27 @@ def test_settings_layout(
                     "restored_tree_count": 0,
                 }
             ],
+        },
+    )
+    browser_contract.json(
+        "/v1/session-archive/auto-archive-preview",
+        method="POST",
+        body={
+            "object": "session_auto_archive_preview",
+            "days": 7,
+            "child_days": 7,
+            "total_count": 12,
+            "top_level_count": 2,
+            "child_count": 10,
+            "scanned_count": 44,
+            "truncated": False,
+            "excluded_counts": {"busy": 3, "scheduled_or_timer": 1},
+            "refreshed_count": 0,
+            "orphaned_under_archived": 4,
+            "candidates": [],
+            "dry_run": True,
+            "state": "dry-run",
+            "ran_at": 1790604800,
         },
     )
     browser_contract.json(
@@ -1921,6 +2043,33 @@ def test_settings_layout(
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
+    if section == "admin":
+        # The idle auto-archive row sits beside the cold-archive row: its two day
+        # inputs and both buttons must stay inside the card horizontally at phone
+        # width, and a control below the fold must not fail a viewport check.
+        auto = main.get_by_test_id("settings-group-admin-session-archive")
+        card = auto.bounding_box()
+        assert card is not None
+        for name in ("Top-level idle days", "Child idle days"):
+            control = auto.get_by_role("spinbutton", name=name)
+            control.scroll_into_view_if_needed()
+            box = control.bounding_box()
+            assert box is not None
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
+        for name in ("Save idle windows", "Preview idle archive"):
+            control = auto.get_by_role("button", name=name)
+            control.scroll_into_view_if_needed()
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
+        # A real preview answer, so the screenshot carries the rendered summary.
+        preview = auto.get_by_role("button", name="Preview idle archive")
+        preview.scroll_into_view_if_needed()
+        preview.click()
+        result = page.get_by_test_id("session-auto-archive-preview-result")
+        result.scroll_into_view_if_needed()
+        expect(result).to_contain_text("Would archive 12 sessions (2 top-level, 10 child).")
+        assert _inside_card(result, card), "the preview summary leaves the card"
+        auto.scroll_into_view_if_needed()
+        page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "mcp":
         main.get_by_role("button", name="Add service").click()
@@ -4711,3 +4860,99 @@ def test_tasks_tab_rendering_layout(
     ).to_be_visible()
     assert_layout(panel, f"tasks-tab-paused-{width}", shots)
     page.screenshot(path=str(shots / f"tasks-tab-paused-{width}.png"), full_page=False)
+
+    # Bind the original question to this wait, never merely to the repeated step name.
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": "review-card",
+                "params": {
+                    "mode": "form",
+                    "phase": "workflow_request_input",
+                    "message": "Pick the rollout window",
+                    "journal_step": "review",
+                    "journal_entry_id": "j2",
+                    "ask_user_question": {
+                        "questions": [
+                            {
+                                "question": "Which window works?",
+                                "options": [
+                                    {"label": "Tonight", "description": ""},
+                                    {"label": "Tomorrow", "description": ""},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            },
+        }
+    )
+    first = panel.get_by_test_id("tasks-row").first
+    expect(first).to_have_attribute("data-step-id", "review")
+    jump = first.get_by_test_id("tasks-row-show-in-chat")
+    if width >= 768:
+        # Approach the pinned row from its progress segment, including the open card.
+        panel.get_by_test_id("tasks-progress-segment").nth(1).hover()
+        progress_card = page.get_by_test_id("tasks-progress-card")
+        expect(progress_card).to_contain_text("Confirm rollout window")
+        progress_card.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+        card_box = progress_card.bounding_box()
+        row_box = first.bounding_box()
+        target = jump.bounding_box()
+        assert card_box and row_box and target
+        page.screenshot(path=str(shots / f"tasks-hover-{width}.png"))
+        page.mouse.move(target["x"] + target["width"] / 2, target["y"] + target["height"] / 2)
+        assert jump.evaluate("el => el.matches(':hover')"), (card_box, row_box)
+        assert 0 <= card_box["y"] < card_box["y"] + card_box["height"] <= row_box["y"]
+    jump.click()
+    card = page.locator('[data-elicitation-id="review-card"]')
+    expect(card).to_have_attribute("data-task-wait", "Needs your action")
+    expect(card).to_be_focused()
+    expect(card).to_be_in_viewport()
+    expect(drawer).to_have_attribute("data-state", "open" if width >= 768 else "closed")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    page.screenshot(path=str(shots / f"tasks-wait-{width}.png"))
+
+    def append(entry: dict) -> None:
+        chat.emit(
+            {
+                "event": "session.journal.appended",
+                "data": {"conversation_id": sid, "entry": entry},
+            }
+        )
+
+    extra = [
+        {"id": f"check-{n}", "name": f"Check {n}", "depends_on": [], "goal": None}
+        for n in range(52)
+    ]
+    append(
+        {
+            **entries[0],
+            "id": "revision",
+            "position": 6,
+            "content": {
+                **entries[0]["content"],
+                "version": 2,
+                "steps": [*entries[0]["content"]["steps"], *extra],
+            },
+        }
+    )
+    for index, step in enumerate(extra, 7):
+        append({**entries[1], "id": f"j{index}", "position": index, "step": step["id"]})
+    expect(preview).to_contain_text("Unfinished 7")
+    if width < 768:
+        preview.click()
+        expect(drawer).to_have_attribute("data-state", "open")
+        drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    expect(panel.get_by_test_id("tasks-summary")).to_have_text("Unfinished 7")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+    folded = panel.get_by_role("button", name="Completed (53)")
+    expect(folded).to_have_attribute("aria-expanded", "false")
+    assert_layout(panel, f"tasks-long-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-long-{width}.png"))
+    folded.click()
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(60)
+    expect(panel.get_by_test_id("tasks-row").nth(7)).to_have_attribute("data-step-id", "fetch")
+    folded.click()
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)

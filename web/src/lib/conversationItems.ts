@@ -54,6 +54,7 @@ export interface MessageItem extends BaseItem {
    * The mirror keeps its own id; the server sets this only when the link is exact.
    */
   web_stable_id?: string;
+  workflow_receipt?: { journal_entry_id: string; elicitation_id: string };
 }
 
 /** Codex `MessagePhase`: progress narration vs. (partial or final) answer text. */

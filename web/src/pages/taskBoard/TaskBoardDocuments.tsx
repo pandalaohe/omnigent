@@ -212,11 +212,14 @@ function TreeProjectBranch({
           </span>
           <span className="tb-docs-tree-name">{projectLabel}</span>
           <span className="tb-docs-tree-meta">
-            {project.hosts.slice(0, 2).map((h) => (
-              <span key={h.host} className="tb-docs-host-chip">
-                {h.host}
-              </span>
-            ))}
+            {project.hosts
+              .filter((h) => h.host.trim() !== "")
+              .slice(0, 2)
+              .map((h) => (
+                <span key={h.host} className="tb-docs-host-chip">
+                  {h.host}
+                </span>
+              ))}
             <span className="tb-docs-tree-count">{project.n}</span>
           </span>
         </button>
@@ -1217,6 +1220,7 @@ export function TaskBoardDocuments({
             taskKey={selectedDoc?.taskKey}
             sessions={sessions}
             hosts={hosts}
+            hostAliases={preferences.hostAliases}
             mobileSheet={isMobileSheet}
             onCloseSheet={closeMobileViewer}
             onOpenTask={handleOpenTaskCard}

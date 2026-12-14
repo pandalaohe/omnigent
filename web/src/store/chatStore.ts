@@ -1,3 +1,5 @@
+import { retainWaitFacts } from "@/lib/taskWaitFacts";
+
 // Module-scope Zustand store for the active chat session.
 //
 // The streaming state lives outside the React tree so it survives
@@ -1140,6 +1142,7 @@ export interface ConversationState {
    * scroll-up `loadMoreHistory` pages older until this goes false.
    */
   hasMoreHistory: boolean;
+  olderHistoryFailed?: boolean;
   /** True while a `loadMoreHistory` fetch is in flight. */
   loadingMoreHistory: boolean;
   /**
@@ -4957,6 +4960,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       (originalBlock.status !== "pending" || originalBlock.nativeDelivery.state === "sending")
     )
       return false;
+    if (
+      originalBlock?.journalEntryId &&
+      (originalBlock.status !== "pending" || elicitationVerdictsInFlight.has(elicitationId))
+    )
+      return false;
     const targetSessionId = elicitationTargetSession(elicitationId, conversationId) ?? sessionId;
     // Optimistically flip the matching elicitation block to
     // "responded" so the buttons disappear immediately. No server
@@ -4994,7 +5002,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : b,
         ),
       }));
-    } else if (!asyncQuestion) markResponded();
+    } else if (!asyncQuestion && !originalBlock?.journalEntryId) markResponded();
     // Sidebar counts drop now, before the server confirms the verdict.
     const holdToken = beginLocalElicitationResolution(
       elicitationId,
@@ -5028,7 +5036,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         cancelLocalElicitationResolution(elicitationId, holdToken);
         return true;
       }
-      if (asyncQuestion) markResponded();
+      // A duplicate submission may have lost to a different verdict. Only the
+      // canonical resolution and its persisted receipt can settle a workflow wait.
+      if (asyncQuestion && !originalBlock?.journalEntryId) markResponded();
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
@@ -5568,7 +5578,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // strand `loadingMoreHistory: true` on it — and since a live entry is never
     // re-bound on return, that guard would then no-op every future scroll-up.
     const pageSet = setterFor(conversationId);
-    pageSet({ loadingMoreHistory: true });
+    pageSet({ loadingMoreHistory: true, olderHistoryFailed: false });
     // Drop the result if the window was reset while this page was in flight
     // (navigate away-and-back, rebind hydration, reconnect re-hydrate): the
     // page is cursor-relative to the OLD window, and prepending it into the
@@ -5623,7 +5633,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // for any page failure; a reconnect or revisit rebuilds the window.
       // Disable further fetches on error — a persistent server failure
       // would otherwise re-trigger the scroll listener on every scroll event.
-      pageSet({ loadingMoreHistory: false, hasMoreHistory: false });
+      pageSet({ loadingMoreHistory: false, hasMoreHistory: false, olderHistoryFailed: true });
     }
   },
 }));
@@ -7379,6 +7389,7 @@ async function bindStream(
           : {}),
         loadingConversation: false,
         hasMoreHistory: page.hasMore,
+        olderHistoryFailed: false,
         oldestItemId,
         // The window cursor was reset: void any in-flight loadMoreHistory.
         historyGeneration: state.historyGeneration + 1,
@@ -8515,6 +8526,7 @@ async function rehydrateWindowOnReconnect(
       ),
       loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
+      olderHistoryFailed: false,
       oldestItemId: fresh.items[0]?.id ?? null,
       loadingMoreHistory: false,
       // The window cursor was reset: void any in-flight loadMoreHistory.
@@ -9532,6 +9544,7 @@ function applyLiveDeltas(set: Setter, messageId: string, chunks: LiveDeltaChunk[
       s.blocks,
     );
     if (blocks === s.blocks) return {};
+    retainWaitFacts(s.blocks, blocks);
     const startupPatch = chunks.some((chunk) => chunk.delta.length > 0)
       ? {
           mcpStartup: null,

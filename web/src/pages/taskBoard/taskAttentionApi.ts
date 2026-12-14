@@ -1,3 +1,5 @@
+import { uiLanguage } from "@/lib/uiLanguage";
+import { statusDuration } from "@/lib/statusFormat";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -326,6 +328,7 @@ export const taskRef = (task: Pick<BoardTask, "omnigent.ai:source" | "uid">): st
 
 export function formatAgeChip(elapsedSeconds: number): string {
   const safe = Math.max(0, Math.floor(elapsedSeconds));
+  if (uiLanguage === "zh-CN") return statusDuration(Math.max(60, Math.floor(safe / 60) * 60));
   if (safe < 3600) {
     const minutes = Math.max(1, Math.floor(safe / 60));
     return `${minutes}m`;

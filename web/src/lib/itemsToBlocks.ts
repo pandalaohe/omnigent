@@ -579,6 +579,14 @@ function userMessageToBlock(item: MessageItem): UserMessageBlock {
         { type: "input_text" | "input_image" | "input_file" }
       > => c.type === "input_text" || c.type === "input_image" || c.type === "input_file",
     ),
+    ...(item.workflow_receipt?.journal_entry_id && item.workflow_receipt.elicitation_id
+      ? {
+          workflowReceipt: {
+            entryId: item.workflow_receipt.journal_entry_id,
+            elicitationId: item.workflow_receipt.elicitation_id,
+          },
+        }
+      : {}),
     ...(item.runtime_notice === true ? { runtimeNotice: true as const } : {}),
     ...(typeof item.origin === "string" ? { origin: item.origin } : {}),
   };

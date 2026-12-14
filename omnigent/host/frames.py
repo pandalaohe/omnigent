@@ -864,6 +864,7 @@ class HostStatusEntry:
     reason: str | None = None
     since: str | None = None
     expires_at: str = ""
+    presentation: dict[str, Any] | None = None
 
 
 @dataclass
@@ -5629,6 +5630,7 @@ def _decode_status_entries(msg: _JsonObject) -> list[HostStatusEntry]:
                 reason=validated.reason,
                 since=validated.since,
                 expires_at=validated.expires_at,
+                presentation=validated.presentation,
             )
         )
     return entries
