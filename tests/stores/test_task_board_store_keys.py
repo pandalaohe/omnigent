@@ -1523,6 +1523,16 @@ async def test_native_close_and_attention_with_group_only_and_non_uuid_project(
         f"user:{owner}",
         {"title": "Legacy UUID group", "group": {"id": proj.id, "name": proj.name}},
     )
+    with store._writes("clear_legacy_project_key") as session:
+        legacy_row = session.scalar(
+            sa.select(SqlTaskBoardItem).where(
+                SqlTaskBoardItem.owner_id == owner,
+                SqlTaskBoardItem.source_id == "native",
+                SqlTaskBoardItem.uid == legacy["uid"],
+            )
+        )
+        assert legacy_row is not None
+        legacy_row.project_key = ""
     added_check = await api_client.post(
         "/v1/me/tasks/attention/checklist",
         params={"ref": f"native/{legacy['uid']}"},
