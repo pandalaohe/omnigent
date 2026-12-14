@@ -36,15 +36,25 @@ class HostLoadHold:
     at: float
 
 
-def held_host(conv: Conversation) -> str | None:
-    """Read only the two server-owned hold states."""
+def active_hold_label(conv: Conversation) -> str | None:
+    """Return the active startup-hold label key (``LABEL`` or ``SLOT_LABEL``), if any."""
     parts = conv.labels.get(LABEL, "").split("@")
     if len(parts) >= 2 and parts[0] in {"queued", "releasing"}:
-        return parts[1]
+        return LABEL
     from omnigent.server.session_choice import SLOT_LABEL
 
     parts = conv.labels.get(SLOT_LABEL, "").split("@")
-    return parts[1] if len(parts) >= 2 and parts[0] in {"queued", "releasing"} else None
+    if len(parts) >= 2 and parts[0] in {"queued", "releasing"}:
+        return SLOT_LABEL
+    return None
+
+
+def held_host(conv: Conversation) -> str | None:
+    """Read only the two server-owned hold states."""
+    key = active_hold_label(conv)
+    if key is None:
+        return None
+    return conv.labels[key].split("@")[1]
 
 
 def start_allowed(conv: Conversation) -> bool:

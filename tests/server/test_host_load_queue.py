@@ -842,3 +842,100 @@ async def test_stale_releasing_is_retried_and_connection_replacement_is_fenced(
     await e.queue._release_host(e.app, 0, HOST, [queued], e.connection)
     assert held_host(e.store.get_conversation(queued.id)) == HOST
     start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["pool_full", "host_load"])
+async def test_held_create_first_message_queued_and_delivered_once_on_release(
+    client, app, db_uri, monkeypatch, reason
+):
+    """Both pool_full and host_load holds queue the first child message and deliver once."""
+    from omnigent.runner import subagent_work, tool_dispatch
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SLOT_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name=f"held-{reason}")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
+    )
+    labels = (
+        {
+            SLOT_LABEL: f"queued@{HOST}@p0",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
+        }
+        if reason == "pool_full"
+        else {
+            LABEL: f"queued@{HOST}",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "host_load"}),
+        }
+    )
+    child_row = store.create_conversation(
+        agent_id=agent["id"],
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        runner_id=RUNNER,
+        labels=labels,
+    )
+    app.state.startup_inputs = None
+    monkeypatch.setattr(app.state.host_load_queue, "conversations", store)
+    monkeypatch.setattr(app.state.host_load_queue, "_start", AsyncMock())
+    monkeypatch.setattr(session_choice_runtime, "release_choice", AsyncMock(return_value=True))
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+
+    tool_data = {
+        "id": child_row.id,
+        "agent_id": agent["id"],
+        "agent_name": agent["name"],
+        "status": "idle",
+        "host_id": HOST,
+        "workspace": "/opt/work/project",
+        "startup": {"status": "queued", "reason": reason},
+        "startup_hold": {"reason": reason, "host_id": HOST, "since": 1},
+    }
+    try:
+        completed = json.loads(
+            await tool_dispatch._complete_created_session(
+                tool_data,
+                server_client=client,
+                conversation_id=parent.id,
+                agent_id=agent["id"],
+                title="held-child",
+                publish_event=None,
+                message="held first message",
+            )
+        )
+        assert completed["initial_message"] == {"status": "queued", "reason": reason}
+        work_entry = subagent_work.get_subagent_work(child_row.id)
+        assert work_entry is not None
+        assert work_entry.status not in {"failed", "completed", "cancelled", "stopped", "killed"}
+        assert len(store.list_pending_inputs(child_row.id)) == 1
+        assert forwarded == []
+
+        await app.state.host_load_queue.release(app, child_row.id, HOST)
+        await app.state.host_load_queue.release(app, child_row.id, HOST)
+        delivered_texts = [
+            event["content"][0]["text"] for event in forwarded if event.get("type") == "message"
+        ]
+        assert delivered_texts == ["held first message"]
+        assert not store.list_pending_inputs(child_row.id)
+        updated = store.get_conversation(child_row.id)
+        assert updated is not None
+        assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+    finally:
+        subagent_work.unregister_child_session(child_row.id)
+        subagent_work.unregister_subagent_work(child_row.id)
+        await runner.aclose()

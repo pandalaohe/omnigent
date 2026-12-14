@@ -1346,7 +1346,7 @@ class ManagedStartupInputs:
                         if (
                             isinstance(outcome, dict)
                             and outcome.get("status") == "queued"
-                            and outcome.get("reason") == "host_load"
+                            and outcome.get("reason") in {"host_load", "pool_full"}
                         ):
                             await asyncio.to_thread(
                                 self.conversations.compare_and_set_label,
