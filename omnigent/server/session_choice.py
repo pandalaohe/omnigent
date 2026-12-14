@@ -1325,11 +1325,7 @@ def tile_line(
             return replace(
                 base,
                 state="exhausted",
-                clears_at=(
-                    reading.group.next_available_at
-                    if reading.group.next_available_at is not None
-                    else max((w.resets_at for w in full if w.resets_at is not None), default=None)
-                ),
+                clears_at=reading.group.next_available_at,
                 read_at=max(
                     (w._read_at for w in full if w._read_at is not None), default=base.read_at
                 ),

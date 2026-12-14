@@ -3473,6 +3473,7 @@ class AgentQuotaService:
         model_groups: Any,
         codex_native_pool: str,
         now: float,
+        target_ids: set[str] | None = None,
     ) -> tuple[dict[str, UsageAccountView], dict[str, list[str]]]:
         from omnigent.models.model_reference import canonical_pool, canonical_pool_values
 
@@ -3491,6 +3492,8 @@ class AgentQuotaService:
         leaf_views: dict[str, UsageAccountView] = {}
         raw_rejections: dict[str, QuotaSourceRejection] = {}
         for account_id, record in sorted(account_records):
+            if target_ids is not None and account_id not in target_ids:
+                continue
             prod = record.get("product")
             if prod == "codex":
                 allow_native = canonical_pool(account_id, model_groups) == codex_native_pool
@@ -3582,8 +3585,12 @@ class AgentQuotaService:
             combined.balance_read_at = base_leaf.balance_read_at
             combined.balance_freshness = base_leaf.balance_freshness
             combined.source_type = base_leaf.source_type
-            combined.source = group_sec.get("source") or base_leaf.source
-            combined.source_at = base_leaf.source_at
+            if group_sec.get("source") is not None:
+                combined.source = group_sec["source"]
+                combined.source_at = group_sec.get("observed_at")
+            else:
+                combined.source = base_leaf.source
+                combined.source_at = base_leaf.source_at
             combined.hosts = base_leaf.hosts
             combined.models = base_leaf.models
             obs_list: list[tuple[bool, float | None]] = []
@@ -3615,6 +3622,8 @@ class AgentQuotaService:
 
         all_views: dict[str, UsageAccountView] = {}
         for account_id, _ in sorted(account_records):
+            if target_ids is not None and account_id not in target_ids:
+                continue
             all_views[account_id] = (
                 eval_view(account_id, set(), for_member=False) or leaf_views[account_id]
             )
@@ -3783,7 +3792,24 @@ class AgentQuotaService:
                     rel = (rec.get("report") or {}).get("pool_relation")
                     if isinstance(rel, dict) and rel.get("target_account") in needed_ids:
                         needed_ids.add(aid)
-            selected_records = [(aid, deepcopy(raw_accounts[aid])) for aid in sorted(needed_ids)]
+            projection_ids = set(needed_ids)
+            krill_reads = {
+                raw_accounts[aid].get("read_at")
+                for aid in needed_ids
+                if raw_accounts[aid].get("source") == "krill"
+            }
+            if krill_reads:
+                for aid, rec in raw_accounts.items():
+                    if (
+                        aid not in projection_ids
+                        and rec.get("source") == "krill"
+                        and rec.get("read_at") in krill_reads
+                        and _GATEWAY_CARD_ID.fullmatch(aid)
+                    ):
+                        projection_ids.add(aid)
+            projection_records = [
+                (aid, deepcopy(raw_accounts[aid])) for aid in sorted(projection_ids)
+            ]
             member_of_override: dict[str, list[str]] = defaultdict(list)
             for gid, decl in sorted(group_decls.items()):
                 for m in decl.members:
@@ -3799,13 +3825,14 @@ class AgentQuotaService:
                 and (route is None or target.host_id is None or key[2] in {None, target.host_id})
             ]
         all_views, _ = self._resolve_owner_account_views(
-            account_records=selected_records,
+            account_records=projection_records,
             display_records=display_records,
             tiers=tiers,
             settings=settings,
             model_groups=model_groups,
             codex_native_pool=codex_native_pool,
             now=now,
+            target_ids=needed_ids,
         )
         for aid, view in all_views.items():
             view.member_of = list(member_of_override.get(aid, ()))
@@ -3821,7 +3848,7 @@ class AgentQuotaService:
                 }
             )
 
-        records_by_id = dict(selected_records)
+        records_by_id = dict(projection_records)
         candidates: list[tuple[tuple[int, int, int, float, str], UsageAccountView]] = []
         for aid, view in all_views.items():
             if aid != pool and canonical_pool(aid, model_groups) != canon_pool:

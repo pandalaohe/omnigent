@@ -670,8 +670,45 @@ def test_group_timed_hold_expiry_nested_recovery_and_overage_clamp():
     assert parent.group.members[0].resets_at == NOW + 100
     assert parent.group.members[0].available_at == NOW + 300
 
+    # 2b. Nested child held indefinitely keeps parent recovery unset despite child display reset.
+    held_child = UsageAccountView(
+        id="held-child",
+        kind="account",
+        display_name="held-child",
+        state="exhausted",
+        freshness="fresh",
+        deciding_window="5h",
+        windows=[
+            UsageWindowView(
+                id="5h",
+                kind="session",
+                percent_used=100.0,
+                remaining_pct=0.0,
+                resets_at=NOW + 100,
+                state="exhausted",
+            )
+        ],
+        group=GroupView(
+            declared_by="router",
+            usable=0,
+            total=1,
+            next_available_at=None,
+        ),
+    )
+    indefinite_parent = account_group_view(
+        "indef-parent",
+        AccountGroupSection.model_validate({"members": [{"account_id": "held-child"}]}),
+        {"held-child": held_child},
+        router_fresh=True,
+        now=NOW,
+    )
+    assert indefinite_parent.group is not None
+    assert indefinite_parent.group.next_available_at is None
+    assert indefinite_parent.group.members[0].available_at is None
+    assert indefinite_parent.group.members[0].resets_at == NOW + 100
+
     # 3. Over-100% Krill projects clamped remaining_pct=0.0 / percent_used=100.0 in group views
-    # while preserving raw amounts.
+    # while keeping standalone build_window_views at -20% and raw amounts intact.
     over_views, _ = build_window_views(
         [
             UsageWindow(
@@ -688,6 +725,7 @@ def test_group_timed_hold_expiry_nested_recovery_and_overage_clamp():
         QuotaTiers(),
         None,
     )
+    assert over_views[0].remaining_pct == -20.0
     assert over_views[0].used_value == 120.0
     assert over_views[0].limit_value == 100.0
     over_member = {

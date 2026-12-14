@@ -1583,6 +1583,8 @@ def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri)
             }
         service.report_account(own, "krill", UsageReportV2.model_validate(payload), now=NOW)
         assert account(service.overview(own, now=NOW), "krill").windows[0].kind == "monthly"
+        resolved_krill = service.resolve_quota_view(own, "krill", None, NOW)
+        assert resolved_krill is not None and resolved_krill.windows[0].kind == "monthly"
 
     # 8. Inline member carrying windows records reserve observation time (and expires when stale).
     own_inline = f"{OWNER}-inline-obs"
@@ -1628,6 +1630,7 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
     from datetime import UTC, datetime
 
     from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.server.session_choice import state_for as choice_state_for
     from omnigent.usage.contract import (
         GroupView,
         UsageAccountView,
@@ -1668,7 +1671,11 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
             },
         )
         assert mixed.status_code == 200, mixed.text
-        # Windows-only report from another source keeps group.source intact.
+        recorded_adm = choice_state_for(app).pool_admission.active(
+            RESERVED_USER_LOCAL, NOW + 10, host=HOST
+        )
+        assert len(recorded_adm) == 1 and recorded_adm[0].pool == "gemini"
+        # Windows-only report from another source keeps group.source & source_at intact.
         win_only = await client.put(
             "/v1/me/usage/accounts/mixed-grp",
             json={
@@ -1688,9 +1695,10 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
         assert win_only.status_code == 200, win_only.text
         grp_view = account(service.overview(RESERVED_USER_LOCAL, now=NOW + 10), "mixed-grp")
         assert grp_view.source == "ag-router"
+        assert grp_view.source_at == NOW
         assert grp_view.group is not None and grp_view.group.source == "ag-router"
 
-        # Invalid pool_admission leaves account_group unchanged.
+        # Invalid mixed pool_admission (one valid + one invalid item) rejects atomically.
         bad = await client.put(
             "/v1/me/usage/accounts/mixed-bad",
             json={
@@ -1698,13 +1706,42 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
                 "observed_at": NOW,
                 "source": "ag-router",
                 "account_group": {"members": [{"inline_id": "m-bad"}]},
-                "pool_admission": {"schemaVersion": 1, "observations": []},
+                "pool_admission": {
+                    "schemaVersion": 1,
+                    "observations": [
+                        {
+                            "host": HOST,
+                            "pool": "claude-gpt",
+                            "admission": "unavailable",
+                            "reason": "agrouter-exhausted",
+                            "observedAt": obs_iso,
+                            "validUntil": valid_iso,
+                            "retryAt": None,
+                        },
+                        {
+                            "host": "",
+                            "pool": "gemini",
+                            "admission": "ready",
+                            "observedAt": obs_iso,
+                            "validUntil": valid_iso,
+                            "retryAt": None,
+                        },
+                    ],
+                },
             },
         )
         assert bad.status_code == 422
         assert all(
             acc.id != "mixed-bad"
             for acc in service.overview(RESERVED_USER_LOCAL, now=NOW).accounts
+        )
+        assert (
+            len(
+                choice_state_for(app).pool_admission.active(
+                    RESERVED_USER_LOCAL, NOW + 10, host=HOST
+                )
+            )
+            == 1
         )
 
     # 2. model_prefixes compares route provider component by equality (relay != relay-other).
@@ -1754,11 +1791,21 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
             )
         ],
         balances=[UsageBalance(id="b1", label="Legacy", remaining=5.0, unit="USD")],
+        balance_freshness="fresh",
         group=GroupView(declared_by="router", usable=0, total=1, next_available_at=NOW + 600),
     )
     line = tile_line(TileLimits(), exhausted_grp, None, NOW)
     assert line.state == "exhausted"
     assert line.clears_at == NOW + 600
+
+    indefinite_grp = exhausted_grp.model_copy(
+        update={
+            "group": GroupView(declared_by="router", usable=0, total=1, next_available_at=None)
+        }
+    )
+    indef_line = tile_line(TileLimits(), indefinite_grp, None, NOW)
+    assert indef_line.state == "exhausted"
+    assert indef_line.clears_at is None
 
     # 4. Single-pool resolve_quota_view stays O(selected) regardless of unrelated pools.
     scale_owner = f"{OWNER}-scale"
