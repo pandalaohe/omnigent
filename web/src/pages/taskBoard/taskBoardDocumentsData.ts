@@ -255,18 +255,18 @@ export function pickLiveSessionForHost(
         )?.[0]
       : undefined;
 
-  let matchedHost =
-    (explicitHostId ? hosts.find((host) => host.host_id === explicitHostId) : undefined) ??
-    (rawLabel
-      ? hosts.find((host) => host.host_id === rawLabel || host.name === rawLabel)
-      : undefined) ??
-    (labelLower
-      ? hosts.find((host) => host.name.trim().toLowerCase() === labelLower)
-      : undefined) ??
-    (reverseAliasHostId ? hosts.find((host) => host.host_id === reverseAliasHostId) : undefined);
+  let matchedHost = explicitHostId
+    ? hosts.find((host) => host.host_id === explicitHostId)
+    : ((rawLabel
+        ? hosts.find((host) => host.host_id === rawLabel || host.name === rawLabel)
+        : undefined) ??
+      (labelLower
+        ? hosts.find((host) => host.name.trim().toLowerCase() === labelLower)
+        : undefined) ??
+      (reverseAliasHostId ? hosts.find((host) => host.host_id === reverseAliasHostId) : undefined));
 
   let workedHostId: string | null = null;
-  if (!matchedHost && !explicitHostId && !reverseAliasHostId && labelLower && options?.workedBy) {
+  if (!explicitHostId && !matchedHost && !reverseAliasHostId && labelLower && options?.workedBy) {
     for (const span of options.workedBy) {
       if (span.host?.trim().toLowerCase() !== labelLower || !span.session) continue;
       const workedSession = sessionMap.get(span.session);
@@ -279,12 +279,9 @@ export function pickLiveSessionForHost(
     }
   }
 
-  const resolvedHostId =
-    matchedHost?.host_id ??
-    explicitHostId ??
-    reverseAliasHostId ??
-    workedHostId ??
-    (rawLabel || null);
+  const resolvedHostId = explicitHostId
+    ? explicitHostId
+    : (matchedHost?.host_id ?? reverseAliasHostId ?? workedHostId ?? null);
 
   if (matchedHost?.state && matchedHost.state !== "online") {
     return { session: null, hostId: matchedHost.host_id };
@@ -300,19 +297,19 @@ export function pickLiveSessionForHost(
     if (session.archived || session.status === "archived") return false;
     if (hostOnlineOf(session) === false || runnerOnlineOf(session) === false) return false;
     const hostId = sessionHostId(session, sessionMap);
+    if (resolvedHostId !== null) return hostId === resolvedHostId;
     return (
-      (resolvedHostId !== null && hostId === resolvedHostId) ||
-      (rawLabel !== "" &&
-        (hostId === rawLabel ||
-          session.host_id === rawLabel ||
-          session.effective_host_id === rawLabel))
+      rawLabel !== "" &&
+      (hostId === rawLabel ||
+        session.host_id === rawLabel ||
+        session.effective_host_id === rawLabel)
     );
   });
 
   if (candidates.length === 0) {
     return {
       session: null,
-      hostId: matchedHost?.host_id ?? explicitHostId ?? reverseAliasHostId ?? workedHostId ?? null,
+      hostId: resolvedHostId,
     };
   }
   candidates.sort((a, b) => {
@@ -327,13 +324,7 @@ export function pickLiveSessionForHost(
   const chosen = candidates[0]!;
   return {
     session: chosen,
-    hostId:
-      matchedHost?.host_id ??
-      explicitHostId ??
-      sessionHostId(chosen, sessionMap) ??
-      reverseAliasHostId ??
-      workedHostId ??
-      null,
+    hostId: resolvedHostId ?? sessionHostId(chosen, sessionMap) ?? null,
   };
 }
 

@@ -409,7 +409,7 @@ export function TaskBoardHostRail({
           {t("display.storage.failed")}
         </p>
       )}
-      {unreadable.length > 0 && (allUsage || !foldedUsage.length) && (
+      {unreadable.length > 0 && (
         <div className="tb-ov-usage-off">
           <button
             type="button"

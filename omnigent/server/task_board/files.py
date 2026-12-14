@@ -31,8 +31,8 @@ from omnigent.db.db_models import (
     SqlTaskBoardFileCount,
     SqlTaskBoardFileSeriesCount,
     SqlTaskBoardItem,
+    SqlTaskBoardItemWorkLabel,
     SqlTaskBoardScopeCount,
-    SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
     current_workspace_id,
 )
@@ -924,13 +924,17 @@ def _task_entry(
     return entry
 
 
-_ABS_OR_TILDE_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|/|\\\\|~(?:[/\\]|$))")
+_ABS_OR_TILDE_RE = re.compile(r"^(?:[A-Za-z]:|/|\\\\|~(?:[/\\]|$))")
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 
 
 def _safe_relative_parts(path: str) -> list[str] | None:
     stripped = path.strip()
-    if not stripped or _ABS_OR_TILDE_RE.match(stripped):
+    if (
+        not stripped
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped)
+        or _ABS_OR_TILDE_RE.match(stripped)
+    ):
         return None
     raw_parts = re.split(r"[\\/]+", stripped)
     if ".." in raw_parts:
@@ -948,33 +952,15 @@ def _join_host_path(workspace: str, parts: list[str]) -> str:
     return f"/{tail}" if base == "/" else f"{base}/{tail}"
 
 
-def _resolve_host_ids_via_worked_by(
-    session: Session,
-    owner: str,
-    ws: int,
-    unresolved: list[str],
-    task_ref: tuple[str, str],
-    owned_host_ids: set[str],
+def _extract_worked_candidates(
+    items: Mapping[tuple[str, str], Any],
+    unresolved_cf: set[str],
     normalize_id: Any,
-) -> dict[str, str]:
-    unresolved_cf = {label.casefold() for label in unresolved}
-    seen_refs: dict[tuple[str, str], float] = {task_ref: float("inf")}
-    for source_id, uid, last_at in session.execute(
-        select(
-            SqlTaskBoardSessionTask.source_id,
-            SqlTaskBoardSessionTask.uid,
-            SqlTaskBoardSessionTask.last_at,
-        )
-        .where(*_scope(SqlTaskBoardSessionTask, owner))
-        .order_by(SqlTaskBoardSessionTask.last_at.desc())
-        .limit(64)
-    ):
-        seen_refs.setdefault((source_id, uid), float(last_at))
-
-    items = _read_items(session, owner, list(seen_refs))
-    span_candidates: list[tuple[float, str, str, str]] = []
-    for ref, rank in seen_refs.items():
-        item = items.get(ref)
+    *,
+    priority: int,
+) -> list[tuple[int, str, str, str]]:
+    candidates: list[tuple[int, str, str, str]] = []
+    for item in items.values():
         body = item.body if item is not None and isinstance(item.body, Mapping) else None
         spans = body.get("omnigent.ai:workedBy") if body is not None else None
         if not isinstance(spans, list):
@@ -990,13 +976,21 @@ def _resolve_host_ids_via_worked_by(
             if norm_sid is None:
                 continue
             span_from = span.get("from")
-            span_candidates.append(
-                (rank, span_from if isinstance(span_from, str) else "", span_cf, norm_sid)
+            candidates.append(
+                (priority, span_from if isinstance(span_from, str) else "", span_cf, norm_sid)
             )
-    if not span_candidates:
-        return {}
+    return candidates
 
-    candidate_sids = list(dict.fromkeys(c[3] for c in span_candidates))[:64]
+
+def _resolve_conv_hosts(
+    session: Session,
+    ws: int,
+    candidates: list[tuple[int, str, str, str]],
+    owned_host_ids: set[str],
+) -> dict[str, str]:
+    if not candidates:
+        return {}
+    candidate_sids = list(dict.fromkeys(c[3] for c in candidates))[:64]
     conv_hosts = {
         str(cid): str(hid)
         for cid, hid in session.execute(
@@ -1010,13 +1004,69 @@ def _resolve_host_ids_via_worked_by(
     }
     if not conv_hosts:
         return {}
-
     resolved_cf: dict[str, str] = {}
-    for _rank, _from, span_cf, norm_sid in sorted(
-        span_candidates, key=lambda c: (c[0], c[1]), reverse=True
+    for _priority, _from, span_cf, norm_sid in sorted(
+        candidates, key=lambda c: (c[0], c[1]), reverse=True
     ):
         if span_cf not in resolved_cf and norm_sid in conv_hosts:
             resolved_cf[span_cf] = conv_hosts[norm_sid]
+    return resolved_cf
+
+
+def _resolve_host_ids_via_worked_by(
+    session: Session,
+    owner: str,
+    ws: int,
+    unresolved: list[str],
+    task_refs: list[tuple[str, str]],
+    owned_host_ids: set[str],
+    normalize_id: Any,
+) -> dict[str, str]:
+    unresolved_cf = {label.casefold() for label in unresolved}
+    direct_items = _read_items(session, owner, task_refs)
+    resolved_cf = _resolve_conv_hosts(
+        session,
+        ws,
+        _extract_worked_candidates(direct_items, unresolved_cf, normalize_id, priority=1),
+        owned_host_ids,
+    )
+    remaining_labels = [label for label in unresolved if label.casefold() not in resolved_cf]
+    if remaining_labels:
+        lookup_values = sorted(
+            {
+                variant
+                for label in remaining_labels
+                for variant in (label, label.lower(), label.upper(), label.title())
+                if variant
+            }
+        )
+        task_ref_set = set(task_refs)
+        matched_refs = [
+            (str(src), str(uid))
+            for src, uid in session.execute(
+                select(SqlTaskBoardItemWorkLabel.source_id, SqlTaskBoardItemWorkLabel.uid)
+                .where(
+                    *_scope(SqlTaskBoardItemWorkLabel, owner),
+                    SqlTaskBoardItemWorkLabel.kind == "host",
+                    SqlTaskBoardItemWorkLabel.value.in_(lookup_values),
+                )
+                .limit(32)
+            )
+            if (str(src), str(uid)) not in task_ref_set
+        ]
+        if matched_refs:
+            remaining_cf = {label.casefold() for label in remaining_labels}
+            indexed_items = _read_items(session, owner, matched_refs)
+            resolved_cf.update(
+                _resolve_conv_hosts(
+                    session,
+                    ws,
+                    _extract_worked_candidates(
+                        indexed_items, remaining_cf, normalize_id, priority=0
+                    ),
+                    owned_host_ids,
+                )
+            )
     return {label: hid for label in unresolved if (hid := resolved_cf.get(label.casefold()))}
 
 
@@ -1154,13 +1204,14 @@ def _resolve_file_hosts_and_paths(
             unresolved.append(label)
 
     if unresolved:
+        task_refs = list(dict.fromkeys((row.source_id, row.uid) for row in rows))
         host_id_by_label.update(
             _resolve_host_ids_via_worked_by(
                 session,
                 owner,
                 ws,
                 unresolved,
-                (rows[0].source_id, rows[0].uid),
+                task_refs,
                 owned_host_ids,
                 _normalize_session_id,
             )
@@ -1200,7 +1251,12 @@ def _resolve_file_hosts_and_paths(
         hid = host_id_by_label.get(label)
         norm_proj = raw_to_norm_project.get(row.project_key)
         workspace = workspaces.get((norm_proj, hid)) if (parts and hid and norm_proj) else None
-        if workspace and parts and hid:
+        if (
+            workspace
+            and parts
+            and hid
+            and not (_WIN_PATH_RE.match(workspace) and any(":" in part for part in parts))
+        ):
             host_paths_by_key[(row.file_id, hid)] = _join_host_path(workspace, parts)
 
     return host_id_by_label, host_paths_by_key

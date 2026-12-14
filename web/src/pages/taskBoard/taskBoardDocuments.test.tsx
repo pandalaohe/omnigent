@@ -867,8 +867,19 @@ describe("S18b TaskBoardDocuments", () => {
           onSelectSession: vi.fn(),
           onOpenSessions: vi.fn(),
         }}
-        onOpenMoving={vi.fn()}
-        onOpenStalled={vi.fn()}
+        movingList={{
+          rows: [],
+          count: 0,
+          loading: false,
+          failed: false,
+          retry: vi.fn(),
+          now: Date.now(),
+          projectNames: new Map([["proj-1", "Omnigent"]]),
+          hostNames: new Map(),
+          onSelectTask: vi.fn(),
+          onSelectSession: vi.fn(),
+          onOpenSessions: vi.fn(),
+        }}
         updatePreferences={vi.fn()}
         onExpandTimeline={vi.fn()}
         onSelectTask={vi.fn()}
@@ -919,7 +930,7 @@ describe("S18b TaskBoardDocuments", () => {
     await waitFor(() => expect(screen.getAllByText("spec.md")).toHaveLength(2));
   });
 
-  it("omits empty host chips, hides viewer emptyHint, and opens host-resolved files on active host or online file-state", async () => {
+  it("omits empty host chips, hides viewer emptyHint, isolates explicit host_id, and preserves linked/POSIX/Windows paths", async () => {
     const requests: string[] = [];
     mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
@@ -944,19 +955,22 @@ describe("S18b TaskBoardDocuments", () => {
       if (url.pathname === "/v1/me/tasks/files/tasks") {
         return jsonResponse({
           tasks: [],
-          next_cursor: NoneOrNull(),
+          next_cursor: null,
           capped: false,
           matched: { tasks: 0, files: 0 },
           closed_matched: { tasks: 0, files: 0 },
           scope_files: 5,
         });
       }
-      if (url.pathname === "/v1/hosts/host-alpha/file-state") {
-        return jsonResponse({
-          state: "present",
-          bytes: 28,
-          content: "# Online Host Markdown",
-        });
+      if (url.pathname === "/v1/me/tasks/item") {
+        const uid = url.searchParams.get("uid");
+        if (uid === "u-worked") {
+          return jsonResponse({
+            uid: "u-worked",
+            "omnigent.ai:workedBy": [{ session: "sess-worked" }],
+          });
+        }
+        return jsonResponse({ uid });
       }
       if (/\/filesystem\//.test(url.pathname)) {
         return new Response("resolved live content", {
@@ -965,9 +979,43 @@ describe("S18b TaskBoardDocuments", () => {
       }
       return jsonResponse({});
     });
-    function NoneOrNull() {
-      return null;
-    }
+
+    // Explicit host_id is authoritative: another host matching rawLabel must not match.
+    const hostBSess: BoardSession = {
+      id: "sess-host-b",
+      host_id: "host-b",
+      status: "running",
+      hostObservation: { hostId: "host-b", hostOnline: true, runnerOnline: true },
+      updated_at: 600,
+    };
+    const hostASess: BoardSession = {
+      id: "sess-host-a",
+      host_id: "host-alpha",
+      status: "running",
+      hostObservation: { hostId: "host-alpha", hostOnline: true, runnerOnline: true },
+      updated_at: 500,
+    };
+    const conflictHosts = [
+      {
+        host_id: "host-b",
+        name: "workstation-b",
+        state: "online" as const,
+        owner: null,
+        since: null,
+        last_snapshot: null,
+        last_runner_count: 1,
+      },
+    ];
+    expect(
+      pickLiveSessionForHost([hostBSess], "workstation-b", [], conflictHosts, {
+        hostId: "host-alpha",
+      }),
+    ).toEqual({ session: null, hostId: "host-alpha" });
+    expect(
+      pickLiveSessionForHost([hostBSess, hostASess], "workstation-b", [], conflictHosts, {
+        hostId: "host-alpha",
+      }),
+    ).toEqual({ session: hostASess, hostId: "host-alpha" });
 
     const { Wrapper } = makeWrapper();
     render(
@@ -988,13 +1036,26 @@ describe("S18b TaskBoardDocuments", () => {
     expect(nav.querySelector(".tb-docs-host-chip")?.textContent).toBe("WS-A");
     expect(screen.queryByText(/Files load only when clicked/)).not.toBeInTheDocument();
 
-    // Viewer with server-resolved host_id + host_path loads from active session in another workspace.
+    const onlineHosts = [
+      {
+        host_id: "host-alpha",
+        name: "Workstation Pro",
+        state: "online" as const,
+        owner: null,
+        since: null,
+        last_snapshot: null,
+        last_runner_count: 1,
+      },
+    ];
+
+    // 1) Linked worked session keeps workspace-relative path (preserving worktree checkouts).
+    requests.length = 0;
     const { rerender } = render(
       <TaskBoardDocumentsViewer
         file={{
-          id: "f-rel",
+          id: "f-worked-rel",
           source_id: "feed",
-          uid: "u1",
+          uid: "u-worked",
           project_key: "proj-1",
           group_id: "TKB",
           host: "WS-A",
@@ -1011,49 +1072,76 @@ describe("S18b TaskBoardDocuments", () => {
         }}
         sessions={[
           {
-            id: "sess-active-tmb",
+            id: "sess-worked",
             host_id: "host-alpha",
             status: "running",
             hostObservation: { hostId: "host-alpha", hostOnline: true, runnerOnline: true },
-            updated_at: 500,
+            updated_at: 700,
           },
+          hostASess,
         ]}
-        hosts={[
-          {
-            host_id: "host-alpha",
-            name: "Workstation Pro",
-            state: "online",
-            owner: null,
-            since: null,
-            last_snapshot: null,
-            last_runner_count: 1,
-          },
-        ]}
+        hosts={onlineHosts}
         onOpenTask={vi.fn()}
         onOpenSession={vi.fn()}
         onOpenHistory={vi.fn()}
       />,
       { wrapper: Wrapper },
     );
-    expect(await screen.findByTestId("mock-code-viewer")).toHaveAttribute(
-      "data-content",
-      "resolved live content",
-    );
+    const workedViewer = await screen.findByTestId("mock-code-viewer");
+    expect(workedViewer).toHaveAttribute("data-content", "resolved live content");
+    expect(workedViewer).toHaveAttribute("data-session", "sess-worked");
+    expect(workedViewer).toHaveAttribute("data-path", "docs/reports/item-01/report.md");
 
-    // Without any live runner session, online host file-state still renders present text files.
+    // 2) Unlinked same-host active session uses server-resolved POSIX host_path.
     rerender(
       <TaskBoardDocumentsViewer
         file={{
-          id: "f-rel-2",
+          id: "f-unlinked-posix",
           source_id: "feed",
-          uid: "u1",
+          uid: "u-unlinked",
           project_key: "proj-1",
           group_id: "TKB",
           host: "WS-A",
           host_id: "host-alpha",
-          name: "host-read.md",
-          path: "docs/host-read.md",
-          host_path: "/opt/work/project/docs/host-read.md",
+          name: "report.md",
+          path: "docs/reports/item-01/report.md",
+          host_path: "/opt/work/project/docs/reports/item-01/report.md",
+          ext: "md",
+          kind: "md",
+          size: 21,
+          modified: "2026-12-10T10:00:00Z",
+          old: false,
+          version: null,
+        }}
+        sessions={[hostASess]}
+        hosts={onlineHosts}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("mock-code-viewer")).toHaveAttribute(
+        "data-path",
+        "/opt/work/project/docs/reports/item-01/report.md",
+      ),
+    );
+
+    // 3) Unlinked Windows host_path is not sent to runner preview or host file-state for present files.
+    requests.length = 0;
+    rerender(
+      <TaskBoardDocumentsViewer
+        file={{
+          id: "f-unlinked-win",
+          source_id: "feed",
+          uid: "u-win",
+          project_key: "proj-1",
+          group_id: "TKB",
+          host: "WinBox",
+          host_id: "host-alpha",
+          name: "win.md",
+          path: "docs/win.md",
+          host_path: String.raw`C:\work\project\docs\win.md`,
           ext: "md",
           kind: "md",
           size: 28,
@@ -1061,26 +1149,19 @@ describe("S18b TaskBoardDocuments", () => {
           old: false,
           version: null,
         }}
-        sessions={[]}
-        hosts={[
-          {
-            host_id: "host-alpha",
-            name: "Workstation Pro",
-            state: "online",
-            owner: null,
-            since: null,
-            last_snapshot: null,
-            last_runner_count: 0,
-          },
-        ]}
+        sessions={[hostASess]}
+        hosts={onlineHosts}
         onOpenTask={vi.fn()}
         onOpenSession={vi.fn()}
         onOpenHistory={vi.fn()}
       />,
     );
-    expect(await screen.findByTestId("mock-code-viewer")).toHaveAttribute(
-      "data-content",
-      "# Online Host Markdown",
+    expect(
+      await screen.findByText("No linked live session on WinBox for this workspace-relative path."),
+    ).toBeVisible();
+    expect(screen.getAllByText("WinBox:docs/win.md").length).toBeGreaterThan(0);
+    expect(requests.some((p) => p.includes("/file-state") || p.includes("/filesystem/"))).toBe(
+      false,
     );
   });
 });

@@ -128,6 +128,22 @@ export function isSessionOffline(
   return session.runner_online === false || session.host_online === false;
 }
 
+export function isMovingBoardSession(
+  row: BoardSession,
+  rows: ReadonlyMap<string, BoardSession>,
+  offlineHosts: ReadonlySet<string>,
+  viewerId: string | null | undefined,
+  now = Date.now(),
+): boolean {
+  if (row.owner != null && row.owner !== viewerId) return false;
+  const state = sessionActivityState(row, now);
+  if (state) return isMovingState(state);
+  const hid = row.effective_host_id ?? row.host_id;
+  if (hid && offlineHosts.has(hid)) return false;
+  if (isSessionOffline(row, rows)) return false;
+  return !row.archived && row.status !== "archived" && row.status === "running";
+}
+
 export interface SessionRow {
   session: DisplaySession;
   native?: BoardSession;

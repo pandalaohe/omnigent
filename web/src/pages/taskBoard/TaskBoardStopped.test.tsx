@@ -9,6 +9,7 @@ import { mergeOverviewWithSessions, type OverviewResponse } from "./taskBoardOve
 import { boardDefaults } from "./taskBoardPreferences";
 import { TaskBoardStoppedList, useBoardSessionActions } from "./TaskBoardStopped";
 import { sessionActivityState, useSessionHoldClock } from "./taskBoardLiveness";
+import { isMovingBoardSession } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
 import { BoardTabState } from "./taskBoardTabState";
 
@@ -208,81 +209,114 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
     archivePendingId: undefined,
   };
 
-  render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter>
-        <TabStateWrapper>
-          <TaskBoardOverview
-            merged={merged}
-            hosts={[]}
-            accounts={[]}
-            preferences={boardDefaults}
-            hostsLoading={false}
-            hostsFailed={false}
-            onRetryHosts={vi.fn()}
-            stopped={{
-              rows: [stoppedRow],
-              count: 1,
-              now: Date.now(),
-              loading: false,
-              failed: false,
-              retry: vi.fn(),
-              actions,
-              askPrefixes: [],
-              projectNames,
-              hostNames,
-              onSelectTask: vi.fn(),
-              onSelectSession: vi.fn(),
-              onOpenSessions: vi.fn(),
-            }}
-            movingList={{
-              rows: [movingRow],
-              count: 1,
-              loading: false,
-              failed: false,
-              retry: vi.fn(),
-              now: Date.now(),
-              projectNames,
-              hostNames,
-              onSelectTask: vi.fn(),
-              onSelectSession: vi.fn(),
-              onOpenSessions: onOpenMovingSessions,
-            }}
-            unattendedTasks={overview.waiting.stalled}
-            updatePreferences={vi.fn()}
-            onExpandTimeline={vi.fn()}
-            onSelectTask={vi.fn()}
-            onSelectProject={vi.fn()}
-          />
-        </TabStateWrapper>
-      </MemoryRouter>
-    </QueryClientProvider>,
-  );
+  const scrollIntoViewMock = vi.fn();
+  const origScrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = scrollIntoViewMock;
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <TabStateWrapper>
+            <TaskBoardOverview
+              merged={merged}
+              hosts={[]}
+              accounts={[]}
+              preferences={boardDefaults}
+              hostsLoading={false}
+              hostsFailed={false}
+              onRetryHosts={vi.fn()}
+              stopped={{
+                rows: [stoppedRow],
+                count: 1,
+                now: Date.now(),
+                loading: false,
+                failed: false,
+                retry: vi.fn(),
+                actions,
+                askPrefixes: [],
+                projectNames,
+                hostNames,
+                onSelectTask: vi.fn(),
+                onSelectSession: vi.fn(),
+                onOpenSessions: vi.fn(),
+              }}
+              movingList={{
+                rows: [movingRow],
+                count: 1,
+                loading: false,
+                failed: false,
+                retry: vi.fn(),
+                now: Date.now(),
+                projectNames,
+                hostNames,
+                onSelectTask: vi.fn(),
+                onSelectSession: vi.fn(),
+                onOpenSessions: onOpenMovingSessions,
+              }}
+              unattendedTasks={overview.waiting.stalled}
+              updatePreferences={vi.fn()}
+              onExpandTimeline={vi.fn()}
+              onSelectTask={vi.fn()}
+              onSelectProject={vi.fn()}
+            />
+          </TabStateWrapper>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
 
-  const stoppedCard = screen.getByRole("button", { name: /^Stopped 1\b/ });
-  const movingCard = screen.getByRole("button", { name: /^Moving 1\b/ });
-  const unattendedCard = screen.getByRole("button", { name: /^Nobody working 1\b/ });
+    const stoppedCard = screen.getByRole("button", { name: /^Stopped 1\b/ });
+    const movingCard = screen.getByRole("button", { name: /^Moving 1\b/ });
+    const unattendedCard = screen.getByRole("button", { name: /^Nobody working 1\b/ });
 
-  expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
-  expect(movingCard).toHaveAttribute("aria-pressed", "false");
-  expect(unattendedCard).toHaveAttribute("aria-pressed", "false");
-  expect(screen.getByText("Stopped task session")).toBeInTheDocument();
+    expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
+    expect(movingCard).toHaveAttribute("aria-pressed", "false");
+    expect(unattendedCard).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Stopped task session")).toBeInTheDocument();
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
 
-  fireEvent.click(movingCard);
-  expect(movingCard).toHaveAttribute("aria-pressed", "true");
-  expect(stoppedCard).toHaveAttribute("aria-pressed", "false");
-  expect(screen.getByText("Active moving worker")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "View in Sessions" }));
-  expect(onOpenMovingSessions).toHaveBeenCalledTimes(1);
+    fireEvent.click(movingCard);
+    expect(movingCard).toHaveAttribute("aria-pressed", "true");
+    expect(stoppedCard).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Active moving worker")).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "View in Sessions" }));
+    expect(onOpenMovingSessions).toHaveBeenCalledTimes(1);
 
-  fireEvent.click(unattendedCard);
-  expect(unattendedCard).toHaveAttribute("aria-pressed", "true");
-  expect(movingCard).toHaveAttribute("aria-pressed", "false");
-  expect(screen.getByText(/Unattended smoke item/)).toBeInTheDocument();
+    fireEvent.click(unattendedCard);
+    expect(unattendedCard).toHaveAttribute("aria-pressed", "true");
+    expect(movingCard).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText(/Unattended smoke item/)).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
 
-  fireEvent.click(stoppedCard);
-  expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
-  expect(screen.getByText("Stopped task session")).toBeInTheDocument();
+    fireEvent.click(stoppedCard);
+    expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Stopped task session")).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(3);
+  } finally {
+    Element.prototype.scrollIntoView = origScrollIntoView;
+  }
   void TaskBoardStoppedList;
   client.clear();
+});
+
+it("excludes runner-disconnected running sessions without liveness from Overview Moving rows", () => {
+  const disconnectedRunner: BoardSession = {
+    id: "sess-no-runner",
+    status: "running",
+    host_id: "h-1",
+    hostObservation: { hostId: "h-1", hostOnline: true, runnerOnline: false },
+  };
+  const liveRunner: BoardSession = {
+    id: "sess-live-runner",
+    status: "running",
+    host_id: "h-1",
+    hostObservation: { hostId: "h-1", hostOnline: true, runnerOnline: true },
+  };
+  const sessionMap = new Map([
+    [disconnectedRunner.id, disconnectedRunner],
+    [liveRunner.id, liveRunner],
+  ]);
+  const offlineHosts = new Set<string>();
+  expect(isMovingBoardSession(disconnectedRunner, sessionMap, offlineHosts, null)).toBe(false);
+  expect(isMovingBoardSession(liveRunner, sessionMap, offlineHosts, null)).toBe(true);
 });

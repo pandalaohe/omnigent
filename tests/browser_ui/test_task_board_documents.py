@@ -765,6 +765,7 @@ def test_task_board_documents_rows_chips_overflow_and_alias_live(
             return {top: r.top, bottom: r.bottom, height: r.height};
         })"""
     )
+    assert len(row_rects) == 12, row_rects
     assert all(r["height"] >= 30 for r in row_rects), row_rects
     for i in range(len(row_rects) - 1):
         assert row_rects[i + 1]["top"] >= row_rects[i]["bottom"] - 1, row_rects
@@ -781,7 +782,7 @@ def test_task_board_documents_rows_chips_overflow_and_alias_live(
 
     # File with short host alias + resolved host_id/host_path loads live via active host session
     docs_root.get_by_role("button", name=re.compile("DOC-101")).click()
-    docs_root.get_by_role("button", name=re.compile("very-long-verification")).click()
+    docs_root.get_by_role("button", name=re.compile("very-long-verification-acceptance")).click()
     expect(docs_root.get_by_text("Content opened via online host session.")).to_be_visible()
 
     if width < 720:

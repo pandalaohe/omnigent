@@ -1054,11 +1054,46 @@ def test_read_task_files_resolves_host_id_and_host_path(
                 {"path": "docs/win_notes.md", "host": "winbox", "modified": _later(9)},
                 {"path": "../escape.md", "host": "Workstation Alpha", "modified": _later(8)},
                 {"path": "/opt/work/abs.md", "host": "Workstation Alpha", "modified": _later(7)},
-                {"path": "docs/stolen.md", "host": "ALIEN", "modified": _later(6)},
+                {"path": "C:drive_rel.md", "host": "winbox", "modified": _later(6)},
+                {"path": "docs/bad\nname.md", "host": "Workstation Alpha", "modified": _later(5)},
+                {"path": "docs/alt:stream.md", "host": "winbox", "modified": _later(4)},
+                {"path": "docs/stolen.md", "host": "ALIEN", "modified": _later(3)},
+                {"path": "docs/other_owner.md", "host": "OTHER-ONLY", "modified": _later(2)},
             ],
         },
     )
     store.assign_source_project(OWNER, "eps", project.id)
+
+    # 70 newer unrelated tasks on another session must never push out WS-A's alias index entry.
+    _write(
+        store,
+        "noise-src",
+        *[
+            {
+                **_task(f"noise-{idx:02d}", updated=_later(20 + idx)),
+                "omnigent.ai:workedBy": [
+                    {"session": sid_other, "host": "NOISY-HOST", "from": _later(20 + idx)}
+                ],
+            }
+            for idx in range(70)
+        ],
+    )
+    # Another owner's workedBy pointing at a caller-owned host must not leak across owners.
+    store.write(
+        "other@example.test",
+        "foreign-worked",
+        _parse(
+            _group(
+                {
+                    **_task("foreign-1", updated=_later(100)),
+                    "omnigent.ai:workedBy": [
+                        {"session": sid_alias, "host": "OTHER-ONLY", "from": _later(100)}
+                    ],
+                }
+            )
+        ),
+        NOW,
+    )
 
     listed = read_task_files(
         store,
@@ -1076,8 +1111,13 @@ def test_read_task_files_resolves_host_id_and_host_path(
     assert "host_path" not in by_name["escape.md"]
     assert by_name["abs.md"]["host_id"] == host_posix
     assert "host_path" not in by_name["abs.md"]
+    assert "host_path" not in by_name["drive_rel.md"]
+    assert "host_path" not in by_name["bad\nname.md"]
+    assert "host_path" not in by_name["alt:stream.md"]
     assert "host_id" not in by_name["stolen.md"]
     assert "host_path" not in by_name["stolen.md"]
+    assert "host_id" not in by_name["other_owner.md"]
+    assert "host_path" not in by_name["other_owner.md"]
 
     # Another owner's project workspace must not resolve even if host_id matches.
     _write(

@@ -34,7 +34,7 @@ import { sessionActivityState } from "./taskBoardLiveness";
 import type { BoardSession } from "./taskBoardNative";
 import { formatNumber, t } from "./taskBoardText";
 import { useBoardTabState } from "./taskBoardTabState";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { readBoardJson } from "./taskBoardRead";
@@ -341,7 +341,6 @@ export function TaskBoardOverview({
   movingList,
   unattendedTasks,
   renderUnattendedActions,
-  onOpenMoving,
   hiddenUnattended = 0,
   updatePreferences,
   saveFailed,
@@ -358,11 +357,9 @@ export function TaskBoardOverview({
   hostsFailed: boolean;
   onRetryHosts: () => void;
   stopped: StoppedListProps;
-  movingList?: MovingListProps;
+  movingList: MovingListProps;
   unattendedTasks?: OverviewTaskItem[];
   renderUnattendedActions?: (task: OverviewTaskItem) => React.ReactNode;
-  onOpenMoving?: () => void;
-  onOpenStalled?: () => void;
   hiddenUnattended?: number;
   updatePreferences: (change: BoardPreferenceChange) => boolean | void;
   saveFailed?: boolean;
@@ -375,6 +372,12 @@ export function TaskBoardOverview({
   const [activeKpi, setActiveKpi] = useBoardTabState<OverviewKpiTab>("overview.kpiTab", "stopped");
   const { overview, stalledCount, activeProjects, quietProjects } = merged;
   const kpiPanel = useRef<HTMLDivElement>(null);
+  const pendingKpiScroll = useRef(false);
+  useEffect(() => {
+    if (!pendingKpiScroll.current) return;
+    pendingKpiScroll.current = false;
+    kpiPanel.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [activeKpi]);
   const counts = overview.sessions;
   const moving = counts?.moving ?? {
     running: merged.runningSessionCount,
@@ -383,19 +386,6 @@ export function TaskBoardOverview({
     stuck: 0,
   };
   const resolvedUnattended = unattendedTasks ?? overview.waiting.stalled ?? [];
-  const resolvedMovingList: MovingListProps = movingList ?? {
-    rows: [],
-    count: moving.running + moving.background + moving.timer,
-    loading: false,
-    failed: false,
-    retry: () => {},
-    now: Date.now(),
-    projectNames: stopped.projectNames,
-    hostNames: stopped.hostNames,
-    onSelectSession: stopped.onSelectSession,
-    onSelectTask,
-    onOpenSessions: onOpenMoving ?? stopped.onOpenSessions,
-  };
   const projects = new Map(counts?.by_project.map((item) => [item.project ?? "", item]));
   const kpis: {
     id: OverviewKpiTab;
@@ -445,8 +435,12 @@ export function TaskBoardOverview({
                 aria-label={`${label} ${formatNumber(value)}. ${sub}`}
                 aria-pressed={selected}
                 onClick={() => {
+                  if (activeKpi === id) {
+                    kpiPanel.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                    return;
+                  }
+                  pendingKpiScroll.current = true;
                   setActiveKpi(id);
-                  kpiPanel.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
                 }}
               >
                 <span className="tb-ov-kpi-k">
@@ -466,7 +460,7 @@ export function TaskBoardOverview({
           {activeKpi === "stopped" ? (
             <TaskBoardStoppedList {...stopped} />
           ) : activeKpi === "moving" ? (
-            <TaskBoardMovingList {...resolvedMovingList} />
+            <TaskBoardMovingList {...movingList} />
           ) : (
             <TaskBoardUnattendedList
               tasks={resolvedUnattended}

@@ -21,7 +21,10 @@ import {
 import { TaskBoardDisplaySettings } from "./TaskBoardDisplaySettings";
 import { readRouteView } from "./taskBoardRouteView";
 import { moveQuotaOrder, quotaAccounts, railEligibleAccounts } from "./TaskBoardQuota";
-import { USAGE_CONTEXT_STORAGE_KEY } from "@/lib/usageContextPreferences";
+import {
+  DEFAULT_USAGE_BOARD_PREFERENCES,
+  USAGE_CONTEXT_STORAGE_KEY,
+} from "@/lib/usageContextPreferences";
 import { TaskBoardHostRail } from "./TaskBoardHostRail";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { hostReading, rankedHosts } from "./TaskBoardHosts";
@@ -312,6 +315,15 @@ it("squeezes hosts and usage through one column state", () => {
   expect(usageToggle.textContent).toContain("highest 51%");
   expect(usageToggle.textContent).toContain("1 without a reading");
   expect(within(usage()!).queryByText(/Stale account/)).toBeNull();
+  // Unreadable toggle is accessible directly beside the default Usage list even with >5 readable accounts.
+  const collapsedUnreadableFold = within(usage()!).getByRole("button", { name: "No reading 1" });
+  expect(collapsedUnreadableFold.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(collapsedUnreadableFold);
+  expect(collapsedUnreadableFold.getAttribute("aria-expanded")).toBe("true");
+  expect(within(usage()!).getByText("Stale account")).toBeTruthy();
+  expect(within(usage()!).queryByText(/expired|unavailable|paused/i)).toBeNull();
+  fireEvent.click(collapsedUnreadableFold);
+  expect(collapsedUnreadableFold.getAttribute("aria-expanded")).toBe("false");
   // Opening hosts removes the usage block entirely and keeps focus on the toggle.
   fireEvent.click(hostToggle);
   expect(usage()).toBeNull();
@@ -945,7 +957,7 @@ it("honours Usage board hidden switches, omits windowless/disabled accounts, and
     },
   ];
 
-  expect(railEligibleAccounts(accounts).map((a) => a.id)).toEqual([
+  expect(railEligibleAccounts(accounts, DEFAULT_USAGE_BOARD_PREFERENCES).map((a) => a.id)).toEqual([
     "live-1",
     "hidden-fresh",
     "hidden-stale",

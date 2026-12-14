@@ -47,9 +47,10 @@ const NOOP = () => {};
 interface DocTextResult {
   fileContent: FileContentResponse;
   fromGit: boolean;
-  fromHostState?: boolean;
   removedBy: FileCommit | null;
 }
+
+const isRunnerAbsolutePath = (path: string) => path.startsWith("/");
 
 class DocRemovedGoneError extends Error {
   constructor() {
@@ -153,20 +154,27 @@ export function TaskBoardDocumentsViewer({
   const tooLarge = file !== null && file.size !== null && file.size > DOC_VIEW_MAX_BYTES;
   const binary = file?.kind === "image" || file?.kind === "pdf";
   const text = file?.kind === "html" || file?.kind === "md";
-  const effectivePath = file ? file.host_path || file.path : "";
+  const hostFileStatePath = file ? file.host_path || file.path : "";
   const hostPathAvailable = Boolean(
-    file && (isAbsoluteComposerPath(effectivePath) || /^~[/\\]/.test(effectivePath)),
+    file && (isAbsoluteComposerPath(hostFileStatePath) || /^~[/\\]/.test(hostFileStatePath)),
   );
+  const runnerHostPath = file
+    ? file.host_path && isRunnerAbsolutePath(file.host_path)
+      ? file.host_path
+      : isRunnerAbsolutePath(file.path)
+        ? file.path
+        : null
+    : null;
   const workspaceMatches = Boolean(liveSession && workedSessionIds.includes(liveSession.id));
+  const liveReadPath = !file ? "" : workspaceMatches ? file.path : (runnerHostPath ?? file.path);
   const canReadLive = Boolean(
-    liveSession && !findingSession && (hostPathAvailable || workspaceMatches),
+    liveSession && !findingSession && (workspaceMatches || runnerHostPath !== null),
   );
   const gitHost = hostPathAvailable ? matchedHostId : null;
   const hostOnline = Boolean(
     gitHost && hosts.some((host) => host.host_id === gitHost && host.state === "online"),
   );
   const canReadGit = Boolean(file?.old && hostOnline);
-  const canReadHostFileState = Boolean(text && hostPathAvailable && hostOnline);
 
   const textQuery = useQuery<DocTextResult, Error>({
     queryKey: [
@@ -174,7 +182,8 @@ export function TaskBoardDocumentsViewer({
       readScope,
       file?.host,
       file?.host_id,
-      effectivePath,
+      liveReadPath,
+      file?.old ? hostFileStatePath : "",
       file?.modified,
       file?.old,
       liveSession?.id,
@@ -183,8 +192,11 @@ export function TaskBoardDocumentsViewer({
     queryFn: async ({ signal }) => {
       if (!file) throw new Error("No file selected");
       const tryFileState = async (): Promise<DocTextResult | null> => {
-        if (!gitHost) return null;
-        const state = await fetchFileState(gitHost, effectivePath, { content: true, signal });
+        if (!gitHost || !hostPathAvailable) return null;
+        const state = await fetchFileState(gitHost, hostFileStatePath, {
+          content: true,
+          signal,
+        });
         if (state.state === "gone") throw new DocRemovedGoneError();
         const bytes = state.state === "removed" ? state.version.bytes : state.bytes;
         if (bytes !== null && bytes > DOC_VIEW_MAX_BYTES) {
@@ -194,7 +206,7 @@ export function TaskBoardDocumentsViewer({
           return {
             fileContent: {
               object: "session.environment.filesystem.file_content",
-              path: effectivePath,
+              path: hostFileStatePath,
               content_type: file.kind === "html" ? "text/html" : "text/markdown",
               encoding: "utf-8",
               content: state.content,
@@ -202,7 +214,6 @@ export function TaskBoardDocumentsViewer({
               truncated: state.truncated,
             },
             fromGit: state.state === "removed",
-            fromHostState: true,
             removedBy: state.state === "removed" ? state.removed_by : null,
           };
         }
@@ -215,15 +226,11 @@ export function TaskBoardDocumentsViewer({
       }
 
       if (!liveSession || !canReadLive) {
-        if (canReadHostFileState) {
-          const hostResult = await tryFileState();
-          if (hostResult) return hostResult;
-        }
         throw new Error("NO_LIVE_SESSION");
       }
 
       try {
-        const preview = await fetchWorkspaceBinaryPreview(liveSession.id, effectivePath, {
+        const preview = await fetchWorkspaceBinaryPreview(liveSession.id, liveReadPath, {
           signal,
           maxBytes: DOC_VIEW_MAX_BYTES,
         });
@@ -231,7 +238,7 @@ export function TaskBoardDocumentsViewer({
         return {
           fileContent: {
             object: "session.environment.filesystem.file_content",
-            path: effectivePath,
+            path: liveReadPath,
             content_type: preview.contentType,
             encoding: "utf-8",
             content: await preview.blob.text(),
@@ -246,18 +253,10 @@ export function TaskBoardDocumentsViewer({
           if (fallback) return fallback;
           throw new DocRemovedGoneError();
         }
-        if (canReadHostFileState && !(err instanceof FilePreviewTooLargeError)) {
-          try {
-            const hostFallback = await tryFileState();
-            if (hostFallback) return hostFallback;
-          } catch {
-            // Keep the live error unless host fallback resolved to a clean state or gone.
-          }
-        }
         throw err;
       }
     },
-    enabled: !tooLarge && !findingSession && text && (canReadLive || canReadHostFileState),
+    enabled: !tooLarge && !findingSession && text && (canReadLive || canReadGit),
     staleTime: Infinity,
     gcTime: 10 * 60_000,
     retry: false,
@@ -268,13 +267,13 @@ export function TaskBoardDocumentsViewer({
       "tb-doc-binary",
       readScope,
       file?.host,
-      effectivePath,
+      liveReadPath,
       file?.modified,
       liveSession?.id,
     ],
     queryFn: async ({ signal }) => {
       if (!file || !liveSession) throw new Error("NO_LIVE_SESSION");
-      return fetchWorkspaceBinaryPreview(liveSession.id, effectivePath, {
+      return fetchWorkspaceBinaryPreview(liveSession.id, liveReadPath, {
         signal,
         maxBytes: DOC_VIEW_MAX_BYTES,
       });
@@ -422,7 +421,7 @@ export function TaskBoardDocumentsViewer({
           {liveSession && canReadLive ? (
             <Link
               {...boardExitProps()}
-              to={`/c/${encodeURIComponent(liveSession.id)}?${new URLSearchParams({ file: effectivePath })}`}
+              to={`/c/${encodeURIComponent(liveSession.id)}?${new URLSearchParams({ file: liveReadPath })}`}
               className="tb-docs-btn tb-docs-btn--link"
             >
               <ExternalLinkIcon size={13} />
@@ -535,7 +534,7 @@ export function TaskBoardDocumentsViewer({
             <Spinner />
             <span>{t("docs.viewer.loading")}</span>
           </div>
-        ) : !canReadLive && (binary || !canReadHostFileState) ? (
+        ) : !canReadLive && (binary || !canReadGit) ? (
           <div className="tb-docs-viewer-notice">
             <p>
               {t(
@@ -619,10 +618,9 @@ export function TaskBoardDocumentsViewer({
               </div>
             )}
             <div className="min-h-0 flex-1 overflow-auto">
-              {(textQuery.data?.fromGit || textQuery.data?.fromHostState) &&
-              file.kind === "html" ? (
+              {!binary && textQuery.data?.fromGit && file.kind === "html" ? (
                 <iframe
-                  title={textQuery.data.fromGit ? t("docs.viewer.gitHtmlPreview") : file.name}
+                  title={t("docs.viewer.gitHtmlPreview")}
                   srcDoc={GIT_HTML_HEAD + textQuery.data.fileContent.content}
                   sandbox=""
                   referrerPolicy="no-referrer"
@@ -631,7 +629,7 @@ export function TaskBoardDocumentsViewer({
               ) : (
                 <CodeViewer
                   conversationId={liveSession?.id ?? ""}
-                  path={effectivePath}
+                  path={liveReadPath}
                   fileQuery={codeViewerFileQuery}
                   binaryQuery={binary ? codeViewerBinaryQuery : undefined}
                   comments={EMPTY_COMMENTS}

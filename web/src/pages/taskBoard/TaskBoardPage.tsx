@@ -104,13 +104,12 @@ import {
   type StoppedListProps,
 } from "./TaskBoardStopped";
 import {
-  isMovingState,
   isStoppedState,
   sessionActivityState,
   useSessionHoldClock,
   useStoppedSessions,
 } from "./taskBoardLiveness";
-import type { SessionScope } from "./taskBoardSessionData";
+import { isMovingBoardSession, type SessionScope } from "./taskBoardSessionData";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
 import { BoardTabState, useBoardTabMemory, useBoardTabState } from "./taskBoardTabState";
 import { BOARD_OPEN_ITEM_PARAM, BoardLayers } from "./taskBoardLayers";
@@ -375,19 +374,13 @@ function TaskBoardContent({
   const sessionActions = useBoardSessionActions(actionRows);
   const viewerId = getCurrentUserId();
   const movingRows = useMemo(() => {
+    const sessionMap = new Map(sessions.map((row) => [row.id, row]));
     const offlineHosts = new Set(
       (system.data?.hosts ?? []).filter((h) => h.state === "offline").map((h) => h.host_id),
     );
-    const items = sessions.filter((row) => {
-      if (row.owner != null && row.owner !== viewerId) return false;
-      const state = sessionActivityState(row, activityNow);
-      if (state) return isMovingState(state);
-      const hid = row.effective_host_id ?? row.host_id;
-      const hostOnline =
-        (row.hostObservation?.hostOnline ?? row.host_online) !== false &&
-        (!hid || !offlineHosts.has(hid));
-      return !row.archived && row.status !== "archived" && row.status === "running" && hostOnline;
-    });
+    const items = sessions.filter((row) =>
+      isMovingBoardSession(row, sessionMap, offlineHosts, viewerId, activityNow),
+    );
     items.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
     return items;
   }, [sessions, system.data?.hosts, viewerId, activityNow]);
@@ -966,7 +959,6 @@ function TaskBoardContent({
             unattendedTasks={visibleUnattended}
             renderUnattendedActions={renderUnattendedActions}
             hiddenUnattended={unattended.length - visibleUnattended.length}
-            onOpenMoving={() => openSessionScope("move")}
             updatePreferences={updatePreferences}
             saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
