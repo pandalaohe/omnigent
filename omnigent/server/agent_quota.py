@@ -955,7 +955,6 @@ class AgentQuotaService:
         *,
         now: float,
         project: bool,
-        replace_empty: bool = False,
     ) -> None:
         with self._lock:
             self._note_display_locked(
@@ -965,7 +964,6 @@ class AgentQuotaService:
                 snapshot,
                 now=now,
                 project=project,
-                replace_empty=replace_empty,
             )
 
     def _note_display_locked(

@@ -99,10 +99,13 @@ try:
 except OSError:
     code = 127
 if status_file:
-    tmp = f"{status_file}.tmp"
-    with open(tmp, "w", encoding="ascii") as fh:
-        fh.write(str(code))
-    os.replace(tmp, status_file)
+    try:
+        tmp = f"{status_file}.tmp"
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write(str(code))
+        os.replace(tmp, status_file)
+    except OSError:
+        code = 1
 os.close(1)
 os.close(2)
 sys.stdin.buffer.read()
@@ -665,16 +668,17 @@ async def probe_antigravity(
                     proc.stdin.write(b"1")
                     await proc.stdin.drain()
                     await asyncio.gather(*readers)
-                    if IS_WINDOWS or not status_file.is_file():
+                    if IS_WINDOWS:
                         proc.stdin.close()
                         await proc.wait()
                         returncode = proc.returncode
-                    else:
-                        returncode = int(status_file.read_text(encoding="ascii").strip())
+                    elif status_file.is_file():
+                        with contextlib.suppress(ValueError):
+                            returncode = int(status_file.read_text(encoding="ascii").strip())
                 finally:
-                    for reader in readers:
-                        reader.cancel()
-                    await asyncio.gather(*readers, return_exceptions=True)
+                    # Signal the verified group or close the job synchronously before any await
+                    # in finally so a second cancellation cannot skip process cleanup.
+                    deadline = time.monotonic() + _REAP_SECONDS
                     if job is not None:
                         job.close()
                     elif IS_WINDOWS:
@@ -682,18 +686,21 @@ async def probe_antigravity(
                             with contextlib.suppress(ProcessLookupError):
                                 proc.kill()
                         proc.stdin.close()
-                        with contextlib.suppress(TimeoutError):
-                            await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
                     else:
-                        # Deliver the verified group signal before bounded fallback work so
-                        # AccessDenied census failures, normal exit survivors, or busy
-                        # executors cannot leave descendants alive or stall past teardown.
-                        deadline = time.monotonic() + _REAP_SECONDS
                         if proc.returncode is None:
                             with contextlib.suppress(ProcessLookupError, PermissionError):
                                 if os.getpgid(proc.pid) == proc.pid:
                                     os.killpg(proc.pid, signal.SIGKILL)
                         proc.stdin.close()
+                    for reader in readers:
+                        reader.cancel()
+                    await asyncio.gather(*readers, return_exceptions=True)
+                    if job is not None:
+                        pass
+                    elif IS_WINDOWS:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
+                    else:
                         remaining = max(0.0, deadline - time.monotonic())
                         with contextlib.suppress(TimeoutError, PermissionError):
                             await asyncio.wait_for(

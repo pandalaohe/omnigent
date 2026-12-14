@@ -259,6 +259,8 @@ def test_antigravity_supervisor_detaches_child_stdin_while_control_pipe_open(
     monkeypatch,
 ):
     import os
+    import selectors
+    import signal
 
     child_code = "import sys; data = sys.stdin.buffer.read(); sys.exit(0 if data == b'' else 9)"
     proc = subprocess.Popen(
@@ -274,19 +276,40 @@ def test_antigravity_supervisor_detaches_child_stdin_while_control_pipe_open(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
     try:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         proc.stdin.write(b"1")
         proc.stdin.flush()
-        # The supervisor closes stdout/stderr after the child completes even with stdin still open.
-        assert proc.stdout.read() == b""
-        assert proc.stderr.read() == b""
+        # Read closed pipes with a bounded deadline; clean up session if DEVNULL regresses.
+        out = bytearray()
+        err = bytearray()
+        deadline = time.monotonic() + 5.0
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ, out)
+            sel.register(proc.stderr, selectors.EVENT_READ, err)
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    raise AssertionError(
+                        "child blocked reading inherited stdin instead of DEVNULL"
+                    )
+                for key, _ in sel.select(timeout=remaining):
+                    chunk = os.read(key.fd, 4096)
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                    else:
+                        key.data.extend(chunk)
+        assert out == b""
+        assert err == b""
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
     finally:
         if proc.poll() is None:
-            proc.kill()
+            with __import__("contextlib").suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5)
 
     captured: list[tuple[tuple[object, ...], dict[str, object]]] = []
@@ -361,13 +384,63 @@ async def test_antigravity_teardown_signals_group_despite_psutil_access_denied_a
             probe.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await probe
-            # Probe teardown must complete before blocked cleanup work is released.
+            # Backstop must never be reached; probe teardown must finish with executor blocked.
+            assert not deadline.expired()
             assert not blocked.is_set()
         finally:
             blocked.set()
             if not probe.done():
                 probe.cancel()
                 await asyncio.gather(probe, return_exceptions=True)
+    assert _process_stopped(int(pid_file.read_text()))
+
+
+@pytest.mark.posix_only
+async def test_antigravity_output_cap_disconnect_during_reader_join_kills_group(
+    tmp_path, monkeypatch
+):
+    pid_file = tmp_path / "cap.pid"
+    cli = tmp_path / "agy"
+    cli.write_text(
+        f'#!/bin/sh\nsleep 60 &\nprintf "%s" "$!" > "{pid_file}.tmp"\n'
+        f'mv "{pid_file}.tmp" "{pid_file}"\nprintf "%0100d" 0\nwait\n'
+    )
+    cli.chmod(0o700)
+    real_gather = asyncio.gather
+    cancel_injected = False
+    probe: asyncio.Task[list[AccountUsage]]
+
+    async def cancel_on_cleanup_gather(*coros, **kwargs):
+        nonlocal cancel_injected
+        if kwargs.get("return_exceptions") and not cancel_injected:
+            cancel_injected = True
+            probe.cancel()
+        return await real_gather(*coros, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", cancel_on_cleanup_gather)
+    probe = asyncio.create_task(
+        usage_limits.probe_antigravity(str(cli), timeout_s=5, max_output_bytes=32)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    assert cancel_injected
+    assert _process_stopped(int(pid_file.read_text()))
+
+
+@pytest.mark.posix_only
+async def test_antigravity_missing_status_keeps_supervisor_alive_and_fails(
+    tmp_path, antigravity_reply
+):
+    pid_file = tmp_path / "orphan.pid"
+    cli = tmp_path / "agy"
+    cli.write_text(
+        f'#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf "%s" "$!" > "{pid_file}.tmp"\n'
+        f'mv "{pid_file}.tmp" "{pid_file}"\nmkdir -p supervisor.code.tmp\n'
+        f"printf '%s' '{json.dumps(antigravity_reply)}'\n"
+    )
+    cli.chmod(0o700)
+    with pytest.raises(usage_limits.ProbeError, match=r"^parse_error$"):
+        await usage_limits.probe_antigravity(str(cli), timeout_s=5)
     assert _process_stopped(int(pid_file.read_text()))
 
 
@@ -421,6 +494,25 @@ def test_antigravity_note_usage_updates_both_buckets_under_one_lock(monkeypatch)
     )
     service.note_antigravity_usage("local", "host-1", buckets_one)
 
+    real_lock = service._lock
+    acquires = 0
+
+    class CountingLock:
+        def __enter__(self) -> bool:
+            nonlocal acquires
+            acquires += 1
+            return real_lock.__enter__()
+
+        def __exit__(self, *args: object) -> None:
+            real_lock.__exit__(*args)
+
+        def acquire(self, *args: object, **kwargs: object) -> bool:
+            return real_lock.acquire(*args, **kwargs)
+
+        def release(self) -> None:
+            real_lock.release()
+
+    service._lock = CountingLock()
     snapshots_seen: list[tuple[bool, tuple[float | None, float | None]]] = []
     real_note = service._note_display_locked
 
@@ -429,10 +521,10 @@ def test_antigravity_note_usage_updates_both_buckets_under_one_lock(monkeypatch)
         contended: list[bool] = []
 
         def try_lock():
-            acquired = service._lock.acquire(blocking=False)
+            acquired = real_lock.acquire(blocking=False)
             contended.append(acquired)
             if acquired:
-                service._lock.release()
+                real_lock.release()
 
         probe_thread = threading.Thread(target=try_lock)
         probe_thread.start()
@@ -461,6 +553,7 @@ def test_antigravity_note_usage_updates_both_buckets_under_one_lock(monkeypatch)
         }
     )
     service.note_antigravity_usage("local", "host-1", buckets_two)
+    assert acquires == 1
     assert snapshots_seen == [(True, (55.0, 10.0)), (True, (55.0, 77.0))]
 
 
