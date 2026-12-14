@@ -48,6 +48,9 @@ from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_colu
     flush_cockroachdb_schema_change,
     sqlite_ddl_savepoint,
 )
+from omnigent.db.migrations.versions.a97c20261213_add_scheduled_run_lead_notices import (
+    preflight_deeper_downgrade,
+)
 
 revision: str = "a99c20261214"
 down_revision: str | Sequence[str] | None = "a98c20261213"
@@ -55,7 +58,6 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
-_FOCUS_STATE_OPEN = 3
 
 _TABLE_INDEXES: tuple[tuple[str, tuple[tuple[str, list[str]], ...]], ...] = (
     (
@@ -724,6 +726,7 @@ def downgrade() -> None:
                 "Discussion records remain present; purge populated discussions "
                 "before downgrading discussion tables."
             )
+    preflight_deeper_downgrade()
 
     with sqlite_ddl_savepoint("a99_downgrade"):
         flush_cockroachdb_schema_change()
