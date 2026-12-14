@@ -20179,6 +20179,33 @@
               }
             ],
             "title": "Web Stable Id"
+          },
+          "workflow_receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Server-recorded journal entry and elicitation IDs for an accepted workflow answer.",
+            "title": "Workflow Receipt"
+          },
+          "workflow_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plan entry this message belongs to, when scoped.",
+            "title": "Workflow Run Id"
           }
         },
         "required": [
