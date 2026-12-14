@@ -121,8 +121,6 @@ async def test_antigravity_starts_windows_cli_only_inside_a_hidden_job(
 
     async def spawn(*args, **kwargs):
         assert args[4] == "agy.exe"
-        assert "stdin=subprocess.DEVNULL" in args[3]
-        assert "CREATE_NO_WINDOW" in args[3]
         assert kwargs["creationflags"] & 0x08000000
         assert kwargs["stdin"] == asyncio.subprocess.PIPE
         assert Path(kwargs["env"]["BROWSER"]).name == "rundll32.cmd"
@@ -254,6 +252,216 @@ async def test_antigravity_timeout_stops_a_child_holding_stdout(
         probe.cancel()
         await asyncio.gather(probe, return_exceptions=True)
     assert _process_stopped(int(pid_file.read_text()))
+
+
+@pytest.mark.posix_only
+def test_antigravity_supervisor_detaches_child_stdin_while_control_pipe_open(
+    monkeypatch,
+):
+    import os
+
+    child_code = "import sys; data = sys.stdin.buffer.read(); sys.exit(0 if data == b'' else 9)"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            usage_limits._AG_SUPERVISOR,
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(b"1")
+        proc.stdin.flush()
+        # The supervisor closes stdout/stderr after the child completes even with stdin still open.
+        assert proc.stdout.read() == b""
+        assert proc.stderr.read() == b""
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    captured: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(
+        subprocess, "call", lambda *args, **kwargs: captured.append((args, kwargs)) or 0
+    )
+    monkeypatch.setattr(sys, "argv", ["supervisor", "agy.exe", "--print"])
+    fake_stdin = SimpleNamespace(buffer=SimpleNamespace(read=lambda n=-1: b"1" if n == 1 else b""))
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+    monkeypatch.setattr(os, "close", lambda _fd: None)
+    with pytest.raises(SystemExit) as exc:
+        exec(compile(usage_limits._AG_SUPERVISOR, "<supervisor>", "exec"), {})
+    assert exc.value.code == 0
+    assert captured == [
+        ((["agy.exe", "--print"],), {"stdin": subprocess.DEVNULL, "creationflags": 0x08000000})
+    ]
+
+
+@pytest.mark.posix_only
+async def test_antigravity_normal_exit_stops_descendant_after_closing_outputs(
+    tmp_path, antigravity_reply
+):
+    pid_file = tmp_path / "descendant.pid"
+    cli = tmp_path / "agy"
+    cli.write_text(
+        f'#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf "%s" "$!" > "{pid_file}.tmp"\n'
+        f"mv \"{pid_file}.tmp\" \"{pid_file}\"\nprintf '%s' '{json.dumps(antigravity_reply)}'\n"
+    )
+    cli.chmod(0o700)
+    assert len(await usage_limits.probe_antigravity(str(cli), timeout_s=5)) == 2
+    assert _process_stopped(int(pid_file.read_text()))
+
+
+@pytest.mark.posix_only
+async def test_antigravity_teardown_signals_group_despite_psutil_access_denied_and_hung_executor(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from omnigent.inner import _proc
+
+    pid_file = tmp_path / "child.pid"
+    cli = tmp_path / "agy"
+    cli.write_text(
+        f'#!/bin/sh\nsleep 60 &\nprintf "%s" "$!" > "{pid_file}.tmp"\n'
+        f'mv "{pid_file}.tmp" "{pid_file}"\nwait\n'
+    )
+    cli.chmod(0o700)
+
+    def deny_psutil(*_args, **_kwargs):
+        raise psutil.AccessDenied(0)
+
+    release = asyncio.get_running_loop().run_in_executor
+    blocked = threading.Event()
+
+    async def stuck_to_thread(func, *args, **kwargs):
+        await release(None, blocked.wait)
+        return func(*args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_proc.psutil, "Process", deny_psutil)
+        scoped.setattr(asyncio, "to_thread", stuck_to_thread)
+        scoped.setattr(usage_limits, "_REAP_SECONDS", 0.25)
+        deadline = asyncio.timeout(20)
+        scoped.setattr(usage_limits, "timeout", lambda _seconds: deadline)
+        probe = asyncio.create_task(usage_limits.probe_antigravity(str(cli)))
+        try:
+            while not (pid_file.is_file() or probe.done()):
+                await asyncio.sleep(0.05)
+            assert pid_file.is_file()
+            probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+            # Probe teardown must complete before blocked cleanup work is released.
+            assert not blocked.is_set()
+        finally:
+            blocked.set()
+            if not probe.done():
+                probe.cancel()
+                await asyncio.gather(probe, return_exceptions=True)
+    assert _process_stopped(int(pid_file.read_text()))
+
+
+def test_antigravity_frame_bounds_resets_at_to_supported_utc_range():
+    from omnigent.host.frames import (
+        HostAntigravityUsageFrame,
+        decode_host_frame,
+        encode_host_frame,
+    )
+
+    frame = decode_host_frame(
+        json.dumps(
+            {
+                "kind": "host.antigravity_usage",
+                "buckets": {
+                    "gemini": {"5h": {"percent_used": 10.0, "resets_at": 1793988000.0}},
+                    "claude-gpt": {"7d": {"percent_used": 20.0, "resets_at": None}},
+                },
+            }
+        )
+    )
+    assert isinstance(frame, HostAntigravityUsageFrame)
+    for bad in (1e308, datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp() + 100.0):
+        payload = json.dumps(
+            {
+                "kind": "host.antigravity_usage",
+                "buckets": {
+                    "gemini": {"5h": {"percent_used": 10.0, "resets_at": bad}},
+                    "claude-gpt": {},
+                },
+            }
+        )
+        with pytest.raises(ValueError):
+            decode_host_frame(payload)
+    assert encode_host_frame(frame)
+
+
+def test_antigravity_note_usage_updates_both_buckets_under_one_lock(monkeypatch):
+    import threading
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.host.frames import AntigravityUsageBuckets
+    from omnigent.server.agent_quota import AgentQuotaService
+
+    service = AgentQuotaService(None, None, None, None, None)
+    buckets_one = AntigravityUsageBuckets.model_validate(
+        {
+            "gemini": {"5h": {"percent_used": 10.0, "resets_at": 1793988000.0}},
+            "claude-gpt": {"5h": {"percent_used": 10.0, "resets_at": 1793988000.0}},
+        }
+    )
+    service.note_antigravity_usage("local", "host-1", buckets_one)
+
+    snapshots_seen: list[tuple[bool, tuple[float | None, float | None]]] = []
+    real_note = service._note_display_locked
+
+    def spy_locked(*args, **kwargs):
+        real_note(*args, **kwargs)
+        contended: list[bool] = []
+
+        def try_lock():
+            acquired = service._lock.acquire(blocking=False)
+            contended.append(acquired)
+            if acquired:
+                service._lock.release()
+
+        probe_thread = threading.Thread(target=try_lock)
+        probe_thread.start()
+        probe_thread.join(timeout=2)
+        snapshots_seen.append(
+            (
+                contended == [False],
+                tuple(
+                    entry["snapshot"]["windows"][0]["used_percent"]
+                    if (
+                        entry := service._display.get(
+                            (current_workspace_id(), "local", "host-1", f"antigravity:{b}")
+                        )
+                    )
+                    else None
+                    for b in ("gemini", "claude-gpt")
+                ),
+            )
+        )
+
+    monkeypatch.setattr(service, "_note_display_locked", spy_locked)
+    buckets_two = AntigravityUsageBuckets.model_validate(
+        {
+            "gemini": {"5h": {"percent_used": 55.0, "resets_at": 1793988000.0}},
+            "claude-gpt": {"5h": {"percent_used": 77.0, "resets_at": 1793988000.0}},
+        }
+    )
+    service.note_antigravity_usage("local", "host-1", buckets_two)
+    assert snapshots_seen == [(True, (55.0, 10.0)), (True, (55.0, 77.0))]
 
 
 def test_claude_usage_keeps_account_and_model_windows_only():

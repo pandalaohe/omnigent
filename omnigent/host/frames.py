@@ -27,6 +27,7 @@ import re
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import UTC, datetime
 from enum import Enum
 from os import PathLike
 from typing import Annotated, Any, Literal, NoReturn, cast
@@ -624,11 +625,18 @@ class HostClaudeUsageFrame:
     claude_usage: _JsonObject
 
 
+_MAX_UTC_TIMESTAMP = math.nextafter(
+    datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC).timestamp(), 0.0
+)
+
+
 class AntigravityQuotaWindow(BaseModel):
     model_config = ConfigDict(strict=True)
 
     percent_used: Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
-    resets_at: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+    resets_at: Annotated[float, Field(gt=0, le=_MAX_UTC_TIMESTAMP, allow_inf_nan=False)] | None = (
+        None
+    )
 
 
 class AntigravityUsageBuckets(BaseModel):

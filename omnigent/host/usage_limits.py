@@ -90,6 +90,7 @@ _AG_SIGN_IN = (
 # group rooted while a descendant holds either output pipe open.
 _AG_SUPERVISOR = """
 import os, subprocess, sys
+status_file = os.environ.pop("_AG_STATUS_FILE", None)
 if sys.stdin.buffer.read(1) != b'1':
     sys.exit(1)
 try:
@@ -97,6 +98,11 @@ try:
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 except OSError:
     code = 127
+if status_file:
+    tmp = f"{status_file}.tmp"
+    with open(tmp, "w", encoding="ascii") as fh:
+        fh.write(str(code))
+    os.replace(tmp, status_file)
 os.close(1)
 os.close(2)
 sys.stdin.buffer.read()
@@ -609,9 +615,14 @@ async def probe_antigravity(
         output = (stdout + stderr).lower()
         return any(marker in output for marker in _AG_SIGN_IN)
 
+    returncode: int | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="omnigent-ag-usage-") as cwd:
             scratch = Path(cwd)
+            env = _antigravity_usage_environment(scratch)
+            status_file = scratch / "supervisor.code"
+            if not IS_WINDOWS:
+                env["_AG_STATUS_FILE"] = str(status_file)
             async with timeout(timeout_s):
                 proc = await create_subprocess_exec(
                     sys.executable,
@@ -626,7 +637,7 @@ async def probe_antigravity(
                     "--output-format",
                     "json",
                     cwd=cwd,
-                    env=_antigravity_usage_environment(scratch),
+                    env=env,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -654,40 +665,50 @@ async def probe_antigravity(
                     proc.stdin.write(b"1")
                     await proc.stdin.drain()
                     await asyncio.gather(*readers)
-                    proc.stdin.close()
-                    await proc.wait()
+                    if IS_WINDOWS or not status_file.is_file():
+                        proc.stdin.close()
+                        await proc.wait()
+                        returncode = proc.returncode
+                    else:
+                        returncode = int(status_file.read_text(encoding="ascii").strip())
                 finally:
                     for reader in readers:
                         reader.cancel()
                     await asyncio.gather(*readers, return_exceptions=True)
                     if job is not None:
                         job.close()
-                    elif proc.returncode is None:
-                        if IS_WINDOWS:
-                            # Without a job, the supervisor never received its launch byte.
+                    elif IS_WINDOWS:
+                        if proc.returncode is None:
                             with contextlib.suppress(ProcessLookupError):
                                 proc.kill()
-                        else:
-                            try:
-                                await asyncio.to_thread(kill_tree, proc)
-                            except PermissionError:
-                                # Sandboxed hosts can still signal the supervisor's own group
-                                # when the system-wide process census is unavailable.
-                                with contextlib.suppress(ProcessLookupError):
-                                    if (
-                                        proc.returncode is None
-                                        and os.getpgid(proc.pid) == proc.pid
-                                    ):
-                                        os.killpg(proc.pid, signal.SIGKILL)
-                    proc.stdin.close()
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
+                        proc.stdin.close()
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
+                    else:
+                        # Deliver the verified group signal before bounded fallback work so
+                        # AccessDenied census failures, normal exit survivors, or busy
+                        # executors cannot leave descendants alive or stall past teardown.
+                        deadline = time.monotonic() + _REAP_SECONDS
+                        if proc.returncode is None:
+                            with contextlib.suppress(ProcessLookupError, PermissionError):
+                                if os.getpgid(proc.pid) == proc.pid:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                        proc.stdin.close()
+                        remaining = max(0.0, deadline - time.monotonic())
+                        with contextlib.suppress(TimeoutError, PermissionError):
+                            await asyncio.wait_for(
+                                asyncio.to_thread(kill_tree, proc), timeout=remaining
+                            )
+                        remaining = max(0.0, deadline - time.monotonic())
+                        if proc.returncode is None:
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(proc.wait(), timeout=remaining)
     except TimeoutError:
         # Some CLI versions print the sign-in prompt and wait despite closed stdin.
         raise ProbeError("signed_out" if signed_out() else "timeout") from None
     except (OSError, NotImplementedError):
         raise ProbeError("unsupported") from None
-    if proc.returncode == 0:
+    if returncode == 0:
         try:
             return normalize_antigravity_usage(bytes(stdout), datetime.now(UTC))
         except ProbeError as exc:
@@ -696,7 +717,7 @@ async def probe_antigravity(
     failure = (stdout + stderr).lower()
     if signed_out():
         raise ProbeError("signed_out")
-    if proc.returncode == 127 or any(
+    if returncode == 127 or any(
         marker in failure for marker in (b"unknown flag", b"unknown option", b"unknown command")
     ):
         raise ProbeError("unsupported")
