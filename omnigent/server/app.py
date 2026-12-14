@@ -3531,7 +3531,7 @@ def create_app(
         install_background_title_coordinator(background_title_coordinator)
         discussion_coordinator = getattr(app_inst.state, "discussion_coordinator", None)
         unregister_discussion_hooks = None
-        discussion_flag_off_sweep = None
+        discussion_worker = None
         if discussion_coordinator is not None:
             from omnigent.server.discussions.coordinator import DiscussionSessionHooks
             from omnigent.server.feature_flags import Feature as _DiscFeature
@@ -3543,11 +3543,31 @@ def create_app(
                     loop=asyncio.get_running_loop(),
                 )
             )
-            if not app_inst.state.feature_flags.enabled(_DiscFeature.DISCUSSIONS):
-                discussion_flag_off_sweep = asyncio.create_task(
-                    discussion_coordinator.adjourn_on_feature_disabled_sweep(),
-                    name="discussion-flag-off-sweep",
-                )
+
+            async def _run_discussion_worker() -> None:
+                while True:
+                    try:
+                        if app_inst.state.feature_flags.enabled(_DiscFeature.DISCUSSIONS):
+                            await discussion_coordinator.run_once()
+                            await discussion_coordinator.wait_for_tick(1.0)
+                        else:
+                            (
+                                _adj,
+                                remaining,
+                            ) = await discussion_coordinator.adjourn_on_feature_disabled_pass()
+                            if remaining <= 0:
+                                return
+                            await asyncio.sleep(2.0)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.exception("Discussion coordinator worker pass failed")
+                        await asyncio.sleep(2.0)
+
+            discussion_worker = asyncio.create_task(
+                _run_discussion_worker(),
+                name="discussion-coordinator-worker",
+            )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
@@ -3633,10 +3653,10 @@ def create_app(
                     await runner_work_expiry
             if factory_notifications is not None:
                 await factory_notifications.stop()
-            if discussion_flag_off_sweep is not None:
-                discussion_flag_off_sweep.cancel()
+            if discussion_worker is not None:
+                discussion_worker.cancel()
                 with suppress(asyncio.CancelledError):
-                    await discussion_flag_off_sweep
+                    await discussion_worker
             if unregister_discussion_hooks is not None:
                 unregister_discussion_hooks()
             if unregister_factory_instructions is not None:

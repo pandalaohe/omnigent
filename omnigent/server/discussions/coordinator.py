@@ -5,17 +5,21 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import re
+import threading
 import time
 import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.discussion_models import DISCUSSION_SUMMARY_MAX_BYTES
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.discussions.evidence import derive_and_save_evidence
 from omnigent.server.discussions.store import SqlAlchemyDiscussionStore
 from omnigent.server.discussions.types import (
     ALLOWED_ANSWER_CHOICES,
+    ArtifactState,
     DeferredTransition,
     DiscussionAskRecord,
     DiscussionContributionRecord,
@@ -29,6 +33,7 @@ from omnigent.server.discussions.types import (
     Stance,
     WakeState,
     WakeTurnPhase,
+    encode_json_bytes,
 )
 from omnigent.server.discussions.wakes import DiscussionWakeDispatcher
 from omnigent.server.session_hooks import SessionHooks
@@ -40,6 +45,59 @@ _LEASE_TTL_S = 60
 _ALLOWED_STANCES_CONTRIBUTE = frozenset(
     {"propose", "agree", "object", "clarify", "interject_reply"}
 )
+
+
+_EVIDENCE_ID_RE = re.compile(r"^E([1-9]\d*)$")
+_CLOSING_SUMMARY_LIST_FIELDS = frozenset(
+    {
+        "settled_points",
+        "contested_points",
+        "dissent",
+        "open_objections",
+        "gaps",
+        "follow_ups",
+    }
+)
+_CLOSING_SUMMARY_FIELDS = _CLOSING_SUMMARY_LIST_FIELDS | frozenset(
+    {"evidence_ids", "stats", "auto_assembled"}
+)
+
+
+def _validate_closing_summary(raw: dict[str, Any], *, ev_ids: list[str]) -> dict[str, Any]:
+    """Validate and normalize moderator-supplied closing summary without exceeding DB limits."""
+    unknown = set(raw.keys()) - _CLOSING_SUMMARY_FIELDS
+    if unknown:
+        raise OmnigentError(
+            f"Unsupported closing_summary field(s): {sorted(unknown)!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    out: dict[str, Any] = {}
+    for field in _CLOSING_SUMMARY_LIST_FIELDS:
+        if field in raw and raw[field] is not None:
+            val = raw[field]
+            if not isinstance(val, list):
+                raise OmnigentError(
+                    f"closing_summary.{field} must be a list",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            out[field] = val
+    if "stats" in raw and raw["stats"] is not None:
+        if not isinstance(raw["stats"], dict):
+            raise OmnigentError(
+                "closing_summary.stats must be an object",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        out["stats"] = raw["stats"]
+    out["evidence_ids"] = list(ev_ids)
+    out["auto_assembled"] = False
+    try:
+        encode_json_bytes(out, max_bytes=DISCUSSION_SUMMARY_MAX_BYTES, label="closing_summary")
+    except (TypeError, ValueError) as exc:
+        raise OmnigentError(
+            f"Invalid closing_summary payload: {exc}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    return out
 
 
 def _now_ms() -> int:
@@ -184,6 +242,83 @@ class DiscussionCoordinator:
         self._clock_ms = clock_ms or _now_ms
         # Per-discussion queued user interjections (also persisted via API response).
         self._pending_interjections: dict[tuple[int, str, str], list[str]] = {}
+        self._wakeup_event: asyncio.Event | None = None
+        self._wakeup_loop: asyncio.AbstractEventLoop | None = None
+        self._notified = False
+
+    def notify(self) -> None:
+        """Wake any active background worker waiting in :meth:`wait_for_tick`."""
+        self._notified = True
+        ev = self._wakeup_event
+        loop = self._wakeup_loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            loop.call_soon_threadsafe(ev.set)
+
+    async def wait_for_tick(self, timeout_s: float) -> None:
+        """Wait until notified or *timeout_s* elapses."""
+        loop = asyncio.get_running_loop()
+        if self._wakeup_event is None or self._wakeup_loop is not loop:
+            self._wakeup_event = asyncio.Event()
+            self._wakeup_loop = loop
+        if self._notified:
+            self._notified = False
+            self._wakeup_event.clear()
+            return
+        try:
+            await asyncio.wait_for(self._wakeup_event.wait(), timeout=timeout_s)
+        except TimeoutError:
+            pass
+        finally:
+            self._notified = False
+            self._wakeup_event.clear()
+
+    async def run_once(
+        self, *, reclaim_older_than_ms: int = 300_000, batch_limit: int = 200
+    ) -> int:
+        """Run one bounded tick across all active discussions and reclaim stale artifacts."""
+        active_statuses = (
+            DiscussionStatus.STARTING,
+            DiscussionStatus.RUNNING,
+            DiscussionStatus.PAUSED,
+            DiscussionStatus.ASKING,
+            DiscussionStatus.CLOSING,
+        )
+        ticked = 0
+        cursor: str | None = None
+        seen_workspaces: set[int] = {current_workspace_id()}
+        while True:
+            page = await asyncio.to_thread(
+                self._store.sweep_discussions_all_workspaces,
+                statuses=active_statuses,
+                limit=batch_limit,
+                after=cursor,
+            )
+            for ws_id, did in page.items:
+                seen_workspaces.add(ws_id)
+                with workspace_scope(ws_id):
+                    await self.tick_discussion(did)
+                ticked += 1
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+
+        cutoff_ms = self._clock_ms() - reclaim_older_than_ms
+        for ws_id in sorted(seen_workspaces):
+            with workspace_scope(ws_id):
+                await asyncio.to_thread(
+                    self._store.reclaim_stale_writing_artifacts,
+                    older_than_ms=cutoff_ms,
+                    batch_limit=batch_limit,
+                )
+        return ticked
 
     def start_discussion(
         self,
@@ -522,6 +657,8 @@ class DiscussionCoordinator:
         cites: Sequence[str] = (),
         ops: Sequence[dict[str, Any]] = (),
         evidence_refs: Sequence[dict[str, str]] = (),
+        wake_id: str | None = None,
+        caller_runner_id: str | None = None,
     ) -> DiscussionContributionRecord:
         """Accept a seat's contribution if wake/turn/status fence matches, else log provenance."""
         now = self._clock_ms()
@@ -546,6 +683,14 @@ class DiscussionCoordinator:
             rejection_reason = f"discussion_{disc.status.wire}"
         elif wake is None or wake.state != WakeState.LIVE:
             rejection_reason = "no_live_wake"
+        elif wake_id is not None and wake.wake_id != wake_id:
+            rejection_reason = "stale_wake_id"
+        elif (
+            caller_runner_id is not None
+            and wake.runner_id is not None
+            and wake.runner_id != caller_runner_id
+        ):
+            rejection_reason = "runner_mismatch"
         elif wake.turn_token != turn_token:
             rejection_reason = "stale_turn_token"
         elif wake.turn_phase not in (WakeTurnPhase.MEMBER, WakeTurnPhase.INTERJECT):
@@ -568,6 +713,12 @@ class DiscussionCoordinator:
             )
 
         assert wake is not None
+        await self._validate_evidence_cites(discussion_id, cites)
+        for op in ops:
+            op_cites = op.get("cites") if isinstance(op, dict) else None
+            if isinstance(op_cites, (list, tuple)):
+                await self._validate_evidence_cites(discussion_id, [str(c) for c in op_cites])
+
         saved_ev_ids: list[str] = []
         for ref in evidence_refs:
             item_id = str(ref.get("item_id") or "")
@@ -621,6 +772,20 @@ class DiscussionCoordinator:
             discussion_updates=updates or None,
         )
 
+    async def _validate_evidence_cites(self, discussion_id: str, cites: Sequence[str]) -> None:
+        for raw_cite in cites:
+            m = _EVIDENCE_ID_RE.fullmatch(raw_cite)
+            if m is None:
+                raise OmnigentError(
+                    f"Invalid evidence citation: {raw_cite!r}", code=ErrorCode.INVALID_INPUT
+                )
+            ev_num = int(m.group(1))
+            ev = await asyncio.to_thread(self._store.get_evidence, discussion_id, ev_num)
+            if ev is None or ev.artifact_state != ArtifactState.COMMITTED:
+                raise OmnigentError(
+                    f"Unknown evidence citation: {raw_cite!r}", code=ErrorCode.INVALID_INPUT
+                )
+
     async def handle_moderate(
         self,
         *,
@@ -631,6 +796,8 @@ class DiscussionCoordinator:
         ops: Sequence[dict[str, Any]] = (),
         owes: dict[str, str] | None = None,
         closing_summary: dict[str, Any] | None = None,
+        wake_id: str | None = None,
+        caller_runner_id: str | None = None,
     ) -> DiscussionRecord:
         """Accept moderator synthesis or closing turn under single transition table."""
         now = self._clock_ms()
@@ -665,6 +832,14 @@ class DiscussionCoordinator:
             rejection_reason = f"not_closing:{disc.status.wire}"
         elif wake is None or wake.state != WakeState.LIVE:
             rejection_reason = "no_live_wake"
+        elif wake_id is not None and wake.wake_id != wake_id:
+            rejection_reason = "stale_wake_id"
+        elif (
+            caller_runner_id is not None
+            and wake.runner_id is not None
+            and wake.runner_id != caller_runner_id
+        ):
+            rejection_reason = "runner_mismatch"
         elif wake.turn_token != turn_token:
             rejection_reason = "stale_turn_token"
         elif wake.turn_phase != expected_phase:
@@ -691,7 +866,7 @@ class DiscussionCoordinator:
             )
             ev_ids = [ev.evidence_id for ev in evidence_page.items]
             summary_dict = (
-                dict(closing_summary)
+                _validate_closing_summary(closing_summary, ev_ids=ev_ids)
                 if closing_summary is not None
                 else _assemble_summary(disc, seats, ev_ids, auto_assembled=False)
             )
@@ -737,8 +912,21 @@ class DiscussionCoordinator:
                 ensure_obligations=True,
                 release_active_guards=True,
             )
-            assert adj is not None
+            if adj is None:
+                raise OmnigentError("Closing transition conflicted", code=ErrorCode.CONFLICT)
             return adj
+
+        member_letters = {s.letter for s in seats if s.role == SeatRole.MEMBER}
+        if owes is not None:
+            for k, v in owes.items():
+                if k not in member_letters or not isinstance(v, str):
+                    raise OmnigentError(
+                        f"Invalid synthesis owes target: {k!r}", code=ErrorCode.INVALID_INPUT
+                    )
+        for op in ops:
+            op_cites = op.get("cites") if isinstance(op, dict) else None
+            if isinstance(op_cites, (list, tuple)):
+                await self._validate_evidence_cites(discussion_id, [str(c) for c in op_cites])
 
         # Synthesis phase: record contribution & mark wake settled cleanly.
         await asyncio.to_thread(
@@ -778,10 +966,11 @@ class DiscussionCoordinator:
         if gen is None:
             raise OmnigentError("Could not acquire coordinator lease", code=ErrorCode.CONFLICT)
         refreshed = await asyncio.to_thread(self._store.get_discussion, discussion_id)
-        assert refreshed is not None
+        if refreshed is None:
+            raise OmnigentError("Discussion not found", code=ErrorCode.NOT_FOUND)
 
         if refreshed.status in (DiscussionStatus.PAUSED, DiscussionStatus.ASKING):
-            next_dec, _ = _apply_record_ops(
+            next_dec, changed = _apply_record_ops(
                 refreshed.decision,
                 queued_ops,
                 by_seat=mod.letter,
@@ -798,6 +987,8 @@ class DiscussionCoordinator:
                 discussion_updates={
                     "decision_version": next_ver,
                     "decision": next_dec,
+                    "consecutive_skipped_syntheses": 0,
+                    "consecutive_no_change": 0 if changed else refreshed.consecutive_no_change + 1,
                     "pending_owes": dict(owes or {}),
                     "deferred_transition": DeferredTransition.POST_SYNTHESIS,
                 },
@@ -889,22 +1080,46 @@ class DiscussionCoordinator:
         seats = await asyncio.to_thread(self._store.list_seats, discussion_id)
         members = [s for s in seats if s.role == SeatRole.MEMBER]
 
-        # Dispatch owing members that are ready and have no active wake.
+        # Dispatch owing members that are ready and have no active wake (2-attempt cap).
         for member in members:
             if (
                 member.owes_round
                 and member.state not in (SeatState.GAP, SeatState.DONE, SeatState.SPEAKING)
                 and member.active_wake_id is None
             ):
-                await self._dispatcher.dispatch_wake(
-                    discussion=disc,
-                    seat=member,
-                    all_seats=seats,
-                    turn_phase=WakeTurnPhase.MEMBER,
-                    attempt_no=await self._next_attempt_no(disc.id, member.letter, disc.round),
-                    deadline_at=now + disc.settings.turn_timeout_s * 1000,
-                    now_ms=now,
-                )
+                attempt_no = await self._next_attempt_no(disc.id, member.letter, disc.round)
+                dispatched_member = None
+                if attempt_no <= 2:
+                    dispatched_member = await self._dispatcher.dispatch_wake(
+                        discussion=disc,
+                        seat=member,
+                        all_seats=seats,
+                        turn_phase=WakeTurnPhase.MEMBER,
+                        attempt_no=attempt_no,
+                        deadline_at=now + disc.settings.turn_timeout_s * 1000,
+                        now_ms=now,
+                    )
+                if attempt_no > 2 or (
+                    dispatched_member is None
+                    and await self._next_attempt_no(disc.id, member.letter, disc.round) > 2
+                ):
+                    await asyncio.to_thread(
+                        self._store.apply_coordinator_transition,
+                        disc.id,
+                        expected_lease_generation=gen,
+                        now_ms=now,
+                        seat_updates=[
+                            (
+                                member.letter,
+                                {
+                                    "state": SeatState.GAP,
+                                    "owes_round": False,
+                                    "active_wake_id": None,
+                                    "owes_reason": "dispatch_failed",
+                                },
+                            )
+                        ],
+                    )
 
         # Re-read seats to decide round synthesis vs all-member-gap.
         seats = await asyncio.to_thread(self._store.list_seats, discussion_id)
@@ -925,21 +1140,32 @@ class DiscussionCoordinator:
         if mod is None or mod.state == SeatState.GAP:
             return await self._run_synthesis_fallback(disc, seats, gen=gen, now_ms=now)
         if mod.active_wake_id is None:
-            await self._dispatcher.dispatch_wake(
-                discussion=disc,
-                seat=mod,
-                all_seats=seats,
-                turn_phase=WakeTurnPhase.SYNTHESIS,
-                attempt_no=await self._next_attempt_no(
-                    disc.id, mod.letter, disc.round, phase=WakeTurnPhase.SYNTHESIS
-                ),
-                deadline_at=now + disc.settings.turn_timeout_s * 1000,
-                now_ms=now,
+            mod_attempt = await self._next_attempt_no(
+                disc.id, mod.letter, disc.round, phase=WakeTurnPhase.SYNTHESIS
             )
+            dispatched_mod = None
+            if mod_attempt <= 2:
+                dispatched_mod = await self._dispatcher.dispatch_wake(
+                    discussion=disc,
+                    seat=mod,
+                    all_seats=seats,
+                    turn_phase=WakeTurnPhase.SYNTHESIS,
+                    attempt_no=mod_attempt,
+                    deadline_at=now + disc.settings.turn_timeout_s * 1000,
+                    now_ms=now,
+                )
+            if mod_attempt > 2 or (
+                dispatched_mod is None
+                and await self._next_attempt_no(
+                    disc.id, mod.letter, disc.round, phase=WakeTurnPhase.SYNTHESIS
+                )
+                > 2
+            ):
+                return await self._run_synthesis_fallback(disc, seats, gen=gen, now_ms=now)
         return await asyncio.to_thread(self._store.get_discussion, discussion_id)
 
-    async def adjourn_on_feature_disabled_sweep(self, *, batch_limit: int = 200) -> int:
-        """Sweep all workspaces and adjourn active discussions when Feature.DISCUSSIONS is off."""
+    async def adjourn_on_feature_disabled_pass(self, *, batch_limit: int = 200) -> tuple[int, int]:
+        """Adjourn active discussions across workspaces; return ``(adjourned, remaining)``."""
         now = self._clock_ms()
         count = 0
         cursor: str | None = None
@@ -977,7 +1203,7 @@ class DiscussionCoordinator:
                     summary = _assemble_summary(
                         disc, seats, [e.evidence_id for e in ev_page.items], auto_assembled=True
                     )
-                    await asyncio.to_thread(
+                    res = await asyncio.to_thread(
                         self._store.apply_coordinator_transition,
                         did,
                         expected_lease_generation=gen,
@@ -993,10 +1219,21 @@ class DiscussionCoordinator:
                         ensure_obligations=True,
                         release_active_guards=True,
                     )
-                    count += 1
+                    if res is not None:
+                        count += 1
             if not page.has_more:
                 break
             cursor = page.next_cursor
+        rem = await asyncio.to_thread(
+            self._store.sweep_discussions_all_workspaces,
+            statuses=active_statuses,
+            limit=batch_limit,
+        )
+        return count, len(rem.items)
+
+    async def adjourn_on_feature_disabled_sweep(self, *, batch_limit: int = 200) -> int:
+        """Sweep all workspaces and adjourn active discussions when Feature.DISCUSSIONS is off."""
+        count, _remaining = await self.adjourn_on_feature_disabled_pass(batch_limit=batch_limit)
         return count
 
     async def reconcile_turn_end_fallback(
@@ -1115,8 +1352,13 @@ class DiscussionCoordinator:
         now_ms: int,
     ) -> None:
         del seats
-        wakes_page = await asyncio.to_thread(self._store.list_wakes, disc.id, limit=200)
-        for w in wakes_page.items:
+        active_wakes = await asyncio.to_thread(
+            self._store.list_wakes_for_scope,
+            disc.id,
+            states=(WakeState.INTENT, WakeState.LIVE),
+            limit=200,
+        )
+        for w in active_wakes:
             if w.state in (WakeState.INTENT, WakeState.LIVE) and now_ms >= w.deadline_at:
                 await self._dispatcher.interrupt_wake(w, now_ms=now_ms)
                 if w.turn_phase == WakeTurnPhase.SYNTHESIS:
@@ -1155,8 +1397,13 @@ class DiscussionCoordinator:
         *,
         now_ms: int,
     ) -> None:
-        wakes_page = await asyncio.to_thread(self._store.list_wakes, disc.id, limit=200)
-        for w in wakes_page.items:
+        active_wakes = await asyncio.to_thread(
+            self._store.list_wakes_for_scope,
+            disc.id,
+            states=(WakeState.INTENT, WakeState.LIVE),
+            limit=200,
+        )
+        for w in active_wakes:
             if w.state not in (WakeState.INTENT, WakeState.LIVE) or now_ms < w.deadline_at:
                 continue
             await self._dispatcher.interrupt_wake(w, now_ms=now_ms)
@@ -1172,7 +1419,7 @@ class DiscussionCoordinator:
                         now_ms=now_ms,
                         expected_states=(WakeState.FENCED,),
                     )
-                    await self._dispatcher.dispatch_wake(
+                    retried = await self._dispatcher.dispatch_wake(
                         discussion=disc,
                         seat=seat,
                         all_seats=seats,
@@ -1181,6 +1428,39 @@ class DiscussionCoordinator:
                         deadline_at=now_ms + disc.settings.turn_timeout_s * 1000,
                         now_ms=now_ms,
                     )
+                    if (
+                        retried is None
+                        and await self._next_attempt_no(
+                            disc.id, w.seat_letter, w.round, phase=w.turn_phase
+                        )
+                        > 2
+                    ):
+                        if w.turn_phase == WakeTurnPhase.SYNTHESIS:
+                            await self._run_synthesis_fallback(
+                                disc, seats, gen=disc.lease_generation, now_ms=now_ms
+                            )
+                        elif w.turn_phase == WakeTurnPhase.CLOSING:
+                            await self._finalize_auto_closing(
+                                disc, seats, gen=disc.lease_generation, now_ms=now_ms
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                self._store.apply_coordinator_transition,
+                                disc.id,
+                                expected_lease_generation=disc.lease_generation,
+                                now_ms=now_ms,
+                                seat_updates=[
+                                    (
+                                        w.seat_letter,
+                                        {
+                                            "state": SeatState.GAP,
+                                            "owes_round": False,
+                                            "active_wake_id": None,
+                                            "owes_reason": "dispatch_failed",
+                                        },
+                                    )
+                                ],
+                            )
             else:
                 if w.turn_phase == WakeTurnPhase.SYNTHESIS:
                     await self._run_synthesis_fallback(
@@ -1415,15 +1695,9 @@ class DiscussionCoordinator:
             expected_lease_generation=gen,
             now_ms=now_ms,
             discussion_updates=updates,
+            open_ask_hit_limits=sorted(hit_limits),
         )
-        await asyncio.to_thread(
-            self._store.open_ask,
-            discussion_id=disc.id,
-            starting_session_id=disc.starting_session_id,
-            hit_limits=sorted(hit_limits),
-            now_ms=now_ms,
-        )
-        return (await asyncio.to_thread(self._store.get_discussion, disc.id)) or res or disc
+        return res or disc
 
     async def _advance_round(
         self,
@@ -1524,8 +1798,12 @@ class DiscussionCoordinator:
         mod = next((s for s in seats if s.role == SeatRole.MODERATOR), None)
         if mod is None or mod.state == SeatState.GAP or disc.stop_reason == "seats_unavailable":
             return await self._finalize_auto_closing(disc, seats, gen=gen, now_ms=now_ms)
-        wakes = await asyncio.to_thread(self._store.list_wakes, disc.id, limit=200)
-        closing_wakes = [w for w in wakes.items if w.turn_phase == WakeTurnPhase.CLOSING]
+        closing_wakes = await asyncio.to_thread(
+            self._store.list_wakes_for_scope,
+            disc.id,
+            turn_phase=WakeTurnPhase.CLOSING,
+            limit=200,
+        )
         live_closing = [w for w in closing_wakes if w.state in (WakeState.INTENT, WakeState.LIVE)]
         for w in live_closing:
             if now_ms >= w.deadline_at:
@@ -1533,16 +1811,23 @@ class DiscussionCoordinator:
                 if w.attempt_no >= 2:
                     return await self._finalize_auto_closing(disc, seats, gen=gen, now_ms=now_ms)
         if not live_closing and len(closing_wakes) < 2:
+            next_attempt = len(closing_wakes) + 1
             dispatched = await self._dispatcher.dispatch_wake(
                 discussion=disc,
                 seat=mod,
                 all_seats=seats,
                 turn_phase=WakeTurnPhase.CLOSING,
-                attempt_no=len(closing_wakes) + 1,
+                attempt_no=next_attempt,
                 deadline_at=now_ms + disc.settings.turn_timeout_s * 1000,
                 now_ms=now_ms,
             )
-            if dispatched is None and len(closing_wakes) >= 1:
+            if (
+                dispatched is None
+                and await self._next_attempt_no(
+                    disc.id, mod.letter, disc.round, phase=WakeTurnPhase.CLOSING
+                )
+                > 2
+            ):
                 return await self._finalize_auto_closing(disc, seats, gen=gen, now_ms=now_ms)
         elif not live_closing and len(closing_wakes) >= 2:
             return await self._finalize_auto_closing(disc, seats, gen=gen, now_ms=now_ms)
@@ -1585,13 +1870,13 @@ class DiscussionCoordinator:
         *,
         phase: WakeTurnPhase = WakeTurnPhase.MEMBER,
     ) -> int:
-        wakes = await asyncio.to_thread(self._store.list_wakes, discussion_id, limit=200)
-        matching = [
-            w
-            for w in wakes.items
-            if w.seat_letter == seat_letter and w.round == round_num and w.turn_phase == phase
-        ]
-        return len(matching) + 1
+        return await asyncio.to_thread(
+            self._store.next_wake_attempt_no,
+            discussion_id,
+            seat_letter=seat_letter,
+            round_num=round_num,
+            turn_phase=phase,
+        )
 
 
 class DiscussionSessionHooks(SessionHooks):
@@ -1605,12 +1890,17 @@ class DiscussionSessionHooks(SessionHooks):
     ) -> None:
         self._coordinator = coordinator
         self._loop = loop
+        self._bounds_lock = threading.Lock()
+        self._capture_bounds: dict[str, tuple[int | None, str | None]] = {}
 
     def cost_delta(self, conversation: Any, owner_id: str | None, delta_usd: float) -> None:
         del conversation, owner_id, delta_usd
 
     def turn_end(self, conversation: Any, owner_id: str | None, status: str) -> None:
         del owner_id
+        wake = self._coordinator._store.get_live_wake_for_session(conversation.id)
+        if wake is None:
+            return
         self._dispatch_fallback(conversation, status=status)
 
     def capture_turn_end(
@@ -1623,8 +1913,13 @@ class DiscussionSessionHooks(SessionHooks):
         last_item_id: str | None,
         capture_current: bool = False,
     ) -> Any:
-        del owner_id, before_position, last_item_id, capture_current
-        return store.get_conversation(session_id)
+        del owner_id, capture_current
+        conv = store.get_conversation(session_id)
+        if conv is None:
+            return None
+        with self._bounds_lock:
+            self._capture_bounds[session_id] = (before_position, last_item_id)
+        return conv
 
     def stored_turn_end(
         self,
@@ -1634,7 +1929,18 @@ class DiscussionSessionHooks(SessionHooks):
         store: ConversationStore,
     ) -> None:
         del owner_id
-        final_text = _extract_latest_assistant_text(store, conversation.id)
+        with self._bounds_lock:
+            before_position, last_item_id = self._capture_bounds.pop(conversation.id, (None, None))
+        wake = self._coordinator._store.get_live_wake_for_session(conversation.id)
+        if wake is None:
+            return
+        final_text = _extract_latest_assistant_text(
+            store,
+            conversation.id,
+            expected_response_id=wake.response_id,
+            before_position=before_position,
+            last_item_id=last_item_id,
+        )
         self._dispatch_fallback(conversation, status=status, final_text=final_text)
 
     def _dispatch_fallback(
@@ -1644,30 +1950,85 @@ class DiscussionSessionHooks(SessionHooks):
         status: str,
         final_text: str = "",
     ) -> None:
-        coro = self._coordinator.reconcile_turn_end_fallback(
-            conversation.id, final_text, status=status
-        )
-        if self._loop is not None and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(coro, self._loop)
+        async def _run() -> None:
+            if await self._coordinator.reconcile_turn_end_fallback(
+                conversation.id, final_text, status=status
+            ):
+                self._coordinator.notify()
+
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+        if loop is not None and loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                loop.create_task(_run())
+            else:
+                asyncio.run_coroutine_threadsafe(_run(), loop)
         else:
+            coro = _run()
             try:
                 asyncio.run(coro)
             except RuntimeError:
+                coro.close()
                 _logger.debug("Skipping fallback reconcile without event loop")
 
 
-def _extract_latest_assistant_text(store: ConversationStore, session_id: str) -> str:
-    page = store.list_items(session_id, limit=10, order="desc")
+def _extract_latest_assistant_text(
+    store: ConversationStore,
+    session_id: str,
+    *,
+    expected_response_id: str | None = None,
+    before_position: int | None = None,
+    last_item_id: str | None = None,
+) -> str:
+    if expected_response_id:
+        page = store.list_items(
+            session_id,
+            limit=20,
+            order="desc",
+            type="message",
+            before_position=before_position,
+            response_id=expected_response_id,
+        )
+    else:
+        page = store.list_items(
+            session_id,
+            limit=20,
+            order="desc",
+            type="message",
+            before_position=before_position,
+        )
+    seen_boundary = last_item_id is None or any(it.id == last_item_id for it in page.data)
+    active_scan = last_item_id is None or not seen_boundary
     for item in page.data:
-        if (
-            item.type == "message"
-            and isinstance(item.data, dict)
-            and item.data.get("role") == "assistant"
-        ):
-            blocks = item.data.get("content") or []
-            parts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict)]
-            if any(parts):
-                return "\n".join(parts)
+        if not active_scan:
+            if item.id == last_item_id:
+                active_scan = True
+            else:
+                continue
+        if item.type != "message":
+            continue
+        data = item.data
+        role = data.get("role") if isinstance(data, dict) else getattr(data, "role", None)
+        if role != "assistant":
+            continue
+        blocks = (
+            data.get("content") if isinstance(data, dict) else getattr(data, "content", None)
+        ) or []
+        parts = [
+            str(b.get("text") or "")
+            for b in blocks
+            if isinstance(b, dict) and isinstance(b.get("text"), str)
+        ]
+        if any(parts):
+            return "\n".join(parts)
     return ""
 
 

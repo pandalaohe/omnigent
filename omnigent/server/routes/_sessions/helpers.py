@@ -11767,6 +11767,8 @@ class _SessionEventDispatchResult:
     delivery_outcome: str | None = None
     accepted: bool | None = None
     rejected: str | None = None
+    response_id: str | None = None
+    turn_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.accepted is None:

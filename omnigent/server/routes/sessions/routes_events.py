@@ -7081,6 +7081,10 @@ def register_events_routes(
             response["native_receipt_pending"] = True
         if dispatch.item_id is not None:
             response["item_id"] = dispatch.item_id
+        if getattr(dispatch, "response_id", None) is not None:
+            response["response_id"] = dispatch.response_id
+        if getattr(dispatch, "turn_id", None) is not None:
+            response["turn_id"] = dispatch.turn_id
         # Native-terminal web message: hand back the pending-input id. It
         # identifies the snapshot's replayed bubble on rebind and is the
         # cleared_pending_id the consume event carries to drop it. Clients

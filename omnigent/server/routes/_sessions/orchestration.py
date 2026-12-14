@@ -12287,6 +12287,7 @@ async def _forward_event_to_runner(
     resolved_question_content: list[dict[str, Any]] | None = None,
     attention_hub: Any | None = None,
     discussion_wake: Mapping[str, Any] | None = None,
+    turn_identity_out: dict[str, str] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12552,7 +12553,11 @@ async def _forward_event_to_runner(
             "generation": discussion_wake.get("generation", 0),
             "turn_phase": discussion_wake.get("turn_phase"),
             "seat_letter": discussion_wake.get("seat_letter"),
+            "ephemeral_evidence": list(discussion_wake.get("ephemeral_evidence") or []),
         }
+        if isinstance(body.data.get("stable_id"), str):
+            runner_body.setdefault("input_id", body.data["stable_id"])
+            runner_body.setdefault("turn_id", f"turn_{body.data['stable_id']}")
     if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
         runner_body["runtime_notice"] = True
     if approval_notice:
@@ -13105,6 +13110,13 @@ async def _forward_event_to_runner(
             await apply_input_identity(persisted_items[0].id)
         if persisted_items is None:
             raise RuntimeError("persisted_items missing after runner acceptance")
+        if turn_identity_out is not None:
+            if getattr(persisted_items[0], "response_id", None):
+                turn_identity_out["response_id"] = str(persisted_items[0].response_id)
+            if isinstance(runner_body.get("turn_id"), str) and runner_body["turn_id"]:
+                turn_identity_out["turn_id"] = str(runner_body["turn_id"])
+            if isinstance(runner_body.get("input_id"), str) and runner_body["input_id"]:
+                turn_identity_out["input_id"] = str(runner_body["input_id"])
         launched_model_seq = _next_launched_model_seq(session_id)
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
@@ -14420,6 +14432,7 @@ async def _dispatch_session_event_to_runner_impl(
     live_change = _live_settings_change(session_id) if confirmed_settings_turn else None
     guard = live_change.lock if live_change is not None else contextlib.nullcontext()
     sdk_delivery_outcomes: list[str] = []
+    sdk_turn_identity: dict[str, str] = {}
     async with guard:
         if confirmed_settings_turn:
             # A settings PATCH can finish while this input awaits admission.
@@ -14491,6 +14504,7 @@ async def _dispatch_session_event_to_runner_impl(
                 notice_input_delivery=notice_input_delivery or None,
                 attention_hub=attention_hub,
                 discussion_wake=discussion_wake,
+                turn_identity_out=sdk_turn_identity,
                 **resolved_options,
             )
             sdk_notice_forwarded = True
@@ -14532,6 +14546,8 @@ async def _dispatch_session_event_to_runner_impl(
         item_id=item_id,
         pending_id=None,
         delivery_outcome=sdk_delivery_outcomes[0] if sdk_delivery_outcomes else None,
+        response_id=sdk_turn_identity.get("response_id"),
+        turn_id=sdk_turn_identity.get("turn_id"),
     )
 
 

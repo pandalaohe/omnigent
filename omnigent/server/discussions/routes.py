@@ -66,6 +66,7 @@ class DiscussionActionRequest(BaseModel):
 class ContributeToolRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=128)
     turn_token: str = Field(..., min_length=1, max_length=128)
+    wake_id: str | None = Field(default=None, min_length=1, max_length=128)
     stance: Literal["propose", "agree", "object", "clarify", "interject_reply"]
     text: str = Field(..., min_length=1)
     cites: list[str] = Field(default_factory=list)
@@ -76,6 +77,7 @@ class ContributeToolRequest(BaseModel):
 class ModerateToolRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=128)
     turn_token: str = Field(..., min_length=1, max_length=128)
+    wake_id: str | None = Field(default=None, min_length=1, max_length=128)
     phase: Literal["synthesis", "closing"]
     ops: list[dict[str, Any]] = Field(default_factory=list)
     owes: dict[str, str] | None = None
@@ -109,13 +111,14 @@ def _require_session_perm(
         )
 
 
-def _require_bound_runner_for_session(request: Request, conv: Any) -> None:
+def _require_bound_runner_for_session(request: Request, conv: Any) -> str:
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token:
         raise OmnigentError("Bound runner token required", code=ErrorCode.FORBIDDEN)
     runner_id = getattr(conv, "runner_id", None)
     if not isinstance(runner_id, str) or token_bound_runner_id(token) != runner_id:
         raise OmnigentError("Runner is not bound to this seat session", code=ErrorCode.FORBIDDEN)
+    return runner_id
 
 
 def create_discussions_router(
@@ -203,6 +206,7 @@ def create_discussions_router(
             settings=settings,
             seat_specs=seat_specs,
         )
+        coordinator.notify()
         return await asyncio.to_thread(
             render_discussion_record_for_viewer,
             discussion=disc,
@@ -284,7 +288,7 @@ def create_discussions_router(
                 "You do not have read access to the source session for this evidence",
                 code=ErrorCode.FORBIDDEN,
             )
-        full_bytes = await asyncio.to_thread(store.read_evidence_full, discussion_id, ev_num)
+        full_bytes = await asyncio.to_thread(store.read_evidence_full_for_record, ev)
         return {
             "id": ev.evidence_id,
             "full_text": full_bytes.decode("utf-8", errors="replace"),
@@ -353,19 +357,26 @@ def create_discussions_router(
         )
         if body.action == "pause":
             updated = await coordinator.pause(discussion_id)
+            coordinator.notify()
             return {"status": updated.status.wire}
         if body.action == "resume":
             updated = await coordinator.resume(discussion_id)
+            coordinator.notify()
             return {"status": updated.status.wire}
         if body.action == "end":
             updated = await coordinator.end(discussion_id)
+            coordinator.notify()
             return {"status": updated.status.wire}
         if body.action == "interject":
             if not body.target or not body.text:
                 raise OmnigentError(
                     "interject requires target and text", code=ErrorCode.INVALID_INPUT
                 )
-            return await coordinator.interject(discussion_id, target=body.target, text=body.text)
+            interj_res = await coordinator.interject(
+                discussion_id, target=body.target, text=body.text
+            )
+            coordinator.notify()
+            return interj_res
         if not body.ask_id or not body.choice:
             raise OmnigentError(
                 "answer_ask requires ask_id and choice", code=ErrorCode.INVALID_INPUT
@@ -378,6 +389,7 @@ def create_discussions_router(
             minutes=body.minutes,
             user_id=user_id,
         )
+        coordinator.notify()
         return {
             "ask_id": ans_ask.ask_id,
             "ask_status": ans_ask.status.wire,
@@ -393,7 +405,7 @@ def create_discussions_router(
         seat_conv = await asyncio.to_thread(conversation_store.get_conversation, body.session_id)
         if seat_conv is None:
             raise OmnigentError("Seat session not found", code=ErrorCode.NOT_FOUND)
-        _require_bound_runner_for_session(request, seat_conv)
+        caller_runner_id = _require_bound_runner_for_session(request, seat_conv)
         contrib = await coordinator.handle_contribute(
             discussion_id=discussion_id,
             session_id=body.session_id,
@@ -403,7 +415,10 @@ def create_discussions_router(
             cites=body.cites,
             ops=body.ops,
             evidence_refs=body.evidence,
+            wake_id=body.wake_id,
+            caller_runner_id=caller_runner_id,
         )
+        coordinator.notify()
         return {
             "accepted": True,
             "contribution_id": contrib.id,
@@ -419,7 +434,7 @@ def create_discussions_router(
         seat_conv = await asyncio.to_thread(conversation_store.get_conversation, body.session_id)
         if seat_conv is None:
             raise OmnigentError("Moderator session not found", code=ErrorCode.NOT_FOUND)
-        _require_bound_runner_for_session(request, seat_conv)
+        caller_runner_id = _require_bound_runner_for_session(request, seat_conv)
         updated = await coordinator.handle_moderate(
             discussion_id=discussion_id,
             session_id=body.session_id,
@@ -428,7 +443,10 @@ def create_discussions_router(
             ops=body.ops,
             owes=body.owes,
             closing_summary=body.closing_summary,
+            wake_id=body.wake_id,
+            caller_runner_id=caller_runner_id,
         )
+        coordinator.notify()
         return {
             "accepted": True,
             "status": updated.status.wire,

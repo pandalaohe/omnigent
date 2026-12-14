@@ -9300,7 +9300,12 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
 
-    async def _cancel_inprocess_turn(conv_id: str, *, settle_grace_s: float = 0.0) -> bool:
+    async def _cancel_inprocess_turn(
+        conv_id: str,
+        *,
+        settle_grace_s: float = 0.0,
+        expected_turn_epoch: int | None = None,
+    ) -> bool:
         """Request cancellation and report whether a live turn was found."""
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
         # the None sentinel — driven by the AP request's consumption of
@@ -9311,6 +9316,8 @@ def create_runner_app(
             return False
         target = _active_turns.get(conv_id)
         turn_epoch = _turn_bind_epoch.get(conv_id, 0)
+        if expected_turn_epoch is not None and turn_epoch != expected_turn_epoch:
+            return False
         if isinstance(target, asyncio.Task) and target.done():
             # A done Task is a corpse, not a live turn. Leaving it wedges every
             # ``conv in _active_turns`` liveness check (the buffer gate would strand
@@ -9334,7 +9341,8 @@ def create_runner_app(
         if isinstance(target, asyncio.Task):
             if settle_grace_s > 0:
                 await asyncio.wait({target}, timeout=settle_grace_s)
-            await _cancel_active_turn(conv_id, expected_task=target)
+            if expected_turn_epoch is None or _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
+                await _cancel_active_turn(conv_id, expected_task=target)
         return True
 
     async def _interrupt_session_turn(
@@ -9345,20 +9353,31 @@ def create_runner_app(
         expected_response_id: str | None = None,
     ) -> Response:
         # Compare-and-interrupt (#2): refuse to interrupt a subsequent turn.
-        active_identity = _turn_identities.get(session_id) or {}
-        active_response = _live_response_id.get(session_id)
-        if expected_turn_id is not None and active_identity.get("turn_id") != expected_turn_id:
+        has_expectation = (
+            expected_turn_id is not None
+            or expected_input_id is not None
+            or expected_response_id is not None
+        )
+
+        def _turn_identity_matches() -> bool:
+            active_identity = _turn_identities.get(session_id) or {}
+            active_response = _live_response_id.get(session_id)
+            if expected_turn_id is not None and active_identity.get("turn_id") != expected_turn_id:
+                return False
+            if (
+                expected_input_id is not None
+                and active_identity.get("input_id") != expected_input_id
+            ):
+                return False
+            if expected_response_id is not None and active_response != expected_response_id:
+                return False
+            return True
+
+        if not _turn_identity_matches():
             return JSONResponse(
                 status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
             )
-        if expected_input_id is not None and active_identity.get("input_id") != expected_input_id:
-            return JSONResponse(
-                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
-            )
-        if expected_response_id is not None and active_response != expected_response_id:
-            return JSONResponse(
-                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
-            )
+        expected_epoch = _turn_bind_epoch.get(session_id) if has_expectation else None
         # A Claude pane parked on a question may otherwise appear idle.
         prompt_pending = session_id in _claude_prompt_waiters
         _recovery_blocked_sessions.add(session_id)
@@ -9371,8 +9390,14 @@ def create_runner_app(
         codex_startup_stopped = _native_interrupt_runner.take_codex_startup_stop(session_id)
         if response is not None:
             return response
+        if has_expectation and not _turn_identity_matches():
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
         if await _cancel_inprocess_turn(
-            session_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+            session_id,
+            settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S,
+            expected_turn_epoch=expected_epoch,
         ):
             await _settle_codex_native_stop(session_id)
             return Response(status_code=204)
@@ -11969,6 +11994,23 @@ def create_runner_app(
         _disc_cap_gen = (
             int(_turn_disc_cap.get("generation", 0)) if isinstance(_turn_disc_cap, dict) else 0
         )
+        if isinstance(_turn_disc_cap, dict):
+            _eph = _turn_disc_cap.get("ephemeral_evidence")
+            if isinstance(_eph, list) and _eph:
+                _eph_lines = [
+                    f"- {ev.get('id', '?')}: {ev.get('title', '')} — {ev.get('excerpt', '')}"
+                    for ev in _eph
+                    if isinstance(ev, dict)
+                ]
+                if _eph_lines:
+                    _base_instr = str(harness_body.get("instructions") or "")
+                    _eph_block = (
+                        "## Ephemeral Discussion Evidence (turn-only context)\n"
+                        + "\n".join(_eph_lines)
+                    )
+                    harness_body["instructions"] = (
+                        f"{_base_instr}\n\n{_eph_block}" if _base_instr else _eph_block
+                    )
 
         async def _ensure_session_builtin_tool_schemas(
             *,

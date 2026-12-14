@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -32,6 +33,22 @@ _logger = logging.getLogger(__name__)
 def harness_supports_builtin_tools(harness: str | None) -> bool:
     """Return False when *harness* is a native CLI TUI lacking builtin tool grants."""
     return not is_native_harness(harness)
+
+
+def wake_input_id(
+    discussion_id: str,
+    *,
+    round_num: int,
+    seat_letter: str,
+    turn_phase: WakeTurnPhase,
+    attempt_no: int,
+) -> str:
+    """Return a deterministic 32-hex UUID compatible with runner event ``stable_id``."""
+    raw = (
+        f"omnigent:discussion_wake:{discussion_id}:r{round_num}"
+        f":{seat_letter}:{turn_phase.wire}:a{attempt_no}"
+    )
+    return uuid.uuid5(uuid.NAMESPACE_URL, raw).hex
 
 
 class DiscussionWakeDispatcher:
@@ -87,7 +104,7 @@ class DiscussionWakeDispatcher:
         if is_move_claim(conv.runner_id) or not start_allowed(conv):
             return None
         startup = getattr(self._app.state, "startup_inputs", None) if self._app else None
-        if startup is not None and startup.accepts(conv, self._app):
+        if startup is not None and await startup.accepts(conv, self._app):
             return None
 
         acting_user = (
@@ -101,32 +118,57 @@ class DiscussionWakeDispatcher:
             else None
         )
         effective_harness = getattr(conv, "harness_override", None)
+        if not effective_harness:
+            from omnigent.server.routes._sessions.helpers import _resolve_harness_async
+
+            agent_store = getattr(self._app.state, "agent_store", None) if self._app else None
+            agent_cache = getattr(self._app.state, "agent_cache", None) if self._app else None
+            effective_harness = await _resolve_harness_async(
+                conv, agent_store=agent_store, agent_cache=agent_cache
+            )
         text_only = seat.text_only or not harness_supports_builtin_tools(effective_harness)
 
-        input_id = (
-            f"disc_{discussion.id}_r{discussion.round}_{seat.letter}"
-            f"_{turn_phase.wire}_a{attempt_no}"
-        )
-        wake = await asyncio.to_thread(
-            self._store.create_wake_intent,
-            discussion_id=discussion.id,
-            starting_session_id=discussion.starting_session_id,
-            seat_letter=seat.letter,
-            session_id=seat.session_id,
-            round_num=discussion.round,
-            turn_phase=turn_phase,
-            attempt_no=attempt_no,
-            input_id=input_id,
-            text_only=text_only,
-            deadline_at=deadline_at,
-            now_ms=now_ms,
-            expected_lease_generation=discussion.lease_generation,
-            capability_generation=0 if text_only else capability_generation,
-        )
+        wake: DiscussionWakeRecord | None = None
+        if seat.active_wake_id is not None:
+            existing = await asyncio.to_thread(self._store.get_wake, seat.active_wake_id)
+            if existing is not None:
+                if existing.state == WakeState.LIVE:
+                    return existing
+                if existing.state == WakeState.INTENT:
+                    if existing.round != discussion.round or existing.turn_phase != turn_phase:
+                        return None
+                    wake = existing
+
+        if wake is None:
+            input_id = wake_input_id(
+                discussion.id,
+                round_num=discussion.round,
+                seat_letter=seat.letter,
+                turn_phase=turn_phase,
+                attempt_no=attempt_no,
+            )
+            wake = await asyncio.to_thread(
+                self._store.create_wake_intent,
+                discussion_id=discussion.id,
+                starting_session_id=discussion.starting_session_id,
+                seat_letter=seat.letter,
+                session_id=seat.session_id,
+                round_num=discussion.round,
+                turn_phase=turn_phase,
+                attempt_no=attempt_no,
+                input_id=input_id,
+                text_only=text_only,
+                deadline_at=deadline_at,
+                now_ms=now_ms,
+                expected_lease_generation=discussion.lease_generation,
+                capability_generation=0 if text_only else capability_generation,
+            )
         if wake is None:
             return None
         if wake.state == WakeState.LIVE:
             return wake
+        if wake.state != WakeState.INTENT:
+            return None
 
         contributions = await asyncio.to_thread(
             self._store.list_contributions, discussion.id, limit=200
@@ -201,6 +243,9 @@ class DiscussionWakeDispatcher:
                 expected_states=(WakeState.INTENT,),
             )
             return None
+        if not forwarded:
+            # Queued locally on server (pending_id only): keep INTENT until forwarded or expired.
+            return wake
 
         response_id = (
             str(result["response_id"])
@@ -226,6 +271,7 @@ class DiscussionWakeDispatcher:
             response_id=response_id,
             turn_id=turn_id,
             now_ms=now_ms,
+            expected_lease_generation=discussion.lease_generation,
         )
         return live or wake
 
@@ -248,7 +294,10 @@ class DiscussionWakeDispatcher:
                     _forward_session_change_to_runner,
                 )
 
-                payload: dict[str, Any] = {"type": "interrupt"}
+                payload: dict[str, Any] = {
+                    "type": "interrupt",
+                    "expected_wake_id": wake.wake_id,
+                }
                 if wake.turn_id is not None:
                     payload["expected_turn_id"] = wake.turn_id
                 if wake.input_id:

@@ -9486,7 +9486,9 @@ async def _execute_discussion_tool(
             return json.dumps({"error": "sys_discussion_moderate phase mismatch"})
 
     endpoint = "contribute" if tool_name == "sys_discussion_contribute" else "moderate"
-    payload = {**args, "session_id": conversation_id}
+    payload: dict[str, object] = {**args, "session_id": conversation_id}
+    if isinstance(discussion_capability.get("wake_id"), str):
+        payload["wake_id"] = discussion_capability["wake_id"]
     try:
         response = await server_client.post(
             f"/v1/discussions/{_route_identifier(did, 'Discussion')}/{endpoint}",
