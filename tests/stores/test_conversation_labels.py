@@ -863,10 +863,27 @@ def test_wait_store_mutations_use_conv_engine_locking_flag(
         id="w-lock", session_id=conv.id, summary="lock flag check", deadline_at=100
     )
     upserts = encode_wait_spec_labels(spec) | {WAIT_META_KEY: '{"id":"w-lock"}'}
+    conv_flag = conversation_store._supports_for_update
+    assert conv_flag is (conversation_store._conv_engine.dialect.name != "sqlite")
     orig_meta_flag = conversation_store._meta_supports_for_update
-    assert conversation_store._supports_for_update is False
-    # Prior to the fix, SQLite failed with syntax error when _meta_supports_for_update=True.
-    conversation_store._meta_supports_for_update = True
+    # Invert _meta_supports_for_update relative to _supports_for_update: wait writes
+    # target the conversation engine and must obey _supports_for_update, not meta.
+    conversation_store._meta_supports_for_update = not conv_flag
+    conv_selects: list[str] = []
+
+    def capture(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: object,
+    ) -> None:
+        normalized = statement.replace("`", "").replace('"', "").upper()
+        if "SELECT" in normalized and "FROM CONVERSATIONS " in normalized:
+            conv_selects.append(normalized)
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
     try:
         armed = conversation_store.arm_wait_labels(
             conv.id,
@@ -886,7 +903,10 @@ def test_wait_store_mutations_use_conv_engine_locking_flag(
             new_state_raw=raw_state,
         )
         assert res == "ok"
-        assert conversation_store.get_conversation(conv.id).labels.get(WAIT_SPEC_KEY) is not None
-        assert conversation_store.get_conversation(conv.id).labels.get(WAIT_STATE_KEY) == raw_state
     finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
         conversation_store._meta_supports_for_update = orig_meta_flag
+    assert len(conv_selects) == 2
+    assert all(("FOR UPDATE" in stmt) is conv_flag for stmt in conv_selects)
+    assert conversation_store.get_conversation(conv.id).labels.get(WAIT_SPEC_KEY) is not None
+    assert conversation_store.get_conversation(conv.id).labels.get(WAIT_STATE_KEY) == raw_state
