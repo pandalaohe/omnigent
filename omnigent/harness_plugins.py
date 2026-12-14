@@ -482,7 +482,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         fork_history=_FH.NONE,
         shell_tool_name="run_command",
         shell_tool_prompt=_SHELL_PROMPT,
-        instruction_delivery=_ID.FIRST_USER_PREFIX,
+        instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
     ),
     "goose-native": _C(

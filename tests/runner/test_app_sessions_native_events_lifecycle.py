@@ -1932,6 +1932,7 @@ async def test_codex_native_model_options_query_model_list(
     assert fake_client.requests == [
         ("model/list", {"includeHidden": False}),
         ("model/list", {"includeHidden": False, "cursor": "next-page"}),
+        ("config/read", {"includeLayers": False}),
     ]
     assert fake_client.connected
     assert fake_client.closed
@@ -1949,6 +1950,8 @@ async def test_codex_native_model_options_query_model_list(
         "route-removed",
         "route-added",
         "route-same",
+        "route-packaged",
+        "route-comparison-timeout",
         "legacy-home",
         "legacy-home-routed",
     ],
@@ -1969,7 +1972,13 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     route_file = tmp_path / ".codex-route" / "current.toml"
     route_file.parent.mkdir()
-    if case in {"route-changed", "route-removed", "route-same", "legacy-home-routed"}:
+    if case in {
+        "route-changed",
+        "route-removed",
+        "route-same",
+        "route-packaged",
+        "legacy-home-routed",
+    }:
         route_file.write_text(
             'model_provider = "custom"\n[model_providers.custom]\n'
             'name = "Gateway"\nbase_url = "https://route-a.example/v1"\n'
@@ -2025,6 +2034,14 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
         model_catalog_store.write_catalog("codex-native", fingerprint, rows)
         catalogs[provider], fingerprints[provider] = rows, fingerprint
     live_rows = [dict(row, displayName="Live model") for row in catalogs[profile]]
+    packaged_rows = [{"id": "gpt-5.5", "model": "gpt-5.5", "isDefault": True}]
+    monkeypatch.setattr(
+        codex, "discover_codex_model_options", AsyncMock(return_value=packaged_rows)
+    )
+    if case == "route-comparison-timeout":
+        monkeypatch.setattr(
+            codex, "codex_catalog_is_packaged", AsyncMock(side_effect=TimeoutError)
+        )
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir()
     source = tmp_path / "source"
@@ -2096,12 +2113,17 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
                 },
             )
             assert created.status_code == 201, created.text
-            fake_client.model_list_responses = [{"result": {"data": live_rows}}]
+            answer = packaged_rows if case == "route-packaged" else live_rows
+            fake_client.model_list_responses = [{"result": {"data": answer}}]
             response = await client.get(f"/v1/sessions/{session_id}/codex-model-options")
-            assert response.status_code == 200, response.text
-            assert response.json()["models"] == codex.mark_launch_default(
-                live_rows, "second-picker"
-            )
+            if case in {"route-packaged", "route-comparison-timeout"}:
+                assert response.status_code == 503, response.text
+                assert response.json()["error"] == "codex_native_model_options_failed"
+            else:
+                assert response.status_code == 200, response.text
+                assert response.json()["models"] == codex.mark_launch_default(
+                    live_rows, "second-picker"
+                )
             await asyncio.gather(
                 *[
                     task
@@ -2141,7 +2163,7 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
                         == f"{provider}.schema.model"
                     )
             credentials.assert_not_called()
-    if case == "missing-spec":
+    if case in {"missing-spec", "route-packaged", "route-comparison-timeout"}:
         launch_resolver.assert_not_called()
     else:
         assert launch_resolver.call_count == 2
@@ -2369,6 +2391,7 @@ async def test_claude_native_model_options_refresh_the_bridge_vocabulary(
 @pytest.mark.asyncio
 async def test_claude_native_model_options_serves_probe_rows_after_pending(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """A slow probe answers 503-pending, then the probed rows, then the cache.
 
@@ -2384,6 +2407,7 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
     )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
 
     conv_id = "9c527915981fe729dd9a19a6dfcbca49"
     claude_spec = _harness_spec("claude-native")
@@ -2462,13 +2486,15 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
         cached = await client.get(f"/v1/sessions/{conv_id}/claude-model-options")
 
     assert resolved.status_code == 200
-    # The harness's probed rows are the catalog — no configured or static
-    # rows are merged in — plus the config's launch pin appended as the
-    # marked default: a Default launch on this shape passes it as --model,
-    # so it is the row a Default launch truly runs.
+    # The probed rows carry default effort metadata and the configured launch
+    # pin is appended as the marked default.
     assert resolved.json() == {
         "models": [
-            {"id": "sonnet[1m]", "model": "claude-sonnet-5[1m]"},
+            {
+                "id": "sonnet[1m]",
+                "model": "claude-sonnet-5[1m]",
+                "defaultReasoningEffort": "high",
+            },
             {
                 "id": "system.ai.claude-opus-4-10",
                 "model": "system.ai.claude-opus-4-10",

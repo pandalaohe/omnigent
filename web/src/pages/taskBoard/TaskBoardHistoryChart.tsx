@@ -1,182 +1,195 @@
 import { useEffect, useRef, useState } from "react";
-import { timeDay, timeMonday, timeMonth, timeYear } from "d3-time";
-import type { HistoryCard } from "./taskBoardHistoryData";
-import { DAY } from "./taskBoardHistoryData";
-import type { ClosedDay } from "./taskBoardActivityData";
-import { localDay } from "./taskBoardActivityData";
-import { activityMoney, activityNumber, activitySourceName } from "./TaskBoardActivityParts";
-import { mapAxisTicks } from "./taskBoardRouteModel";
+import { useQuery } from "@tanstack/react-query";
+import {
+  DAY_MS,
+  localDayEnd,
+  localDayKey,
+  localDayKeys,
+  localDayStart,
+  readSummaryCounts,
+  type SummaryOutcome,
+} from "./taskBoardHistoryQuery";
+import { activityNumber } from "./TaskBoardActivityParts";
 import { t } from "./taskBoardText";
 
+const dayText = (day: string) => day.slice(5);
+
+/** Sum one row's selected outcome counters. */
+export function summaryAmount(
+  counts: { done: number; failed: number; cancelled: number },
+  outcomes: SummaryOutcome[],
+) {
+  return outcomes.reduce((sum, outcome) => sum + counts[outcome], 0);
+}
+
+function monthTicks(keys: string[], width: number) {
+  const firsts = keys.filter((key) => key.endsWith("-01"));
+  const max = Math.max(3, Math.floor(width / 90));
+  if (firsts.length > max) return firsts.filter((_, index) => index % 2 === 0);
+  return firsts.length
+    ? firsts
+    : keys.filter((_, index) => index % Math.max(1, Math.floor(keys.length / 6)) === 0);
+}
+
+/**
+ * Stacked per-day closed task bars, one colour per project. The selected range is
+ * bracketed and everything outside it dimmed; dragging selects a new range.
+ */
 export function TaskBoardHistoryChart({
-  cards,
-  counts,
-  accounts,
+  now,
+  firstAt,
   from,
   to,
-  now,
-  historyStart,
-  capped,
-  sourceColors,
-  legendSources,
-  selectedSources,
-  onSource,
-  sourceLabels,
+  outcomes,
+  selectedProjects,
+  projectLabel,
+  projectColor,
+  onProject,
   onRange,
 }: {
-  cards: HistoryCard[];
-  counts: ClosedDay[];
-  accounts: Map<string, number | null>;
+  now: number;
+  firstAt: number | null;
   from: number;
   to: number;
-  now: number;
-  historyStart: number;
-  capped: boolean;
-  sourceColors: Map<string, string>;
-  legendSources?: string[];
-  selectedSources: string[];
-  onSource: (source: string) => void;
-  sourceLabels?: Record<string, string>;
+  outcomes: SummaryOutcome[];
+  selectedProjects: string[];
+  projectLabel: (project: string | undefined) => string;
+  projectColor: (project: string) => string;
+  onProject: (project: string | null) => void;
   onRange: (from: number, to: number) => void;
 }) {
+  const today = localDayStart(now);
+  const start = Math.max(today - 364 * DAY_MS, localDayStart(firstAt ?? today));
+  const year = useQuery({
+    queryKey: ["taskBoard", "summaryCountsYear", start, today],
+    queryFn: () => readSummaryCounts(start, localDayEnd(now)),
+    retry: false,
+  });
+  const keys = localDayKeys(start, localDayEnd(now));
+  const position = new Map(keys.map((key, at) => [key, at]));
+  const byDay = keys.map(() => new Map<string, number>());
+  for (const row of year.data?.days ?? []) {
+    const at = position.get(row.day);
+    const amount = summaryAmount(row, outcomes);
+    if (at === undefined || !amount) continue;
+    byDay[at].set(row.project, (byDay[at].get(row.project) ?? 0) + amount);
+  }
+  const projectTotals = new Map<string, number>();
+  for (const day of byDay)
+    for (const [project, amount] of day)
+      projectTotals.set(project, (projectTotals.get(project) ?? 0) + amount);
+  const ranked = [...projectTotals.entries()].sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+  );
+  const top = ranked.slice(0, 6).map(([project]) => project);
+  const stacks = [...top, ...(ranked.length > 6 ? ["other"] : [])];
+  const legend = [
+    ...ranked.slice(0, 7).map(([project]) => project),
+    ...(ranked.length > 7 ? ["other"] : []),
+  ];
+  const visible = (project: string) =>
+    !selectedProjects.length || selectedProjects.includes(project);
+  const totals = byDay.map((day) =>
+    [...day.entries()].reduce((sum, [project, amount]) => sum + (visible(project) ? amount : 0), 0),
+  );
+  const rankedTotals = [...totals].sort((a, b) => b - a);
+  const max = Math.max(
+    1,
+    (rankedTotals[0] ?? 1) > (rankedTotals[1] ?? 1) * 2.5
+      ? (rankedTotals[1] ?? 1) * 1.3
+      : (rankedTotals[0] ?? 1),
+  );
   const [preview, setPreview] = useState<[number, number] | null>(null);
-  const [hover, setHover] = useState<{ x: number; y: number; text: string } | null>(null);
-  const ref = useRef<HTMLDivElement>(null),
-    drag = useRef<{ x: number; t: number; moved: boolean } | null>(null),
-    [width, setWidth] = useState(1000);
+  const [hover, setHover] = useState<{ x: number; y: number; at: number } | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; at: number } | null>(null);
+  const [width, setWidth] = useState(1000);
   useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const observer = new ResizeObserver(() =>
-      setWidth(el.clientWidth - (el.clientWidth > 620 ? 32 : 24)),
-    );
-    observer.observe(el);
+    const element = box.current;
+    if (!element) return;
+    const update = () => setWidth(Math.max(240, element.clientWidth - 2));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  const start = Math.min(
-      +timeDay.floor(new Date(historyStart)),
-      ...cards.map((c) => c.first),
-      ...counts.map((c) => Date.parse(c.day + "T00:00:00")),
-    ),
-    span = Math.max(DAY, +timeDay.offset(timeDay.floor(new Date(now)), 1) - start),
-    W = Math.max(100, width),
-    H = W > 620 ? 150 : 124,
-    pad = 22,
-    ih = H - pad - 16;
-  const days = span / DAY,
-    interval =
-      (
-        [
-          [timeDay, 1],
-          [timeDay.every(2)!, 2],
-          [timeMonday, 7],
-          [timeMonth, 30.4],
-          [timeMonth.every(3)!, 91],
-          [timeMonth.every(6)!, 182],
-          [timeYear, 365],
-        ] as const
-      ).find(([, step]) => W / (days / step) >= (W > 620 ? 7 : 5))?.[0] ?? timeYear;
-  const edges = interval
-    .range(interval.floor(new Date(start)), interval.offset(new Date(now), 1))
-    .map(Number);
-  if (edges.length < 2) edges.push(now + DAY);
-  const cells = edges
-    .slice(0, -1)
-    .map((a, i) => ({ a, b: edges[i + 1], values: new Map<string, number>() }));
-  const add = (source: string, date: number, n: number) => {
-    const cell = cells.find((c) => date >= c.a && date < c.b);
-    if (cell) cell.values.set(source, (cell.values.get(source) ?? 0) + n);
-  };
-  if (capped) counts.forEach((c) => add(c.source, Date.parse(c.day + "T12:00:00"), c.closed));
-  else cards.forEach((c) => add(c.source, c.end, 1));
-  const totals = cells.map((c) => [...c.values.values()].reduce((a, b) => a + b, 0)),
-    ranked = [...totals].sort((a, b) => b - a),
-    max = Math.max(1, ranked[0] > ranked[1] * 2.5 ? ranked[1] * 1.3 : (ranked[0] ?? 1));
-  const sources = [...new Set(cells.flatMap((c) => [...c.values.keys()]))].sort((a, b) =>
-      cells.reduce((sum, c) => sum + (c.values.get(b) ?? 0) - (c.values.get(a) ?? 0), 0),
-    ),
-    top = sources.slice(0, 6),
-    stacks = [...top, ...(sources.length > 6 ? ["other"] : [])],
-    legend = legendSources?.length
-      ? [...legendSources.slice(0, 6), ...(legendSources.length > 6 ? ["other"] : [])]
-      : stacks,
-    palette = stacks.map((source) =>
-      source === "other" ? "var(--fg3)" : (sourceColors.get(source) ?? "var(--muted-foreground)"),
-    );
-  const x = (time: number) => 2 + ((time - start) / span) * (W - 4),
-    clamp = (time: number) => Math.max(2, Math.min(W - 2, x(time)));
+  const W = width,
+    H = W > 620 ? 170 : 132,
+    pad = 20,
+    ih = H - pad - 16,
+    slot = W / Math.max(1, keys.length),
+    x = (at: number) => at * slot;
+  // Local day keys, not fixed millisecond steps: a DST transition makes one local
+  // day shorter or longer, so arithmetic on DAY_MS would shift the edge by a day.
+  const dayStart = (at: number) =>
+    at < keys.length ? Date.parse(`${keys[at]}T00:00:00`) : localDayEnd(now);
+  const rangeStart = Math.max(0, Math.min(keys.length, keys.indexOf(localDayKey(from))));
+  const rangeEnd = Math.max(
+    rangeStart,
+    Math.min(keys.length, keys.indexOf(localDayKey(to - 1)) + 1),
+  );
   const at = (clientX: number) => {
-    const box = ref.current?.querySelector("svg")?.getBoundingClientRect();
-    return (
-      start + Math.max(0, Math.min(1, (clientX - (box?.left ?? 0)) / (box?.width ?? W))) * span
-    );
+    const bounds = box.current?.querySelector("svg")?.getBoundingClientRect();
+    const offset = clientX - (bounds?.left ?? 0);
+    const widthPx = Math.max(1, bounds?.width ?? W);
+    return Math.max(0, Math.min(keys.length - 1, Math.floor((offset / widthPx) * keys.length)));
   };
-  const costs = cells.map((c) => {
-      let sum = 0,
-        has = false;
-      for (const [day, value] of accounts)
-        if (day >= localDay(c.a) && day < localDay(c.b)) {
-          if (value === null) return null;
-          sum += value;
-          has = true;
-        }
-      return has ? sum : null;
-    }),
-    cmax = Math.max(1, ...costs.map((c) => c ?? 0));
   return (
-    <div ref={ref} className="h-river" role="group" aria-label={t("g6.river")}>
-      <div className="r-head">
-        <b>
-          {t(
-            interval === timeDay
-              ? "g6.daily"
-              : interval === timeMonday
-                ? "g6.weekly"
-                : "g6.monthly",
-          )}
-        </b>
-        <span className="r-names">
-          {legend.map((s) => (
-            <button
-              type="button"
-              key={s}
-              disabled={s === "other"}
-              aria-pressed={!selectedSources.length || selectedSources.includes(s)}
-              onClick={() => onSource(s)}
-            >
-              <i style={{ background: s === "other" ? "var(--fg3)" : sourceColors.get(s) }}>
-                {s === "other" ? "…" : activitySourceName(s, undefined, sourceLabels).slice(0, 1)}
-              </i>
-              {s === "other" ? t("g6.other") : activitySourceName(s, undefined, sourceLabels)}
-            </button>
-          ))}
-        </span>
-        {costs.some((c) => c !== null) && (
-          <span className="r-key">
-            <i className="line" />
-            {t("g6.allAccounts")} {activityMoney(cmax)}
-          </span>
-        )}
-        <small>{t("g6.brushHint")}</small>
+    <div className="hc" ref={box} role="group" aria-label={t("hq.chart.title")}>
+      <div className="hc-h">
+        <h3>{t("hq.chart.title")}</h3>
+        {legend.map((project) => (
+          <button
+            type="button"
+            key={project}
+            className={`lg ${
+              selectedProjects.length && !selectedProjects.includes(project) ? "off" : ""
+            } ${selectedProjects.includes(project) ? "sel" : ""}`}
+            aria-pressed={!selectedProjects.length || selectedProjects.includes(project)}
+            title={project === "other" ? t("hq.chart.otherHint") : projectLabel(project)}
+            onClick={() =>
+              onProject(
+                project === "other" ? null : selectedProjects.includes(project) ? null : project,
+              )
+            }
+          >
+            <i style={{ background: project === "other" ? "var(--fg3)" : projectColor(project) }}>
+              {project === "other" ? "…" : projectLabel(project).slice(0, 1)}
+            </i>
+            <span>{project === "other" ? t("hq.chart.other") : projectLabel(project)}</span>
+          </button>
+        ))}
+        <small className="hint">{t("hq.chart.hint")}</small>
       </div>
+      {year.isError && (
+        <p role="alert">
+          {t("hq.chart.failed")}{" "}
+          <button type="button" onClick={() => void year.refetch()}>
+            {t("board.retry")}
+          </button>
+        </p>
+      )}
       <svg
         width={W}
         height={H}
         viewBox={`0 0 ${W} ${H}`}
-        onPointerDown={(e) => {
+        onPointerDown={(event) => {
           setHover(null);
-          drag.current = { x: e.clientX, t: at(e.clientX), moved: false };
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          drag.current = { x: event.clientX, at: at(event.clientX) };
+          event.currentTarget.setPointerCapture?.(event.pointerId);
         }}
-        onPointerMove={(e) => {
-          const d = drag.current;
-          if (d && Math.abs(e.clientX - d.x) > 6) {
-            d.moved = true;
-            setPreview([Math.min(d.t, at(e.clientX)), Math.max(d.t, at(e.clientX))]);
+        onPointerMove={(event) => {
+          const current = drag.current;
+          if (current && Math.abs(event.clientX - current.x) > 6) {
+            const end = at(event.clientX);
+            setPreview([Math.min(current.at, end), Math.max(current.at, end)]);
           }
         }}
         onPointerUp={() => {
-          if (drag.current?.moved && preview) onRange(...preview);
+          if (preview) {
+            const [a, b] = preview;
+            if (b - a >= 1) onRange(dayStart(a), dayStart(b + 1));
+          }
           setPreview(null);
           drag.current = null;
         }}
@@ -185,158 +198,152 @@ export function TaskBoardHistoryChart({
           drag.current = null;
         }}
       >
-        {cells.map((c, i) => {
+        {[1, 2, 3].map((line) => (
+          <line
+            key={line}
+            x1={0}
+            x2={W}
+            y1={H - pad - (ih * line) / 4}
+            y2={H - pad - (ih * line) / 4}
+            stroke="var(--chart-grid)"
+          />
+        ))}
+        {keys.map((key, index) => {
           let y = H - pad;
-          const total = totals[i],
-            scale = (Math.min(1, max / total) * ih) / max,
-            xa = Math.max(2, x(c.a)),
-            step = x(c.b) - xa,
-            w = Math.max(1.5, step - (step > 8 ? 2.2 : 1));
+          const total = totals[index];
+          const scale = (Math.min(1, max / Math.max(1, total)) * ih) / max;
+          const barWidth = Math.max(1, slot - (slot > 8 ? 2 : 1));
           return (
-            <g key={c.a}>
-              {stacks.map((s, j) => {
-                const v =
-                  s === "other"
-                    ? sources.slice(6).reduce((sum, k) => sum + (c.values.get(k) ?? 0), 0)
-                    : (c.values.get(s) ?? 0);
-                if (!v) return null;
-                const height = Math.max(1, v * scale);
+            <g key={key} opacity={index >= rangeStart - 0.5 && index < rangeEnd + 0.5 ? 1 : 0.26}>
+              {stacks.map((project) => {
+                const amount =
+                  project === "other"
+                    ? [...byDay[index]]
+                        .filter(([id]) => !top.includes(id) && visible(id))
+                        .reduce((sum, [, value]) => sum + value, 0)
+                    : visible(project)
+                      ? (byDay[index].get(project) ?? 0)
+                      : 0;
+                if (!amount) return null;
+                const height = Math.max(1, amount * scale);
                 y -= height;
                 return (
                   <rect
-                    key={s}
-                    x={xa}
+                    key={project}
+                    x={x(index)}
                     y={y}
-                    width={w}
+                    width={barWidth}
                     height={Math.max(1, height - 0.6)}
-                    fill={palette[j]}
-                    opacity={!selectedSources.length || selectedSources.includes(s) ? 1 : 0.2}
+                    fill={project === "other" ? "var(--fg3)" : projectColor(project)}
                   />
                 );
               })}
               {total > max && (
-                <text className="r-cap" x={xa + w / 2} y={13}>
+                <text className="r-cap" x={x(index) + slot / 2} y={12}>
                   {activityNumber(total)}
                 </text>
               )}
               <rect
                 className="r-hit"
-                onPointerEnter={(e) =>
-                  setHover({
-                    x: e.clientX,
-                    y: e.clientY,
-                    text: `${localDay(c.a)} – ${localDay(c.b - DAY)}，${activityNumber(total)} ${t("g6.cards")}\n${[
-                      ...c.values,
-                    ]
-                      .sort((a, b) => b[1] - a[1])
-                      .slice(0, 5)
-                      .map(
-                        ([source, count]) =>
-                          activitySourceName(source, undefined, sourceLabels) +
-                          " " +
-                          activityNumber(count),
-                      )
-                      .join(
-                        ", ",
-                      )}${costs[i] !== null ? "\n" + t("g6.allAccounts") + " " + activityMoney(costs[i]!) : ""}`,
-                  })
+                onPointerEnter={(event) =>
+                  setHover({ x: event.clientX, y: event.clientY, at: index })
                 }
                 onPointerLeave={() => setHover(null)}
-                x={xa}
-                y={16}
-                width={Math.max(2, step)}
+                x={x(index)}
+                y={12}
+                width={Math.max(2, slot)}
                 height={ih}
               >
                 <title>
-                  {localDay(c.a)} {t("g6.to")} {localDay(c.b - DAY)}
+                  {key}
                   {": "}
-                  {activityNumber(total)} {t("g6.cards")}
-                  {costs[i] !== null ? ` · ${t("g6.allAccounts")} ${activityMoney(costs[i]!)}` : ""}
+                  {activityNumber(total)} {t("hq.col.tasks")}
                 </title>
               </rect>
             </g>
           );
         })}
-        {mapAxisTicks({ from: start, to: now }, W, 66).ticks.map((time) =>
-          x(+time) > 20 && x(+time) < W - 20 ? (
+        {monthTicks(keys, W).map((key) => {
+          const index = position.get(key) ?? 0;
+          if (x(index) < 20 || x(index) > W - 20) return null;
+          return (
             <text
-              key={+time}
-              x={x(+time)}
-              y={H - 6}
+              key={key}
+              x={x(index)}
+              y={H - 5}
               fill="var(--fg2)"
               fontSize={12}
               textAnchor="middle"
             >
-              {localDay(+time).slice(5)}
+              {dayText(key)}
             </text>
-          ) : null,
-        )}
-        {costs.some((c) => c !== null) && (
-          <polyline
-            className="r-cost"
-            points={costs
-              .flatMap((v, i) =>
-                v === null
-                  ? []
-                  : [`${(x(cells[i].a) + x(cells[i].b)) / 2},${H - pad - (v / cmax) * ih}`],
-              )
-              .join(" ")}
-            fill="none"
-          />
-        )}
-        <rect
-          className="r-shade"
-          x={0}
-          y={10}
-          width={clamp(preview?.[0] ?? from)}
-          height={ih + 6}
-        />
-        <rect
-          className="r-shade"
-          x={clamp(preview?.[1] ?? to)}
-          y={10}
-          width={W - clamp(preview?.[1] ?? to)}
-          height={ih + 6}
-        />
-        {(preview ?? [from, to]).map((time, i) => (
+          );
+        })}
+        {[rangeStart, rangeEnd].map((edge, index) => (
           <line
-            key={i ? "end" : "start"}
+            key={index ? "end" : "start"}
             role="slider"
-            aria-label={t(i ? "g6.rangeEnd" : "g6.rangeStart")}
+            aria-label={t(index ? "hq.chart.rangeEnd" : "hq.chart.rangeStart")}
             aria-valuemin={start}
-            aria-valuemax={now + DAY}
-            aria-valuenow={time}
+            aria-valuemax={localDayEnd(now)}
+            aria-valuenow={dayStart(edge)}
             tabIndex={0}
-            x1={clamp(time)}
-            x2={clamp(time)}
-            y1={10}
+            x1={x(edge)}
+            x2={x(edge)}
+            y1={4}
             y2={H - pad}
             className="r-edge"
-            onKeyDown={(e) => {
-              if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
-                e.preventDefault();
-                const next =
-                  e.key === "Home"
-                    ? start
-                    : e.key === "End"
-                      ? now
-                      : time + (e.key === "ArrowLeft" ? -DAY : DAY);
-                if (i) onRange(from, Math.max(from + 1, Math.min(now + DAY, next)));
-                else onRange(Math.min(to - 1, Math.max(start, next)), to);
+            onKeyDown={(event) => {
+              if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+              event.preventDefault();
+              const step = event.key === "ArrowLeft" ? -1 : 1;
+              if (index) {
+                // The end edge moves one local day, never before the start edge.
+                const next = Math.max(rangeStart + 1, rangeEnd + step);
+                onRange(from, dayStart(Math.min(keys.length, next)));
+              } else {
+                const next = Math.max(0, Math.min(rangeEnd - 1, rangeStart + step));
+                onRange(dayStart(next), to);
               }
             }}
           />
         ))}
+        {preview && (
+          <rect
+            className="r-shade"
+            x={x(preview[0])}
+            y={4}
+            width={Math.max(1, (preview[1] - preview[0] + 1) * slot)}
+            height={ih + 8}
+          />
+        )}
       </svg>
       {hover && (
         <div
           role="tooltip"
-          className="tb-activity-tooltip"
-          style={{ left: Math.min(hover.x + 12, Math.max(8, width - 280)), top: hover.y + 14 }}
+          className="hc-tip"
+          style={{ left: Math.min(hover.x + 12, Math.max(8, width - 240)), top: hover.y + 14 }}
         >
-          {hover.text}
+          <b>
+            {keys[hover.at]}
+            {" · "}
+            {activityNumber(totals[hover.at])} {t("hq.col.tasks")}
+          </b>
+          {[...byDay[hover.at]]
+            .filter(([project]) => visible(project))
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5)
+            .map(([project, amount]) => (
+              <span className="r" key={project}>
+                <i style={{ background: projectColor(project) }} />
+                {projectLabel(project)}
+                <em>{activityNumber(amount)}</em>
+              </span>
+            ))}
+          {!(byDay[hover.at]?.size ?? 0) && <span className="r">{t("hq.chart.emptyDay")}</span>}
         </div>
       )}
+      {year.isSuccess && !ranked.length && <p className="hq-empty">{t("hq.noProjects")}</p>}
     </div>
   );
 }

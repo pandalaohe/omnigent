@@ -5,7 +5,7 @@ the work goes. Each entry has a kind:
 
 * ``plan``: the workflow graph the session follows. The newest one is the
   session's current plan; its version is its place among the session's plans.
-* ``status``: where one plan step stands, ``started``, ``done``,
+* ``status``: where one plan step stands, ``started``, ``queued``, ``done``,
   ``needs_input`` (waiting for the user) or ``failed``. The newest status for a
   step is its current one.
 * ``note``: Markdown the agent keeps for itself and for people, first line
@@ -36,7 +36,7 @@ JOURNAL_KINDS: tuple[str, ...] = (
 # The kinds an agent writes through its tools; Omnigent writes the rest.
 AGENT_KINDS: frozenset[str] = frozenset({"status", "note", "plan"})
 
-STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed")
+STEP_STATUSES: tuple[str, ...] = ("started", "queued", "done", "needs_input", "failed")
 # A step ID is short and stable, e.g. "propose"; it is stored in a column.
 STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -143,6 +143,7 @@ class JournalAppend:
 
     entry: JournalEntry
     created: bool
+    cleared_todos: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,18 @@ def _check_acyclic(steps: list[dict[str, Any]]) -> None:
         )
 
 
+def is_cleared_plan(content: Mapping[str, Any] | None) -> bool:
+    """Whether *content* is an explicit clear revision that leaves no active plan."""
+    return isinstance(content, Mapping) and content.get("cleared") is True
+
+
+def normalize_cleared_plan(*, source: str = "agent") -> dict[str, Any]:
+    """Build the stored content for an explicit session-plan clear."""
+    if source != "agent":
+        raise InvalidJournalEntryError("only an agent plan can be cleared")
+    return {"name": "", "source": "agent", "steps": [], "cleared": True}
+
+
 def normalize_plan(
     steps: object, *, name: object, source: str = "agent", description: object = None
 ) -> dict[str, Any]:
@@ -377,7 +390,18 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             raise InvalidJournalEntryError("a note has exactly one field, body")
         return normalize_note(content["body"])
     if kind == "plan":
-        unknown = set(content) - {"name", "source", "steps", "description"}
+        if "clear" in content or "cleared" in content:
+            if "cleared" in content:
+                raise InvalidJournalEntryError("use clear=true to clear the current plan")
+            clear = content.get("clear")
+            if not isinstance(clear, bool):
+                raise InvalidJournalEntryError("clear must be a boolean")
+            if clear:
+                unknown = set(content) - {"clear", "source"}
+                if unknown:
+                    raise InvalidJournalEntryError("clearing a plan takes only clear=true")
+                return normalize_cleared_plan(source=content.get("source", "agent"))
+        unknown = set(content) - {"name", "source", "steps", "description", "clear"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown plan fields: {', '.join(sorted(unknown))}")
         return normalize_plan(

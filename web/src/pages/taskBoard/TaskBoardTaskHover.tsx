@@ -3,6 +3,7 @@ import { taskIdentity, taskProgress, type BoardTask } from "./taskBoardData";
 import { taskTitle } from "./TaskBoardDetail";
 import { TaskProgressIcon } from "./TaskProgressIcon";
 import { formatDate, t } from "./taskBoardText";
+import { clipDisplayWidth } from "./taskBoardWidth";
 
 export function TaskBoardTaskHover({ task, tasks }: { task: BoardTask; tasks: BoardTask[] }) {
   const display = task["omnigent.ai:sourceDisplay"];
@@ -55,7 +56,8 @@ export function TaskBoardTaskHover({ task, tasks }: { task: BoardTask; tasks: Bo
               display?.identity?.key ?? task["omnigent.ai:key"] ?? task.uid,
               display?.identity?.groupLabel ?? task["omnigent.ai:group"]?.name,
             ]
-              .filter(Boolean)
+              .filter((value): value is string => Boolean(value))
+              .map((value) => clipDisplayWidth(value))
               .join(" · ")}
           </small>
         </div>

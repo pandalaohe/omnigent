@@ -26,6 +26,7 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    event,
     false,
     func,
     text,
@@ -39,7 +40,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
-from omnigent.db.envelope import EnvelopedJSON, EnvelopedText
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
@@ -55,6 +56,10 @@ if TYPE_CHECKING:
 # but MySQL cannot index a BLOB without a key-prefix length, so use fixed-length
 # BINARY(32) there — an exact fit for the digest and fully indexable.
 _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
+
+# MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
+# compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
+_MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
 
 
 class Uuid16(TypeDecorator[str]):
@@ -223,6 +228,16 @@ class SqlAgent(OmnigentBase):
         for template agents, single-user mode, and rows created before this
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
+    :param project_id: The project a project-scoped agent belongs to, or
+        ``None`` for a personal or server agent. Only Factory code uses it, and
+        some databases don't have the column yet, so ordinary agent queries
+        must never name it. The column is deferred: agent reads don't select
+        it, Factory code loads it with ``undefer``, and reading it without
+        loading it raises an error instead of running another query. It has no
+        default, and ``evaluates_none()`` leaves it out of an INSERT when it
+        isn't set; otherwise SQLAlchemy writes an explicit NULL for every
+        nullable column without a default. Setting it, even to ``None``, still
+        writes it.
     """
 
     __tablename__ = "agents"
@@ -244,12 +259,18 @@ class SqlAgent(OmnigentBase):
     # AGENT_KIND: server=1, user=2). The store converts to/from the
     # string name at the row↔entity boundary.
     kind: Mapped[int] = mapped_column(SmallInteger)
-    description: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    description: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     updated_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Owner of a user agent (the creating user). Gates agent-code mutation to
     # the owner; NULL for server agents and pre-migration rows (an unowned
     # user agent is admin-only).
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The project a project-scoped agent belongs to; NULL for a personal or server
+    # agent. Relates to ``projects.id`` with no database foreign key. Ordinary
+    # agent queries never name it; see the class docstring.
+    project_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_agents_kind"),
@@ -269,6 +290,17 @@ class SqlAgent(OmnigentBase):
             "workspace_id",
             "kind",
             "created_by",
+            "created_at",
+            "id",
+        ),
+        # One owner's agents split by project, each newest first: personal agents
+        # (``project_id IS NULL``) and one project's agents.
+        Index(
+            "ix_agents_owner_project_created",
+            "workspace_id",
+            "kind",
+            "created_by",
+            "project_id",
             "created_at",
             "id",
         ),
@@ -792,10 +824,6 @@ class SqlAnnotationCapture(OmnigentBase):
 MAX_STORED_VALUE_BYTES = 16 * 1024 - 1
 WORKFLOW_DESCRIPTION_MAX_STORED_BYTES = 2000
 
-# MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
-# compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
-_MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
-
 
 def _on_sqlite_family(
     ddl: BaseDDLElement,
@@ -819,6 +847,46 @@ def _on_sqlite_family(
     """
     del ddl, target, bind, tables, state, compiler, checkfirst
     return dialect.name in ("sqlite", "cloudflare_d1")
+
+
+def sqlite_value_checks(
+    table: str,
+    *,
+    text_chars: dict[str, int] | None = None,
+    binary_bytes: dict[str, int] | None = None,
+    uuids: tuple[str, ...] = (),
+    integers: tuple[str, ...] = (),
+) -> tuple[CheckConstraint, ...]:
+    """
+    SQLite and D1 CHECKs that bound what they store, since they enforce neither
+    declared lengths nor types. Other engines enforce the column types instead.
+
+    :param table: Table name, used to name each constraint.
+    :param text_chars: String columns and their declared character lengths, each
+        capped at four bytes per character.
+    :param binary_bytes: Binary columns and their byte caps.
+    :param uuids: ``Uuid16`` columns, which hold exactly 16 bytes.
+    :param integers: Integer columns.
+    :returns: One CHECK per bound, each allowing NULL.
+    """
+    bounds = [
+        *(
+            (column, f"length(CAST({column} AS BLOB)) <= {chars * 4}", "bytes")
+            for column, chars in (text_chars or {}).items()
+        ),
+        *(
+            (column, f"length(CAST({column} AS BLOB)) <= {limit}", "bytes")
+            for column, limit in (binary_bytes or {}).items()
+        ),
+        *((column, f"length(CAST({column} AS BLOB)) = 16", "uuid") for column in uuids),
+        *((column, f"typeof({column}) = 'integer'", "integer") for column in integers),
+    ]
+    return tuple(
+        CheckConstraint(
+            f"{column} IS NULL OR {condition}", name=f"ck_{table}_{column}_{suffix}"
+        ).ddl_if(callable_=_on_sqlite_family)
+        for column, condition, suffix in bounds
+    )
 
 
 # Largest stored ``memories.content`` and ``memories.description`` envelopes,
@@ -972,6 +1040,30 @@ class SqlConversationMetadata(OmnigentBase):
     # When the bound runner decided that value, in its own epoch nanoseconds;
     # NULL = never written.
     background_work_reported_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Task-board projection. Time-dependent child signals stay separate from
+    # unconditional activity so neither threshold needs a background sweep.
+    liveness_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    idle_since: Mapped[float | None] = mapped_column(Double, nullable=True)
+    next_wake_at: Mapped[float | None] = mapped_column(Double, nullable=True)
+    child_idle_until: Mapped[float | None] = mapped_column(Double, nullable=True)
+    child_next_wake_at: Mapped[float | None] = mapped_column(Double, nullable=True)
+    liveness_owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    liveness_root_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    liveness_archived: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
+    liveness_last_activity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    liveness_own_prompt: Mapped[str | None] = mapped_column(String(16))
+    liveness_shell_count: Mapped[int | None] = mapped_column(Integer)
+    liveness_pending_runner: Mapped[str | None] = mapped_column(String(64))
+    liveness_pending_connection: Mapped[float | None] = mapped_column(Double)
+    liveness_pending_reported_at: Mapped[int | None] = mapped_column(BigInteger)
+    liveness_pending_busy: Mapped[bool | None] = mapped_column(Boolean)
+    liveness_pending_wake_at: Mapped[float | None] = mapped_column(Double)
+    liveness_pending_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
+    liveness_seeded: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
     # Why a running session's agent is parked on a terminal prompt; NULL = not parked.
     blocked_on: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # First-class project membership. Relates to projects.id; no DB FK
@@ -1023,6 +1115,32 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_conversation_metadata_family_id", "workspace_id", "family_id", "id"),
+        Index(
+            "ix_session_liveness_owner_state_idle",
+            "workspace_id",
+            "liveness_owner_id",
+            "liveness_archived",
+            "liveness_state",
+            "idle_since",
+            "id",
+        ),
+        Index(
+            "ix_session_liveness_owner_state_activity",
+            "workspace_id",
+            "liveness_owner_id",
+            "liveness_archived",
+            "liveness_state",
+            "liveness_last_activity",
+            "id",
+        ),
+        Index("ix_session_liveness_seeded", "liveness_seeded", "workspace_id", "id"),
+        Index(
+            "ix_session_liveness_pending_expiry",
+            "liveness_pending_active",
+            "runner_last_seen",
+            "workspace_id",
+            "id",
+        ),
     )
 
 
@@ -1326,6 +1444,388 @@ class SqlDetachedCard(ConversationBase):
     expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     __table_args__ = (Index("ix_detached_cards_session", "workspace_id", "session_id"),)
+
+
+# Byte caps for the project ticket board's storage envelopes, framing included.
+PROJECT_TICKET_TITLE_MAX_STORED_BYTES = 1_024
+PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES = 16_383
+PROJECT_TICKET_LABELS_MAX_STORED_BYTES = 4_096
+PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES = 2_048
+# Up to 32 related ticket IDs, packed as 16 raw bytes each.
+PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES = 1_024
+PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES = 16_383
+PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES = 2_048
+PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
+PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
+PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
+
+
+class SqlProjectTicket(OmnigentBase):
+    """
+    SQLAlchemy model for the ``project_tickets`` table.
+
+    A project-owned unit of work on the project's board. Its activity and linked
+    sessions live in ``project_ticket_events`` and ``project_ticket_sessions``;
+    the application deletes them with the ticket (no DB foreign key, Rule R032).
+    Only the gated project ticket board reads or writes this table.
+
+    :param stage_id: ID from the project's stage list in ``projects.config``.
+    :param labels: ``[{"key", "value"}]`` labels, stored in the ``tags`` column.
+    :param related_ids: Related ticket IDs packed as 16 raw bytes each, or NULL.
+    :param comment_count: Comments in the ticket's activity, kept by the store.
+    :param next_event_position: Position the next activity event takes.
+    """
+
+    __tablename__ = "project_tickets"
+
+    # Tenant partition key: workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    title: Mapped[str] = mapped_column(
+        EnvelopedText(PROJECT_TICKET_TITLE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
+    )
+    description: Mapped[str] = mapped_column(
+        EnvelopedText(PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
+    )
+    stage_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    labels: Mapped[list[dict[str, str]]] = mapped_column(
+        "tags",
+        EnvelopedJSON(PROJECT_TICKET_LABELS_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
+    )
+    related_ids: Mapped[bytes | None] = mapped_column(
+        BoundedBinary(PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES), nullable=True
+    )
+    latest_update: Mapped[str] = mapped_column(
+        EnvelopedText(
+            PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
+    )
+    # Who asked for the work: a user ID, or another requester reference.
+    requested_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    comment_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    next_event_position: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Unix epoch seconds.
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
+    # Owner ids compare exactly on MySQL too. Its default collation ignores case
+    # and accents, so one owner filter or lane could match several people.
+    owner_id: Mapped[str | None] = mapped_column(
+        # with_variant drops the evaluates_none flag, so set the flag last.
+        String(256)
+        .with_variant(MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
+        .evaluates_none(),
+        nullable=True,
+        deferred=True,
+        deferred_raiseload=True,
+    )
+    assignee_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    kind: Mapped[str | None] = mapped_column(
+        String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "project_tickets",
+            text_chars={"stage_id": 64, "requested_by": 256, "owner_id": 256, "kind": 64},
+            binary_bytes={
+                "title": PROJECT_TICKET_TITLE_MAX_STORED_BYTES,
+                "description": PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES,
+                "tags": PROJECT_TICKET_LABELS_MAX_STORED_BYTES,
+                "related_ids": PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES,
+                "latest_update": PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES,
+            },
+            uuids=("project_id", "id", "assignee_id"),
+            integers=(
+                "workspace_id",
+                "comment_count",
+                "next_event_position",
+                "created_at",
+                "updated_at",
+            ),
+        ),
+        # A project's tickets, newest first.
+        Index("ix_project_tickets_created", "workspace_id", "project_id", "created_at", "id"),
+        # One board column: a project's tickets in one stage, newest first.
+        Index(
+            "ix_project_tickets_stage",
+            "workspace_id",
+            "project_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_owner",
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_assignee",
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_kind",
+            "workspace_id",
+            "project_id",
+            "kind",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+    )
+
+
+class SqlProjectTicketEvent(OmnigentBase):
+    """
+    SQLAlchemy model for the ``project_ticket_events`` table.
+
+    One entry in a ticket's activity. Its content is immutable; the delivery worker
+    updates ``notification_state`` and the payload's reserved handoff metadata.
+
+    :param position: The event's order within its ticket, from 0.
+    :param kind: Event kind code, owned by the ticket store.
+    :param user_id: The person who acted, or NULL for an agent.
+    :param session_id: The acting session, or NULL.
+    :param agent_id: The acting session's agent, or NULL.
+    :param payload: The event's content as one storage envelope.
+    :param notification_state: Delivery state code, owned by the ticket store.
+    """
+
+    __tablename__ = "project_ticket_events"
+
+    # Tenant partition key: workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(
+            PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
+    )
+    # Unix epoch seconds.
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    notification_state: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "project_ticket_events",
+            text_chars={"user_id": 128},
+            binary_bytes={"payload": PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES},
+            uuids=("project_id", "ticket_id", "id", "session_id", "agent_id"),
+            integers=("workspace_id", "position", "kind", "created_at", "notification_state"),
+        ),
+        # A ticket's activity in order.
+        Index(
+            "ix_project_ticket_events_position",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "position",
+            "id",
+        ),
+        # A ticket's latest event of one kind.
+        Index(
+            "ix_project_ticket_events_kind",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "kind",
+            "position",
+            "id",
+        ),
+        # The delivery worker's bounded page of undelivered events, across workspaces.
+        Index(
+            "ix_project_ticket_events_notification",
+            "notification_state",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "position",
+            "id",
+        ),
+    )
+
+
+class SqlProjectTicketSession(OmnigentBase):
+    """
+    SQLAlchemy model for the ``project_ticket_sessions`` table.
+
+    A session linked to a ticket in the same project. The link never owns the
+    session or its history; reads page through the primary-key prefix.
+
+    :param involvement: What the session contributes, or NULL.
+    """
+
+    __tablename__ = "project_ticket_sessions"
+
+    # Tenant partition key: workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    involvement: Mapped[str | None] = mapped_column(
+        EnvelopedText(
+            PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=True,
+    )
+    # Unix epoch seconds.
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_sessions_created",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ),
+        *sqlite_value_checks(
+            "project_ticket_sessions",
+            binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
+            uuids=("project_id", "ticket_id", "session_id"),
+            integers=("workspace_id", "created_at"),
+        ),
+    )
+
+
+class SqlProjectIdentity(OmnigentBase):
+    """
+    SQLAlchemy model for the ``project_identities`` table.
+
+    A project's named, persistent role. Its sessions are ordinary conversations.
+    The project's Lead is the row with a reserved ``id``, so the primary key allows
+    at most one Lead per project.
+
+    :param instructions: What this role does in this project. Guidance for the
+        agent in every project belongs with the agent, not here.
+    :param session_overrides: Sparse JSON overlay on ``projects.config`` for this
+        role's sessions, using that column's key vocabulary, or NULL to inherit
+        every project default. Read and written whole, never filtered in SQL.
+    :param agent_id: The agent definition the role runs, or NULL for the project default.
+    :param active_session_id: The one session currently working as this role, or NULL.
+    :param created_by_session_id: The agent session that created the role, or NULL
+        for one the owner made, which agents may not edit.
+    """
+
+    __tablename__ = "project_identities"
+
+    # Tenant partition key: workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    name: Mapped[str] = mapped_column(
+        EnvelopedText(PROJECT_IDENTITY_NAME_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
+    )
+    instructions: Mapped[str] = mapped_column(
+        EnvelopedText(
+            PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
+    )
+    session_overrides: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES,
+            bounded_binary=True,
+        ),
+        nullable=True,
+    )
+    active_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # Unix epoch seconds; ``updated_at`` is NULL until the first edit.
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "project_identities",
+            binary_bytes={
+                "name": PROJECT_IDENTITY_NAME_MAX_STORED_BYTES,
+                "instructions": PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES,
+                "session_overrides": PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES,
+            },
+            uuids=("project_id", "id", "active_session_id", "created_by_session_id", "agent_id"),
+            integers=("workspace_id", "created_at", "updated_at"),
+        ),
+        # A project's roles in creation order.
+        Index("ix_project_identities_created", "workspace_id", "project_id", "created_at", "id"),
+    )
+
+
+class SqlProjectShare(OmnigentBase):
+    """
+    SQLAlchemy model for the ``project_shares`` table.
+
+    One row per user a project is shared with, read only by the default project
+    access provider. Deployments with their own access control leave it empty.
+    The owner is never stored here.
+
+    :param level: The permission level granted. No CHECK constraint: the access
+        provider owns the set of valid levels.
+    :param created_by: The user who granted the share, or NULL.
+    """
+
+    __tablename__ = "project_shares"
+
+    # Tenant partition key: workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # String(128) matches session_permissions.user_id.
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    level: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    # Unix epoch seconds.
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "project_shares",
+            text_chars={"user_id": 128, "created_by": 128},
+            uuids=("project_id",),
+            integers=("workspace_id", "level", "created_at"),
+        ),
+        # The projects shared with one user, for "shared with me" pages.
+        Index("ix_project_shares_user", "workspace_id", "user_id", "project_id"),
+    )
 
 
 class SqlConversation(ConversationBase):
@@ -2260,6 +2760,80 @@ class SqlUsageHourAgent(OmnigentBase):
     )
 
 
+def _usage_key(length: int) -> String:
+    return String(length).with_variant(
+        MySQLVarchar(length, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+    )
+
+
+class SqlUsageProjectDay(OmnigentBase):
+    """Per-project, per-UTC-day, per-model LLM usage rollup.
+
+    Updated O(1) at the turn and native usage write seams; ``project_id`` is
+    frozen at write time (empty string for unfiled sessions).
+    """
+
+    __tablename__ = "usage_project_days"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    owner_id: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    project_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
+    day_utc: Mapped[str] = mapped_column(_usage_key(10), primary_key=True)
+    model: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cached_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cache_write_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cost_usd: Mapped[float] = mapped_column(Double, nullable=False)
+    sessions: Mapped[int] = mapped_column(Integer, nullable=False)
+    project_sessions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Session running time (turn start to turn end) attributed to the turn's end day.
+    active_seconds: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_usage_project_days_owner_day",
+            "workspace_id",
+            "owner_id",
+            "day_utc",
+            "project_id",
+            "model",
+        ),
+    )
+
+
+class SqlUsageProjectDaySession(OmnigentBase):
+    """Distinct-session deduplication set for model and project-day counts."""
+
+    __tablename__ = "usage_project_day_sessions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    owner_id: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    project_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
+    day_utc: Mapped[str] = mapped_column(_usage_key(10), primary_key=True)
+    bucket_kind: Mapped[str] = mapped_column(_usage_key(16), primary_key=True)
+    model: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
+
+
 class SqlUsageAccountRelation(OmnigentBase):
     """
     SQLAlchemy model for the ``usage_account_relations`` table.
@@ -2429,6 +3003,15 @@ class SqlScheduledTask(OmnigentBase):
         own schedule arithmetic and delivery.
     :param smart_routing: Whether the task's runs use Smart Routing instead of
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+    :param notifications: Whether the sessions the task's runs start notify its
+        owner; ``False`` starts them muted. Defaults to ``True``.
+    :param max_retries: How many times a run whose startup failed is started
+        again. Defaults to ``0``, which never retries.
+    :param overlap_mode: What a due occurrence does while the task's previous
+        run is still going: start anyway (1, the default), be skipped (2) or
+        wait in a queue (3).
+    :param run_placement: Where each new run starts — ``separate`` (1) or
+        ``under_lead`` (2). ``None`` uses the default placement for the task's configuration.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -2528,6 +3111,18 @@ class SqlScheduledTask(OmnigentBase):
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     # Stable int code: on=1, off=2. NULL keeps "never chosen" apart from off.
     smart_routing: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # False starts run sessions muted for the task's owner.
+    notifications: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    # Defaults keep existing tasks, and servers that omit these, on today's behavior.
+    max_retries: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    # Stable int code: allow=1, skip=2, queue=3.
+    overlap_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    # Stable int code (see omnigent.db.enum_codecs SCHEDULED_TASK_RUN_PLACEMENT:
+    # separate=1, under_lead=2). NULL reads as separate so existing rows need
+    # no backfill.
+    run_placement: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -2543,7 +3138,20 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint("session_mode IN (1, 2)", name="ck_scheduled_tasks_session_mode"),
         CheckConstraint("kind IN (1, 2, 3)", name="ck_scheduled_tasks_task_kind"),
         CheckConstraint("smart_routing IN (1, 2)", name="ck_scheduled_tasks_smart_routing"),
+        CheckConstraint("overlap_mode IN (1, 2, 3)", name="ck_scheduled_tasks_overlap_mode"),
+        # SQLite stores any value in a SMALLINT column, so it could hold a long string.
+        CheckConstraint(
+            "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint("run_placement IN (1, 2)", name="ck_scheduled_tasks_run_placement"),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
+        Index(
+            "ix_scheduled_tasks_session_wakes",
+            "workspace_id",
+            "session_id",
+            "state",
+            "next_run_at",
+        ),
         # Covers a user's task listing ordered by creation time.
         Index(
             "ix_scheduled_tasks_user_scope",
@@ -2597,6 +3205,14 @@ class SqlScheduledTaskRun(OmnigentBase):
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retryable-vs-terminal retry logic;
         ``None`` unless ``status = 'failed'``.
+    :param trigger_kind: What started the run, as a stable int code: its
+        schedule (1), a Run now request (2) or a retry of an earlier run (3).
+        It repeats the prefix of ``trigger_key`` as an integer an index can
+        seek. ``None`` on a run recorded by a release without this column.
+    :param prompt_dispatch: Whether the run's prompt has left the executor that
+        claimed it, as a stable int code: not started (1) or started (2).
+        ``None`` on a run claimed by a release that doesn't record it, which
+        proves nothing either way.
     """
 
     __tablename__ = "scheduled_task_runs"
@@ -2636,11 +3252,19 @@ class SqlScheduledTaskRun(OmnigentBase):
     # "rate_limited") for future retry logic. Bounded plain string, not a blob;
     # no CHECK constraint (no code taxonomy defined yet).
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Stable int code: schedule=1, manual=2, retry=3.
+    trigger_kind: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # Stable int code: not_started=1, started=2.
+    prompt_dispatch: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
 
     __table_args__ = (
         CheckConstraint(
             "status IN (1, 2, 3, 4, 5, 6)",
             name="ck_scheduled_task_runs_dispatch_status",
+        ),
+        CheckConstraint("trigger_kind IN (1, 2, 3)", name="ck_scheduled_task_runs_trigger_kind"),
+        CheckConstraint(
+            "prompt_dispatch IN (1, 2)", name="ck_scheduled_task_runs_prompt_dispatch"
         ),
         UniqueConstraint(
             "workspace_id",
@@ -2680,6 +3304,43 @@ class SqlScheduledTaskRun(OmnigentBase):
             "conversation_id",
             "status",
             "id",
+        ),
+        # Seeks a task's runs of one status and kind, such as its waiting retry, and
+        # the ones of them scheduled after a given time, without reading its history.
+        Index(
+            "ix_scheduled_task_runs_task_status",
+            "workspace_id",
+            "scheduled_task_id",
+            "status",
+            "trigger_kind",
+            "scheduled_at",
+            "id",
+        ),
+    )
+
+
+class SqlScheduledRunLeadNotice(OmnigentBase):
+    """Completion notice awaiting validation and admission to the peer queue."""
+
+    __tablename__ = "scheduled_run_lead_notices"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    run_id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    scheduled_task_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    task_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    task_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    queued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    attempt_after: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_scheduled_run_lead_notices_due",
+            "attempt_after",
+            "workspace_id",
+            "run_id",
         ),
     )
 
@@ -3078,6 +3739,7 @@ class SqlTaskBoardSource(OmnigentBase):
     )
     source_display: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     snapshot_state: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    project_id: Mapped[str | None] = mapped_column(_task_board_key(64), nullable=True)
 
 
 class SqlTaskBoardItem(OmnigentBase):
@@ -3091,15 +3753,319 @@ class SqlTaskBoardItem(OmnigentBase):
     body: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     progress: Mapped[str] = mapped_column(String(16), nullable=False)
     group_id: Mapped[str] = mapped_column(_task_board_key(64), nullable=False, default="")
+    project_key: Mapped[str] = mapped_column(
+        _task_board_key(72), nullable=False, default="", server_default=""
+    )
     source_updated: Mapped[float] = mapped_column(Double, nullable=False)
     sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
     closed_at: Mapped[float | None] = mapped_column(Double)
     closed_seen_at: Mapped[float | None] = mapped_column(Double)
+    closed_key: Mapped[float | None] = mapped_column(Double)
+    planned_key: Mapped[float | None] = mapped_column(Double)
+    key_text: Mapped[str] = mapped_column(
+        _task_board_key(64), nullable=False, default="", server_default=""
+    )
     changed_at: Mapped[float] = mapped_column(Double, nullable=False)
     gone_at: Mapped[float | None] = mapped_column(Double)
+    # Lowercased key, title, and next step; history search matches substrings here.
+    search_text: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
     __table_args__ = (
         Index("ix_task_board_items_changed", "workspace_id", "owner_id", "changed_at"),
         Index("ix_task_board_items_closed", "workspace_id", "owner_id", "closed_at"),
+        Index(
+            "ix_task_board_items_project_group_closed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "group_id",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_project_closed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_project_changed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "changed_at",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_group_closed",
+            "workspace_id",
+            "owner_id",
+            "group_id",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_source_group_closed",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "group_id",
+            "closed_key",
+            "uid",
+        ),
+        Index(
+            "ix_task_board_items_closed_key",
+            "workspace_id",
+            "owner_id",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
+        Index("ix_task_board_items_planned_key", "workspace_id", "owner_id", "planned_key"),
+        Index(
+            "ix_task_board_items_key_text",
+            "workspace_id",
+            "owner_id",
+            "key_text",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_project_key_text",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "key_text",
+            "uid",
+            "source_id",
+        ),
+        # Alembic owns the PostgreSQL index (its migration enables pg_trgm);
+        # CRDB bootstrap creates this trigram inverted index from model metadata.
+        Index(
+            "ix_task_board_items_search_trgm",
+            "search_text",
+            postgresql_using="gin",
+            postgresql_ops={"search_text": "gin_trgm_ops"},
+        ).ddl_if(dialect="cockroachdb"),
+    )
+
+
+class SqlTaskBoardWorkLabel(OmnigentBase):
+    """Distinct workedBy hosts and agents per owner, offered as history filters."""
+
+    __tablename__ = "task_board_work_labels"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+
+
+class SqlTaskBoardItemWorkLabel(OmnigentBase):
+    """Exact indexed host/agent membership per task board item."""
+
+    __tablename__ = "task_board_item_work_labels"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    __table_args__ = (
+        Index(
+            "ix_task_board_item_work_labels_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+            "kind",
+            "value",
+        ),
+    )
+
+
+class SqlTaskBoardCloseHour(OmnigentBase):
+    """Hourly closed and opened counts per owner and project key.
+
+    ``closed_n`` is every close; ``done_n`` and ``failed_n`` split it by outcome, so
+    cancelled (dropped / split) closes are ``closed_n - done_n - failed_n``.
+    """
+
+    __tablename__ = "task_board_close_hours"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    hour_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    closed_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    opened_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    done_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    failed_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    __table_args__ = (
+        Index(
+            "ix_task_board_close_hours_owner_hour",
+            "workspace_id",
+            "owner_id",
+            "hour_utc",
+            "project_key",
+        ),
+    )
+
+
+class SqlTaskBoardScopeCount(OmnigentBase):
+    """Open visible item counts per owner, project key, and series group."""
+
+    __tablename__ = "task_board_scope_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    group_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class SqlTaskBoardProjectCount(OmnigentBase):
+    """Per-project task totals for visible items: open, done, cancelled, first and last done."""
+
+    __tablename__ = "task_board_project_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    done_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    cancelled_n: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Earliest opened hour (epoch seconds) of a counted item.
+    first_at: Mapped[int | None] = mapped_column(BigInteger)
+    # Latest closed_key of a counted completed item.
+    last_done_at: Mapped[float | None] = mapped_column(Double)
+
+
+class SqlTaskBoardFile(OmnigentBase):
+    """One file a task reports, derived from its item; present only while its source is visible."""
+
+    __tablename__ = "task_board_files"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    file_id: Mapped[str] = mapped_column(_task_board_key(32), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), nullable=False)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), nullable=False)
+    project_key: Mapped[str] = mapped_column(
+        _task_board_key(72), nullable=False, default="", server_default=""
+    )
+    group_id: Mapped[str] = mapped_column(
+        _task_board_key(64), nullable=False, default="", server_default=""
+    )
+    is_open: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    ord: Mapped[int] = mapped_column(Integer, nullable=False)
+    host: Mapped[str] = mapped_column(
+        _task_board_key(128), nullable=False, default="", server_default=""
+    )
+    path: Mapped[str] = mapped_column(String(2048), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    ext: Mapped[str] = mapped_column(String(16), nullable=False, default="", server_default="")
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    modified: Mapped[float] = mapped_column(Double, nullable=False)
+    old: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    version: Mapped[str | None] = mapped_column(String(128))
+    __table_args__ = (
+        Index("ix_task_board_files_item", "workspace_id", "owner_id", "source_id", "uid"),
+        Index("ix_task_board_files_modified", "workspace_id", "owner_id", "modified", "file_id"),
+        Index(
+            "ix_task_board_files_project_modified",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "modified",
+            "file_id",
+        ),
+        Index(
+            "ix_task_board_files_series_modified",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "group_id",
+            "modified",
+            "file_id",
+        ),
+    )
+
+
+class SqlTaskBoardFileCount(OmnigentBase):
+    """Indexed file counts per owner, project key, and host."""
+
+    __tablename__ = "task_board_file_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    host: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    files_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class SqlTaskBoardFileSeriesCount(OmnigentBase):
+    """Indexed file and task counts per owner, project key, and series group."""
+
+    __tablename__ = "task_board_file_series_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    group_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    files_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    tasks_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class SqlTaskBoardSessionTask(OmnigentBase):
+    """Reverse index mapping a session to the task board items it worked on."""
+
+    __tablename__ = "task_board_session_tasks"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    first_at: Mapped[float] = mapped_column(Double, nullable=False)
+    last_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "ix_task_board_session_tasks_session_last",
+            "workspace_id",
+            "owner_id",
+            "session_id",
+            "last_at",
+            "source_id",
+            "uid",
+        ),
+        Index(
+            "ix_task_board_session_tasks_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+        ),
     )
 
 
@@ -3136,10 +4102,13 @@ class SqlTaskBoardAttention(OmnigentBase):
     pinned_note: Mapped[str | None] = mapped_column(Text)
     pinned_actor: Mapped[str | None] = mapped_column(String(256))
     checklist: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    board_mark: Mapped[str | None] = mapped_column(String(16))
+    board_mark_source_updated: Mapped[float | None] = mapped_column(Double)
     updated_at: Mapped[float] = mapped_column(Double, nullable=False)
     __table_args__ = (
         Index("ix_task_board_attention_star", "workspace_id", "owner_id", "star"),
         Index("ix_task_board_attention_watch", "workspace_id", "owner_id", "watch"),
+        Index("ix_task_board_attention_mark", "workspace_id", "owner_id", "board_mark"),
     )
 
 
@@ -3157,6 +4126,31 @@ class SqlTaskBoardAttentionEvent(OmnigentBase):
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     __table_args__ = (
         Index("ix_task_board_attention_events_time", "workspace_id", "owner_id", "time"),
+        Index(
+            "ix_task_board_attention_events_owner_ref_time",
+            "workspace_id",
+            "owner_id",
+            "ref",
+            "kind",
+            "time",
+            "event_id",
+        ),
+    )
+
+
+class SqlTaskBoardFollow(OmnigentBase):
+    """Per-user followed project or series scopes on the task board."""
+
+    __tablename__ = "task_board_follows"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    scope_kind: Mapped[str] = mapped_column(_task_board_key(16), primary_key=True)
+    scope_id: Mapped[str] = mapped_column(_task_board_key(160), primary_key=True)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    keep_until_new: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
     )
 
 
@@ -3947,7 +4941,7 @@ class SqlWorkflowShare(OmnigentBase):
 
 
 # Largest stored (compressed) value for a new column, per the database guide.
-_INBOX_MAX_STORED_BYTES = 16_383
+INBOX_MAX_STORED_BYTES = 16_383
 
 
 class SqlInboxSystemOwner(OmnigentBase):
@@ -3994,12 +4988,12 @@ class SqlInboxItem(OmnigentBase):
     # envelope: {"kind", "title", "body_md", "links", "actions", "topic",
     # "primary_link", "media"}. Always read and written together.
     content: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(max_stored_bytes=INBOX_MAX_STORED_BYTES), nullable=False
     )
     # How the owner answered, in its own envelope since it is written alone:
     # {"reason", "action", "text"}. NULL until the owner answers.
     resolution: Mapped[dict[str, Any] | None] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=True
+        EnvelopedJSON(max_stored_bytes=INBOX_MAX_STORED_BYTES), nullable=True
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -4134,3 +5128,109 @@ class SqlScheduledTaskShare(OmnigentBase):
             "scheduled_task_id",
         ),
     )
+
+
+class SqlSessionSearchIndex(OmnigentBase):
+    """
+    SQLAlchemy model for the ``session_search_index`` table.
+
+    One compact, incrementally maintained search row per session that survives
+    cold-archive pack-and-delete. Pre-tokenized ASCII words and CJK bigrams
+    back native full-text search on PostgreSQL, CockroachDB, SQLite FTS5, and
+    MySQL ngram with identical indexed surfaces.
+    """
+
+    __tablename__ = "session_search_index"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True, nullable=False)
+    root_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1, server_default="1")
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    title: Mapped[str] = mapped_column(String(768), nullable=False, default="", server_default="")
+    project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    project_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    host_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    agent_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    workspace_path: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    labels_text: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default=""
+    )
+    meta_text: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
+
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    archived_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 1 = hot (live in conversations/conversation_items), 2 = cold (packed on disk).
+    storage_tier: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=1, server_default="1"
+    )
+    archive_month: Mapped[str | None] = mapped_column(String(7), nullable=True)
+    packed_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    latest_visible_position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=-1, server_default="-1"
+    )
+    indexed_position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=-1, server_default="-1"
+    )
+    digest_version: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default="0"
+    )
+    digest_dirty: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+
+    # MySQL rejects DEFAULT '' on TEXT columns, so omit server_default.
+    digest_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    title_tokens: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    meta_tokens: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    body_tokens: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    __table_args__ = (
+        CheckConstraint("kind IN (1, 2)", name="ck_session_search_index_kind"),
+        CheckConstraint("storage_tier IN (1, 2)", name="ck_session_search_index_storage_tier"),
+        Index(
+            "ix_session_search_owner_updated",
+            "workspace_id",
+            "owner_id",
+            "storage_tier",
+            "updated_at",
+            "session_id",
+        ),
+        Index(
+            "ix_session_search_dirty",
+            "digest_dirty",
+            "storage_tier",
+            "updated_at",
+            "workspace_id",
+            postgresql_where=text("digest_dirty = true"),
+            sqlite_where=text("digest_dirty = 1"),
+        ),
+        Index(
+            "ix_session_search_tier_month",
+            "workspace_id",
+            "storage_tier",
+            "archive_month",
+            "session_id",
+        ),
+    )
+
+
+@event.listens_for(SqlSessionSearchIndex.__table__, "after_create")
+def _create_session_search_index_fts(target: Table, connection: Connection, **_: Any) -> None:
+    del target
+    from omnigent.db.session_search_ddl import ensure_session_search_fts
+
+    ensure_session_search_fts(connection)

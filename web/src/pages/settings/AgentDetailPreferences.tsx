@@ -1,5 +1,5 @@
 import { interfaceText } from "@/lib/interfaceText";
-import { useId, useRef, useState } from "react";
+import { useId } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
 import { AgentContextLimits } from "@/components/ContextUsageSettings";
@@ -17,8 +17,8 @@ import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { agentConfiguredOnHost, agentSettingsPath } from "@/lib/agentSettings";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import {
-  callingDefaultsPatch,
-  patchCallingDefaults,
+  type CallingDefaultsTable,
+  saveCallingDefaults,
   useCallingDefaults,
 } from "@/lib/callingDefaults";
 import { listCallingDefaultCatalogs, syncCallingDefaults } from "@/lib/callingDefaultsApi";
@@ -26,6 +26,13 @@ import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
 import { setPickerAgentHidden } from "@/lib/pickerEntryVisibility";
 import { useProjectHostAgents } from "@/lib/projectHostAgents";
 import { Link } from "@/lib/routing";
+import {
+  HARNESS_DETAIL_OTHER_ENTRY,
+  type AgentMatrixOwner,
+  type HarnessDetailOwner,
+} from "./search/catalog/harnesses";
+import { settingsControlProps } from "./search/settingsControl";
+import { SettingsDataRegion } from "./search/settingsOwnership";
 
 const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
   { id: "model", label: "Model" },
@@ -34,7 +41,15 @@ const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
   { id: "speed", label: "Speed" },
 ];
 
-function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly?: boolean }) {
+function AgentCallingDefaults({
+  harness,
+  readOnly,
+  owner = HARNESS_DETAIL_OTHER_ENTRY,
+}: {
+  harness: string;
+  readOnly?: boolean;
+  owner?: AgentMatrixOwner;
+}) {
   const { data: hosts = [] } = useHosts();
   const master = useCallingDefaults();
   const capabilities = useHarnessCapabilities();
@@ -42,25 +57,8 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
   const client = useQueryClient();
   const queryKey = callingDefaultCatalogQueryKey();
   const catalogs = useQuery({ queryKey, queryFn: listCallingDefaultCatalogs });
-  const syncing = useRef(new Set<string>());
-  const [syncFailed, setSyncFailed] = useState(false);
   const applicable = hosts.filter((host) => agentConfiguredOnHost(harness, host, capabilities));
   if (applicable.length === 0) return null;
-  const loadCatalog = (hostId: string, key: string) => {
-    if (
-      catalogs.data?.some(
-        (row) => row.host_id === hostId && row.harness === key && !row.stale && !row.error,
-      )
-    )
-      return;
-    if (syncing.current.has(hostId)) return;
-    syncing.current.add(hostId);
-    setSyncFailed(false);
-    void syncCallingDefaults({ hostId, harness: key })
-      .then(() => client.invalidateQueries({ queryKey, exact: true }))
-      .catch(() => setSyncFailed(true))
-      .finally(() => syncing.current.delete(hostId));
-  };
   const sharedProps = {
     hosts,
     harnesses: [harness],
@@ -68,14 +66,18 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
     capabilities,
     catalogs: catalogs.data ?? [],
     agentControls,
-    onChange: (next: Parameters<typeof callingDefaultsPatch>[1]) =>
-      patchCallingDefaults(callingDefaultsPatch(master, next)),
-    onLoadCatalog: loadCatalog,
+    onChange: (next: CallingDefaultsTable, before: CallingDefaultsTable) =>
+      saveCallingDefaults(before, next),
+    onRefreshCatalog: async (hostId: string | undefined, key: string) => {
+      await syncCallingDefaults({ hostId, harness: key });
+      await client.cancelQueries({ queryKey, exact: true });
+      await client.invalidateQueries({ queryKey, exact: true });
+    },
   };
   return (
     <section className="space-y-1.5" aria-label={interfaceText("agentDetailDefaults")}>
       <h3 className="text-ui font-medium">{interfaceText("agentDetailDefaults")}</h3>
-      {(catalogs.isError || syncFailed) && (
+      {catalogs.isError && (
         <p role="alert" className="text-sm text-destructive">
           {interfaceText("agentDetailModelsUnavailable")}
         </p>
@@ -84,6 +86,7 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
         role="region"
         tabIndex={0}
         aria-label={interfaceText("agentDetailDefaults")}
+        {...settingsControlProps(owner, "defaultsMatrix")}
         data-testid="agent-defaults-matrix"
         className="max-w-full outline-none focus-visible:ring-2 focus-visible:ring-ring @[40rem]/settings:overflow-x-auto @[40rem]/settings:rounded-lg @[40rem]/settings:border @[40rem]/settings:border-border"
       >
@@ -112,7 +115,10 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
           </thead>
           <tbody className="flex flex-col gap-1.5 @[40rem]/settings:table-row-group">
             {applicable.map((host) => (
-              <tr
+              <SettingsDataRegion
+                as="tr"
+                entry={owner}
+                region="defaultsCells"
                 key={host.host_id}
                 data-testid={`agent-defaults-host-${host.host_id}`}
                 className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 rounded-lg border border-border p-2 @[40rem]/settings:table-row @[40rem]/settings:rounded-none @[40rem]/settings:border-0 @[40rem]/settings:p-0"
@@ -131,6 +137,7 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
                 {DEFAULT_FIELDS.map((field) => (
                   <td
                     key={`${host.host_id}:${field.id}`}
+                    data-settings-region-row={owner ? true : undefined}
                     className="col-span-2 grid grid-cols-subgrid items-center @[40rem]/settings:table-cell @[40rem]/settings:border-r @[40rem]/settings:border-b @[40rem]/settings:border-border @[40rem]/settings:px-2.5 @[40rem]/settings:py-1 @[40rem]/settings:align-middle @[40rem]/settings:last:border-r-0 [tr:last-child_&]:@[40rem]/settings:border-b-0"
                   >
                     <span className="min-w-0 text-ui text-foreground @[40rem]/settings:hidden">
@@ -139,11 +146,17 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
                     <AgentDefaultsTable
                       {...sharedProps}
                       field={field.id}
-                      detail={{ harness, host: host.host_id, readOnly, cellOnly: true }}
+                      detail={{
+                        harness,
+                        host: host.host_id,
+                        readOnly,
+                        cellOnly: true,
+                        settingsOwned: !!owner,
+                      }}
                     />
                   </td>
                 ))}
-              </tr>
+              </SettingsDataRegion>
             ))}
           </tbody>
         </table>
@@ -240,11 +253,13 @@ export function HarnessAgentPreferences({
   agentId,
   name,
   omitPickerVisibility = false,
+  owner,
 }: {
   harness: string;
   agentId?: string;
   name: string;
   omitPickerVisibility?: boolean;
+  owner?: HarnessDetailOwner;
 }) {
   const registry = useAgentRegistry();
   const product = agentId ? registry.legacyProducts[agentId] : undefined;
@@ -256,9 +271,9 @@ export function HarnessAgentPreferences({
           <AgentPickerVisibility id={agentId} name={product?.name ?? name} />
         </SettingsFormGrid>
       )}
-      <AgentCallingDefaults harness={harness} />
+      <AgentCallingDefaults harness={harness} owner={owner} />
       <KeepWarmTable detail={{ row: key }} />
-      <AgentContextLimits agentName={product?.name ?? name} harness={harness} />
+      <AgentContextLimits agentName={product?.name ?? name} harness={harness} owner={owner} />
     </>
   );
 }
@@ -268,11 +283,13 @@ export function InstalledAgentPreferences({
   name,
   harness,
   omitPickerVisibility = false,
+  owner,
 }: {
   agentId: string;
   name?: string;
   harness: string | null;
   omitPickerVisibility?: boolean;
+  owner?: AgentMatrixOwner;
 }) {
   const registry = useAgentRegistry();
   const product = registry.items.find((item) => item.key === `harness:${harness}`);
@@ -306,16 +323,16 @@ export function InstalledAgentPreferences({
               </Link>
             </p>
           )}
-          <AgentCallingDefaults harness={harness} readOnly />
+          <AgentCallingDefaults harness={harness} readOnly owner={owner} />
           {own ? (
             <KeepWarmTable detail={{ row: agentId }} />
           ) : (
             product && <KeepWarmTable detail={{ row: product.key, readOnly: true }} />
           )}
           {ownName ? (
-            <AgentContextLimits agentName={ownName} harness={harness} />
+            <AgentContextLimits agentName={ownName} harness={harness} owner={owner} />
           ) : product?.name ? (
-            <AgentContextLimits agentName={product.name} harness={harness} readOnly />
+            <AgentContextLimits agentName={product.name} harness={harness} readOnly owner={owner} />
           ) : null}
         </>
       )}

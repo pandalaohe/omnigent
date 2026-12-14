@@ -26,11 +26,18 @@ from omnigent.llms.errors import (
     detect_request_size_overflow,
     is_request_size_rejection,
 )
+from omnigent.router_refusal import (
+    ROUTER_QUOTA_EXHAUSTED_CODE,
+    format_pool_recovery_message,
+    format_router_refusal_message,
+    parse_router_refusal,
+)
 from omnigent.usage.limit_errors import provider_limit_error as provider_limit_error
 
 __all__ = [
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
+    "capacity_refusal",
     "classify_native_turn_error",
     "classify_terminal_failure",
     "describe_failure_code",
@@ -40,6 +47,7 @@ __all__ = [
     "diagnose_codex_provider_auth_failure",
     "diagnose_content_policy_refusal",
     "diagnose_model_unavailable",
+    "diagnose_router_quota_refusal",
     "is_codex_provider_auth_failure",
 ]
 
@@ -365,9 +373,45 @@ def provider_billing_refusal(message: str) -> str | None:
     return None
 
 
+_CAPACITY_ERROR_FRAGMENTS = (
+    "server_busy",
+    "server busy",
+    "at capacity",
+    "overloaded",
+    "currently experiencing high demand, which may cause temporary errors",
+    "agrouter: no ag account ready",
+)
+_CAPACITY_ERROR_STATUSES = frozenset({"429", "529"})
+
+
+def capacity_refusal(message: str, *, _check_router: bool = True) -> bool:
+    """Return whether a provider answer reports its pool is out of capacity now."""
+    if _check_router and parse_router_refusal(message) is not None:
+        return True
+    lowered = message.lower()
+    if any(fragment in lowered for fragment in _CAPACITY_ERROR_FRAGMENTS):
+        return True
+    status = _NATIVE_ERROR_HTTP_STATUS.search(message)
+    return status is not None and status.group(1) in _CAPACITY_ERROR_STATUSES
+
+
 # Claude Code's retry row can cut that message to the pane width, e.g.
 # '403 Budget "example" (00000000-…', before any fragment above.
 _CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 Budget "')
+# An endpoint configured with a zero request rate is disabled, not an account
+# authentication failure. Require Claude's API-error prefix and an HTTP 403.
+_MODEL_ENDPOINT_DISABLED = re.compile(
+    r"\A\s*(?:Please run /login\s*·\s*)?API Error:\s*403\b"
+    r"[\s\S]{0,200}?\bEndpoint\s+[\w.-]+\s+has a rate limit set to 0(?!\d|\.\d)",
+    re.IGNORECASE,
+)
+
+
+def is_model_endpoint_disabled_error(message: str) -> bool:
+    """Return whether a Claude API error names an endpoint configured at rate zero."""
+    return _MODEL_ENDPOINT_DISABLED.search(message) is not None
+
+
 # Match Claude Code's raw output limit, the bridge's guidance, or the forwarder's fallback.
 # Anchor CLI forms so assistant explanations quoting them stay generic.
 _OUTPUT_LIMIT_ERROR = re.compile(
@@ -426,9 +470,10 @@ _LABEL_LIMIT = 256
 def classify_native_turn_error(code: str, message: str) -> str:
     """Refine a native turn's generic code when its text identifies the cause.
 
-    Recognizes rate limits, transient upstream failures, unsupported CLI versions,
-    safeguard refusals, request-size caps and output-token limits. Specific error
-    codes retain precedence over matching text in an unrelated diagnosis.
+    Recognizes disabled model endpoints, rate limits, transient upstream failures,
+    unsupported CLI versions, safeguard refusals, request-size caps and output-token
+    limits. Specific error codes retain precedence over matching text in an unrelated
+    diagnosis.
 
     Also corrects ``codex_reauth_required`` for budget exhaustion and failed provider
     token commands, which ``codex login`` cannot renew.
@@ -451,8 +496,22 @@ def classify_native_turn_error(code: str, message: str) -> str:
         fragment in lowered for fragment in _BUDGET_EXHAUSTED_FRAGMENTS
     ) or _CLAUDE_BUDGET_REJECTION.search(message):
         return "budget_exhausted"
+    if (
+        code
+        in {
+            "native_turn_error",
+            "codex_turn_error",
+            "executor_error",
+            "runner_error",
+            "codex_reauth_required",
+        }
+        and parse_router_refusal(message) is not None
+    ):
+        return ROUTER_QUOTA_EXHAUSTED_CODE
     if code not in {"native_turn_error", "codex_turn_error"}:
         return code
+    if is_model_endpoint_disabled_error(message):
+        return "model_endpoint_disabled"
     if _CLIENT_UPDATE_REQUIRED.search(message):
         return "client_update_required"
     if _CONTENT_POLICY_REFUSAL.search(message):
@@ -494,7 +553,36 @@ def turn_error_display_message(code: str, message: str) -> str:
         and is_request_size_rejection(message)
     ):
         return REQUEST_SIZE_OVERFLOW_GUIDANCE
+    if code == "model_endpoint_disabled":
+        return "The selected model endpoint is disabled because its configured rate limit is 0."
+    if code == ROUTER_QUOTA_EXHAUSTED_CODE:
+        return format_router_refusal_message(message) or format_pool_recovery_message()
+    if (
+        code in {"native_turn_error", "codex_turn_error", "executor_error", "runner_error"}
+        and (formatted := format_router_refusal_message(message)) is not None
+    ):
+        return formatted
     return message
+
+
+def diagnose_router_quota_refusal(message: str) -> FailureDiagnosis | None:
+    """Explain a router quota refusal using its pool, account, and recovery time."""
+    info = parse_router_refusal(message)
+    if info is None:
+        return None
+    title = f"Pool {info.pool} quota is used up" if info.pool else "Pool quota is used up"
+    cause = format_pool_recovery_message(
+        pool=info.pool,
+        clears_at=info.clears_at,
+        earliest_candidate=info.earliest_candidate,
+        quota_windows=info.quota_windows,
+    )
+    return FailureDiagnosis(
+        title=title,
+        cause=cause,
+        remediation="Wait for quota recovery, or choose another pool or model.",
+        category=ErrorCategory.UPSTREAM,
+    )
 
 
 def diagnose_client_update_required(message: str) -> FailureDiagnosis | None:
@@ -796,6 +884,9 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
     "native_turn_error": "The agent ran into an error during this turn.",
     "rate_limit_exceeded": "The model's rate limit was reached. You can retry this turn.",
+    "model_endpoint_disabled": (
+        "The selected model endpoint is disabled because its configured rate limit is 0."
+    ),
     "transient_upstream_error": (
         "The model service hit a temporary error mid-response; retrying usually "
         "continues the turn."
@@ -803,6 +894,9 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "budget_exhausted": (
         "The AI gateway refused this turn because a spending budget or usage limit is "
         "exhausted. Contact an admin to raise it, or use a different budget."
+    ),
+    ROUTER_QUOTA_EXHAUSTED_CODE: (
+        "This pool's quota is used up. Wait for recovery or choose another pool or model."
     ),
     "client_update_required": (
         "The agent CLI on the host is too old for the selected model. Update it on the "

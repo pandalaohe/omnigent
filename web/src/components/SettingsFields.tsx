@@ -15,6 +15,10 @@ import { Input } from "@/components/ui/input";
 import { useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { parseSettingsHash } from "@/pages/settings/search/settingsControl";
+import {
+  SETTINGS_NO_TOOLTIP,
+  useSettingsOwnership,
+} from "@/pages/settings/search/settingsOwnership";
 
 interface NumericFieldProps {
   value: number | null;
@@ -43,6 +47,7 @@ export function NumericField({
   onClear,
   onCommit,
 }: NumericFieldProps) {
+  const ownership = useSettingsOwnership();
   const text = value === null ? "" : value.toString();
   const [draft, setDraft] = useState(text);
 
@@ -69,7 +74,7 @@ export function NumericField({
       min={min}
       max={max}
       step={1}
-      aria-label={ariaLabel}
+      {...ownership.control({ ...SETTINGS_NO_TOOLTIP, outside: { "aria-label": ariaLabel } })}
       disabled={disabled}
       placeholder={placeholder}
       value={draft}

@@ -40,6 +40,7 @@ from omnigent.entities.session_journal import (
     JOURNAL_KINDS,
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
+    is_cleared_plan,
     normalize_note,
     normalize_plan,
     normalize_status,
@@ -109,6 +110,7 @@ _WRITE_ATTEMPTS = 3
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 _STATUS_GLYPHS = {
     "started": "▶",
+    "queued": "⏳",
     "done": "✅",
     "needs_input": "✋",
     "failed": "❌",
@@ -224,6 +226,19 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_status":
         content = normalize_status(args.get("status"), text=args.get("text"))
         return {"kind": "status", "content": content, "step": step}
+    clear = args.get("clear")
+    if clear is not None:
+        if not isinstance(clear, bool):
+            raise InvalidJournalEntryError("clear must be a boolean")
+        if clear:
+            forbidden = [
+                key
+                for key in ("name", "steps", "description", "workflow_id")
+                if args.get(key) is not None
+            ]
+            if forbidden:
+                raise InvalidJournalEntryError("clearing a plan takes only clear=true")
+            return {"kind": "plan", "content": {"clear": True}, "step": None}
     plan = normalize_plan(
         args.get("steps"), name=args.get("name"), description=args.get("description")
     )
@@ -601,8 +616,11 @@ def _when(created_at: object) -> str:
 
 def _plan_change(plan: dict[str, Any], previous: dict[str, Any] | None) -> str:
     """One line on what a plan changed, e.g. ``"added opt-n1, opt-pool"``."""
-    steps = plan.get("content", {}).get("steps", [])
-    if previous is None:
+    content = plan.get("content")
+    if is_cleared_plan(content):
+        return "cleared"
+    steps = (content or {}).get("steps", [])
+    if previous is None or is_cleared_plan(previous.get("content")):
         return f"{len(steps)} step{'' if len(steps) == 1 else 's'}: " + ", ".join(
             step["id"] for step in steps
         )
@@ -730,6 +748,7 @@ async def _read(
                 "created_at": entry["created_at"],
                 "author": (entry.get("author") or {}).get("type"),
                 "steps": entry["content"].get("steps", []),
+                **({"cleared": True} if is_cleared_plan(entry["content"]) else {}),
             }
             for entry in entries
         ]

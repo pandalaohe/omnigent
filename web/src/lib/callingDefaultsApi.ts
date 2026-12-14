@@ -13,6 +13,7 @@ export interface CallingDefaultsCatalogRow {
   host_id: string;
   harness: string;
   models: NativeModelOption[];
+  preview_models?: NativeModelOption[];
   permission_options?: { value: string; label: string; description?: string; concept?: string }[];
   injects_prompt?: boolean | null;
   /** Unix epoch seconds of the last successful sync; `null` when none. */
@@ -71,10 +72,12 @@ export interface CallingDefaultsResolveOptions {
 async function readCatalogRows(res: Response): Promise<CallingDefaultsCatalogRow[]> {
   if (!res.ok) throw await apiErrorFromResponse(res);
   const body = (await res.json()) as { rows?: CallingDefaultsCatalogRow[] };
-  return (body.rows ?? []).map((row) => ({
-    ...row,
-    models: selectableModelCatalog(row.models),
-  }));
+  return (body.rows ?? []).map((row) => {
+    const models = selectableModelCatalog(row.models);
+    return models.length === row.models.length
+      ? row
+      : { ...row, models, preview_models: row.models };
+  });
 }
 
 /** Refresh the caller's cached model catalogs; both filters narrow the sync. */
@@ -94,7 +97,7 @@ export async function syncCallingDefaults(
 
 /** Read back the caller's cached catalogs, stale rows included. */
 export async function listCallingDefaultCatalogs(): Promise<CallingDefaultsCatalogRow[]> {
-  const res = await authenticatedFetch("/v1/calling-defaults/catalogs");
+  const res = await authenticatedFetch("/v1/calling-defaults/catalogs?cached_only=true");
   return readCatalogRows(res);
 }
 

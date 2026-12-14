@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
     from omnigent.inner.claude_model_access import ClaudeModelAccess
+    from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
     from omnigent.terminals.registry import TerminalRegistry
@@ -106,6 +107,10 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.router_refusal import (
+    format_router_refusal_message,
+    sanitize_router_error_fields,
+)
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -135,7 +140,7 @@ from omnigent.runner.background_titles import (
     generate_background_title as run_background_title,
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
-from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.background_work_reports import BackgroundWorkReporter, PendingWorkReporter
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.environment_filesystem import _MAX_READ_BYTES
 from omnigent.runner.journal_tools import (
@@ -220,6 +225,10 @@ from omnigent.runner.session_init_protocol import (
     ProjectCodeLocation,
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
+)
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_instructions,
 )
 from omnigent.runner.session_runtime_lifecycle import (
     SessionRuntimeLifecycle,
@@ -1332,7 +1341,10 @@ def _response_failed_payload(
     input_identity: Mapping[str, object] | None = None,
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
-    failure_error = {**_normalize_turn_error(error), **error}
+    normalized = _normalize_turn_error(error)
+    failure_error: dict[str, object] = {**normalized, **error}
+    if (sanitized := sanitize_router_error_fields(failure_error)) is not None:
+        failure_error = sanitized
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,
@@ -2057,7 +2069,15 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
         if isinstance(raw_code, str) and raw_code:
             code = raw_code
             break
+    if (
+        sanitized := sanitize_router_error_fields({**error, "code": code, "message": message})
+    ) is not None:
+        return {"code": str(sanitized["code"]), "message": str(sanitized["message"])}
     return {"code": code, "message": message}
+
+
+def _sanitize_router_refusal_text(text: str) -> str:
+    return format_router_refusal_message(text) or text
 
 
 def _harness_error_response_error(response: object) -> dict[str, str]:
@@ -3816,9 +3836,20 @@ def create_runner_app(
     # a tunnel reconnect republishes every status, so they are left out.
     _last_event_published_at: list[float | None] = [None]
     app.state.last_event_published_at = lambda: _last_event_published_at[0]
+    pending_work_reports = (
+        PendingWorkReporter(server_client.post, auth_token) if auth_token else None
+    )
 
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
         event_body = cast(_JsonObject, event)
+        if event_body.get("type") == "session.pending_harness_work":
+            if pending_work_reports is not None:
+                count = event_body.get("async_calls")
+                if isinstance(count, int):
+                    pending_work_reports.observe(session_id, count)
+                else:
+                    pending_work_reports.forget(session_id)
+            return
         if (
             event_body.get("type") == "session.permission_mode"
             and event_body.get("harness") == "acp"
@@ -4849,6 +4880,9 @@ def create_runner_app(
         if isinstance(service_tier, str) and valid_speed_tier(service_tier, "codex"):
             _session_service_tier[session_id] = service_tier
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
+        # Save the session's instructions so that every launch after this one adds them.
+        # An empty string clears the saved text; a message without the field keeps it.
+        remember_session_instructions(session_id, envelope.session_instructions)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -5801,6 +5835,13 @@ def create_runner_app(
                 _launch_pre = _antigravity_pre_launch
                 _launch_resolve_spec = lambda: _resolve_session_agent_spec_or_none(session_id)  # noqa: E731
 
+                async def _antigravity_resolve_spec() -> AgentSpec | None:
+                    return await _native_runtime._antigravity_startup_agent_spec(
+                        session_id, _resolve_session_agent_spec_or_none
+                    )
+
+                _launch_resolve_spec = _antigravity_resolve_spec
+
             elif harness_name == "pi-native":
                 # pi resolves its spec unwrapped — a resolution error surfaces as
                 # a terminal-start error (the resolver does not swallow it).
@@ -6300,7 +6341,8 @@ def create_runner_app(
         agent_id = body.get("agent_id")
         if not isinstance(session_id, str) or not isinstance(agent_id, str):
             return await _initialize_session(body)
-        sub_agent_name = body.get("sub_agent_name")
+        raw_sub_agent_name = body.get("sub_agent_name")
+        sub_agent_name = raw_sub_agent_name if isinstance(raw_sub_agent_name, str) else None
         try:
             envelope = parse_runner_session_init_envelope(body)
         except ValueError:
@@ -6308,10 +6350,11 @@ def create_runner_app(
         key = (
             session_id,
             agent_id,
-            sub_agent_name if isinstance(sub_agent_name, str) else None,
+            sub_agent_name,
             envelope.recovery_id if envelope is not None else None,
         )
         task = _session_init_tasks.get(key)
+        joined_in_flight_init = task is not None
         failed_done = (
             task is not None
             and task.done()
@@ -6322,6 +6365,8 @@ def create_runner_app(
             )
         )
         if task is None or failed_done:
+            if failed_done:
+                joined_in_flight_init = False
 
             def _discard_superseded_init(done: asyncio.Task[JSONResponse]) -> None:
                 pending = _session_superseded_init_tasks.get(session_id)
@@ -6360,6 +6405,18 @@ def create_runner_app(
 
             task.add_done_callback(_drop_completed_init)
         response = await asyncio.shield(task)
+        if (
+            joined_in_flight_init
+            and response.status_code == 201
+            and envelope is not None
+            and envelope.session_id == session_id
+            and envelope.agent_id == agent_id
+            and envelope.sub_agent_name == sub_agent_name
+        ):
+            # The shared init saved only the first request's instructions. Save this
+            # request's value as well, so that its newer text or clear is not lost, but
+            # only when its envelope names the same session, as init itself requires.
+            remember_session_instructions(session_id, envelope.session_instructions)
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -6785,6 +6842,7 @@ def create_runner_app(
         from omnigent.runner.tool_dispatch import forget_spawn_family
 
         forget_spawn_family(session_id)
+        forget_session_instructions(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead
@@ -9067,12 +9125,18 @@ def create_runner_app(
                     output=None,
                 )
         elif error is not None:
+            sanitized_err = sanitize_router_error_fields(error)
+            wake_message = (
+                str(sanitized_err["message"])
+                if sanitized_err is not None
+                else _sanitize_router_refusal_text(str(error.get("message", "unknown")))
+            )
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 terminal_data=terminal_data,
                 error=error,
                 status="failed",
-                output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                output=f"Error: sub-agent turn failed: {wake_message}",
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
@@ -12646,6 +12710,7 @@ def create_runner_app(
                 dispatch_tool_locally,
                 get_arguments,
                 get_call_id,
+                get_item_id,
                 get_tool_name,
                 is_action_required,
                 should_dispatch_locally,
@@ -13543,6 +13608,7 @@ def create_runner_app(
                                                 dispatch_tool_locally(
                                                     tool_name=tool_name,
                                                     call_id=get_call_id(event),
+                                                    invocation_id=get_item_id(event) or None,
                                                     arguments=get_arguments(event),
                                                     response_id=_response_id,
                                                     harness_client=client,
@@ -16019,7 +16085,11 @@ def create_runner_app(
                 if terminal_status == "cancelled":
                     output = output or "[System: sub-agent interrupted]"
                 elif terminal_status == "failed":
-                    output = output or "Error: native sub-agent turn failed"
+                    output = (
+                        _sanitize_router_refusal_text(output)
+                        if isinstance(output, str) and output.strip()
+                        else "Error: native sub-agent turn failed"
+                    )
                 delivery_ack = _mark_subagent_terminal_and_wake(
                     conversation_id,
                     status=terminal_status,
@@ -16104,7 +16174,11 @@ def create_runner_app(
                     delivery_ack = _mark_subagent_terminal_and_wake(
                         conversation_id,
                         status="failed",
-                        output=output or "Error: native sub-agent turn failed",
+                        output=(
+                            _sanitize_router_refusal_text(output)
+                            if isinstance(output, str) and output.strip()
+                            else "Error: native sub-agent turn failed"
+                        ),
                         result_key=result_key,
                         reported_by_server=True,
                         terminal_data=data if isinstance(data, dict) else None,
@@ -18510,6 +18584,8 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        if pending_work_reports is not None:
+            pending_work_reports.resume()
         if resource_registry is not None:
             try:
                 resource_registry.resync_session_statuses()
@@ -18678,7 +18754,7 @@ def create_runner_app(
         and hasattr(_pane_reaper_registry, "native_panes")
     ):
         from omnigent.harnesses.antigravity_native.bridge import (
-            agy_pane_has_running_background_tasks,
+            agy_pane_background_task_count,
         )
         from omnigent.harnesses.claude_native.bridge import approval_wait_is_fresh
         from omnigent.native.native_cost_popup import (
@@ -18697,6 +18773,7 @@ def create_runner_app(
         )
 
         background_shell_hold_since: dict[str, float] = {}
+        agy_panes_seen: set[str] = set()
 
         def _native_panes_for_reaper() -> list[PaneRef]:
             panes: list[PaneRef] = []
@@ -18721,6 +18798,13 @@ def create_runner_app(
                         )
             for gone in background_shell_hold_since.keys() - live_instance_ids:
                 del background_shell_hold_since[gone]
+            if pending_work_reports is not None:
+                agy_panes = {
+                    pane.conversation_id for pane in panes if pane.terminal_name == "antigravity"
+                }
+                for gone in agy_panes_seen - agy_panes:
+                    pending_work_reports.forget(gone)
+                agy_panes_seen.intersection_update(agy_panes)
             return panes
 
         async def _server_confirms_turn_in_flight(conv_id: str) -> bool:
@@ -18764,6 +18848,30 @@ def create_runner_app(
             resource_registry.note_external_session_status(conv_id, status)
             return False
 
+        async def _agy_background_count(pane: PaneRef, instance: TerminalInstance) -> int | None:
+            try:
+                async with asyncio.timeout(AGY_BACKGROUND_TASK_CAPTURE_TIMEOUT_S):
+                    capture = await instance.read()
+            except TimeoutError:
+                return None
+            if (
+                _pane_reaper_registry.get(pane.conversation_id, "antigravity", "main")
+                is not instance
+            ):
+                return None
+            screen = capture.get("screen")
+            if not isinstance(screen, str):
+                return None
+            count = agy_pane_background_task_count(screen)
+            if pending_work_reports is not None:
+                agy_panes_seen.add(pane.conversation_id)
+                pending_work_reports.observe(pane.conversation_id, count)
+            return count
+
+        async def _observe_agy_background(pane: PaneRef) -> None:
+            if pane.terminal_name == "antigravity" and pane.instance is not None:
+                await _agy_background_count(pane, pane.instance)
+
         async def _native_pane_is_busy(pane: PaneRef) -> bool | None:
             busy = await _native_pane_busy_without_background_shell(pane)
             if pane.terminal_name not in ("claude", "antigravity", "codex"):
@@ -18772,6 +18880,12 @@ def create_runner_app(
             if instance is None or (pane.instance is not None and pane.instance is not instance):
                 return busy
             instance_id = instance.diagnostic_id
+            count = (
+                await _agy_background_count(pane, instance)
+                if pane.terminal_name == "antigravity"
+                and (not busy or pending_work_reports is not None)
+                else None
+            )
             if busy:
                 background_shell_hold_since.pop(instance_id, None)
                 return True
@@ -18789,16 +18903,7 @@ def create_runner_app(
                 if running is None:
                     return False
             else:
-                try:
-                    async with asyncio.timeout(AGY_BACKGROUND_TASK_CAPTURE_TIMEOUT_S):
-                        capture = await instance.read()
-                except TimeoutError:
-                    running = None
-                else:
-                    screen = capture.get("screen")
-                    if not isinstance(screen, str):
-                        return False
-                    running = agy_pane_has_running_background_tasks(screen)
+                running = count > 0 if count is not None else None
             if running is False:
                 background_shell_hold_since.pop(instance_id, None)
                 return False
@@ -18939,6 +19044,7 @@ def create_runner_app(
                 conversation_id, terminal_name, token
             ),
             idle_timeout_s=native_pane_idle_timeout_s,
+            observe_without_reaping=_observe_agy_background if pending_work_reports else None,
         )
     else:
         app.state.native_pane_reaper = None

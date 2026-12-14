@@ -37,10 +37,10 @@ export interface SessionArchiveLastRun {
 export interface SessionArchiveState {
   object: "session_archive";
   archive_dir: string | null;
-  retention_months: number;
-  retention_months_config_default: number;
-  retention_months_override: number | null;
-  retention_months_max: number;
+  retention_days: number;
+  retention_days_config_default: number;
+  retention_days_override: number | null;
+  retention_days_max: number;
   dry_run: boolean;
   state: SessionArchiveEffectiveState;
   folder_ready: boolean;
@@ -51,6 +51,7 @@ export interface SessionArchiveState {
   can_initialize: boolean;
   cutoff: number | null;
   cutoff_iso: string | null;
+  search_index_unindexed_count?: number;
   last_run: SessionArchiveLastRun | null;
   months: SessionArchiveMonthSummary[];
 }
@@ -65,7 +66,7 @@ export interface SessionArchivePreviewTree {
 
 export interface SessionArchivePreview {
   workspace_id: number;
-  months: number;
+  days: number;
   cutoff: number | null;
   cutoff_iso: string | null;
   tree_count: number;
@@ -104,6 +105,32 @@ export interface SessionArchiveRestoreResult {
   upgraded_from_revision: string | null;
 }
 
+export interface ColdSessionDetail {
+  object: "cold_session_detail";
+  session_id: string;
+  root_id: string;
+  title: string;
+  archive_month: string | null;
+  project: string | null;
+  agent_name: string | null;
+  host_id: string | null;
+  git_branch: string | null;
+  labels_text: string;
+  digest_text: string;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+  packed_at: number | null;
+  member_count: number;
+}
+
+export function coldSessionRoute(archiveMonth: string | null | undefined, rootId: string): string {
+  const params = new URLSearchParams();
+  if (archiveMonth) params.set("month", archiveMonth);
+  params.set("root", rootId);
+  return `/settings/cold-archive?${params.toString()}`;
+}
+
 const SESSION_ARCHIVE_QUERY_KEY = ["session-archive"] as const;
 const sessionArchiveMonthKey = (month: string) => ["session-archive", "month", month] as const;
 
@@ -118,13 +145,13 @@ export async function fetchSessionArchive(): Promise<SessionArchiveState> {
   return (await res.json()) as SessionArchiveState;
 }
 
-export async function updateSessionArchiveMonths(
-  retentionMonths: number,
+export async function updateSessionArchiveDays(
+  retentionDays: number,
 ): Promise<SessionArchiveState> {
   const res = await authenticatedFetch("/v1/session-archive", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ retention_months: retentionMonths }),
+    body: JSON.stringify({ retention_days: retentionDays }),
   });
   if (!res.ok) throw new Error(await readErrorMessage(res));
   return (await res.json()) as SessionArchiveState;
@@ -138,11 +165,11 @@ export async function initializeSessionArchive(): Promise<SessionArchiveState> {
   return (await res.json()) as SessionArchiveState;
 }
 
-export async function previewSessionArchive(months?: number): Promise<SessionArchivePreview> {
+export async function previewSessionArchive(days?: number): Promise<SessionArchivePreview> {
   const res = await authenticatedFetch("/v1/session-archive/preview", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(months === undefined ? {} : { months }),
+    body: JSON.stringify(days === undefined ? {} : { days }),
   });
   if (!res.ok) throw new Error(await readErrorMessage(res));
   return (await res.json()) as SessionArchivePreview;
@@ -168,6 +195,22 @@ export async function restoreSessionArchiveTree(
   return (await res.json()) as SessionArchiveRestoreResult;
 }
 
+export async function fetchColdSessionDetail(rootId: string): Promise<ColdSessionDetail> {
+  const res = await authenticatedFetch(`/v1/sessions/cold/${encodeURIComponent(rootId)}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as ColdSessionDetail;
+}
+
+export function useColdSessionDetail(rootId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ["session-archive", "cold-detail", rootId ?? "none"],
+    queryFn: () => fetchColdSessionDetail(rootId!),
+    enabled: enabled && Boolean(rootId),
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
 export function useSessionArchive({ enabled = true }: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: SESSION_ARCHIVE_QUERY_KEY,
@@ -177,10 +220,10 @@ export function useSessionArchive({ enabled = true }: { enabled?: boolean } = {}
   });
 }
 
-export function useUpdateSessionArchiveMonths() {
+export function useUpdateSessionArchiveDays() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (retentionMonths: number) => updateSessionArchiveMonths(retentionMonths),
+    mutationFn: (retentionDays: number) => updateSessionArchiveDays(retentionDays),
     onSuccess: (next) => {
       queryClient.setQueryData(SESSION_ARCHIVE_QUERY_KEY, next);
     },
@@ -199,7 +242,7 @@ export function useInitializeSessionArchive() {
 
 export function usePreviewSessionArchive() {
   return useMutation({
-    mutationFn: (months?: number) => previewSessionArchive(months),
+    mutationFn: (days?: number) => previewSessionArchive(days),
   });
 }
 

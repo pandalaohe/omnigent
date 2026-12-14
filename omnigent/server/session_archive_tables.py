@@ -68,6 +68,7 @@ class RetentionDeleteGuard:
     packed_row_hashes: frozenset[str]
     deleted_blob_keys: set[str] = field(default_factory=set)
     io_lock_factory: Callable[[], AbstractContextManager[None]] | None = None
+    member_index_snapshot: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -223,19 +224,53 @@ SESSION_TABLES: dict[str, TableRule] = {
         disposition="reference",
         base="omnigent",
     ),
+    "scheduled_run_lead_notices": TableRule(
+        selectors=("conversation_id",),
+        disposition="reference",
+        base="omnigent",
+    ),
     "workflows": TableRule(
         selectors=("planning_session_id",),
         disposition="reference",
         base="omnigent",
     ),
+    # Ticket-board and role rows belong to their project: the ticket store drops them
+    # with the ticket, and a session id on them is a record of who acted, not ownership.
+    "project_ticket_events": TableRule(
+        selectors=("session_id",),
+        disposition="reference",
+        base="omnigent",
+    ),
+    "project_ticket_sessions": TableRule(
+        selectors=("session_id",),
+        disposition="reference",
+        base="omnigent",
+    ),
+    "project_identities": TableRule(
+        selectors=("active_session_id", "created_by_session_id"),
+        disposition="reference",
+        base="omnigent",
+    ),
     # ── OmnigentBase (stays — aggregates, task board, memories) ───────────
     "memories": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "session_search_index": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_sources": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_items": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_history": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_close_hours": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_scope_counts": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_project_counts": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_session_tasks": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_work_labels": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_item_work_labels": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_files": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_file_counts": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_file_series_counts": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "user_daily_cost": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_hours": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_hour_agents": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "usage_project_days": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "usage_project_day_sessions": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_account_relations": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_feeds": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_units": TableRule(selectors=(), disposition="stays", base="omnigent"),
@@ -281,12 +316,20 @@ NOT_SESSION_SCOPED: frozenset[str] = frozenset(
         "project_repositories",
         "project_host_bindings",
         "project_host_entries",
+        "project_tickets",
+        "project_shares",
+        # Beta Factory documents, event streams and worker leases are project-scoped and
+        # carry session ids only inside their payloads; their own purge jobs drop them.
+        "beta_factory_docs",
+        "beta_factory_events",
+        "beta_factory_queue",
         "workflow_shares",
         "scheduled_task_shares",
         "annotation_grant_owners",
         "inbox_system_owners",
         "task_board_attention",
         "task_board_attention_events",
+        "task_board_follows",
         "attention_reminders",
         "attention_deliveries",
     }
@@ -421,15 +464,39 @@ def _canonical_encode_value(value: Any) -> Any:
     return value
 
 
+_LIVENESS_PROJECTION_COLUMNS = frozenset(
+    {
+        "liveness_state",
+        "idle_since",
+        "next_wake_at",
+        "child_idle_until",
+        "child_next_wake_at",
+        "liveness_owner_id",
+        "liveness_root_id",
+        "liveness_archived",
+        "liveness_last_activity",
+        "liveness_seeded",
+    }
+)
+
+
 def canonical_row_hash(table_name: str, row: Mapping[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest for one packed table row.
 
     Transient deletion/archive-close claim columns on ``conversations`` are
     excluded so acquiring a deletion claim does not perturb the packed digest.
+    Liveness projections are excluded so deleting a child can update a surviving
+    parent without invalidating that parent's packed content.
     """
+    if table_name == "conversations":
+        excluded = CONVERSATION_TRANSIENT_CLAIM_COLUMNS
+    elif table_name == "omnigent_conversation_metadata":
+        excluded = _LIVENESS_PROJECTION_COLUMNS
+    else:
+        excluded = frozenset()
     cleaned: dict[str, Any] = {}
     for key, value in row.items():
-        if table_name == "conversations" and key in CONVERSATION_TRANSIENT_CLAIM_COLUMNS:
+        if key in excluded:
             continue
         cleaned[key] = _canonical_encode_value(value)
     payload = f"{table_name}\0" + json.dumps(

@@ -91,7 +91,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentContextTable.tsx › ContextTable › Link": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentContextTable.tsx › PromptTable › Button": {
@@ -99,19 +99,15 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentDefaultsTable.tsx › AgentDefaultsTable › Button": {
-    count: 2,
+    count: 3,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentDefaultsTable.tsx › AgentDefaultsTable › Link": {
-    count: 1,
+  "src/components/AgentDefaultsTable.tsx › AgentDefaultsTable › button": {
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentDefaultsTable.tsx › AgentLayerEditor › Button": {
     count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/AgentDefaultsTable.tsx › AgentLayerEditor › Input": {
-    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentDefaultsTable.tsx › AgentLayerEditor › SelectContent": {
@@ -155,7 +151,15 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentMemberTrigger.tsx › AgentMemberTrigger › Input": {
+  "src/components/AgentOfficialRulesSection.tsx › AgentOfficialRulesSection › Button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentOfficialRulesSection.tsx › AgentOfficialRulesSection › Textarea": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentOfficialRulesSection.tsx › AgentOfficialRulesSection › p": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -175,6 +179,82 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › Button": {
+    count: 4,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › DialogContent": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › Input": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › SelectContent": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › SelectItem": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › SelectTrigger": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › AgentModelEditorSheet › p": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › ModelMappingRow › Button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentModelEditorSheet.tsx › ModelMappingRow › p": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › AgentPermissionEditorSheet › Button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › AgentPermissionEditorSheet › DialogContent": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › Button": {
+    count: 4,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › Input": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › SelectContent": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › SelectItem": {
+    count: 3,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › SelectTrigger": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › Switch": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentPermissionEditorSheet.tsx › PermissionEntryRow › p": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
   "src/components/AgentsSettings.tsx › AgentSettingsEditor › Button": {
     count: 2,
     reason: FORK_CONTROL_REASON,
@@ -183,27 +263,15 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentsSettings.tsx › AgentSettingsEditor › Input": {
+  "src/components/AgentsSettings.tsx › AgentTeamActions › Button": {
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentsSettings.tsx › AgentSettingsEditor › Textarea": {
-    count: 1,
+  "src/components/AgentsSettings.tsx › LegacyAgentDetail › Button": {
+    count: 6,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentsSettings.tsx › AgentsSettings › Button": {
-    count: 10,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/AgentsSettings.tsx › AgentsSettings › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/AgentsSettings.tsx › AgentsSettings › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/AgentsSettings.tsx › AgentsSettings › summary": {
+  "src/components/AgentsSettings.tsx › LegacyAgentDetail › DialogContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -235,28 +303,8 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/ApprovalTimeoutSettings.tsx › ApprovalTimeoutSettings › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ApprovalTimeoutSettings.tsx › ApprovalTimeoutSettings › Switch": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/ArchiveWorktreeTierChoices.tsx › ArchiveWorktreeTierChoices › input": {
     count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ArtifactSharingSettings.tsx › ArtifactSharingSettings › Button": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ArtifactSharingSettings.tsx › ArtifactSharingSettings › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ArtifactSharingSettings.tsx › ArtifactSharingSettings › Switch": {
-    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/BuiltinPromptEditor.tsx › BuiltinPromptEditor › Button": {
@@ -268,10 +316,30 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › Button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › Button": {
+    count: 4,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › Checkbox": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › Link": {
+  "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › DialogContent": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › Input": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › Switch": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › p": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -283,19 +351,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 3,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ChatReserveWidthSetting.tsx › ChatReserveWidthSetting › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -351,6 +407,10 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
+  "src/components/ContextUsageSettings.tsx › ContextUsageSettings › Link": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
   "src/components/ContextUsageSettings.tsx › ContextUsageSettings › Switch": {
     count: 2,
     reason: FORK_CONTROL_REASON,
@@ -372,7 +432,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/ContextUsageSettings.tsx › EntryPicker › CommandItem": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/ContextUsageSettings.tsx › EntryPicker › PopoverContent": {
@@ -429,7 +489,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeepWarmTable.tsx › ScopedKeepWarmTable › Button": {
-    count: 5,
+    count: 6,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/KeepWarmTable.tsx › ScopedKeepWarmTable › Link": {
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › Button": {
@@ -445,19 +509,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › Switch": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › option": {
-    count: 9,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › select": {
-    count: 4,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › summary": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › ShortcutBindingButton › button": {
@@ -481,6 +537,10 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/LayeredTable.tsx › LayeredTable › button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/SessionActionMenuItem.tsx › SessionActionMenuItem › a": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -489,6 +549,26 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/McpRegistry.tsx › ServiceConnection › a": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › Button": {
+    count: 11,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › Input": {
+    count: 14,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › Switch": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -541,7 +621,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/SessionCollabSettings.tsx › HostColorRow › button": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/SessionCollabSettings.tsx › SessionCollabSettings › Switch": {
@@ -564,18 +644,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/SessionNavigationSettings.tsx › GoalMarkersSetting › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SessionNavigationSettings.tsx › MobileSessionTitleSetting › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SessionNavigationSettings.tsx › OpenAtLatestSetting › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/SessionNavigationSettings.tsx › SessionNavigationSettings › Input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -592,32 +660,12 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › Button": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › Input": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/SoundAlertSettings.tsx › SoundAlertSettings › SelectContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/SoundAlertSettings.tsx › SoundAlertSettings › SelectItem": {
     count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › Switch": {
-    count: 4,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › input": {
-    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/StandingApprovalDefaults.tsx › StandingApprovalDefaults › Button": {
@@ -657,34 +705,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/VoiceInputSettings.tsx › SettingsSelect › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › Button": {
-    count: 5,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › SelectContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › SelectItem": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › Textarea": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -844,12 +864,28 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/blocks/ChatMarkdown.tsx › FileLinkContextMenu › ContextMenuContent": {
+  "src/components/blocks/ChatMarkdown.tsx › CopyPathMenu › ContextMenuContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/blocks/ChatMarkdown.tsx › FileLinkContextMenu › ContextMenuItem": {
+  "src/components/blocks/ChatMarkdown.tsx › CopyPathMenu › ContextMenuItem": {
     count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/blocks/ChatMarkdown.tsx › FileCommandsMenu › ContextMenuContent": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/blocks/McpAppCard.tsx › McpAppCard › Button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/blocks/WorkspaceMarkdownImage.tsx › WorkspaceMarkdownImage › button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/charts/VegaLiteChart.tsx › VegaLiteChart › Button": {
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/blocks/ChatMarkdown.tsx › FileMentionPill › button": {
@@ -1037,12 +1073,24 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/chat/chatBubbleParts.tsx › PendingUploadRow › Button": {
+  "src/components/chat/PendingAttachment.tsx › FailedAttachment › Button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/chat/PendingAttachment.tsx › UploadingAttachment › Button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/chat/chatBubbleParts.tsx › UserBubble › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/chat/chatBubbleParts.tsx › UserBubble › button": {
     count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/chat/chatBubbleParts.tsx › UserBubble › span": {
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/chat/chatBubbleParts.tsx › useMessageActionVisibility › button": {
@@ -1085,24 +1133,12 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/settings/TerminalBarEditor.tsx › SortableKeyTile › button": {
+  "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › Switch": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › Button": {
-    count: 7,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › Switch": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/settings/TerminalBarEditor.tsx › TerminalBarEditor › TabsTrigger": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/settings/TerminalKeyIconPicker.tsx › TerminalKeyIconPicker › Button": {
@@ -1149,25 +1185,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 3,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/SettingsPage.tsx › AppearanceSection › a": { count: 1, reason: FORK_CONTROL_REASON },
-  "src/pages/SettingsPage.tsx › ArchiveTabs › Link": { count: 2, reason: FORK_CONTROL_REASON },
   "src/pages/SettingsPage.tsx › ArchivedBulkActionBar › Button": {
     count: 5,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/SettingsPage.tsx › ArchivedBulkActionBar › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › ArchivedListPane › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › ArchivedListPane › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › ArchivedListPane › summary": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1180,25 +1202,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/SettingsPage.tsx › ArchivedRow › Button": { count: 3, reason: FORK_CONTROL_REASON },
-  "src/pages/SettingsPage.tsx › ArchivedRow › button": { count: 1, reason: FORK_CONTROL_REASON },
   "src/pages/SettingsPage.tsx › CompactProgressIndicatorControl › Switch": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/SettingsPage.tsx › DeleteWorktreesOnArchiveControl › Button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › DeleteWorktreesOnArchiveControl › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/SettingsPage.tsx › ExpandableSettings › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › GeneralSection › Link": { count: 6, reason: FORK_CONTROL_REASON },
-  "src/pages/SettingsPage.tsx › InheritLastRightRailTabSetting › Switch": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1303,15 +1311,23 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/AgentSettingsFolder.tsx › FolderCard › datalist": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/settings/AgentSettingsFolder.tsx › FolderCard › option": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/settings/AgentSettingsFolder.tsx › FolderCard › p": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/AdminGeneralPage.tsx › AdminGeneralPage › Link": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/ColdArchivePage.tsx › ColdArchivePage › Button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/ColdArchivePage.tsx › ColdArchivePage › Link": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/ColdArchivePage.tsx › ColdArchivePage › button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1415,7 +1431,19 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
+  "src/pages/settings/AgentDetailPreferences.tsx › AgentPickerVisibility › Switch": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/settings/AgentDetailPreferences.tsx › InstalledAgentPreferences › Link": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
   "src/pages/settings/SettingsCustomAgentsSection.tsx › AgentDetail › Button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/settings/SettingsCustomAgentsSection.tsx › SettingsCustomAgentsSection › p": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1432,7 +1460,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/SettingsHarnessesSection.tsx › SettingsHarnessesSection › SettingsOverlayOwner":
-    { count: 3, reason: FORK_CONTROL_REASON },
+    { count: 2, reason: FORK_CONTROL_REASON },
   "src/pages/settings/SettingsHarnessesSection.tsx › SettingsHarnessesSection › p": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -1557,10 +1585,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/sessionChoice/ChoiceCandidateCheck.tsx › ChoiceCandidateCheck › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/settings/sessionChoice/ChoiceCandidateCheck.tsx › ChoiceCandidateCheck › option": {
     count: 4,
     reason: FORK_CONTROL_REASON,
@@ -1630,7 +1654,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › Input": {
-    count: 3,
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › a": {
@@ -1638,11 +1662,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › datalist": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › option": {
-    count: 10,
+    count: 9,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › select": {
@@ -1769,18 +1793,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/shell/CreateAgentDialog.tsx › CreateAgentDialog › Button": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/shell/CreateAgentDialog.tsx › CreateAgentDialog › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/shell/CreateAgentDialog.tsx › CreateAgentDialog › input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
+  "src/shell/pullRequestLinks/ChatPullRequestLinkMenu.tsx › ChatPullRequestLinkMenu › ContextMenuContent":
+    {
+      count: 1,
+      reason: FORK_CONTROL_REASON,
+    },
   "src/shell/HarnessCredentialForm.tsx › AdoptRow › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,

@@ -20,13 +20,23 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
+import type * as InboxPaletteCommandsModule from "./inboxPaletteCommands";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import {
+  chooseSettingValue,
+  expectSetting,
+  registeredPaletteCommands,
+} from "@/test/paletteCommands";
+import type * as IdentityModule from "@/lib/identity";
 import type { ComponentProps } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import type { Suggestion } from "@/lib/proactiveInbox";
+import * as proactiveInboxApi from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
@@ -46,6 +56,7 @@ import {
   resetReadStateForTests,
   seedReadState,
 } from "@/hooks/useUnseenConversations";
+import { getSeenCommentIds } from "@/hooks/useSeenComments";
 
 // Minimal ApprovalCard stub: renders the message and an Accept button that
 // forwards to the page's submit handler. The real card's form/preview UX is
@@ -119,6 +130,18 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
   useConversations: vi.fn(),
 }));
 vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
+// Counts renders of the Inbox's ⌘K commands, which render nothing themselves.
+const inboxPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
+vi.mock("./inboxPaletteCommands", async (importOriginal) => {
+  const original = await importOriginal<typeof InboxPaletteCommandsModule>();
+  return {
+    ...original,
+    InboxPaletteCommands: (props: Parameters<typeof original.InboxPaletteCommands>[0]) => {
+      inboxPaletteCommands.renders += 1;
+      return original.InboxPaletteCommands(props);
+    },
+  };
+});
 vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
@@ -141,6 +164,33 @@ vi.mock("@/hooks/useProactiveAgentSettings", () => ({
   }),
 }));
 vi.mock("@/hooks/useCommentInbox", () => ({ useCommentInbox: vi.fn() }));
+vi.mock("@/lib/proactiveInbox", async (importActual) => ({
+  ...(await importActual<typeof proactiveInboxApi>()),
+  listSuggestions: vi.fn(),
+}));
+vi.mock("@/lib/identity", async (importActual) => {
+  const actual = await importActual<typeof IdentityModule>();
+  return {
+    ...actual,
+    getCurrentUserId: () => viewerState.id,
+    resolveIdentity: async () => viewerState.id,
+    subscribeIdentity: (listener: () => void) => {
+      viewerState.listeners.add(listener);
+      return () => viewerState.listeners.delete(listener);
+    },
+  };
+});
+
+const viewerState = vi.hoisted(() => ({
+  id: "local" as string | null,
+  listeners: new Set<() => void>(),
+}));
+
+function setInboxTestViewer(next: string | null) {
+  viewerState.id = next;
+  for (const listener of viewerState.listeners) listener();
+}
+
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
@@ -208,13 +258,22 @@ function commentInboxStub(overrides: Partial<CommentInbox> = {}): CommentInbox {
 function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   taskDetailsEnabled = false,
+  featuresOrAttentionHub: Record<string, boolean> | boolean = {},
+  attentionHubEnabled = typeof featuresOrAttentionHub === "boolean"
+    ? featuresOrAttentionHub
+    : false,
 ) {
+  const features = typeof featuresOrAttentionHub === "boolean" ? {} : featuresOrAttentionHub;
   // Fresh client per render so cached queries never leak between tests. A
   // fresh element per render too: React skips an identical element object.
   const tree = () => (
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider
-        info={{ ...FALLBACK_SERVER_INFO, features: { automations_v2: taskDetailsEnabled } }}
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          attention_hub_enabled: attentionHubEnabled,
+          features: { automations_v2: taskDetailsEnabled, ...features },
+        }}
       >
         <SidebarDataProvider>
           <MemoryRouter>
@@ -269,6 +328,8 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  viewerState.id = "local";
+  viewerState.listeners.clear();
   advisor.available = true;
   advisor.settings = { enabled: true, agent_id: "agent_advisor" };
   advisor.failed = false;
@@ -570,7 +631,13 @@ describe("InboxPage approval items", () => {
 
     await act(async () => {
       queryClient.setQueryData(
-        ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
+        [
+          "inbox-elicitations",
+          row.id,
+          row.pending_elicitations_count,
+          row.pending_elicitations_revision ?? null,
+          row.updated_at,
+        ],
         prompt("new command"),
       );
     });
@@ -746,6 +813,95 @@ describe("InboxPage approval items", () => {
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "pending"),
     );
+  });
+
+  it("shows a session's new prompt, not the one it answered before, when its count comes back", async () => {
+    // WHY: a prompt answered elsewhere drops its row to zero, and the session's next prompt brings
+    // the count back to one with the same `updated_at`. That repeats the snapshot query key, and
+    // the query still holds the answered prompt. Inside the app's stale time it is served as-is.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (count: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([conversation({ id: "sess_1", pending_elicitations_count: count })]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    // Answered elsewhere: the row drops out of the Inbox.
+    rerender(page(0));
+    await waitFor(() => expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument());
+
+    // The session asks again, with the same `updated_at`.
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
+  });
+
+  it("refetches a re-asked prompt when only the pending revision changes", async () => {
+    // WHY: the count and `updated_at` stay the same across the re-ask (a count of one before and
+    // after an answer inside one stream tick). Only the pending revision tells the Inbox to read
+    // the snapshot again, so the new prompt replaces the answered one.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (revision: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({
+            id: "sess_1",
+            pending_elicitations_count: 1,
+            pending_elicitations_revision: revision,
+          }),
+        ]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(10));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(11));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
   });
 
   it("routes the verdict to the child session when the prompt is mirrored", async () => {
@@ -1426,6 +1582,50 @@ describe("InboxPage replies", () => {
     expect(box).toHaveValue("Ship it");
     expect(send).toBeDisabled();
     expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a sending reply's row and draft to Mark all as read, so a refusal can hand it back", async () => {
+    // WHY: the bulk action must not drop text whose POST may still fail.
+    const row = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({
+        items: [
+          {
+            row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
+            comment: {
+              id: "cm_1",
+              path: "src/app.ts",
+              body: "Please reconsider this line.",
+              created_by: "alice",
+              created_at: 1_700_000_000,
+              updated_at: 1_700_000_000_000,
+              status: "draft",
+            } as CommentInbox["items"][number]["comment"],
+          },
+        ],
+      }),
+    );
+    let refuse: (error: Error) => void = () => {};
+    vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      }),
+    );
+    renderPage();
+
+    await screen.findByTestId("inbox-unread");
+    const item = expandUnread();
+    const box = await typeAndSend(item, "Ship it");
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    expect(getSeenCommentIds().has("cm_1")).toBe(true);
+    expect(screen.getByTestId("inbox-unread")).toBe(item);
+    expect(box).toHaveValue("Ship it");
+    await act(async () => refuse(new Error("Policy denied the message.")));
+    expect(await within(item).findByRole("alert")).toHaveTextContent("Policy denied the message.");
+    expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue("Ship it");
+    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
   });
 
   it("keeps the draft and the row when the reply is refused", async () => {
@@ -2256,5 +2456,584 @@ describe("agent suggestions", () => {
 
     selectTab("Awaiting response");
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+
+  it("renders unconfirmed user reminders as 'Reminder confirmation' with Confirm, Snooze, and Done receipts", async () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "all");
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/v1/me/schedule/reminders/receipt") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { status?: string };
+        return Response.json({
+          receipt: {
+            event_id: "ev-1",
+            reminder_id: "rem-u1",
+            delivery_id: "del-u1",
+            status: parsed.status ?? "seen",
+            time: 1700000100,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        const activeViewer = viewerState.id;
+        return Response.json({
+          deliveries: [],
+          items: [],
+          unconfirmed_deliveries:
+            activeViewer === "bob@example.test"
+              ? [
+                  {
+                    event_id: "miss-bob",
+                    reminder_id: "rem-bob",
+                    delivery_id: "del-bob",
+                    ref: "native/task-bob",
+                    status: "unconfirmed",
+                    time: 1700000090,
+                    target: "user",
+                    text: "Bob isolated reminder",
+                  },
+                ]
+              : [
+                  {
+                    event_id: "miss-1",
+                    reminder_id: "rem-u1",
+                    delivery_id: "del-u1",
+                    ref: "native/task-rem-1",
+                    status: "unconfirmed",
+                    time: 1700000050,
+                    target: "user",
+                    text: "Confirm deploy freeze window",
+                  },
+                  {
+                    event_id: "miss-2",
+                    reminder_id: "rem-u2",
+                    delivery_id: "del-u2",
+                    ref: "native/task-rem-2",
+                    status: "unconfirmed",
+                    time: 1700000060,
+                    target: "user",
+                    text: "Rotate staging secrets",
+                  },
+                  {
+                    event_id: "miss-3",
+                    reminder_id: "rem-u3",
+                    delivery_id: "del-u3",
+                    ref: "native/task-rem-3",
+                    status: "unconfirmed",
+                    time: 1700000070,
+                    target: "user",
+                    text: "Close finished epic",
+                  },
+                ],
+          excluded_sources: [],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/server/info")) {
+        return Response.json({ features: { attention_hub: true } });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      // Failed / pending identity probe (viewer=null even with identityReady=true) must neither
+      // read /v1/me/schedule nor render any cached null-viewer schedule payload.
+      setInboxTestViewer(null);
+      qc.setQueryData(
+        [
+          "taskBoard",
+          "schedule",
+          JSON.stringify(["mount:0", "/", null]),
+          "user",
+          "upcoming",
+          "active-rem",
+        ],
+        {
+          unconfirmed_deliveries: [
+            {
+              event_id: "leak-null",
+              reminder_id: "rem-null",
+              delivery_id: "del-null",
+              ref: "native/leak-null",
+              status: "unconfirmed",
+              time: 1700000000,
+              target: "user",
+              text: "Null viewer cached leak",
+            },
+          ],
+        },
+      );
+      renderPage(qc, false, true);
+      expect(screen.queryByText(/Null viewer cached leak/)).toBeNull();
+      expect(mockFetch.mock.calls.some(([req]) => String(req).startsWith("/v1/me/schedule"))).toBe(
+        false,
+      );
+
+      // Resolving viewer to Alice fetches and renders only Alice's reminders.
+      act(() => setInboxTestViewer("alice@example.test"));
+      expect(await screen.findByText(/Confirm deploy freeze window/)).toBeInTheDocument();
+      expect(screen.queryByText(/Null viewer cached leak/)).toBeNull();
+      expect(screen.getAllByText("Reminder confirmation")).toHaveLength(3);
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Confirm" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u1",
+              reminder_id: "rem-u1",
+              status: "seen",
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Snooze" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u2",
+              reminder_id: "rem-u2",
+              status: "snoozed",
+              snooze_minutes: 30,
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Rotate staging secrets/)).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Done" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u3",
+              reminder_id: "rem-u3",
+              status: "done",
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Close finished epic/)).toBeNull());
+
+      // Switching viewer to Bob on the same QueryClient isolates cache and renders Bob's reminders.
+      act(() => setInboxTestViewer("bob@example.test"));
+      expect(await screen.findByText(/Bob isolated reminder/)).toBeInTheDocument();
+      expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("InboxPage mark all as read", () => {
+  function suggestionItem(overrides: Partial<Suggestion>): Suggestion {
+    return {
+      id: "sug_unread",
+      kind: "followup",
+      title: "Ramp up the flag",
+      bodyMd: "",
+      links: [],
+      actions: [],
+      media: [],
+      sourceSessionId: "sess_src",
+      agentId: "agent_advisor",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+      ...overrides,
+    };
+  }
+
+  it("clears every unread kind in one click and leaves approvals for an answer", async () => {
+    // WHY: each kind keeps its own read state; one click must reach all of them.
+    const unread = unreadConversation();
+    const approval = conversation({ id: "sess_approval", title: "Approval Session" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unread, approval]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Run the migration?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({
+        items: [
+          {
+            row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
+            comment: {
+              id: "cm_1",
+              path: "src/app.ts",
+              body: "Please reconsider this line.",
+              created_by: "alice",
+              created_at: 1_700_000_000,
+              updated_at: 1_700_000_000_000,
+              status: "draft",
+            } as CommentInbox["items"][number]["comment"],
+          },
+        ],
+      }),
+    );
+    const markRead = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        markRead,
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
+    );
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({}), suggestionItem({ id: "sug_read", status: "read" })],
+        unreadCount: 1,
+        update,
+      }),
+    );
+    renderPage();
+    await screen.findByTestId("inbox-unread");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+    expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(false);
+    expect(getSeenCommentIds().has("cm_1")).toBe(true);
+    expect(markRead).toHaveBeenCalledWith("run");
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+  });
+
+  it("on the advisor tab marks only that agent's unread suggestions", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [
+          suggestionItem({ id: "sug_advisor" }),
+          suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
+        ],
+        unreadCount: 2,
+        update,
+      }),
+    );
+    renderPage();
+    selectTab("Omni Advisor");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_advisor", { status: "read" }, expect.anything());
+  });
+
+  it("reaches unread suggestions past the loaded pages", async () => {
+    // WHY: the header's unread total counts suggestions no page has loaded yet.
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({ id: "sug_read", status: "read" })],
+        unreadCount: 2,
+        hasNextPage: true,
+        update,
+      }),
+    );
+    vi.mocked(proactiveInboxApi.listSuggestions)
+      .mockResolvedValueOnce({
+        data: [suggestionItem({ id: "sug_older" })],
+        nextCursor: "cursor_1",
+        unreadCount: 2,
+        unreadCountCapped: false,
+      })
+      .mockResolvedValueOnce({
+        data: [suggestionItem({ id: "sug_oldest" })],
+        nextCursor: null,
+        unreadCount: 2,
+        unreadCountCapped: false,
+      });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(1, null, ["unread"]);
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(2, "cursor_1", ["unread"]);
+    expect(update).toHaveBeenCalledWith("sug_older", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_oldest", { status: "read" }, expect.anything());
+  });
+
+  it("reports failed suggestions in one toast", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn((_id: string, _change: unknown, options?: { onError?: () => void }) => {
+      options?.onError?.();
+      return Promise.resolve(false);
+    });
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: ["sug_a", "sug_b", "sug_c"].map((id) => suggestionItem({ id })),
+        unreadCount: 3,
+        update,
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual(["Couldn’t mark 3 suggestions as read. Try again."]),
+    );
+    expect(update).toHaveBeenCalledTimes(3);
+  });
+
+  it("still marks the loaded suggestions when listing the rest fails", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({})],
+        unreadCount: 5,
+        hasNextPage: true,
+        update,
+      }),
+    );
+    vi.mocked(proactiveInboxApi.listSuggestions).mockRejectedValueOnce(new Error("offline"));
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Couldn’t load every unread suggestion, so some are still unread. Try again.",
+      ]),
+    );
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+  });
+
+  it("says when listing stops at the page cap on a server without one-call marking", async () => {
+    // WHY: the run leaves the rest unread on purpose, and the user needs to know to click again.
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [], unreadCount: 5_000, hasNextPage: true, update }),
+    );
+    let listed = 0;
+    vi.mocked(proactiveInboxApi.listSuggestions).mockImplementation(async () => {
+      listed += 1;
+      return {
+        data: [suggestionItem({ id: `sug_${listed}` })],
+        nextCursor: `cursor_${listed}`,
+        unreadCount: 5_000,
+        unreadCountCapped: true,
+      };
+    });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      ]),
+    );
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenCalledTimes(20);
+    expect(update).toHaveBeenCalledTimes(20);
+  });
+
+  it("uses one call for every suggestion when the server offers it", async () => {
+    const markAllRead = vi.fn().mockResolvedValue("done");
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({})],
+        unreadCount: 40,
+        hasNextPage: true,
+        canMarkAllRead: true,
+        markAllRead,
+        update,
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(markAllRead).toHaveBeenCalledWith(null));
+    expect(update).not.toHaveBeenCalled();
+    expect(proactiveInboxApi.listSuggestions).not.toHaveBeenCalled();
+    cleanup();
+
+    renderPage();
+    selectTab("Omni Advisor");
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(markAllRead).toHaveBeenLastCalledWith("agent_advisor"));
+  });
+
+  it.each([
+    ["failed", "Couldn’t mark every suggestion as read. Try again."],
+    [
+      "partial",
+      "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+    ],
+  ])("reports a %s mark-all in one toast", async (outcome, message) => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({}), suggestionItem({ id: "sug_2" })],
+        unreadCount: 2,
+        canMarkAllRead: true,
+        markAllRead: vi.fn().mockResolvedValue(outcome),
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(toasts).toEqual([message]));
+  });
+
+  it("is offered only while the tab lists something unread", async () => {
+    renderPage();
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    cleanup();
+
+    const unread = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([unread]));
+    renderPage();
+    await screen.findByTestId("inbox-unread");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+    selectTab("Awaiting response");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+  });
+
+  it("stays off Awaiting response while an earlier click is still marking", async () => {
+    // WHY: tabs stay switchable mid-run, and the pending run must not carry the button over.
+    let settle: (accepted: boolean) => void = () => {};
+    const update = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settle = resolve;
+        }),
+    );
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [suggestionItem({})], unreadCount: 1, update }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    expect(update).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeDisabled();
+    selectTab("Awaiting response");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+
+    await act(async () => settle(true));
+    selectTab("All");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeEnabled();
+  });
+});
+
+describe("the Inbox in ⌘K", () => {
+  /** Markup without React's generated ids, which count every `useId` call in the tree. */
+  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+  const command = (label: string) =>
+    registeredPaletteCommands().find((candidate) => candidate.label === label);
+
+  beforeEach(() => {
+    inboxPaletteCommands.renders = 0;
+  });
+  afterEach(() => usePaletteCommandsStore.setState({ groups: {} }));
+
+  it("mounts nothing with quick_pick_palette off, and the page renders the same", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    const off = renderPage(undefined, false, { quick_pick_palette: false });
+    await screen.findByTestId("inbox-unread");
+    const withoutCommands = markup(off.container);
+    expect(inboxPaletteCommands.renders).toBe(0);
+    expect(registeredPaletteCommands()).toEqual([]);
+    off.unmount();
+
+    // The commands render nothing themselves, so turning the flag on changes no markup.
+    const on = renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-unread");
+    expect(inboxPaletteCommands.renders).toBeGreaterThan(0);
+    expect(markup(on.container)).toBe(withoutCommands);
+  });
+
+  it("marks an unread card read and switches the tab from ⌘K, as the card and tabs do", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-unread");
+
+    act(() => command("Mark “Unread Session” as read")!.run());
+    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+
+    const filter = expectSetting(registeredPaletteCommands(), "Inbox filter", { current: "All" });
+    await act(async () => chooseSettingValue(filter, "Unread"));
+    expect(screen.getByRole("tab", { name: "Unread" })).toHaveAttribute("aria-selected", "true");
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("unread");
+  });
+
+  it("expands a collapsed unread card and focuses its reply field from ⌘K's Reply", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    const item = await screen.findByTestId("inbox-unread");
+    expect(within(item).queryByRole("textbox", { name: /Reply to/ })).toBeNull();
+
+    act(() => command("Reply to “Unread Session”…")!.run());
+    const box = await within(item).findByRole<HTMLTextAreaElement>("textbox", {
+      name: /Reply to/,
+    });
+    await waitFor(() => expect(box).toHaveFocus());
+    // Replying from ⌘K leaves the card unread until the reply sends.
+    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
+
+    // Asked again on the open card, it comes back to the draft with the caret after it.
+    fireEvent.change(box, { target: { value: "Check the parser" } });
+    act(() => box.blur());
+    act(() => command("Reply to “Unread Session”…")!.run());
+    await waitFor(() => expect(box).toHaveFocus());
+    expect([box.selectionStart, box.selectionEnd]).toEqual([16, 16]);
+  });
+
+  it("offers no Reply on a card the viewer can't edit", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation({ permission_level: 1 })]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-unread");
+    expect(command("Open “Unread Session”")).toBeDefined();
+    expect(command("Reply to “Unread Session”…")).toBeUndefined();
   });
 });

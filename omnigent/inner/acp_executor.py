@@ -63,6 +63,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 from asyncio import Event as _AsyncioEvent
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -2872,6 +2873,17 @@ class AcpExecutor(Executor):
             launch_path, argv = self._sandbox_launch(
                 tuple(env.keys()), resolved_argv=resolved_argv
             )
+            if IS_WINDOWS and self._is_agy_acp:
+                # agy can create its own consoles after the ACP process starts.
+                # Keep those windows off the interactive desktop.
+                argv = [
+                    "-I",
+                    "-m",
+                    "omnigent.terminals.windows_desktop_launcher",
+                    launch_path,
+                    *argv,
+                ]
+                launch_path = sys.executable
             _STREAM_LIMIT = 16 * 1024 * 1024
             # Keep the process group for teardown without opening a Windows console.
             spawn_options = _proc.spawn_kwargs()

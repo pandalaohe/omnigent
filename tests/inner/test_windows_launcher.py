@@ -8,6 +8,7 @@ resolution unchanged.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -531,7 +532,15 @@ async def test_acp_executor_windows_unwraps_agy_and_sets_short_temp(
 
     assert len(spawned) == 1
     argv, kwargs = spawned[0]
-    assert argv == (str(agy_exe.resolve()), "--model=claude-opus-5-5", "acp")
+    assert argv == (
+        sys.executable,
+        "-I",
+        "-m",
+        "omnigent.terminals.windows_desktop_launcher",
+        str(agy_exe.resolve()),
+        "--model=claude-opus-5-5",
+        "acp",
+    )
     spawn_env = kwargs["env"]
     assert isinstance(spawn_env, dict)
     assert spawn_env["TEMP"] == spawn_env["TMP"]
@@ -800,7 +809,15 @@ async def test_acp_executor_honors_env_unset_and_cleans_up_temp_on_spawn_error(
             return 0
 
     async def fake_spawn(*args: object, **kwargs: object) -> _FakeProc:
-        assert args == (str(node), str(entry.resolve()), "acp")
+        assert args == (
+            sys.executable,
+            "-I",
+            "-m",
+            "omnigent.terminals.windows_desktop_launcher",
+            str(node),
+            str(entry.resolve()),
+            "acp",
+        )
         seen_env.append(dict(kwargs["env"]))  # type: ignore[arg-type]
         return _FakeProc()
 

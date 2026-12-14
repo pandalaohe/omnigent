@@ -278,6 +278,7 @@ export function QuotaPreferencesSettings() {
                   (catalogs.data ?? [])
                     .filter(
                       (item) =>
+                        !item.error &&
                         agent?.harness &&
                         canonicalNativeHarness(item.harness.replaceAll("_", "-")) ===
                           canonicalNativeHarness(agent.harness.replaceAll("_", "-")),
@@ -346,21 +347,23 @@ export function QuotaPreferencesSettings() {
                       </select>
                     )}
                   </label>
-                  <label className="grid gap-1 text-sm">
-                    {t("quotaModelOptional")}
-                    <Input
+                  <div className="grid gap-1 text-sm">
+                    <span>{t("quotaModelOptional")}</span>
+                    <Combobox
                       aria-label={t("quotaExceptionModelAria", { num: index + 1 })}
-                      list={`quota-period-models-${index}`}
+                      mode="select"
                       placeholder={t("quotaAllModelsPlaceholder")}
                       value={row.model ?? ""}
-                      onChange={(event) => patch({ model: event.target.value || undefined })}
+                      options={[
+                        { key: "", label: t("quotaAllModelsPlaceholder") },
+                        ...(row.model && !models.includes(row.model)
+                          ? [{ key: row.model, label: row.model, disabled: true }]
+                          : []),
+                        ...models.map((model) => ({ key: model, label: model })),
+                      ]}
+                      onValueChange={(model) => patch({ model: model || undefined })}
                     />
-                    <datalist id={`quota-period-models-${index}`}>
-                      {models.map((model) => (
-                        <option key={model} value={model} />
-                      ))}
-                    </datalist>
-                  </label>
+                  </div>
                   <label className="grid gap-1 text-sm">
                     {t("quotaPeriodLabel")}
                     <Input

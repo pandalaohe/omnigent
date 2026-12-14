@@ -27,10 +27,12 @@ import { fileContentToBlob, type FileContentResponse } from "@/hooks/useFileCont
 import type { Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { DEFAULT_FIND_OPTIONS, FindBar, type FindOptions } from "@/components/FindBar";
+import { shortcutText } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getEmbedRoot } from "@/lib/host";
-import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen, isMacPlatform } from "@/lib/hotkeys";
+import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen } from "@/lib/hotkeys";
+import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { cn } from "@/lib/utils";
 import { AnnotationComposer } from "./AnnotationComposer";
 import { decodeElementAnchor } from "./annotationAnchor";
@@ -1638,7 +1640,7 @@ export function PdfViewer({
             size="icon-sm"
             aria-label="Find in PDF"
             aria-pressed={effectiveSearchOpen}
-            title={isMacPlatform() ? "Find in PDF (⌘F)" : "Find in PDF (Ctrl+F)"}
+            title={`Find in PDF (${shortcutText(shortcutKeys("find.open"))})`}
             disabled={!loadedPdf || numPages === 0}
             onClick={toggleFind}
           >

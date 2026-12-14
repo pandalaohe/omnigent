@@ -1,5 +1,4 @@
 import type { SentViewingSource } from "./activeViewingTarget";
-import type { PendingUploadProgress } from "@/store/chatStore";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { PermissionReviewRecord } from "./permissionReview";
@@ -35,7 +34,7 @@ import type {
   ToolExecution,
   ToolResultBlock,
 } from "./blocks";
-import { isTerminalCommandInput, LIVE_ITEM_PREFIX } from "./blocks";
+import { isTerminalCommandInput, itemIdsShownBy, LIVE_ITEM_PREFIX } from "./blocks";
 import { isUserInputElicitation } from "./askUserQuestion";
 import {
   type RoutingDecisionExtras,
@@ -52,7 +51,7 @@ import type {
   FileEditRequest,
   RememberScope,
 } from "./types";
-import type { ActiveResponse } from "@/store/types";
+import type { ActiveResponse, UploadFailure } from "@/store/types";
 
 /**
  * UI states for a tool card. The first three line up with values in
@@ -226,7 +225,7 @@ export type Bubble =
       stillSending?: boolean;
       sendingSinceMs?: number;
       /** Attachment upload progress for this pending user bubble. */
-      uploadProgress?: PendingUploadProgress;
+      uploadFailure?: UploadFailure;
       /** Pending input the server accepted (its send request succeeded). */
       accepted?: boolean;
       /** Saved startup message the server never delivered (the launch failed). */
@@ -234,6 +233,8 @@ export type Bubble =
       content: MessageContentBlock[];
       /** Shell input is literal command text, not Markdown or attachment markers. */
       shellCommand?: string;
+      /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+      origin?: string;
       /** Human author email, when known. */
       createdBy?: string;
       /** Epoch seconds of this message, when known — server-stamped from
@@ -260,6 +261,8 @@ export type Bubble =
       responseId: string;
       // Stable, sibling-unique identifier for React keying
       stableId: string;
+      /** Ids of the transcript items this bubble shows; `stableId` need not be one of them. */
+      itemIds?: string[];
       /** Response id of the streamed block that opened this bubble; it keys the bubble. */
       liveOpener?: string;
       lifecycle: ActiveResponse["state"];
@@ -1064,6 +1067,7 @@ function walkBubbles(
         content:
           b.type === "user_message" ? b.content : [{ type: "input_text", text: `!${b.input}` }],
         ...(b.type === "terminal_command" ? { shellCommand: b.input } : {}),
+        ...(b.type === "user_message" && b.origin !== undefined ? { origin: b.origin } : {}),
         ...(b.ctx.createdBy !== undefined ? { createdBy: b.ctx.createdBy } : {}),
         // Server stamp on cold load, client stamp while live — display
         // only, so either clock is correct here.
@@ -1344,6 +1348,7 @@ function walkBubbles(
       kind: "assistant",
       responseId: groupResponseId,
       stableId,
+      itemIds: groupBlocks.flatMap(itemIdsShownBy),
       ...(liveOpener !== undefined ? { liveOpener } : {}),
       lifecycle,
       error,
@@ -2295,7 +2300,8 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.dismissiblePendingId !== b.dismissiblePendingId ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       a.sendingSinceMs !== b.sendingSinceMs ||
-      a.uploadProgress !== b.uploadProgress ||
+      a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
+      a.uploadFailure?.message !== b.uploadFailure?.message ||
       Boolean(a.accepted) !== Boolean(b.accepted) ||
       Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||
@@ -2305,6 +2311,7 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.webStableId !== b.webStableId ||
       a.viewingSource !== b.viewingSource ||
       a.shellCommand !== b.shellCommand ||
+      a.origin !== b.origin ||
       a.content.length !== b.content.length
     )
       return false;

@@ -1,7 +1,7 @@
 # Session journal
 
-Workflows and journals are off by default. Add `workflows` to the server's
-`OMNIGENT_FEATURES` and restart the server to enable their APIs, UI and agent
+Workflows and journals are on by default in 0.25. Add `-workflows` to the server's
+`OMNIGENT_FEATURES` and restart the server to disable their APIs, UI and agent
 tools. The server's flag also controls tool discovery on separate hosts.
 Disabling it leaves saved workflows and journal entries intact.
 
@@ -28,7 +28,7 @@ write hidden checkpoints; copied references point to the fork's own entries.
 | Kind     | Written by | Fields                                                                       |
 | -------- | ---------- | ---------------------------------------------------------------------------- |
 | `plan`   | agent      | `name`, `steps` (the whole graph), `version` (set by Omnigent), `source`     |
-| `status` | agent      | `status` (`started`, `done`, `needs_input` or `failed`) and `text`, for one step |
+| `status` | agent      | `status` (`started`, `queued`, `done`, `needs_input` or `failed`) and `text`, for one step |
 | `note`   | agent      | `body`: Markdown whose first line is the summary                             |
 
 The newest `plan` entry is the session's current plan; earlier ones stay as
@@ -41,6 +41,13 @@ The newest status for a step is its current one:
 
 - `started`: the agent has begun the step itself. It shows as Running while the
   session is working, and as "Started 3h ago" once it's idle.
+- `queued`: the step's prerequisites are done, but the agent holds it for a
+  named reason (such as a free slot, a time window, another session, or the user
+  later). `text` is required and states what it waits for. Re-check queued steps
+  on each wake and write their next status. A gate the user cannot act on yet
+  is `queued`, never `needs_input`; an unattended run may queue on a slot, time
+  or session, but never on the user. It shows as Queued in amber without
+  making an idle list runnable.
 - `done`: the step achieved its goal. Only `done` lets later steps start, so a
   step stays `started` while something a later step needs is still on its way,
   such as a PR another session will open. The agent says what it waits for and
@@ -62,7 +69,14 @@ The newest status for a step is its current one:
 
 The workflow skill keeps the agent working while any step is ready or started:
 it ends its turn only once everything left is done, failed or waiting for the
-user, unless told to stop sooner.
+user, unless told to stop sooner. While a run has work pending, the agent also
+keeps a progress timer: `sys_timer_set` repeating every 3 minutes, which brings
+it back to the run if its turn ends early. On a server with the
+`session_timers` feature on, a top-level session's timer is saved there and
+survives the runner restarting. The agent cancels it when the run finishes,
+waits only on you, or is stopped. Claude Code runs the journal and timer tools
+without its own permission prompt or auto-mode check, since a timer's turn has
+no one to answer either; Omnigent's policies still apply to them.
 
 A status belongs to a step ID within a run, not to a plan version. Replanning
 or saving the plan keeps that progress. Starting another invocation resets it;
@@ -180,9 +194,9 @@ reasoning effort for the step's complexity, starting from its own.
 For a saved workflow, the agent passes `workflow_id` to `sys_session_create`,
 so that session starts with the workflow's plan and appears in the workflow's
 runs. That session reports back with `sys_session_message` when its plan
-finishes, and the agent also checks on it periodically with a background timer
-of its own. Workers get the relevant inputs, decisions, authorization and
-limits, and report blockers to their coordinating session. That session
+finishes, and the agent also checks on it each time its progress timer fires.
+Workers get the relevant inputs, decisions, authorization and limits, and
+report blockers to their coordinating session. That session
 resolves them or consolidates the remaining human question instead of sending
 the user to each worker. With the `sibling_sessions` feature on, these sessions
 are grouped with the session that started them.
@@ -321,7 +335,7 @@ steps in the order it works on them.
 
 In the Tasks tab, the plan's name heads the list (the chat preview shows it on
 hover), and each task appears once, in order, with its state (not started,
-ready, running, stopped, waiting for you, done or failed), its newest
+ready, running, paused, queued, waiting for you, completed or failed), its newest
 result, and how long it has run while it runs. A done or failed task shows when
 it finished, stamped the way chat messages are ("8:56 PM" today, "Nov 11,
 8:56 PM" earlier). A started task is running while the session's turn, a
@@ -375,7 +389,7 @@ their name and state.
 ### Tasks in the chat
 
 The chat marks where each task starts and ends, in the same form as a
-sub-agent's start and end: "Started", "Completed", "Failed" or "Waiting for
+sub-agent's start and end: "Started", "Queued", "Completed", "Failed" or "Waiting for
 you on", then the task's name. Each plan the agent writes adds one
 line too, such as "Made a plan: Cut GET /orders p95 by 20% · 5 tasks" or
 "Updated the plan: added Pre-warm the pool, removed Overlap the check". Tasks
@@ -530,7 +544,7 @@ Journal events carry these dimensions:
 Plan events additionally carry `previous_plan_id`, `plan_change`, `step_keys`
 and `previous_step_keys` (JSON arrays). `plan_change` is `made`, `replaced`, `updated`,
 `renamed`, `association_changed`, or `unchanged`. Status events carry `step_key`,
-the zero-based `step_index`, `status` (`started`, `done`, `failed`, `needs_input`),
+the zero-based `step_index`, `status` (`started`, `queued`, `done`, `failed`, `needs_input`),
 and `plan_elapsed_seconds`. Each step key contains only the persisted plan ID
 and zero-based step index. For each current step, `previous_step_keys` gives its
 key in the preceding plan, or null for a new step; this preserves lineage across

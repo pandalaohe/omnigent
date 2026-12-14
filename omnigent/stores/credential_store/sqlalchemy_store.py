@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 from typing import Any, cast
 
 from sqlalchemy import delete, select
@@ -277,6 +278,44 @@ class CredentialStore:
             return result.rowcount > 0
 
         return run_write_transaction(self._session_immediate, "delete", write)
+
+    def delete_if_metadata_matches(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        account_id: str = "",
+        metadata_key: str,
+        expected_value: str,
+    ) -> bool:
+        """Atomically delete the connection only when ``metadata[metadata_key]`` matches."""
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            stmt = select(SqlConnection).where(
+                SqlConnection.workspace_id == workspace_id,
+                SqlConnection.user_id == user_id,
+                SqlConnection.provider == provider,
+                SqlConnection.account_id == account_id,
+            )
+            if self._engine.dialect.name != "sqlite":
+                stmt = stmt.with_for_update()
+            row = session.execute(stmt).scalar_one_or_none()
+            if row is None:
+                return False
+            try:
+                meta = json.loads(row.metadata_json or "{}")
+            except ValueError:
+                meta = {}
+            if not isinstance(meta, dict):
+                return False
+            actual = meta.get(metadata_key)
+            if not isinstance(actual, str) or not secrets.compare_digest(actual, expected_value):
+                return False
+            session.delete(row)
+            return True
+
+        return run_write_transaction(self._session_immediate, "delete_if_metadata_matches", write)
 
     def list_for_user(self, user_id: str) -> list[ProviderConnection]:
         """All of a user's connections (metadata only), across providers."""

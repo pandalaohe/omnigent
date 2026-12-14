@@ -140,51 +140,6 @@
   font-size: 12px;
   font-weight: 700;
 }
-.tb-quota-band {
-  flex: 0 1 auto;
-}
-.tb-quota-grid {
-  flex: 1;
-  display: grid;
-  grid-auto-flow: column;
-  grid-template-rows: repeat(2, minmax(0, auto));
-  grid-auto-columns: minmax(126px, 150px);
-  gap: 5px 16px;
-  align-content: center;
-}
-.tb-quota-grid button {
-  display: block;
-  min-width: 0;
-  padding: 1px 0;
-  text-align: left;
-}
-.tb-quota-grid button > span {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.tb-quota-grid b {
-  flex: 1;
-  min-width: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.tb-quota-grid em {
-  font-style: normal;
-  font-size: 13px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.tb-quota-grid button.warm em {
-  color: var(--warning);
-}
-.tb-quota-grid button.hot em {
-  color: var(--destructive);
-}
 .tb-meter {
   display: block;
   height: 4px;
@@ -632,17 +587,18 @@
 .tb-side-panel {
   display: flex;
   flex-direction: column;
-  align-self: flex-start;
-  position: sticky;
-  top: 0;
-  width: min(28rem, 45%);
-  max-height: 84dvh;
+  position: fixed;
+  inset: var(--tb-panel-top, var(--omnigent-inset-top, 0px)) 0 var(--omnigent-inset-bottom, 0px)
+    auto;
+  z-index: 41;
+  width: min(34rem, 52vw);
   flex: none;
   overflow: hidden;
   background: var(--card);
   color: var(--card-foreground);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px 0 0 12px;
+  box-shadow: -8px 0 32px #0002;
 }
 .tb-side-panel > header {
   display: flex;
@@ -675,14 +631,10 @@
 }
 @media (max-width: 760px) {
   .tb-side-panel {
-    position: fixed;
-    inset: auto 0 0;
+    top: var(--omnigent-inset-top, 0px);
+    left: 0;
     width: 100%;
-    max-height: 64dvh;
-    padding-bottom: env(safe-area-inset-bottom);
-    border-radius: 12px 12px 0 0;
-    z-index: 31;
-    box-shadow: 0 -8px 32px #0003;
+    border-radius: 0;
   }
 }
 .tb-detail {
@@ -796,10 +748,6 @@
   .tb-status-items button {
     gap: 6px;
     padding: 2px 4px;
-  }
-  .tb-quota-band ul {
-    grid-template-columns: 1fr;
-    gap: 6px;
   }
   .tb-map-order .tb-route-graph {
     display: none;
@@ -1109,17 +1057,11 @@
   color: var(--muted-foreground);
   margin-bottom: 10px;
 }
-.tb-account-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr));
-  gap: 10px;
-}
 .tb-host-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
   gap: 10px;
 }
-.tb-account-card,
 .tb-host-grid article {
   position: relative;
   padding: 14px;
@@ -1127,67 +1069,9 @@
   border-radius: 10px;
   background: var(--card);
 }
-.tb-account-card h3 {
-  padding-right: 28px;
-}
-.tb-pin {
-  position: absolute;
-  right: 8px;
-  top: 8px;
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-}
 .tb-page button:disabled {
   opacity: 0.4;
   cursor: default;
-}
-.tb-quota-big {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  margin: 10px 0 8px;
-}
-.tb-quota-big > b {
-  font-size: 34px;
-  font-weight: 700;
-  line-height: 1;
-}
-.tb-quota-big span {
-  font-size: 13px;
-  font-weight: 600;
-}
-.tb-quota-big small {
-  display: block;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--muted-foreground);
-}
-.tb-quota-window {
-  display: grid;
-  grid-template-columns: 35px 1fr auto;
-  gap: 6px;
-  align-items: center;
-  margin-top: 10px;
-  font-size: 12px;
-}
-.tb-quota-window small {
-  grid-column: 2/-1;
-}
-.tb-off-accounts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.tb-off-accounts article {
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-}
-.tb-off-accounts small {
-  display: block;
 }
 .tb-host-load {
   display: flex;
@@ -1292,12 +1176,6 @@
   .tb-page .tb-status-band {
     flex-basis: 100%;
   }
-  .tb-page .tb-quota-band {
-    flex: 1 1 auto;
-  }
-  .tb-quota-grid {
-    grid-auto-columns: minmax(0, 1fr);
-  }
 }
 @container (max-width:620px) {
   .tb-page .tb-top-band {
@@ -1305,7 +1183,6 @@
     flex-wrap: nowrap;
   }
   .tb-page .tb-status-band,
-  .tb-page .tb-quota-band,
   .tb-page .tb-host-band {
     flex: none;
   }
@@ -1399,22 +1276,10 @@
   font-weight: 800;
   line-height: 1;
 }
-.tb-quota-grid b .tb-quota-provider {
-  margin-left: 4px;
-  font-size: 12px;
-  color: var(--muted-foreground);
-  font-weight: 400;
-}
 .tb-setting-chips button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-.tb-account-card h3 {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 24px;
 }
 .tb-meter u {
   background: var(--muted-foreground);
@@ -1432,7 +1297,6 @@
 }
 
 .tb-page .tb-gear[aria-pressed="true"],
-.tb-page .tb-pin[aria-pressed="true"],
 .tb-page .tb-setting-chips button[aria-pressed="true"] {
   background: var(--sidebar-active);
   color: var(--sidebar-active-foreground);
@@ -1443,23 +1307,30 @@
 .tb-header-controls {
   gap: 12.5px;
 }
+.tb-view-count {
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8em;
+}
+.tb-board-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
 @container (max-width:620px) {
-  .tb-page > .tb-activity-final {
-    padding-bottom: calc(50px + var(--omnigent-inset-bottom, 0px));
-  }
   .tb-page .tb-page-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
     min-height: 54px;
+    gap: 6px;
   }
   .tb-page .tb-view-tabs {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: var(--omnigent-inset-bottom, 0px);
-    z-index: 30;
+    order: 1;
+    grid-column: 1 / -1;
+    width: 100%;
     gap: 0;
-    background: var(--card-solid);
-    border-top: 1px solid var(--border);
-    padding: 3.5px;
+    border-bottom: 1px solid var(--border);
   }
   .tb-page .tb-view-tabs > [role="radiogroup"] {
     flex: 1;
@@ -1474,15 +1345,21 @@
     min-width: 0;
     flex-direction: column;
     gap: 2px;
-    height: 50.5px;
+    height: 44px;
     padding: 0;
-    font-size: 12px;
+    font-size: clamp(9px, 2.75cqi, 12px);
     justify-content: center;
   }
   .tb-header-controls {
-    width: 100%;
-    justify-content: space-between;
-    gap: 7px;
+    justify-content: flex-end;
+    min-width: 0;
+    margin-left: 0;
+    gap: 5px;
+  }
+  .tb-header-controls .tb-clock,
+  .tb-header-controls .tb-header-legend,
+  .tb-view-count {
+    display: none;
   }
   .tb-clock b {
     font-size: 20.5px;

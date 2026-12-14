@@ -64,11 +64,14 @@ function assistantBubble(
 }
 
 function renderBubble(bubble: Bubble) {
-  // File mention pills check the workspace through a query.
+  // File mention pills check the workspace through a query; a /loop run's label
+  // explains itself in a tooltip.
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BubbleView bubble={bubble} />
+        <TooltipProvider>
+          <BubbleView bubble={bubble} />
+        </TooltipProvider>
       </FileViewerContext.Provider>
     </QueryClientProvider>,
   );
@@ -196,6 +199,7 @@ function renderWithSessionRepo(children: ReactNode) {
     available: true,
     repo: { name_with_owner: "acme/app", host: "github.com" },
     workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
+    prs: [{ url: "https://github.com/acme/app/pull/4242", host: "github.com", number: 4242 }],
   });
   render(
     <QueryClientProvider client={queryClient}>
@@ -205,7 +209,7 @@ function renderWithSessionRepo(children: ReactNode) {
 }
 
 describe("UserBubble pull request references", () => {
-  it("links a PR reference to the session repo", () => {
+  it("links a PR reference to the PR the session links", () => {
     renderWithSessionRepo(<BubbleView bubble={userBubble("See #4242 and acme/lib#7")} />);
     expect(screen.getByRole("link", { name: /#4242/ })).toHaveAttribute(
       "href",
@@ -219,12 +223,25 @@ describe("UserBubble pull request references", () => {
 });
 
 describe("/btw answer pull request references", () => {
-  it("links a PR reference to the session repo", () => {
+  it("links a PR reference to the PR the session links", () => {
     renderWithSessionRepo(<BtwSidechatAnswer answer="Fixed in #4242." />);
     expect(screen.getByRole("link", { name: /#4242/ })).toHaveAttribute(
       "href",
       "https://github.com/acme/app/pull/4242",
     );
+  });
+});
+
+describe("UserBubble loop runs", () => {
+  it("labels a message a /loop sent, beside the bubble", () => {
+    renderBubble(userBubble("check CI", { origin: "loop" }));
+    expect(screen.getByTestId("message-origin")).toHaveTextContent("Loop");
+    expect(screen.getByText("check CI")).toBeInTheDocument();
+  });
+
+  it("leaves a typed message unlabelled", () => {
+    renderBubble(userBubble("check CI"));
+    expect(screen.queryByTestId("message-origin")).toBeNull();
   });
 });
 
@@ -478,9 +495,14 @@ describe("UserBubble entrance motion", () => {
 
 describe("UserBubble awaiting-agent marker", () => {
   const content: MessageContentBlock[] = [{ type: "input_text", text: "steer" }];
+  const hoverReveal = [
+    "md:opacity-0",
+    "md:group-hover:opacity-100",
+    "md:group-focus-within:opacity-100",
+  ];
 
   it.each([false, true])(
-    "stays visible beside the hover-revealed timestamp and actions (mobile=%s)",
+    "dims unread content and reveals an aligned footer on desktop hover or touch (mobile=%s)",
     (mobile) => {
       vi.stubGlobal("matchMedia", () => ({
         matches: mobile,
@@ -500,20 +522,24 @@ describe("UserBubble awaiting-agent marker", () => {
       expect(explanation.nextElementSibling).toBe(actions);
       expect(actions).not.toContainElement(explanation);
       expect(actions).toContainElement(screen.getByRole("button", { name: "Copy" }));
-      expect(row).toHaveClass("pt-1");
-      expect(row?.className).not.toMatch(/opacity|invisible/);
-      if (mobile) {
-        expect(actions).toHaveClass("opacity-100");
-        expect(actions).not.toHaveClass("invisible");
-      } else {
-        expect(actions).toHaveClass(
-          "md:opacity-0",
-          "md:group-hover:opacity-100",
-          "md:group-focus-within:opacity-100",
-        );
+      expect(row).toHaveClass("items-center", "justify-end", "gap-3", "pt-1");
+      expect(row).not.toHaveClass("flex-col");
+      for (const element of [explanation, actions]) {
+        expect(element).toHaveClass(...(mobile ? ["opacity-100"] : hoverReveal));
+        expect(element).not.toHaveClass("opacity-70");
       }
-      expect(explanation).toHaveClass("truncate");
+      expect(explanation).toHaveClass("max-w-full", "text-balance", "text-right");
+      expect(explanation).not.toHaveClass("truncate");
+      expect(explanation).not.toHaveAttribute("tabindex");
       expect(explanation.querySelector("svg")).toBeNull();
+      expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+      expect(screen.getByTestId("message-bubble")).not.toHaveClass("opacity-70");
+      if (mobile) {
+        fireEvent.click(screen.getByTestId("user-message-content"));
+        expect(actions).toHaveClass("hidden");
+        expect(explanation).toHaveClass("opacity-100");
+        expect(explanation).not.toHaveClass("invisible");
+      }
     },
   );
 
@@ -542,14 +568,38 @@ describe("UserBubble awaiting-agent marker", () => {
 
   it("stays hidden for a send that started a turn and for committed history", () => {
     const [pending] = buildPendingBubbles([{ tempId: "pend_2", content }], null);
-    const { rerender } = renderBubble(pending!);
+    if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
+    const { rerender } = renderBubble({ ...pending, createdAtS: 1_762_000_000 });
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
+    expect(screen.getByTestId("message-timestamp").parentElement).toHaveClass(...hoverReveal);
     // A promoted bubble drops the marker even if a stale flag were carried over.
     rerender(
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BubbleView bubble={userBubble("steer", { awaitingAgent: true })} />
+        <BubbleView
+          bubble={userBubble("steer", { awaitingAgent: true, createdAtS: 1_762_000_000 })}
+        />
       </FileViewerContext.Provider>,
     );
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
+    expect(screen.getByTestId("message-timestamp").parentElement).toHaveClass(...hoverReveal);
+  });
+
+  it("restores full opacity and removes the explanation when the agent reads the message", () => {
+    const [pending] = buildPendingBubbles(
+      [{ tempId: "pend_read", content, sentMidTurn: true, posted: true }],
+      null,
+    );
+    const { rerender } = renderBubble(pending);
+    expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+
+    rerender(
+      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+        <BubbleView bubble={userBubble("steer")} />
+      </FileViewerContext.Provider>,
+    );
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
   });
 });
@@ -588,7 +638,9 @@ describe("UserBubble copy button", () => {
     renderBubble(userBubble("copy me please"));
 
     expect(screen.getByRole("button", { name: "Copy" })).toHaveAttribute("data-size", "icon-xxs");
-    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass("max-md:size-8");
+    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass(
+      "[@media(pointer:coarse)]:size-8",
+    );
   });
 
   it("copies the message text to the clipboard when clicked", async () => {
@@ -713,7 +765,7 @@ describe("UserBubble edit button", () => {
           tempId: "pend_mid",
           content: [{ type: "input_text", text: "hello" }],
           ...(sentMidTurn ? { sentMidTurn: true } : {}),
-          ...(posted ? { posted: true } : {}),
+          ...(posted ? { posted: true } : { stillSending: true }),
         },
       ],
       null,
@@ -725,7 +777,7 @@ describe("UserBubble edit button", () => {
     cleanup();
     // Sent mid-turn, but the send request hasn't succeeded yet.
     renderEditable(pendingSend(false));
-    expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
+    expect(screen.getByTestId("message-still-sending")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
   });
 
@@ -1006,6 +1058,7 @@ describe("UserBubble command tint", () => {
       available: true,
       repo: { name_with_owner: "acme/app", host: "github.com" },
       workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
+      prs: [{ url: "https://github.com/acme/app/pull/4242", host: "github.com", number: 4242 }],
     });
     renderScoped(userBubble("/team review #4242"), <PublishCommands />);
     expect(screen.getByText("/team")).toHaveClass("text-brand-accent");

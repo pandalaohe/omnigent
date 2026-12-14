@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -17,8 +17,15 @@ from fastapi import HTTPException
 
 from omnigent.entities import Conversation
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.models.model_reference import canonical_model, canonical_pool, canonical_pool_values
+from omnigent.host.cxrouter_live_route import LIVE_ROUTE_STALE_SECONDS, LiveRoute
+from omnigent.models.model_reference import (
+    ModelResolution,
+    canonical_model,
+    canonical_pool,
+    canonical_pool_values,
+)
 from omnigent.quota_pace import QuotaTiers
+from omnigent.router_refusal import parse_router_refusal
 from omnigent.runtime.instruction_layers import agent_key_for_harness
 from omnigent.server.agent_quota import QuotaContext
 from omnigent.server.model_resolution import (
@@ -55,6 +62,7 @@ from omnigent.server.session_choice import (
     ordered_links,
     parse_session_choice,
     peek_state_for,
+    pool_block_skip,
     pool_limits,
     pool_of,
     pool_of_session,
@@ -74,6 +82,7 @@ from omnigent.server.session_choice_external import (
     route_states,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
+from omnigent.usage.contract import PoolAdmissionObservation
 from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL, RouteHold
 from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
@@ -523,7 +532,7 @@ def stopped_line(app, conv):
 def stop_line_text(tile, line):
     return (
         f"Stopped: {tile} {line.window} has {line.remaining_pct}% left, at or below "
-        f"the stop line {line.stop_line_pct}%. Release it in Settings → Session choice, "
+        f"the stop line {line.stop_line_pct}%. Release it in Settings → Session routing, "
         f"or wait until {line.clears_at}."
     )
 
@@ -651,8 +660,55 @@ async def enforce_stop_lines(app):
                 _logger.exception("Quota stop round failed for owner %s", owner)
 
 
-def choice_labels(choice: Choice, pool_route: str) -> dict[str, str]:
-    return _payload_labels({**choice.payload(), "poolRoute": pool_route})
+def codex_relay_route(app: Any, owner: str, host: str) -> LiveRoute | None:
+    from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(host) if registry is not None else None
+    sample = getattr(connection, "codex_relay_route", None)
+    if connection is None or sample is None or (connection.owner or RESERVED_USER_LOCAL) != owner:
+        return None
+    received_at, route = sample
+    if (
+        time.monotonic() - received_at >= HARNESS_ADMISSION_MAX_AGE_S
+        or time.time() - route.at > LIVE_ROUTE_STALE_SECONDS
+    ):
+        return None
+    return route
+
+
+def relay_pool_label(
+    settings: SessionChoice, choice: Choice, request: ChoiceRequest, live: LiveRoute | None
+) -> str | None:
+    if live is None or choice.link is None or choice.pool is None:
+        return None
+    if request.products.get(choice.link.agent_id) != "codex":
+        return None
+    pools = settings.codex_route_pools
+    configured_pool = pools.get("cxrouter")
+    if configured_pool is None or choice.pool != canonical_pool(
+        configured_pool, request.provider_groups
+    ):
+        return None
+    prefix, separator, _ = (choice.link.model or "").partition("/")
+    if not separator or prefix != "cxrouter":
+        return None
+    live_pool = pools.get(live.route)
+    if live_pool is None:
+        return None
+    label = canonical_pool(live_pool, request.provider_groups)
+    return label if label != choice.pool else None
+
+
+def choice_labels(
+    choice: Choice, pool_route: str, pool_label: str | None = None
+) -> dict[str, str]:
+    payload = {**choice.payload(), "poolRoute": pool_route}
+    # Display only: the relay's live route, never the selector's pool.
+    if pool_label is not None:
+        payload["poolLabel"] = pool_label
+    return _payload_labels(payload)
 
 
 def _payload_labels(payload: dict[str, Any]) -> dict[str, str]:
@@ -761,6 +817,7 @@ async def record_quota_exhaustion(
     response_id: str | None,
     input_generation: int | None = None,
     failure_context: object = None,
+    error_item_id: str | None = None,
 ) -> None:
     """Record a provider error for the session's server-selected owner and pool."""
     # Codex can attach a separate approval request's failure to the model turn.
@@ -768,21 +825,43 @@ async def record_quota_exhaustion(
     if "approval review failed" in lowered or "model: codex-auto-review" in lowered:
         return
 
-    from omnigent.runner.launch_failure import provider_billing_refusal, provider_limit_error
+    from omnigent.runner.launch_failure import (
+        capacity_refusal,
+        provider_billing_refusal,
+        provider_limit_error,
+    )
     from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.session_choice import ProviderRefusal
+    from omnigent.server.session_choice import POOL_COOLDOWN_SECONDS, ProviderRefusal
     from omnigent.server.session_collab import collab_owner_for
 
     now = time.time()
+    refusal = parse_router_refusal(message, now=now)
+    refusal_until_ts = (
+        refusal.clears_at
+        if refusal is not None
+        and refusal.clears_at is not None
+        and 0 < refusal.clears_at - now <= 366 * 86400
+        else None
+    )
     quota_until = quota_reset_at(message, now)
     relay_until = relay_reset_at(message, now)
     limit = provider_limit_error(message, now, context=failure_context)
-    until = quota_until or relay_until or (limit.until if limit else None)
+    until = refusal_until_ts or quota_until or relay_until or (limit.until if limit else None)
     record = choice_record(session)
     pool = record.get("pool") if record else None
     pool = pool if isinstance(pool, str) and pool else None
     reason = provider_billing_refusal(message)
-    if until is None and reason is None and limit is None:
+    capacity = (
+        reason is None
+        and until is None
+        and session.parent_conversation_id is not None
+        and (refusal is not None or capacity_refusal(message, _check_router=False))
+        and not (limit is not None and from_runner and response_id)
+    )
+    if not capacity and until is None and reason is None and limit is None:
+        return
+    if capacity and (not isinstance(pool, str) or not pool):
+        return
         return
     conversations = getattr(app.state, "conversation_store", None)
     admission_locks = getattr(app.state, "child_cap_locks", None)
@@ -794,9 +873,39 @@ async def record_quota_exhaustion(
     if not from_runner and (actor or RESERVED_USER_LOCAL) != owner:
         return
     state = state_for(app)
-    # Older forwarders omit turn ids; deduplicate their exact rejection instead.
-    identity = (session.id, response_id or hashlib.sha256(message.encode()).hexdigest())
     async with admission_locks.hold(f"owner:{owner}"):
+        if capacity:
+            assert pool is not None
+            # A tracked ACP result has an item id but no response id. Its next
+            # dispatch may fail with identical text and must get a fresh cooldown.
+            identity = (
+                session.id,
+                response_id or error_item_id or hashlib.sha256(message.encode()).hexdigest(),
+            )
+            if identity not in state.capacity_rejections:
+                key = (owner, pool)
+                expiry = now + POOL_COOLDOWN_SECONDS
+                if refusal is not None:
+                    recorded = state.record_router_refusal(
+                        owner,
+                        pool,
+                        refusal,
+                        host=session.host_id,
+                        source="cooldown",
+                        source_until=expiry,
+                        observed_at=now,
+                        expires_at=expiry,
+                    )
+                    if not recorded:
+                        return
+                else:
+                    new_cooldown = max(state.non_router_cooldowns.get(key, 0.0), expiry)
+                    state.non_router_cooldowns[key] = new_cooldown
+                    state.cooldowns[key] = max(state.cooldowns.get(key, 0.0), new_cooldown)
+                state.capacity_rejections.add(identity)
+            return
+        # Older forwarders omit turn ids; deduplicate their exact quota rejection.
+        identity = (session.id, response_id or hashlib.sha256(message.encode()).hexdigest())
         await _flush_drain_closures(app, owner)
         if identity in state.quota_rejections:
             return
@@ -808,13 +917,33 @@ async def record_quota_exhaustion(
         if (
             input_generation is None
             and attempt is None
-            and quota_until is not None
             and pool is not None
-            and (not from_runner or not response_id)
+            and (
+                (refusal is not None and until is not None)
+                or (quota_until is not None and (not from_runner or not response_id))
+            )
         ):
             key = (owner, pool)
-            state.exhausted[key] = max(state.exhausted.get(key, 0), quota_until)
-            if quota_until > now:
+            effective_until = until if refusal is not None else quota_until
+            assert effective_until is not None
+            if refusal is not None:
+                recorded = state.record_router_refusal(
+                    owner,
+                    pool,
+                    refusal,
+                    host=session.host_id,
+                    source="exhausted",
+                    source_until=effective_until,
+                    observed_at=now,
+                    expires_at=effective_until,
+                )
+                if not recorded:
+                    return
+            else:
+                new_exhausted = max(state.non_router_exhausted.get(key, 0.0), effective_until)
+                state.non_router_exhausted[key] = new_exhausted
+                state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
+            if effective_until > now:
                 await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
             else:
                 state.quota_rejections.add(identity)
@@ -879,7 +1008,7 @@ async def record_quota_exhaustion(
                 "relay_limit"
                 if relay_until
                 else "provider_quota_reached"
-                if quota_until
+                if (quota_until or refusal_until_ts)
                 else limit.code
                 if limit
                 else None
@@ -1275,7 +1404,10 @@ async def context_request(
     options["prune_exclusions"] = prune_exclusions
     # A managed sandbox or an inherited binding does not launch through this host.
     options["check_launcher_admission"] = not managed and inherited_snapshot is None
-    if settings.schema_version == 2:
+    state = peek_state_for(app)
+    if state is not None and options["check_launcher_admission"]:
+        options["pool_admission"] = state.pool_admission.active(owner, time.time(), host=host)
+    if settings.schema_version == 2 or options.get("resolve_legacy_models"):
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
     request = await asyncio.to_thread(
@@ -1438,6 +1570,7 @@ def _context_request(
     independent: bool = False,
     master: dict | None = None,
     project_config: dict | None = None,
+    calling_project_config: Any = _UNSET,
     block_host: str | None = None,
     use_block_host: bool = False,
     additional_agents: tuple[str, ...] = (),
@@ -1445,6 +1578,8 @@ def _context_request(
     catalog_override_agent: str | None = None,
     prune_exclusions: bool = True,
     check_launcher_admission: bool = True,
+    resolve_legacy_models: bool = False,
+    pool_admission: Iterable[PoolAdmissionObservation] = (),
 ) -> ChoiceRequest:
     from omnigent.harness_availability import harness_launch_availability
     from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission
@@ -1512,6 +1647,26 @@ def _context_request(
             else:
                 unavailable.add(agent_id)
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    pool_admission_blocks: dict[str, float] = {}
+    pool_admission_retry_at: dict[str, float] = {}
+    for observation in pool_admission:
+        if observation.admission == "unavailable":
+            pool = canonical_pool(observation.pool, groups)
+            pool_admission_blocks[pool] = max(
+                pool_admission_blocks.get(pool, 0), observation.valid_until.timestamp()
+            )
+            if observation.retry_at is not None:
+                retry_ts = observation.retry_at.timestamp()
+                existing_retry = pool_admission_retry_at.get(pool)
+                pool_admission_retry_at[pool] = (
+                    retry_ts if existing_retry is None else min(existing_retry, retry_ts)
+                )
+    state = peek_state_for(app)
+    pool_refusals = (
+        state.active_router_refusals(owner, time.time(), host=host, groups=groups)
+        if state is not None
+        else {}
+    )
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc: Mapping[str, Any] | None = None
     if load_controls and prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
@@ -1559,6 +1714,41 @@ def _context_request(
         for agent, harness in catalog_harnesses.items()
         if (ids := usable_catalog(records.get(harness or ""))) is not None
     }
+    calling_config = project_config if calling_project_config is _UNSET else calling_project_config
+    calling_models = {}
+    if resolve_legacy_models:
+        from omnigent.calling_defaults import check_offered, resolve_calling
+        from omnigent.server.model_resolution import ResolutionContext
+
+        context = ResolutionContext(host, records, groups, controls=controls_doc)
+        for agent in default_agents - unavailable:
+            resolution = resolve_calling(
+                explicit={"agent_id": agent},
+                explicit_fields={"agent_id"},
+                project_config=calling_config,
+                master=master or {},
+                host_id=host,
+                agent_harness=harnesses.get,
+                model_resolver=context.resolve,
+            )
+            evidence = resolution.model_resolution
+            if evidence is None:
+                continue
+            if check_offered(
+                harness=resolution.harness or "",
+                model=evidence.model,
+                effort=None,
+                catalog=records.get(resolution.harness or ""),
+                sources=resolution.sources,
+                host_id=host,
+                row_id=evidence.row_id,
+            ):
+                evidence = replace(evidence, outcome="missing")
+            elif evidence.target is None and evidence.outcome == "missing":
+                # Claude CLI aliases can launch even when the catalog only
+                # advertises the concrete model. Use the shared check above.
+                evidence = replace(evidence, outcome="unverified")
+            calling_models[agent] = evidence
     effective_models = {}
     if settings.schema_version == 2:
         from omnigent.calling_defaults import resolve_calling
@@ -1567,7 +1757,7 @@ def _context_request(
             resolution = resolve_calling(
                 explicit={"agent_id": agent},
                 explicit_fields={"agent_id"},
-                project_config=project_config,
+                project_config=calling_config,
                 master=master or {},
                 host_id=host,
                 agent_harness=lambda _, bound_harness=harness: bound_harness,
@@ -1647,6 +1837,7 @@ def _context_request(
         named_agent,
         default_models,
         effective_models,
+        calling_models=calling_models,
         quota_tiers=quota_tiers,
         quota_periods=quota_periods,
         provider_groups=groups,
@@ -1664,6 +1855,9 @@ def _context_request(
         host_capabilities=tuple(getattr(connection.hello, "capabilities", ()))
         if connection
         else (),
+        pool_admission_blocks=pool_admission_blocks,
+        pool_admission_retry_at=pool_admission_retry_at,
+        pool_refusals=pool_refusals,
     )
     return replace(
         request,
@@ -1896,21 +2090,27 @@ class CreateChoice:
     drain_lock: DrainLock | None = None
     committed_drain: bool = False
     permission_tier_source: PermissionTierSource = "host_default"
-    inherit_project_effort: bool = False
+    inherit_default_effort: bool = False
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
+    pool_label: str | None = None
 
-    async def project_effort(
-        self, app: Any, project_config: dict, host: str, harness: str | None, model: str | None
+    async def default_effort(
+        self, app: Any, project_config: dict | None, harness: str | None, model: str | None
     ) -> str | None:
-        if not self.inherit_project_effort or harness is None:
+        if not self.inherit_default_effort or harness is None:
             return None
+        from omnigent.calling_defaults import load_master
+
         link = self.choice.link
         assert link is not None
-        effort = await asyncio.to_thread(
-            _project_choice_effort,
+        prefs_store = getattr(app.state, "user_preferences_store", None)
+        master = await load_master(self.owner, prefs_store)
+        effort, source = await asyncio.to_thread(
+            _choice_default_effort,
             app,
             project_config,
-            host,
+            master,
+            self.host,
             harness,
             model,
             self.owner,
@@ -1920,7 +2120,7 @@ class CreateChoice:
             self.choice = replace(
                 self.choice,
                 link=link.model_copy(update={"effort": effort}),
-                effort_source="project_host",
+                effort_source=source,
             )
         return effort
 
@@ -1947,13 +2147,20 @@ class CreateChoice:
                 )
         await self.stack.aclose()
 
-    def labels(self, now: float, *, host_load_held: bool = False) -> dict[str, str]:
+    def labels(
+        self, now: float, *, harness: str | None, host_load_held: bool = False
+    ) -> dict[str, str]:
         marker = (
             f"queued@{self.host}@{self.choice.pool}"
             if self.choice.outcome == "hold" or host_load_held
             else f"admitted@{self.host}@{self.choice.pool}@{now}"
         )
-        return {**choice_labels(self.choice, self.pool_route), SLOT_LABEL: marker}
+        label = (
+            self.pool_label
+            if agent_key_for_harness(canonicalize_harness(harness) or harness) == "codex"
+            else None
+        )
+        return {**choice_labels(self.choice, self.pool_route, label), SLOT_LABEL: marker}
 
 
 def _first_named_chain_link(
@@ -2053,7 +2260,8 @@ def _explicit_named_link(
     )
     if settings.schema_version == 2:
         request = replace(request, products={**request.products, link.agent_id: product})
-    link = resolved_link(settings, link, request)
+    if body.model_override is not None:
+        link = resolved_link(settings, link, request)
     tier_links = (
         [
             resolved_link(settings, item, request)
@@ -2143,15 +2351,16 @@ def _explicit_named_link(
     )
 
 
-def _project_choice_effort(
+def _choice_default_effort(
     app: Any,
-    project_config: dict,
+    project_config: dict | None,
+    master: dict,
     host: str,
     harness: str,
     model: str | None,
     owner: str,
     choice: Choice,
-) -> str | None:
+) -> tuple[str | None, Literal["project_host", "master", "master_native"] | None]:
     from omnigent.calling_defaults import (
         check_offered,
         default_agent_for_host_or_legacy,
@@ -2161,8 +2370,6 @@ def _project_choice_effort(
 
     link = choice.link
     assert link is not None
-    if default_agent_for_host_or_legacy(project_config, host) != link.agent_id:
-        return None
     probe = Conversation(
         id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=link.agent_id
     )
@@ -2171,36 +2378,18 @@ def _project_choice_effort(
     agent_harness = _resolve_harness_impl(
         probe, agent_store=agent_store, agent_cache=agent_cache, preserve_acp_namespace=True
     )
-    if agent_harness != harness:
-        return None
+    if (
+        agent_harness != harness
+        or default_agent_for_host_or_legacy(project_config, host) != link.agent_id
+    ):
+        project_config = None
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc = None
     if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
         raw_controls, unreadable = prefs_store.read_agent_controls(owner)
         if not unreadable:
             controls_doc = raw_controls
-    defaults = resolve_calling(
-        explicit={"agent_id": link.agent_id},
-        explicit_fields={"agent_id"},
-        project_config=project_config,
-        master={},
-        host_id=host,
-        agent_harness=lambda _: harness,
-        agent_controls=controls_doc,
-    )
-    if defaults.effort is None:
-        return None
     groups = read_provider_groups(prefs_store, owner)
-    if link.model is not None and not choice.model_was_omitted and defaults.model is not None:
-        from omnigent.agent_controls import effective_controls
-
-        mapped_default = effective_controls(
-            harness, controls_doc, provider_groups=groups
-        ).map_model(defaults.model)
-        if canonical_model(link.model, groups) != canonical_model(mapped_default, groups):
-            return None
-    elif link.model is not None and not choice.model_was_omitted:
-        return None
 
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     catalog = (
@@ -2231,17 +2420,74 @@ def _project_choice_effort(
     )
     if model_resolution is not None:
         model = model_resolution.model
-    if check_offered(
-        harness=harness,
-        model=model,
-        effort=defaults.effort,
-        catalog=catalog,
-        sources={"model": "explicit", "effort": "project_host"},
+    for config in (project_config, None) if project_config is not None else (None,):
+        defaults = resolve_calling(
+            explicit={"agent_id": link.agent_id},
+            explicit_fields={"agent_id"},
+            project_config=config,
+            master=master if config is None else {},
+            host_id=host,
+            agent_harness=lambda _: harness,
+            agent_controls=controls_doc,
+        )
+        source = defaults.sources["effort"]
+        if defaults.effort is None or source not in ("project_host", "master", "master_native"):
+            continue
+        if source == "project_host" and link.model is not None and not choice.model_was_omitted:
+            from omnigent.agent_controls import effective_controls
+
+            if defaults.model is None:
+                continue
+            mapped_default = effective_controls(
+                harness, controls_doc, provider_groups=groups
+            ).map_model(defaults.model)
+            if canonical_model(link.model, groups) != canonical_model(mapped_default, groups):
+                continue
+        if not check_offered(
+            harness=harness,
+            model=model,
+            effort=defaults.effort,
+            catalog=catalog,
+            sources={"model": "explicit", "effort": source},
+            host_id=host,
+            row_id=model_resolution.row_id if model_resolution is not None else None,
+        ):
+            return defaults.effort, source
+    return None, None
+
+
+async def _named_calling_model(
+    app: Any, body: Any, project: Any, user_id: str | None, host: str
+) -> ModelResolution | None:
+    """Resolve and validate an omitted named model before checking its pool."""
+    from omnigent.server.routes._session_create_validation import resolve_create_calling_stores
+
+    explicit = {
+        "agent_id": body.agent_id,
+        "reasoning_effort": None,
+        "speed": None,
+        "permission": None,
+    }
+    if body.harness_override is not None:
+        explicit["harness_override"] = body.harness_override
+    result = await resolve_create_calling_stores(
+        user_id=user_id,
+        project=project,
         host_id=host,
-        row_id=model_resolution.row_id if model_resolution is not None else None,
-    ):
-        return None
-    return defaults.effort
+        explicit=explicit,
+        explicit_fields=set(explicit),
+        path_label="session_create",
+        host_store=getattr(app.state, "host_store", None),
+        agent_store=app.state.agent_store,
+        agent_cache=app.state.agent_cache,
+        preferences_store=getattr(app.state, "user_preferences_store", None),
+        catalog_store=getattr(app.state, "host_model_catalog_cache_store", None),
+        permission_store=app.state.permission_store,
+        conversation_store=app.state.conversation_store,
+    )
+    if result.sources["model"] in {"project_host", "project_legacy", "master", "master_native"}:
+        return result.model_resolution
+    return None
 
 
 @asynccontextmanager
@@ -2252,6 +2498,7 @@ async def admit_create(
     user_id: str | None,
     *,
     project: Any = _UNSET,
+    calling_project: Any = _UNSET,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
     from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
@@ -2314,6 +2561,8 @@ async def admit_create(
         )
         projects = getattr(app.state, "project_store", None)
         project = projects.get(project_id, user_id=user_id) if projects and project_id else None
+    if calling_project is _UNSET:
+        calling_project = project
     override = (
         (project.config.get("orchestration") or {}).get("session_choice") if project else None
     )
@@ -2483,6 +2732,7 @@ async def admit_create(
             caller,
             user_id=user_id,
             project_config=project.config if project else None,
+            calling_project_config=calling_project.config if calling_project else None,
             load_controls=True,
             managed=body.host_type == "managed",
             sandbox_provider=body.sandbox_provider,
@@ -2501,6 +2751,11 @@ async def admit_create(
             if body.agent_id and not body.user_named and not body.choice_reason
             else None,
             independent=body.parent_session_id is None,
+            resolve_legacy_models=(
+                settings.schema_version == 1
+                and not named
+                and "model_override" not in body.model_fields_set
+            ),
         )
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
         request = await authorize_agents(app, request)
@@ -2582,7 +2837,7 @@ async def admit_create(
                     )
             work, _ = resolve_work_type(settings, body.work_type)
             failure: Skipped | None = None
-            if body.model_override is None:
+            if "model_override" not in body.model_fields_set:
                 saved_link = _first_named_chain_link(settings, host, work.id, body.agent_id)
                 if saved_link is not None and saved_link.model:
                     model_was_omitted = False
@@ -2594,11 +2849,34 @@ async def admit_create(
                             settings, link, pool, product, request, host=host, work_type=work.id
                         )
                 else:
-                    probe_link = resolved_link(
+                    configured_model = None
+                    seed = saved_link if saved_link is not None else Link(agent=body.agent_id)
+                    if not needs_route_model(
                         settings,
-                        saved_link if saved_link is not None else Link(agent=body.agent_id),
-                        request,
-                    )
+                        seed,
+                        request.products.get(seed.agent_id),
+                        request.provider_groups,
+                    ):
+                        configured_model = await _named_calling_model(
+                            app, body, calling_project, user_id, host
+                        )
+                    if configured_model is not None:
+                        probe_link = seed.model_copy(update={"model": configured_model.model})
+                        object.__setattr__(probe_link, "_model_resolution", configured_model)
+                        if settings.schema_version == 1:
+                            product = request.products.get(probe_link.agent_id)
+                            pool = pool_of(settings, probe_link, product, request.provider_groups)
+                            probe_link = _with_named_pool_cap(
+                                settings,
+                                probe_link,
+                                pool,
+                                product,
+                                request,
+                                host=host,
+                                work_type=work.id,
+                            )
+                    else:
+                        probe_link = resolved_link(settings, seed, request)
                     failure = _paused_skip(settings, probe_link, request, running)
                     if (
                         failure is None
@@ -2613,7 +2891,7 @@ async def admit_create(
                             request,
                         )
                         failure = _paused_skip(settings, probe_link, request, running)
-                    if failure is None:
+                    if failure is None and configured_model is None:
                         _named_chain_link(settings, host, work.id, body.agent_id)
                     link = probe_link
                     model_was_omitted = True
@@ -2654,6 +2932,11 @@ async def admit_create(
                     now,
                     user_named=body.user_named,
                 )
+            if failure is None and not body.user_named and pool is not None:
+                cooldowns = state.cooldowns_for(
+                    owner, now, host=host, groups=request.provider_groups
+                )
+                failure = pool_block_skip(link, pool, request, cooldowns, now)
             if failure:
                 receipt = await asyncio.to_thread(
                     limit_receipt, app, settings, revision, link, request, running, now
@@ -2674,8 +2957,16 @@ async def admit_create(
                         **(
                             {"reason": PAUSED_REASON, "paused": True}
                             if failure.why == "paused"
+                            else {"reason": failure.message}
+                            if failure.message is not None
                             else {}
                         ),
+                        **(
+                            {"clears_at": failure.clears_at}
+                            if failure.clears_at is not None
+                            else {}
+                        ),
+                        **({"pool": failure.pool} if failure.pool is not None else {}),
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
@@ -2757,6 +3048,8 @@ async def admit_create(
                     raise HTTPException(400, "reasoning_effort must be non-empty")
             link = link.model_copy(update={"effort": effort})
             effort_source = "explicit"
+        elif "reasoning_effort" in body.model_fields_set:
+            link = link.model_copy(update={"effort": None})
         elif link.effort is not None:
             effort_source = "link"
         product = request.products.get(link.agent_id)
@@ -2792,9 +3085,13 @@ async def admit_create(
         )
         update_fields: dict[str, Any] = {
             "agent_id": link.agent_id,
-            "model_override": link.model,
-            "reasoning_effort": link.effort,
         }
+        # A named pick with a gap leaves that field to the create resolver.
+        # A routed pick keeps its model and the compatibility rules for effort.
+        if not named or link.model is not None or "model_override" in body.model_fields_set:
+            update_fields["model_override"] = link.model
+        if not named or link.effort is not None:
+            update_fields["reasoning_effort"] = link.effort
         if tier_source == "link":
             update_fields["permission_tier"] = selected_permission_tier
         updated = body.model_copy(update=update_fields)
@@ -2825,12 +3122,17 @@ async def admit_create(
             route,
             plan.lock if not named else None,
             permission_tier_source=tier_source,
-            inherit_project_effort=(
-                body.parent_session_id is not None
+            inherit_default_effort=(
+                not named
                 and link.effort is None
                 and "reasoning_effort" not in body.model_fields_set
             ),
             choice_source="explicit_agent" if named else "session_choice",
+            pool_label=(
+                relay_pool_label(settings, choice, request, codex_relay_route(app, owner, host))
+                if body.host_type != "managed" and inherited_snapshot is None
+                else None
+            ),
         )
 
 

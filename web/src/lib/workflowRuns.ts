@@ -29,6 +29,7 @@ export interface WorkflowRun {
   progress: {
     total: number;
     started: number;
+    queued?: number;
     done: number;
     needsInput: number;
     failed: number;
@@ -94,6 +95,7 @@ export type WorkflowRunState =
   | { kind: "waiting"; label: string }
   | { kind: "done"; label: string }
   | { kind: "running"; label: string }
+  | { kind: "queued"; label: string }
   | { kind: "failed"; label: string }
   | { kind: "stopped"; label: string };
 
@@ -106,7 +108,7 @@ export function describeWorkflowRun(
   run: WorkflowRun,
   sessionWorking = isWorkflowRunWorking(run),
 ): WorkflowRunState {
-  const { total, done, needsInput, failed } = run.progress;
+  const { total, done, needsInput, queued = 0, failed } = run.progress;
   const count = `${done} of ${total} done`;
   const unknownActivePlan = run.planGraphRevision === undefined && run.isCurrent && sessionWorking;
   if (
@@ -120,5 +122,6 @@ export function describeWorkflowRun(
   if (failed > 0) return { kind: "failed", label: `Failed · ${count}` };
   if (run.isCurrent && run.sessionStatus === "failed")
     return { kind: "failed", label: `Session failed · ${count}` };
+  if (queued > 0) return { kind: "queued", label: `Queued · ${count}` };
   return { kind: "stopped", label: count };
 }

@@ -62,6 +62,7 @@ from omnigent.server.scheduled.fire import (
     build_busy_until,
     build_on_fire,
     build_run_now,
+    build_session_busy,
 )
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.server.scheduled.source_session import (
@@ -78,14 +79,18 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MUTED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     SessionActivity,
+    muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store import ArchivedTarget
 from tests.server.helpers import build_agent_bundle
 
@@ -193,6 +198,16 @@ class FakeAgentCache:
 
     def load(self, agent_id: str, bundle_location: str, **_: Any) -> _FakeLoadedAgent:
         return _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
+
+    def load_spec(self, agent_id: str, bundle_location: str, **_: Any) -> Any:
+        from omnigent.spec import AgentSpec, ExecutorSpec
+
+        executor = _FakeExecutor(self._harness, self._reasoning_effort, self._permission_mode)
+        return AgentSpec(
+            spec_version=1,
+            name="assistant",
+            executor=ExecutorSpec(type=executor.type, config=executor.config),
+        )
 
 
 class FakeScheduledTaskStore:
@@ -451,6 +466,9 @@ class FakeConversationStore:
     def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
         return _FakeConversation(id=conversation_id, agent_id="ag_1")
 
+    def list_conversations(self, **_: Any) -> SimpleNamespace:
+        return SimpleNamespace(data=[], has_more=False, last_id=None)
+
 
 class FakePermissionStore:
     def __init__(
@@ -549,6 +567,8 @@ class _FakeHost:
     # Read by the calling-defaults readiness check (unknown → passes).
     name: str | None = None
     configured_harnesses: dict[str, object] | None = None
+    status: str = "online"
+    updated_at: int = field(default_factory=lambda: int(time.time()))
 
 
 class _FakeSandboxConfig:
@@ -941,6 +961,17 @@ async def test_active_creates_session_grant_and_run(
     assert len(store.runs) == 1
     assert any("last_run_at" in u for u in store.updates)
     assert any("last_run_conversation_id" in u for u in store.updates)
+
+
+@pytest.mark.parametrize("user_id", [None, "alice@example.com"])
+@pytest.mark.parametrize("notifications", [True, False])
+def test_notifications_off_mutes_each_new_session_for_its_owner(
+    user_id: str | None, notifications: bool
+) -> None:
+    labels = fire_mod._session_labels(_task(user_id=user_id, notifications=notifications))
+
+    muted = {key: value for key, value in labels.items() if key.startswith(MUTED_LABEL_KEY)}
+    assert muted == ({} if notifications else {muted_label_key(user_id): "1"})
 
 
 class _ListLabelSelection:
@@ -1664,12 +1695,16 @@ def _chain_deps(
     catalog_store: FakeCatalogStore | None = None,
 ) -> FireDeps:
     """Deps whose agent ``ag_1`` resolves to *harness* plus the chain stores."""
+    task = store.get("task_1")
+    assert task is not None
+    owner = task.user_id or RESERVED_USER_LOCAL
     return _deps(
         store,
         permission_store=FakePermissionStore(),
         conversation_store=conv_store,
         agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
         agent_cache=FakeAgentCache(harness=harness, reasoning_effort=spec_effort),
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", owner)}),
         project_store=project_store,
         preferences_store=preferences_store,
         catalog_store=catalog_store,
@@ -1910,8 +1945,10 @@ async def test_deleted_project_falls_back_to_master_and_warns(
 
 
 @pytest.mark.asyncio
-async def test_fire_attempts_an_unlisted_default_with_a_visible_resolution_note() -> None:
-    """A catalog miss keeps the saved default; a label makes the uncertainty visible."""
+@pytest.mark.parametrize("catalog_error", [None, "probe failed"])
+async def test_fire_refuses_an_inherited_model_only_with_usable_catalog(
+    catalog_error: str | None,
+) -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(
         rows={"task_1": _task(user_id="alice@example.com", project_id="proj_1")}
@@ -1919,12 +1956,13 @@ async def test_fire_attempts_an_unlisted_default_with_a_visible_resolution_note(
     deps = _chain_deps(
         store,
         conv_store,
+        harness="codex",
         project_store=_project(
             {
                 "calling_defaults": {
                     "host_1": {
                         "agent_id": "ag_1",
-                        "harnesses": {"claude-native": {"model": "gpt-6-sol"}},
+                        "harnesses": {"codex": {"model": "older-model"}},
                     }
                 }
             }
@@ -1932,28 +1970,34 @@ async def test_fire_attempts_an_unlisted_default_with_a_visible_resolution_note(
         catalog_store=FakeCatalogStore(
             [
                 _catalog_row(
-                    "claude-native",
-                    [{"id": "gpt-6-luna", "supportedReasoningEfforts": ["low"]}],
+                    "codex",
+                    [{"id": "provider/current-model", "isDefault": True}],
+                    error=catalog_error,
                 )
             ]
         ),
     )
 
+    dispatched: list[str | None] = []
+
     async def _launch(conv: Any, task: Any) -> None:
-        return None
+        dispatched.append(task.model_override)
 
     on_fire = build_on_fire(deps, launch_dispatch=_launch)
     await on_fire(0, "task_1")
     await _drain()
 
-    from omnigent.server.model_resolution import notes_from_labels
-
-    assert len(conv_store.created) == 1
-    assert conv_store.updated[0]["model_override"] == "gpt-6-sol"
-    notes = notes_from_labels(conv_store.created[0]["labels"])
-    assert notes[0]["saved"] == "gpt-6-sol" and notes[0]["outcome"] == "missing"
     assert len(store.runs) == 1
-    assert store.runs[0]["status"] == "running"
+    run = store.runs[0]
+    if catalog_error:
+        assert run["status"] == "running"
+        assert dispatched == ["older-model"]
+    else:
+        assert run["status"] == "failed"
+        assert "'older-model'" in run["error"]
+        assert "provider/current-model" in run["error"]
+        assert not conv_store.created
+        assert dispatched == []
 
 
 @pytest.mark.asyncio
@@ -3222,15 +3266,22 @@ async def test_run_now_missing_row_is_noop(row) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_now_rechecks_deleted_state_before_session_creation() -> None:
-    store = SequencedScheduledTaskStore([_task(), _task(state="deleted")])
+@pytest.mark.parametrize("retargeted", [False, True])
+async def test_run_now_rechecks_deleted_state_before_session_creation(retargeted) -> None:
+    original = _task(session_mode="continue", session_id="session-original")
+    changed = (
+        _task(session_mode="continue", session_id="session-changed")
+        if retargeted
+        else _task(state="deleted", session_mode="continue", session_id="session-original")
+    )
+    store = SequencedScheduledTaskStore([original, changed])
     conversations = FakeConversationStore()
 
     async def launch(conv, task):
         pytest.fail("a deleted task must not launch a runner")
 
     run_now = build_run_now(_deps(store, conversation_store=conversations), launch_dispatch=launch)
-    assert await run_now(0, "task_1") is True
+    assert await run_now(0, "task_1", authorized_session_id="session-original") is True
     await _drain()
     assert conversations.created == []
     assert store.runs == []
@@ -3481,7 +3532,12 @@ class _ExistingConversationStore(FakeConversationStore):
     def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
-    def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
+    def list_conversations(
+        self, *, root_conversation_id: str | None = None, **kwargs: Any
+    ) -> SimpleNamespace:
+        if root_conversation_id is None:
+            # These fixtures have no discoverable leads. Placement tests use the SQL store.
+            return super().list_conversations(**kwargs)
         tree = [
             c for c in self.existing.values() if c.root_conversation_id == root_conversation_id
         ]
@@ -3517,6 +3573,126 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "full_cap",
+        "separate",
+        "shared",
+        "no_lead",
+        "lead_archived",
+        "lead_rotated",
+        "lead_rotated_before_reload",
+    ],
+)
+async def test_scheduled_run_placement(case, db_uri, monkeypatch):
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.create(uuid.uuid4().hex, "Ops", None)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid.uuid4().hex
+    lead = conversations.create_conversation(
+        project_id=project.id,
+        host_id=host_id,
+        workspace="/opt/work/omnigent/fork/test",
+        labels={"omnigent.child_cap": "2"},
+    )
+    if case != "no_lead":
+        for title in ("First", "Second"):
+            conversations.create_conversation(
+                title=title, parent_conversation_id=lead.id, kind="sub_agent"
+            )
+    if case == "lead_archived":
+        insert = conversations.create_conversation
+
+        def archive_then_insert(**kwargs):
+            if kwargs["parent_conversation_id"] is not None:
+                conversations.update_conversation(lead.id, archived=True)
+            return insert(**kwargs)
+
+        monkeypatch.setattr(conversations, "create_conversation", archive_then_insert)
+    permissions = FakePermissionStore(
+        task_grantees=["reader@example.com"] if case == "shared" else []
+    )
+    # The listing's owner filter uses the real grants in the conversation store.
+    real_permissions = SqlAlchemyPermissionStore(db_uri)
+    real_permissions.ensure_user(RESERVED_USER_LOCAL)
+    real_permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
+    permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
+    successor = None
+    if case in {"lead_rotated", "lead_rotated_before_reload"}:
+        successor = conversations.create_conversation(
+            project_id=project.id, host_id=host_id, workspace="/opt/work/omnigent/fork/test"
+        )
+        real_permissions.grant(RESERVED_USER_LOCAL, successor.id, LEVEL_OWNER)
+        permissions.grant(RESERVED_USER_LOCAL, successor.id, LEVEL_OWNER)
+
+    if case == "lead_rotated_before_reload":
+        from omnigent.server.scheduled import lead_session
+
+        resolve = lead_session.resolve_lead_session
+
+        def rotate_before_reload(*args, **kwargs):
+            selected = resolve(*args, **kwargs)
+            if selected is not None and selected.id == lead.id:
+                conversations.reassign_live_children(lead.id, successor.id, uuid.uuid4().hex)
+            return selected
+
+        monkeypatch.setattr(lead_session, "resolve_lead_session", rotate_before_reload)
+    elif case == "lead_rotated":
+        insert = conversations.create_conversation
+
+        def rotate_before_inserting(**kwargs):
+            if kwargs["parent_conversation_id"] == lead.id:
+                conversations.reassign_live_children(lead.id, successor.id, uuid.uuid4().hex)
+            return insert(**kwargs)
+
+        monkeypatch.setattr(conversations, "create_conversation", rotate_before_inserting)
+    agent_id = generate_agent_id()
+    tasks = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                agent_id=agent_id,
+                project_id=project.id,
+                host_id=host_id,
+                model_override="saved-model",
+                run_placement="separate" if case == "separate" else None,
+            )
+        }
+    )
+    deps = _deps(
+        tasks,
+        project_store=projects,
+        conversation_store=conversations,
+        permission_store=permissions,
+        agent_store=FakeAgentStore({agent_id: _FakeAgent(agent_id)}),
+        single_user_owner=None,
+    )
+    [run] = await _fire_once(deps)
+    assert run.agent_id == agent_id and run.model_override == "saved-model"
+    assert run.host_id == host_id and run.project_id == project.id
+    top_level_ids = {session.id for session in conversations.list_conversations().data}
+    if case == "full_cap":
+        assert run.parent_conversation_id == lead.id and run.kind == "sub_agent"
+        assert run.id not in top_level_ids
+        assert run.labels[SCHEDULED_TASK_PLACEMENT_LABEL_KEY] == "under_lead"
+        [second] = await _fire_once(deps)
+        assert second.parent_conversation_id == lead.id and second.title != run.title
+        assert conversations.count_counted_children(lead.id) == 2
+    elif successor is not None:
+        assert run.parent_conversation_id == successor.id and run.id not in top_level_ids
+    else:
+        assert run.parent_conversation_id is None and run.id in top_level_ids
+        expected = {
+            "separate": None,
+            "shared": "separate:shared",
+            "lead_archived": "separate:no_lead",
+            "no_lead": "separate:no_lead",
+        }
+        assert run.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) == expected[case]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notifications", [True, False])
 @pytest.mark.parametrize("worktree", [False, True])
 @pytest.mark.parametrize(
     "permission_settings",
@@ -3529,7 +3705,7 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
     ],
 )
 async def test_continue_sends_the_prompt_into_the_session(
-    worktree: bool, permission_settings: dict[str, Any]
+    worktree: bool, notifications: bool, permission_settings: dict[str, Any]
 ) -> None:
     from omnigent.server.routes._host_worktree import (
         WORKTREE_ROOT_LABEL_KEY,
@@ -3548,10 +3724,17 @@ async def test_continue_sends_the_prompt_into_the_session(
     session.labels.update(permission_settings.get("labels", {}))
     if "terminal_launch_args" in permission_settings:
         session.terminal_launch_args = permission_settings["terminal_launch_args"]
+    # The session's own mute disagrees with the task's switch, and the run keeps it.
+    if notifications:
+        session.labels = {**session.labels, muted_label_key(None): "1"}
     conv_store = _ExistingConversationStore(session)
     perm = FakePermissionStore()
     store = FakeScheduledTaskStore(
-        rows={"task_1": _continuing_task(base_branch="HEAD" if worktree else None)}
+        rows={
+            "task_1": _continuing_task(
+                base_branch="HEAD" if worktree else None, notifications=notifications
+            )
+        }
     )
 
     launched = await _fire_once(_deps(store, conversation_store=conv_store, permission_store=perm))
@@ -3563,6 +3746,25 @@ async def test_continue_sends_the_prompt_into_the_session(
     assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
         ("succeeded", "conv_prev")
     ]
+    written = [
+        *conv_store.label_writes.values(),
+        *(u.get("labels") or {} for u in conv_store.updated),
+    ]
+    assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
+
+
+@pytest.mark.asyncio
+async def test_continue_accepts_prompt_text_that_looks_like_a_bypass_flag() -> None:
+    session = _continued_session(
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"]
+    )
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(permission_mode="auto")})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert [conv.id for conv in launched] == ["conv_prev"]
+    assert [run["status"] for run in store.runs] == ["succeeded"]
 
 
 @pytest.mark.asyncio
@@ -3814,6 +4016,19 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
             {"permission_mode": "auto"},
             "permission_mode_not_allowed",
         ),
+        # Launch flags that skip approval, including a prompt value that looks like a separator.
+        *(
+            (
+                _continued_session(terminal_launch_args=launch_args),
+                {"permission_mode": "auto"},
+                "permission_mode_not_allowed",
+            )
+            for launch_args in (
+                ["--permission-mode=bypassPermissions"],
+                ["--ask-for-approval=never"],
+                ["--append-system-prompt", "--", "--permission-mode", "bypassPermissions"],
+            )
+        ),
         (
             _continued_session(
                 git_branch="main",
@@ -3952,6 +4167,7 @@ async def test_continue_never_replaces_an_unusable_session(
                 terminal_launch_args=["--dangerously-bypass-approvals-and-sandbox"]
             ),
         ),
+        (None, _continued_session(terminal_launch_args=["--permission-mode=bypassPermissions"])),
     ],
 )
 async def test_continue_accepts_a_session_whose_mode_skips_approval(
@@ -3985,15 +4201,30 @@ async def test_continue_starts_a_new_session_when_the_old_one_was_deleted() -> N
 
 
 @pytest.mark.asyncio
-async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session(scoped) -> None:
     """A reminder belongs to its session: with the session gone, nothing runs elsewhere."""
     conv_store = _ExistingConversationStore()  # conv_prev is gone
     reminder = _continuing_task(
         rrule="FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1"
     )
+    if scoped:
+        reminder = _continuing_task()
     store = FakeScheduledTaskStore(rows={"task_1": reminder})
 
-    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+    if scoped:
+        launched = []
+
+        async def launch(conv, task):
+            launched.append(conv)
+
+        run_now = build_run_now(
+            _deps(store, conversation_store=conv_store), launch_dispatch=launch
+        )
+        assert await run_now(0, "task_1", authorized_session_id=reminder.session_id)
+        await _drain()
+    else:
+        launched = await _fire_once(_deps(store, conversation_store=conv_store))
 
     assert launched == []
     assert conv_store.created == []
@@ -4003,8 +4234,9 @@ async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() 
         ("failed", "continued_session_missing")
     ]
     # It has no next run, so the hint for recurring tasks would mislead.
-    assert "next run" not in store.runs[0]["error"]
-    assert "set a new reminder" in store.runs[0]["error"]
+    if not scoped:
+        assert "next run" not in store.runs[0]["error"]
+        assert "set a new reminder" in store.runs[0]["error"]
 
 
 @pytest.mark.asyncio
@@ -4242,6 +4474,7 @@ async def test_only_a_sandbox_session_whose_launch_failed_unbound_is_replaced(
 
     assert store.released == ([(task.id, "conv_prev")] if released else [])
     assert continued.session_id == (None if released else "conv_prev")
+    assert deps.conversation_store.deleted == (["conv_prev"] if released else [])
 
 
 @pytest.mark.asyncio
@@ -4859,10 +5092,12 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
         tracker.begin("conv_prev")
     conv_store = _ExistingConversationStore(_continued_session(host_id=None, workspace=None))
     reached: list[str | None] = []
+    unattended_flags: list[bool] = []
 
-    async def _connected(*, conv: Any, **_: Any) -> tuple[object, Any]:
+    async def _connected(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
         # Stands in for the runner wake path, which this test does not exercise.
         reached.append(conv.host_id)
+        unattended_flags.append(unattended)
         return object(), conv
 
     monkeypatch.setattr(sessions, "ensure_runner_connected", _connected)
@@ -4883,6 +5118,8 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
     await sending
 
     assert reached == [own]
+    # No user waits on an automation's wake, so a failing sandbox backs off.
+    assert unattended_flags == [True]
     fire_mod._send_prompt.assert_awaited_once()
 
 
@@ -5274,40 +5511,121 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         assert repr(spec_mode) in store.runs[0]["error"]
 
 
-@pytest.mark.parametrize(
-    ("labels", "launch_args", "expected"),
-    [
-        ({}, None, None),
-        ({"omnigent.claude_native.permission_mode": "not-a-registered-mode"}, None, None),
-        ({"omnigent.claude_native.permission_mode": "auto"}, None, None),
-        (
-            {"omnigent.claude_native.permission_mode": "bypassPermissions"},
-            None,
-            "bypassPermissions",
-        ),
-        ({"omnigent.claude_native.permission_mode": "dontAsk"}, None, "dontAsk"),
-        # The live label wins over the flags the session was launched with.
-        (
-            {"omnigent.claude_native.permission_mode": "auto"},
-            ["--permission-mode", "bypassPermissions"],
-            None,
-        ),
-        ({}, ["--permission-mode", "bypassPermissions"], "--permission-mode bypassPermissions"),
-        ({}, ["--dangerously-skip-permissions"], "--dangerously-skip-permissions"),
-        ({}, ["--yolo"], "--yolo"),
-        (
-            {},
-            ["--dangerously-bypass-approvals-and-sandbox"],
+_SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
+    tuple[dict[str, str], list[str] | None, str | None]
+] = [
+    ({}, None, None),
+    ({"omnigent.claude_native.permission_mode": "not-a-registered-mode"}, None, None),
+    ({"omnigent.claude_native.permission_mode": "auto"}, None, None),
+    (
+        {"omnigent.claude_native.permission_mode": "bypassPermissions"},
+        None,
+        "bypassPermissions",
+    ),
+    ({"omnigent.claude_native.permission_mode": "dontAsk"}, None, "dontAsk"),
+    # The live label wins over the flags the session was launched with.
+    (
+        {"omnigent.claude_native.permission_mode": "auto"},
+        ["--permission-mode", "bypassPermissions"],
+        None,
+    ),
+    ({}, ["--permission-mode", "bypassPermissions"], "--permission-mode bypassPermissions"),
+    ({}, ["--dangerously-skip-permissions"], "--dangerously-skip-permissions"),
+    ({}, ["--yolo"], "--yolo"),
+    (
+        {},
+        ["--dangerously-bypass-approvals-and-sandbox"],
+        "--dangerously-bypass-approvals-and-sandbox",
+    ),
+    (
+        {},
+        ["--sandbox", "read-only", "--ask-for-approval", "never"],
+        "--ask-for-approval never",
+    ),
+    ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
+    ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
+    # The ``--option=value`` spelling launches the same mode.
+    ({}, ["--permission-mode=bypassPermissions"], "--permission-mode bypassPermissions"),
+    ({}, ["--permission-mode=dontAsk"], "--permission-mode dontAsk"),
+    (
+        {},
+        ["--sandbox=read-only", "--ask-for-approval=never"],
+        "--ask-for-approval never",
+    ),
+    ({}, ["--permission-mode=auto"], None),
+    ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
+    # Check every argument, including repeated options and text after a separator.
+    *(
+        ({}, launch_args, expected)
+        for option, bypass, safe in (
+            ("--permission-mode", "bypassPermissions", "auto"),
+            ("--permission-mode", "dontAsk", "auto"),
+            ("--permission-mode", "dangerous", "auto"),
+            ("--ask-for-approval", "never", "on-request"),
+        )
+        for launch_args, expected in (
+            (["--", f"{option}={bypass}"], f"{option} {bypass}"),
+            (["--", option, bypass], f"{option} {bypass}"),
+            ([f"{option}={bypass}", f"{option}={safe}"], f"{option} {bypass}"),
+            ([option, bypass, option, safe], f"{option} {bypass}"),
+            ([f"{option}={bypass}", option, safe], f"{option} {bypass}"),
+            ([option, bypass, f"{option}={safe}"], f"{option} {bypass}"),
+        )
+    ),
+    *(
+        ({}, ["--", flag], flag)
+        for flag in (
+            "--dangerously-skip-permissions",
             "--dangerously-bypass-approvals-and-sandbox",
-        ),
-        (
-            {},
-            ["--sandbox", "read-only", "--ask-for-approval", "never"],
-            "--ask-for-approval never",
-        ),
-        ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
-        ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
-    ],
+            "--yolo",
+        )
+    ),
+    (
+        {},
+        ["--sandbox=danger-full-access", "--ask-for-approval=never", "--sandbox=read-only"],
+        "--sandbox danger-full-access --ask-for-approval never",
+    ),
+    (
+        {},
+        [
+            "--sandbox",
+            "danger-full-access",
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "read-only",
+        ],
+        "--sandbox danger-full-access --ask-for-approval never",
+    ),
+    (
+        {},
+        ["--append-system-prompt", "--", "--permission-mode", "bypassPermissions"],
+        "--permission-mode bypassPermissions",
+    ),
+    # A consumed permission token remains a known fail-closed false refusal.
+    (
+        {},
+        ["--append-system-prompt", "--permission-mode=bypassPermissions"],
+        "--permission-mode bypassPermissions",
+    ),
+    (
+        {},
+        ["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"],
+        "--ask-for-approval never",
+    ),
+    # Other options keep their values intact, even when they look like flags.
+    ({}, ["--append-system-prompt=--dangerously-skip-permissions"], None),
+    ({}, ["--system-prompt=--yolo"], None),
+    (
+        {"omnigent.claude_native.permission_mode": "auto"},
+        ["--permission-mode=bypassPermissions"],
+        None,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("labels", "launch_args", "expected"), _SESSION_APPROVAL_SKIPPING_MODE_CASES
 )
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
@@ -5315,6 +5633,19 @@ def test_session_approval_skipping_mode(
     conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
+
+
+def test_session_approval_skipping_mode_never_misses_main() -> None:
+    for _, launch_args, _ in _SESSION_APPROVAL_SKIPPING_MODE_CASES:
+        # Compare the argument rules without live labels overriding either result.
+        args = launch_args or []
+        main_refuses = any(
+            fire_mod.launch_args_contain(args, needle)
+            for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
+        )
+        if main_refuses:
+            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
 def test_unattended_run_note_opens_with_the_run_time_in_utc() -> None:
@@ -5357,23 +5688,66 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archived", [False, True])
-async def test_a_run_starts_from_a_copy_of_the_source_session(archived: bool) -> None:
-    conv_store = _ExistingConversationStore(
-        _FakeConversation(id="conv_source", agent_id="ag_1", archived=archived)
+@pytest.mark.parametrize(
+    ("role", "mode", "harness", "spec_mode", "refused"),
+    [
+        (False, None, "claude-native", None, False),
+        (False, "bypassPermissions", "claude-native", None, False),
+        (True, None, "claude-native", None, False),
+        (True, "default", "claude-native", None, False),
+        (True, "bypassPermissions", "claude-native", None, True),
+        (True, "default", "claude-native", "bypassPermissions", True),
+        (True, None, "cursor-native", None, True),
+        (True, "ask", "cursor-native", None, False),
+        (True, "read-only", "codex-native", None, False),
+    ],
+)
+async def test_a_run_starts_from_a_copy_of_the_source_session(
+    role: bool,
+    mode: str | None,
+    harness: str,
+    spec_mode: str | None,
+    refused: bool,
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    conv_store = FakeConversationStore()
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
+    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+        id=conversation_id, agent_id="ag_1", labels=labels
     )
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", permission_mode=mode)}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
         launched.append(conv)
 
-    on_fire = build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            conversation_store=conv_store,
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
+            agent_cache=FakeAgentCache(harness, permission_mode=spec_mode),
+        ),
+        launch_dispatch=_launch,
+    )
     await on_fire(0, "task_1")
     await _drain()
 
     assert conv_store.created == []
+    if refused:
+        assert conv_store.forked == [] and conv_store.host_bindings == [] and launched == []
+        assert [(run["status"], run["error_code"]) for run in store.runs] == [
+            ("failed", "permission_mode_not_allowed")
+        ]
+        return
     (fork,) = conv_store.forked
+    if role:
+        assert fork["extra_labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert fork["override_terminal_launch_args"] == role_permission_args(harness, mode)
     assert (fork["source_id"], fork["agent_id"]) == ("conv_source", "ag_1")
     assert fork["title"].startswith("nightly (")
     # The run rebuilds its native transcript from its own copy, never another session's file.
@@ -5389,6 +5763,35 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(archived: bool) ->
     assert fork["override_terminal_launch_args_set"] is True
     # The copy is bound where the run executes before it launches.
     assert conv_store.host_bindings == [("conv_1", "host_1", "/repo", None)]
+    assert [conv.id for conv in launched] == ["conv_1"]
+    assert [run["status"] for run in store.runs] == ["running"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_starts_from_a_copy_of_an_archived_source_session() -> None:
+    conv_store = _ExistingConversationStore(
+        _FakeConversation(id="conv_source", agent_id="ag_1", archived=True)
+    )
+    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    launched: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        launched.append(conv)
+
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            conversation_store=conv_store,
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
+            agent_cache=FakeAgentCache(),
+        ),
+        launch_dispatch=_launch,
+    )
+    await on_fire(0, "task_1")
+    await _drain()
+
+    (fork,) = conv_store.forked
+    assert (fork["source_id"], fork["agent_id"]) == ("conv_source", "ag_1")
     assert [conv.id for conv in launched] == ["conv_1"]
     assert [run["status"] for run in store.runs] == ["running"]
 
@@ -6316,6 +6719,43 @@ async def test_a_busy_session_is_checked_again_later(
     assert await check(task, due) == (None if wait_seconds is None else due + wait_seconds)
 
 
+@pytest.mark.parametrize(
+    ("session_mode", "live_status", "pending", "busy"),
+    [
+        pytest.param("new", "running", None, False, id="new-session-each-run"),
+        pytest.param("continue", "running", None, True, id="turn-in-progress"),
+        pytest.param("continue", "idle", 1, True, id="waiting-on-approval"),
+        pytest.param("continue", "idle", 0, False, id="idle"),
+        pytest.param("continue", None, None, False, id="session-gone"),
+    ],
+)
+async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
+    session_mode, live_status, pending, busy
+) -> None:
+    now = 1_800_003_600
+    session_id = "sess_overlap_check"
+    activity = (
+        {}
+        if live_status is None
+        else {
+            session_id: SessionActivity(
+                now - 60,
+                live_status=live_status,
+                pending_elicitation_count=pending,
+                runner_id="runner_overlap_check",
+            )
+        }
+    )
+    conversation_store = Mock(get_session_activity=Mock(return_value=activity))
+    check = build_session_busy(_deps(Mock(), conversation_store=conversation_store))
+    task = _task(
+        session_mode=session_mode,
+        session_id=session_id if session_mode == "continue" else None,
+        next_run_at=now,
+    )
+    assert await check(task) is busy
+
+
 async def test_a_trigger_without_a_session_yet_polls_now() -> None:
     due = 1_800_003_600
     check = _busy_until_check("running", due - 60)
@@ -6488,3 +6928,26 @@ async def test_fire_refuses_blocked_agent_on_continued_sandbox_reuse(
     managed_launch.assert_not_awaited()
     assert store.runs[0]["status"] == "failed"
     assert store.runs[0]["error_code"] == "agent_blocked_for_project"
+
+
+def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
+    """A /loop tick is the prompt itself, labelled for the transcript; an agent's stays hidden."""
+    loop = _task(
+        kind="timer", name="Loop: check CI", prompt="check CI", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    assert fire_mod._task_event(loop).data == {
+        "role": "user",
+        "origin": "loop",
+        "content": [{"type": "input_text", "text": "check CI"}],
+    }
+    wake = "[System: timer task_1 fired]\nnote: 'check CI'"
+    agent = _task(
+        kind="timer", name="Timer: check CI", prompt=wake, rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    # The fork also tags an agent's hidden wake as a trusted runtime notice.
+    assert fire_mod._task_event(agent).data == {
+        "role": "user",
+        "is_meta": True,
+        "_runtime_notice": True,
+        "content": [{"type": "input_text", "text": wake}],
+    }

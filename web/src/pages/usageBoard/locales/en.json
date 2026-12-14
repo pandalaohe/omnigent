@@ -161,7 +161,7 @@
   "connectServerOnlyHint": "No key needed on this machine — push directly to the local server over loopback. Cross-machine API-key push is server deployment only.",
   "connectApiKeyLink": "Manage API keys in Settings",
   "connectIssuesLink": "Source issues",
-  "quotaSessionChoiceLink": "Configure routing weights and agent limits in Session choice",
+  "quotaSessionChoiceLink": "Configure routing weights and agent limits in Session routing",
   "settingsSidebarShow": "Show Usage in the sidebar",
   "settingsSidebarHint": "Only hides the sidebar entry. Usage stays reachable at /usage/board.",
   "settingsOpenModule": "Open Usage settings",

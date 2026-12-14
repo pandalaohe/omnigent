@@ -1,32 +1,15 @@
-// Vitest cases for the chat store.
-//
-// `switchTo` opens the session SSE stream and hydrates session
-// metadata plus committed item history. We mock `fetch` at the global so we
-// control:
-//   - `GET  /v1/sessions/{id}/stream?permission_tiers=1`  → empty SSE body (pump
-//     terminates immediately, no blocks delivered)
-//   - `GET  /v1/sessions/{id}`         → session metadata snapshot
-//   - `GET  /v1/sessions/{id}/items`   → paginated committed items
-//   - `POST /v1/sessions`              → new session JSON
-//   - `GET  /v1/runners`               → one online runner
-//   - `PATCH /v1/sessions/{id}`        → runner / effort binding
-//   - `POST /v1/sessions/{id}/events`  → `{ queued }` ack
-//
-// Session metadata and item pages are shimmed through `seedSession`
-// helpers so tests can model capped snapshots and full transcripts.
-
+import {
+  acceptedFirstInput,
+  noteSessionCreatedHere,
+  onFirstInputAccepted,
+  resetSessionCreations,
+} from "@/lib/sessionCreations";
+import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 import { emitArtifactOpenRequest, onArtifactOpenRequest } from "@/lib/artifactOpenBus";
 
-import {
-  type InfiniteData,
-  QueryClient,
-  QueryClientProvider,
-  QueryObserver,
-  useQuery,
-} from "@tanstack/react-query";
-import { createElement, type ReactNode } from "react";
+import { QueryClientProvider, QueryObserver, useQuery } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import {
   act,
@@ -40,12 +23,18 @@ import {
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import { CodexPermissionReadbackChip } from "@/pages/ChatPage";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { toast } from "sonner";
-import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
-import { useSetConversationMuted } from "@/hooks/useConversations";
 import { sessionQueryOptions, trackRefreshedSessionRead } from "@/hooks/useSession";
-import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
+import {
+  BubbleView,
+  buildPendingBubbles,
+  withUncommittedUserBubbles,
+} from "@/components/chat/chatBubbleParts";
+import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { type Conversation, useSetConversationMuted } from "@/hooks/useConversations";
+import type { TerminalInfo } from "@/hooks/useTerminals";
+import { terminalsQueryKey } from "@/hooks/useTerminals";
+import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import * as sessionTimersApi from "@/lib/sessionTimersApi";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -55,18 +44,10 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
-import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { latestActivityErrorState } from "@/lib/sessionError";
-import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
-import { buildBubbles, type Bubble } from "@/lib/renderItems";
-import { BubbleView, buildPendingBubbles } from "@/components/chat/chatBubbleParts";
-import {
-  getSessionSlim,
-  INITIAL_WINDOW_ITEMS,
-  OLDER_HISTORY_PAGE_ITEMS,
-  SESSION_HISTORY_PAGE_SIZE,
-} from "@/lib/sessionsApi";
+import type { Bubble } from "@/lib/renderItems";
 import { readCallingLast } from "@/lib/callingDefaults";
 import { parseEvent, parseSseStream, SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
 import {
@@ -76,7 +57,6 @@ import {
 } from "@/lib/codexApprovalMode";
 import type { Session } from "@/lib/types";
 import { reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
-import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import {
   clearClassicViewingTarget,
   setViewingIncluded,
@@ -101,37 +81,19 @@ import {
   forgetUnsentSend,
   peekQueuedSends,
   peekRestoredSend,
+  peekUnsentSend,
   peekUnsentSends,
   rememberQueuedSends,
   rememberRestoredSend,
   rememberUnsentSend,
 } from "@/lib/unsentSends";
 import {
-  askUserQuestionSignature,
-  clearAskUserQuestionDraft,
-  getAskUserQuestionDraft,
-  saveAskUserQuestionDraft,
-} from "@/lib/askUserQuestionDrafts";
-import {
-  ACK_SETTLE_MS,
-  getLocalElicitationResolutions,
-  observeSessionPendingCounts,
-  resetLocalElicitationResolutionsForTests,
-} from "@/lib/localElicitationResolutions";
-import {
   clearSessionDrafts,
   getSessionDraft,
   promoteSessionDraft,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
-import { getCurrentAuthorId, getCurrentUserId, subscribeIdentity } from "@/lib/identity";
-import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
-import { getSessionHost, setSessionHost, setSessionParent } from "@/lib/sessionHost";
-import {
-  setOmnigentHostConfig,
-  type OmnigentAnalyticsEvent,
-  type OmnigentInteractionKind,
-} from "@/lib/host";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type {
   McpServerStartup,
   SessionCreatedEvent,
@@ -144,14 +106,37 @@ import type {
   StreamEvent,
   TerminalCommandEvent,
 } from "@/lib/events";
-import type { TerminalInfo } from "@/hooks/useTerminals";
-import { terminalsQueryKey } from "@/hooks/useTerminals";
+import {
+  setOmnigentHostConfig,
+  type OmnigentAnalyticsEvent,
+  type OmnigentInteractionKind,
+} from "@/lib/host";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import {
+  ACK_SETTLE_MS,
+  getLocalElicitationResolutions,
+  observeSessionPendingCounts,
+} from "@/lib/localElicitationResolutions";
+import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
+import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
+import { buildBubbles } from "@/lib/renderItems";
+import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+import { getSessionHost, setSessionHost, setSessionParent } from "@/lib/sessionHost";
+import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
+import {
+  getSessionSlim,
+  INITIAL_WINDOW_ITEMS,
+  OLDER_HISTORY_PAGE_ITEMS,
+  SESSION_HISTORY_PAGE_SIZE,
+} from "@/lib/sessionsApi";
 import {
   clearClosedDuringLaunch,
   requestCloseDuringLaunch,
   setTerminalLaunching,
 } from "@/lib/terminals";
-import { type ChildSessionInfo, childSessionsQueryKey } from "@/hooks/useChildSessions";
+import { createElement, type ReactNode } from "react";
+import { toast } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
   ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS,
@@ -161,57 +146,77 @@ import {
   requestNativeSendDraft,
   restoredSendDraftUnchanged,
   restoredViewingDismissal,
+  bindConversationForTest,
   consumePendingInitialPrompt,
   ensureConversationStreamed,
   handleSessionEvent,
   hydrateLocalConversation,
+  initChatStore,
+  invalidateCodexPermissionReadback,
   isStaleCompletedResponse,
   isStaleTempConvId,
   isTempConvId,
-  initChatStore,
-  invalidateCodexPermissionReadback,
+  onPendingInitialPrompt,
   pumpStreamEvents,
+  releaseConversation,
+  returnPendingInitialPrompt,
   retryConversationLoad,
-  retryFailedAttachmentSend,
   SEND_STILL_SENDING_AFTER_MS,
   SESSION_READ_TIMEOUT_MS,
+  setPendingInitialPrompt,
   SSE_MAX_STREAM_AGE_MS,
   SSE_STALE_RECYCLE_MS,
-  isListeningForInitialPrompt,
-  onPendingInitialPrompt,
-  returnPendingInitialPrompt,
-  setPendingInitialPrompt,
   startStreamPump,
   useChatStore,
+  withoutFailedInputs,
   type ConversationState,
   type FrameScheduler,
   type PendingUserMessage,
-  bindConversationForTest,
-  releaseConversation,
-  withoutFailedInputs,
 } from "./chatStore";
+import { useUploadProgressStore } from "./uploadProgress";
 import { conversationRegistry } from "./conversationRegistry";
 import { markSessionCreated, resetInteractionTelemetryForTests } from "./interactionTelemetry";
-import {
-  resetStreamSlotManager,
-  setStreamSlotManagerForTest,
-  type StreamSlot,
-  type StreamSlotManager,
-} from "./streamSlots";
+import { setStreamSlotManagerForTest } from "./streamSlots";
 import { useTerminalActivityStore } from "./terminalActivity";
 
-// The real `send` action, captured before any test stubs it via
-// setState({ send: spy }). Zustand's setState permanently overwrites the
-// action, so beforeEach restores this so a later test (e.g. cross-path
-// ordering) exercises the genuine send() path rather than a leftover spy.
-const realSend = useChatStore.getState().send;
+import {
+  assistantMessage,
+  client,
+  closeOpenEmptyStreams,
+  conv,
+  defaultFetchHandler,
+  elicitationBlock,
+  emptyStream,
+  fetchMock,
+  holdNextSessionSnapshot,
+  makeFakeSlotManager,
+  mockResponse,
+  nativeToolItem,
+  openEmptyStreams,
+  pushableStream,
+  readConversationRows,
+  regionSignature,
+  saveRegionDraft,
+  seedConversationsCache,
+  seedPendingElicitations,
+  seedPendingInputs,
+  seedTodos,
+  seedSession,
+  seedSessionItems,
+  seedSessionSnapshot,
+  sessionCostControlOverrides,
+  sessionLabels,
+  sessionMcpStartup,
+  sessionPendingInputs,
+  sessionSnapshots,
+  sessionSubagentRoutingOverrides,
+  sessionTerminalPending,
+  sse,
+  tick,
+  userMessage,
+  type StreamSink,
+} from "./chatStore.testHarness";
 
-// Stub the viewer-identity lookup for deterministic author stamping on
-// optimistic sends. Defaults to null — the same value the real module
-// returns before identity resolves / in single-user mode — so tests
-// don't pick up ambient identity. A `vi.fn` (not the real impl) so
-// per-test `mockReturnValue` works; reset in afterEach so a stubbed
-// identity never leaks across tests.
 vi.mock("@/lib/identity", async (importOriginal) => {
   const actual = await importOriginal<typeof IdentityModule>();
   return {
@@ -221,595 +226,6 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     subscribeIdentity: vi.fn(actual.subscribeIdentity),
   };
 });
-
-function userMessage(responseId: string, text: string): ConversationItem {
-  return {
-    id: `msg_${responseId}_user`,
-    response_id: responseId,
-    type: "message",
-    role: "user",
-    status: "completed",
-    content: [{ type: "input_text", text }],
-  };
-}
-
-function assistantMessage(
-  responseId: string,
-  text: string,
-  streamMessageId?: string,
-): ConversationItem {
-  return {
-    id: `msg_${responseId}_asst`,
-    response_id: responseId,
-    type: "message",
-    role: "assistant",
-    status: "completed",
-    model: "test-agent",
-    content: [{ type: "output_text", text }],
-    ...(streamMessageId !== undefined ? { stream_message_id: streamMessageId } : {}),
-  };
-}
-
-function nativeToolItem(responseId: string): ConversationItem {
-  return {
-    id: `nt_${responseId}`,
-    response_id: responseId,
-    type: "mcp_call",
-    status: "completed",
-    name: "read_database",
-    data: { rows: 3 },
-  };
-}
-
-// Controllers of every open `emptyStream`, closed in `afterEach`.
-//
-// Aborting the store's `AbortController` does NOT settle a parked
-// `reader.read()`: `mockResponse` hands back a plain object, so there is no
-// fetch plumbing tying the signal to the stream (a real fetch errors the body on
-// abort). Without closing these explicitly, `parseSseStream` stays parked on the
-// read forever and the pump outlives the test — `conversationRegistry.clear()`
-// aborts the controller, which is not enough.
-const openEmptyStreams = new Set<ReadableStreamDefaultController<Uint8Array>>();
-
-// A stream that delivers no events and stays open, like a real idle session
-// stream between turns (the server holds it and emits heartbeats). Never
-// closing keeps it OPEN — `switchTo`/`ensureBoundSession` treat a stream that
-// ended as no longer current and re-bind, so a mock that closed immediately
-// would make every entry look dead and defeat background retention.
-//
-// Deliberately not `data: [DONE]`: in production that sentinel means a
-// clean server-side close, which is terminal by design.
-function emptyStream(): ReadableStream<Uint8Array> {
-  let own: ReadableStreamDefaultController<Uint8Array> | null = null;
-  return new ReadableStream({
-    start(controller) {
-      own = controller;
-      openEmptyStreams.add(controller);
-    },
-    cancel() {
-      // The consumer let go first, so this one needs no closing. Drop only its
-      // own controller — the set holds every other live stream's too.
-      if (own !== null) openEmptyStreams.delete(own);
-    },
-  });
-}
-
-/** Close every open `emptyStream` so parked readers settle. */
-function closeOpenEmptyStreams(): void {
-  for (const controller of openEmptyStreams) {
-    try {
-      controller.close();
-    } catch {
-      // Already closed or errored — nothing to do.
-    }
-  }
-  openEmptyStreams.clear();
-}
-
-function mockResponse(
-  body: unknown,
-  init?: {
-    ok?: boolean;
-    status?: number;
-    bodyStream?: ReadableStream<Uint8Array> | null;
-    contentType?: string;
-  },
-): Response {
-  return {
-    ok: init?.ok ?? true,
-    status: init?.status ?? 200,
-    statusText: "OK",
-    // Stream responses default to the SSE content type the pump's
-    // non-SSE-answer guard expects; JSON handlers don't care.
-    headers: new Headers({
-      "content-type":
-        init?.contentType ?? (init?.bodyStream ? "text/event-stream" : "application/json"),
-    }),
-    json: async () => body,
-    text: async () => JSON.stringify(body),
-    body: init?.bodyStream ?? null,
-  } as unknown as Response;
-}
-
-function streamResponse(): Response {
-  return mockResponse(null, { bodyStream: emptyStream() });
-}
-
-/** A byte stream the test pushes SSE frames into, then closes or errors. */
-interface StreamSink {
-  stream: ReadableStream<Uint8Array>;
-  push: (frame: string) => void;
-  close: () => void;
-  error: (err?: unknown) => void;
-}
-
-function pushableStream(): StreamSink {
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
-  const enc = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    start(c) {
-      ctrl = c;
-    },
-  });
-  return {
-    stream,
-    push: (frame) => ctrl!.enqueue(enc.encode(frame)),
-    close: () => ctrl!.close(),
-    error: (err) => ctrl!.error(err ?? new Error("stream dropped")),
-  };
-}
-
-/** Serialize one SSE frame. */
-function sse(event: string, data: Record<string, unknown>): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-}
-
-let client: QueryClient;
-const fetchMock = vi.fn();
-let sessionSnapshots: Map<string, ConversationItem[]>;
-let sessionItems: Map<string, ConversationItem[]>;
-let sessionPendingElicitations: Map<string, Record<string, unknown>[]>;
-let sessionPendingInputs: Map<
-  string,
-  { pending_id: string; content: unknown[]; created_by?: string }[]
->;
-let sessionTodos: Map<
-  string,
-  { content: string; status: "pending" | "in_progress" | "completed"; activeForm: string }[]
->;
-// Per-session cost-control switch the snapshot/PATCH handlers serve;
-// absent key = unset (the wire field comes back null).
-let sessionCostControlOverrides: Map<string, "on" | "off">;
-let sessionSubagentRoutingOverrides: Map<string, "on" | "off">;
-// Per-session labels the snapshot/PATCH handlers serve.
-let sessionLabels: Map<string, Record<string, string>>;
-// Per-session MCP startup map the GET snapshot handler serves; absent key =
-// settled round (the server evicts its cache entry, so the wire field is null).
-let sessionMcpStartup: Map<string, Record<string, McpServerStartup>>;
-let sessionTerminalPending: Map<string, boolean>;
-
-/** Hold the next GET of `id`'s session snapshot until the returned release
- *  runs. The response is built when the request is made, so it reflects the
- *  server state at that moment. */
-function holdNextSessionSnapshot(id: string): () => void {
-  const route = fetchMock.getMockImplementation()!;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let holdNext = true;
-  const snapshotUrl = new RegExp(`^/v1/sessions/${id}(?:\\?.*)?$`);
-  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input.toString();
-    if (holdNext && snapshotUrl.test(url) && (init?.method ?? "GET") === "GET") {
-      holdNext = false;
-      const response = route(input, init);
-      await held;
-      return response;
-    }
-    return route(input, init);
-  });
-  return release;
-}
-
-/** Default fetch router: dispatch by URL. Tests override per-call as needed. */
-function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Response {
-  const url = typeof input === "string" ? input : input.toString();
-  // Path without the query string: getSessionSlim appends
-  // ?include_items=false&include_liveness=false, which must not leak into
-  // the matched session id below.
-  const path = url.split("?")[0]!;
-  if (url.match(/\/v1\/sessions\/[^/]+\/stream(?:\?.*)?$/)) return streamResponse();
-  const itemsMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items(?:\?.*)?$/);
-  if (itemsMatch) {
-    const sessionId = itemsMatch[1]!;
-    const parsedUrl = new URL(url, "http://test.local");
-    const limit = Number(parsedUrl.searchParams.get("limit") ?? "100");
-    const order = parsedUrl.searchParams.get("order") ?? "asc";
-    const after = parsedUrl.searchParams.get("after");
-    const before = parsedUrl.searchParams.get("before");
-    const allItems = sessionItems.get(sessionId) ?? sessionSnapshots.get(sessionId) ?? [];
-    // Faithful copy of the server's position-cursor query: position ==
-    // chronological index. after/before are relative to the sort
-    // direction; the page is `limit` items after sorting + filtering.
-    const posOf = (id: string) => allItems.findIndex((item) => item.id === id);
-    let pool = allItems.map((item, pos) => ({ item, pos }));
-    if (after !== null) {
-      const a = posOf(after);
-      pool = pool.filter((p) => (order === "asc" ? p.pos > a : p.pos < a));
-    }
-    if (before !== null) {
-      const b = posOf(before);
-      pool = pool.filter((p) => (order === "asc" ? p.pos < b : p.pos > b));
-    }
-    pool.sort((x, y) => (order === "asc" ? x.pos - y.pos : y.pos - x.pos));
-    const data = pool.slice(0, limit).map((p) => p.item);
-    return mockResponse({
-      object: "list",
-      data,
-      first_id: data[0]?.id ?? null,
-      last_id: data.at(-1)?.id ?? null,
-      has_more: pool.length > limit,
-    });
-  }
-  if (url.match(/\/v1\/sessions\/[^/]+\/events$/)) {
-    return mockResponse({ queued: true, item_id: "ci_mock" });
-  }
-  // URL-based elicitation resolve endpoint (the approve button's
-  // target). Returns the {queued: false} ack the server sends.
-  if (url.match(/\/v1\/sessions\/[^/]+\/elicitations\/[^/]+\/resolve$/)) {
-    return mockResponse({ queued: false });
-  }
-  if (url === "/v1/runners") {
-    return mockResponse({
-      data: [
-        {
-          runner_id: "runner_ui_test",
-          online: true,
-          harnesses: ["openai-agents"],
-        },
-      ],
-    });
-  }
-  // GET /v1/sessions/{id} — snapshot used by bindStream for items + agentId.
-  const snapshotMatch = path.match(/^\/v1\/sessions\/([^/]+)$/);
-  if (snapshotMatch && init?.method === "PATCH") {
-    const sessionId = snapshotMatch[1]!;
-    const body = init.body
-      ? (JSON.parse(init.body as string) as {
-          runner_id?: string;
-          cost_control_mode_override?: "on" | "off" | null;
-          subagent_routing_override?: "on" | "off" | null;
-          collaboration_mode?: string;
-          approval_mode?: string;
-          permission_mode?: string;
-        })
-      : {};
-    const labels = { ...(sessionLabels.get(sessionId) ?? {}) };
-    // Echo a cost-switch write back like the real server does, so the
-    // store's canonical refresh sees the persisted value.
-    if ("cost_control_mode_override" in body) {
-      if (body.cost_control_mode_override == null) {
-        sessionCostControlOverrides.delete(sessionId);
-      } else {
-        sessionCostControlOverrides.set(sessionId, body.cost_control_mode_override);
-      }
-    }
-    if ("subagent_routing_override" in body) {
-      if (body.subagent_routing_override == null) {
-        sessionSubagentRoutingOverrides.delete(sessionId);
-      } else {
-        sessionSubagentRoutingOverrides.set(sessionId, body.subagent_routing_override);
-      }
-    }
-    if ("collaboration_mode" in body && typeof body.collaboration_mode === "string") {
-      labels["omnigent.codex_native.collaboration_mode"] = body.collaboration_mode;
-      sessionLabels.set(sessionId, labels);
-    }
-    if ("approval_mode" in body && typeof body.approval_mode === "string") {
-      labels["omnigent.codex_native.approval_mode"] = body.approval_mode;
-      sessionLabels.set(sessionId, labels);
-    }
-    if ("permission_mode" in body && typeof body.permission_mode === "string") {
-      labels["omnigent.claude_native.permission_mode"] = body.permission_mode;
-      sessionLabels.set(sessionId, labels);
-    }
-    return mockResponse({
-      id: sessionId,
-      agent_id: "agent_xyz",
-      runner_id: body.runner_id ?? null,
-      status: "idle",
-      created_at: 0,
-      items: sessionSnapshots.get(sessionId) ?? [],
-      labels,
-      cost_control_mode_override: sessionCostControlOverrides.get(sessionId) ?? null,
-      subagent_routing_override: sessionSubagentRoutingOverrides.get(sessionId) ?? null,
-    });
-  }
-  if (snapshotMatch && (init?.method ?? "GET") === "GET") {
-    const sessionId = snapshotMatch[1]!;
-    return mockResponse({
-      id: sessionId,
-      agent_id: "agent_xyz",
-      status: "idle",
-      created_at: 0,
-      items: sessionSnapshots.get(sessionId) ?? [],
-      labels: sessionLabels.get(sessionId) ?? {},
-      pending_elicitations: sessionPendingElicitations.get(sessionId) ?? [],
-      pending_inputs: sessionPendingInputs.get(sessionId) ?? [],
-      todos: sessionTodos.get(sessionId) ?? [],
-      cost_control_mode_override: sessionCostControlOverrides.get(sessionId) ?? null,
-      subagent_routing_override: sessionSubagentRoutingOverrides.get(sessionId) ?? null,
-      mcp_startup: sessionMcpStartup.get(sessionId) ?? null,
-      terminal_pending: sessionTerminalPending.get(sessionId) ?? false,
-    });
-  }
-  if (url === "/v1/sessions" && init?.method === "POST") {
-    const parsed = init?.body
-      ? (JSON.parse(init.body as string) as { agent_id: string })
-      : { agent_id: "?" };
-    return mockResponse({
-      id: "conv_new",
-      agent_id: parsed.agent_id,
-      status: "idle",
-      created_at: 0,
-      items: [],
-    });
-  }
-  throw new Error(`Unhandled fetch in test: ${init?.method ?? "GET"} ${url}`);
-}
-
-/** Minimal sidebar Conversation row with a given status. */
-function conv(id: string, status: Conversation["status"]): Conversation {
-  return {
-    id,
-    object: "conversation",
-    title: null,
-    created_at: 0,
-    updated_at: 0,
-    labels: {},
-    permission_level: null,
-    status,
-  };
-}
-
-/** Seed the sidebar conversations infinite-query cache (default "" search variant). */
-function seedConversationsCache(convs: Conversation[]): void {
-  client.setQueryData<InfiniteData<ConversationsPage>>(["conversations", "", false], {
-    pages: [
-      {
-        data: convs,
-        first_id: convs[0]?.id ?? null,
-        last_id: convs.at(-1)?.id ?? null,
-        has_more: false,
-      },
-    ],
-    pageParams: [undefined],
-  });
-}
-
-/** Flatten the seeded conversations cache back to its rows. */
-function readConversationRows(): Conversation[] {
-  const data = client.getQueryData<InfiniteData<ConversationsPage>>(["conversations", "", false]);
-  return data?.pages.flatMap((p) => p.data) ?? [];
-}
-
-/**
- * Deterministic origin-wide slot manager for tests (jsdom has no
- * `navigator.locks`). `capacity` total slots, of which `externallyHeld` model
- * other tabs' holds; the rest are grantable to this tab.
- */
-interface FakeSlotManager extends StreamSlotManager {
-  heldByTab: () => number;
-  setCapacity: (n: number) => void;
-  setExternallyHeld: (n: number) => void;
-}
-function makeFakeSlotManager(
-  opts: { capacity?: number; externallyHeld?: number } = {},
-): FakeSlotManager {
-  let capacity = opts.capacity ?? 100;
-  let externallyHeld = opts.externallyHeld ?? 0;
-  let held = 0;
-  return {
-    tryAcquire: (): Promise<StreamSlot | null> => {
-      if (externallyHeld + held >= capacity) return Promise.resolve(null);
-      held += 1;
-      let released = false;
-      return Promise.resolve({
-        release: () => {
-          if (!released) {
-            released = true;
-            held -= 1;
-          }
-          return Promise.resolve();
-        },
-      });
-    },
-    heldByTab: () => held,
-    setCapacity: (n) => {
-      capacity = n;
-    },
-    setExternallyHeld: (n) => {
-      externallyHeld = n;
-    },
-  };
-}
-
-const peekUnsentSend = (conversationId: string) => peekUnsentSends(conversationId).at(-1) ?? null;
-
-/**
- * Minimal XMLHttpRequest shim routing ``uploadFile`` through the fetch mock.
- *
- * ``uploadFile`` uses XHR for ``upload.onprogress``, but these store tests
- * script every endpoint through ``fetchMock``. Delegating keeps the same mock
- * handlers (URLs, gates, canned bodies) driving the upload path.
- */
-class FetchBackedXHR {
-  static instances: FetchBackedXHR[] = [];
-
-  method = "GET";
-  url = "";
-  status = 0;
-  statusText = "";
-  responseText = "";
-  onload: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onabort: (() => void) | null = null;
-  ontimeout: (() => void) | null = null;
-  timeout = 0;
-  aborted = false;
-  upload: { onprogress: ((event: ProgressEvent) => void) | null } = { onprogress: null };
-  private headers = new Headers();
-
-  constructor() {
-    FetchBackedXHR.instances.push(this);
-  }
-
-  open(method: string, url: string) {
-    this.method = method;
-    this.url = url;
-  }
-
-  setRequestHeader(name: string, value: string) {
-    this.headers.set(name, value);
-  }
-
-  send(body?: BodyInit | null) {
-    void (async () => {
-      try {
-        // Halfway through, so a held upload is observably "in progress".
-        this.upload.onprogress?.({ lengthComputable: true, loaded: 1, total: 2 } as ProgressEvent);
-        const response = await fetchMock(this.url, {
-          method: this.method,
-          body,
-          headers: this.headers,
-        });
-        this.status = response.status;
-        this.statusText = response.statusText;
-        this.responseText = await response.text();
-        this.upload.onprogress?.({ lengthComputable: true, loaded: 2, total: 2 } as ProgressEvent);
-        this.onload?.();
-      } catch {
-        this.onerror?.();
-      }
-    })();
-  }
-
-  abort() {
-    this.aborted = true;
-    this.onabort?.();
-  }
-}
-
-beforeEach(() => {
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  sessionSnapshots = new Map();
-  sessionItems = new Map();
-  sessionPendingElicitations = new Map();
-  sessionPendingInputs = new Map();
-  sessionTodos = new Map();
-  sessionCostControlOverrides = new Map();
-  sessionSubagentRoutingOverrides = new Map();
-  sessionLabels = new Map();
-  sessionMcpStartup = new Map();
-  sessionTerminalPending = new Map();
-  initChatStore(client);
-  // Generous, deterministic slots for tests that aren't about the cap; the
-  // dedicated stream-slot tests install their own small-capacity manager.
-  setStreamSlotManagerForTest(makeFakeSlotManager());
-  useChatStore.setState({
-    conversationId: null,
-    blocks: [],
-    pendingUserMessages: [],
-    settledShellInputs: [],
-    queuedMessages: [],
-    activeResponse: null,
-    status: "idle",
-    sessionStatus: "idle",
-    isNativeTerminalSession: false,
-    failedSendDraft: null,
-    loadingConversation: false,
-    conversationLoadError: null,
-    costControlModeOverride: null,
-    subagentRoutingOverride: null,
-    codexPlanMode: false,
-    abortController: null,
-    streamBudgetExceeded: false,
-    streamBudgetBannerDismissed: false,
-    // Restore the real send action; a prior test may have stubbed it.
-    send: realSend,
-  });
-  fetchMock.mockReset();
-  fetchMock.mockImplementation(defaultFetchHandler);
-  vi.stubGlobal("fetch", fetchMock);
-  FetchBackedXHR.instances = [];
-  vi.stubGlobal("XMLHttpRequest", FetchBackedXHR);
-});
-
-afterEach(() => {
-  useChatStore.getState().abortController?.abort();
-  // Every live entry owns an open stream now (the default mock never closes),
-  // so tear the registry down or its pumps outlive the test and leak into the
-  // next one's fetch mock.
-  conversationRegistry.clear();
-  // Aborting is not enough on its own: the mocked Response has no fetch
-  // plumbing, so nothing errors the body and `parseSseStream` stays parked on
-  // `reader.read()`. Close the streams so those reads actually settle.
-  closeOpenEmptyStreams();
-  resetStreamSlotManager();
-  resetLocalElicitationResolutionsForTests();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  // Reset the stubbed viewer identity to the default (null) so a value set
-  // in one test doesn't leak into the next.
-  vi.mocked(getCurrentAuthorId).mockReturnValue(null);
-});
-
-/** Yield to the microtask queue so background pump kicks off. */
-const tick = () =>
-  new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
-
-/** Seed the session snapshot returned by GET /v1/sessions/{id}. */
-function seedSession(id: string, items: ConversationItem[] = []): void {
-  sessionSnapshots.set(id, items);
-  sessionItems.set(id, items);
-}
-
-function seedSessionSnapshot(id: string, items: ConversationItem[] = []): void {
-  sessionSnapshots.set(id, items);
-}
-
-function seedSessionItems(id: string, items: ConversationItem[] = []): void {
-  sessionItems.set(id, items);
-}
-
-function seedPendingElicitations(id: string, events: Record<string, unknown>[]): void {
-  sessionPendingElicitations.set(id, events);
-}
-
-function seedPendingInputs(
-  id: string,
-  inputs: {
-    pending_id: string;
-    content: unknown[];
-    created_by?: string;
-    stable_id?: string;
-    sending_since_ms?: number;
-    received?: boolean;
-    can_dismiss?: boolean;
-  }[],
-): void {
-  sessionPendingInputs.set(id, inputs);
-}
-
-function seedTodos(
-  id: string,
-  todos: { content: string; status: "pending" | "in_progress" | "completed"; activeForm: string }[],
-): void {
-  sessionTodos.set(id, todos);
-}
 
 describe("temporary conversations", () => {
   it("recognizes stale temp ids only when no live registry entry exists", () => {
@@ -1688,6 +1104,30 @@ describe("chatStore — switchTo", () => {
     expect(user.content).toEqual([{ type: "input_text", text: "hello" }]);
     expect(state.loadingConversation).toBe(false);
     expect(state.conversationLoadError).toBeNull();
+  });
+
+  it("settles a shell in a stale pending snapshot by its persisted identity", async () => {
+    const id = "conv_shell_bind";
+    seedSession(id, [
+      {
+        id: "shell",
+        response_id: "resp_shell",
+        status: "completed",
+        type: "terminal_command",
+        kind: "input",
+        input: "ls",
+        submission: { pending_id: "pending_shell" },
+      },
+    ]);
+    const content = [{ type: "input_text", text: "!ls" }];
+    sessionPendingInputs.set(id, [
+      { pending_id: "pending_shell", content },
+      { pending_id: "pending_later", content },
+    ]);
+    await useChatStore.getState().switchTo(id);
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pending_later",
+    ]);
   });
 
   it("paints a backgrounded conversation instantly from its live entry, no rebind", async () => {
@@ -4696,6 +4136,54 @@ describe("chatStore — send (first-send ordering)", () => {
     expect(calls).toEqual([{ url: "/v1/sessions/conv_existing/events", method: "POST" }]);
   });
 
+  it.each([false, true])(
+    "settles a shell before its POST answers (response lost: %s)",
+    async (lost) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+      });
+      let finishPost!: (value: Response) => void;
+      let failPost!: (reason: Error) => void;
+      const pending = new Promise<Response>((resolve, reject) => {
+        finishPost = resolve;
+        failPost = reject;
+      });
+      let postedStableId: string | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).endsWith("/v1/sessions/conv_existing/events") &&
+          init?.method === "POST"
+        ) {
+          postedStableId = JSON.parse(init.body as string).data.stable_id;
+          return pending;
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const sending = useChatStore.getState().send("!ls", "agent_xyz");
+      await vi.waitFor(() => expect(postedStableId).toBeDefined());
+      expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+        stableId: postedStableId,
+      });
+      handleSessionEvent({
+        type: "terminal_command",
+        itemId: "shell",
+        responseId: "resp_shell",
+        kind: "input",
+        input: "ls",
+        stdout: null,
+        stderr: null,
+        submission: { pendingId: "pending_shell", stableId: postedStableId },
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      if (lost) failPost(new TypeError("Failed to fetch"));
+      else finishPost(mockResponse({ queued: true, pending_id: "pending_shell" }, { status: 202 }));
+      await sending;
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().failedSendDraft).toBeNull();
+    },
+  );
+
   it("invalidates conversations after every postEvent (existing-session sidebar reorder)", async () => {
     // Without this, the sender's chat lags 0-4 s behind their own message.
     useChatStore.setState({
@@ -5035,7 +4523,8 @@ describe("chatStore — send (first-send ordering)", () => {
       // The stream stays up meanwhile, partway through a reply.
       streams[0]!.push(previewDelta("Hello ", 0));
       streams[0]!.push(previewDelta("wor", 1));
-      await vi.advanceTimersByTimeAsync(10);
+      // Later chunks commit on the next animation frame.
+      await vi.advanceTimersByTimeAsync(20);
       const preview = () =>
         entry
           .getState()
@@ -5052,6 +4541,65 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(entry.getState().conversationLoadError).toBeNull();
       expect(gets.metadata).toHaveLength(4);
       expect(preview()).toEqual(["Hello world!"]);
+    });
+
+    it("loads again in place when retried before buffered chunks commit", async () => {
+      vi.useFakeTimers();
+      seedSession("conv_down_frame", []);
+      const { streams } = failSnapshots("conv_down_frame", [503, 503, 503]);
+
+      const switched = useChatStore.getState().switchTo("conv_down_frame");
+      await vi.advanceTimersByTimeAsync(10_000);
+      await switched;
+      const entry = conversationRegistry.peek("conv_down_frame")!;
+      const preview = () =>
+        entry
+          .getState()
+          .blocks.filter((block) => block.ctx.itemId === "live:m1")
+          .map((block) => (block.type === "text_done" ? block.fullText : block.type));
+      streams[0]!.push(previewDelta("Hello ", 0));
+      streams[0]!.push(previewDelta("wor", 1));
+      // Both chunks are read, but no frame has committed the second yet.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(preview()).toEqual(["Hello "]);
+
+      await retryConversationLoad("conv_down_frame");
+      // Let the replaced pump unwind before the new stream replays the reply.
+      await vi.advanceTimersByTimeAsync(20);
+      streams[1]!.push(previewDelta("Hello world!", 2));
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(entry.getState().conversationLoadError).toBeNull();
+      expect(preview()).toEqual(["Hello world!"]);
+    });
+
+    it("shows only the replayed reply when retried right after a chunk arrives", async () => {
+      // Holds whether chunks commit on arrival or on the next frame: a retry
+      // must never let the replaced stream's latest chunk reach the new preview.
+      vi.useFakeTimers();
+      seedSession("conv_down_late", []);
+      const { streams } = failSnapshots("conv_down_late", [503, 503, 503]);
+
+      const switched = useChatStore.getState().switchTo("conv_down_late");
+      await vi.advanceTimersByTimeAsync(10_000);
+      await switched;
+      const entry = conversationRegistry.peek("conv_down_late")!;
+      streams[0]!.push(previewDelta("Hello ", 0));
+      await vi.advanceTimersByTimeAsync(20);
+      streams[0]!.push(previewDelta("wor", 1));
+      await vi.advanceTimersByTimeAsync(1);
+
+      await retryConversationLoad("conv_down_late");
+      await vi.advanceTimersByTimeAsync(20);
+      streams[1]!.push(previewDelta("Hello world!", 2));
+      await vi.advanceTimersByTimeAsync(20);
+
+      const preview = entry
+        .getState()
+        .blocks.filter((block) => block.ctx.itemId === "live:m1")
+        .map((block) => (block.type === "text_done" ? block.fullText : block.type));
+      expect(entry.getState().conversationLoadError).toBeNull();
+      expect(preview).toEqual(["Hello world!"]);
     });
 
     it("keeps the stream slot while the replacing bind waits on the session's host", async () => {
@@ -5696,6 +5244,69 @@ describe("chatStore — send (first-send ordering)", () => {
     // sidebar row running without a server turn to finish it.
     expect(state.status).toBe("idle");
     expect(state.sessionStatus).toBe("idle");
+  });
+
+  it.each([
+    ["accepts", { queued: false }, ["conv_existing"]],
+    ["denies", { queued: false, denied: true }, []],
+  ])(
+    "reports a created session's first message accepted only when the server %s it",
+    async (_case, reply, expected) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        status: "idle",
+        sessionStatus: "idle",
+      });
+      noteSessionCreatedHere("conv_existing", "first");
+      const accepted: string[] = [];
+      const stop = onFirstInputAccepted((sessionId) => accepted.push(sessionId));
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+          return mockResponse(reply);
+        }
+        return defaultFetchHandler(input, init);
+      });
+      try {
+        await useChatStore.getState().send("first", "agent_xyz");
+        expect(accepted).toEqual(expected);
+      } finally {
+        stop();
+        resetSessionCreations();
+      }
+    },
+  );
+
+  it("reports the text the server accepted, not the text the session was created with", async () => {
+    // The first send is refused; the viewer then sends something else, which is accepted. That
+    // message is the session's first accepted input, and it carries none of the first one.
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      status: "idle",
+      sessionStatus: "idle",
+    });
+    noteSessionCreatedHere("conv_existing", "gadget request");
+    const accepted: [string, string | null][] = [];
+    const stop = onFirstInputAccepted((sessionId, text) => accepted.push([sessionId, text]));
+    let reply: Record<string, unknown> = { queued: false, denied: true };
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+        return mockResponse(reply);
+      }
+      return defaultFetchHandler(input, init);
+    });
+    try {
+      await useChatStore.getState().send("gadget request", "agent_xyz");
+      expect(accepted).toEqual([]);
+      reply = { queued: false };
+      await useChatStore.getState().send("something else", "agent_xyz");
+      expect(accepted).toEqual([["conv_existing", "something else"]]);
+      expect(acceptedFirstInput("conv_existing")).toBe("something else");
+    } finally {
+      stop();
+      resetSessionCreations();
+    }
   });
 
   it("does not settle a later active chat when an old denied send resolves after navigation", async () => {
@@ -8503,6 +8114,74 @@ describe("chatStore — send (cross-session routing)", () => {
 });
 
 describe("chatStore — send (file attachments)", () => {
+  class FetchBackedXHR {
+    static instances: FetchBackedXHR[] = [];
+
+    method = "GET";
+    url = "";
+    status = 0;
+    statusText = "";
+    responseText = "";
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    ontimeout: (() => void) | null = null;
+    timeout = 0;
+    aborted = false;
+    upload: { onprogress: ((event: ProgressEvent) => void) | null } = { onprogress: null };
+    private headers = new Headers();
+
+    constructor() {
+      FetchBackedXHR.instances.push(this);
+    }
+
+    open(method: string, url: string) {
+      this.method = method;
+      this.url = url;
+    }
+
+    setRequestHeader(name: string, value: string) {
+      this.headers.set(name, value);
+    }
+
+    send(body?: BodyInit | null) {
+      void (async () => {
+        try {
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 1,
+            total: 2,
+          } as ProgressEvent);
+          const response = await fetchMock(this.url, {
+            method: this.method,
+            body,
+            headers: this.headers,
+          });
+          this.status = response.status;
+          this.statusText = response.statusText;
+          this.responseText = await response.text();
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 2,
+            total: 2,
+          } as ProgressEvent);
+          this.onload?.();
+        } catch {
+          this.onerror?.();
+        }
+      })();
+    }
+
+    abort() {
+      this.aborted = true;
+      this.onabort?.();
+    }
+  }
+
+  beforeEach(() => {
+    FetchBackedXHR.instances = [];
+    vi.stubGlobal("XMLHttpRequest", FetchBackedXHR);
+  });
   it("keeps a blank-MIME GIF as an image through optimistic and uploaded sends", async () => {
     const gif = new File(["gif bytes"], "moving.gif");
     const started = beginLocalConversation("inspect", [gif]);
@@ -8628,9 +8307,11 @@ describe("chatStore — send (file attachments)", () => {
       data: { role: "user", content: [{ type: "input_text", text: "later text" }] },
     });
     handleSessionEvent({ type: "session_status", conversationId: "conv_existing", status: "idle" });
-    expect(useChatStore.getState().pendingUserMessages).toMatchObject([
-      { uploadProgress: { filename: "photo.png" } },
-    ]);
+    expect(
+      Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+        key.startsWith(`${useChatStore.getState().pendingUserMessages[0]!.tempId}/`),
+      )?.[1],
+    ).toMatchObject({ name: "photo.png" });
 
     resolveUpload(mockResponse({ id: "file_photo", name: "photo.png" }));
     await Promise.all([attachmentSend, textSend]);
@@ -8676,20 +8357,26 @@ describe("chatStore — send (file attachments)", () => {
 
     const [head] = useChatStore.getState().pendingUserMessages;
     expect(posted).toEqual([]);
-    useChatStore.getState().cancelUploadingSend(head!.tempId);
+    const headUpload = Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+      key.startsWith(`${head!.tempId}/`),
+    )?.[1];
+    expect(headUpload?.cancel).toBeDefined();
+    headUpload!.cancel!();
     await vi.waitFor(() =>
       expect(posted).toEqual([[{ type: "input_text", text: "next in queue" }]]),
     );
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "queue head",
-      files: [file],
-      replaceComposer: true,
-    });
+    expect(useChatStore.getState().failedUploads).toMatchObject([
+      {
+        tempId: head!.tempId,
+        uploadFailure: { message: "Upload cancelled" },
+      },
+    ]);
     expect(useChatStore.getState().queuedMessages).toEqual([]);
     releaseUpload(mockResponse({ id: "file_cancelled" }));
   });
 
   it("keeps a side-chat upload cancellable through a cold rebind", async () => {
+    useUploadProgressStore.setState({ uploads: {} });
     const id = "conv_side";
     seedSession(id);
     useChatStore.setState({ conversationId: "conv_main" });
@@ -8714,17 +8401,26 @@ describe("chatStore — send (file attachments)", () => {
     firstEntry.setState({ abortController: null });
     await ensureConversationStreamed(id);
     const rebound = conversationRegistry.peek(id)!;
-    expect(rebound.getState().pendingUserMessages[0]).toMatchObject({
-      tempId: pending!.tempId,
-      uploadProgress: { filename: "side.png" },
+    expect(rebound.getState().pendingUserMessages[0]?.tempId).toBe(pending!.tempId);
+    const uploadKey = Object.keys(useUploadProgressStore.getState().uploads).find((key) =>
+      key.startsWith(`${pending!.tempId}/`),
+    )!;
+    expect(useUploadProgressStore.getState().uploads[uploadKey]).toMatchObject({
+      name: "side.png",
     });
     const xhr = FetchBackedXHR.instances.at(-1)!;
     xhr.upload.onprogress?.({ lengthComputable: true, loaded: 3, total: 4 } as ProgressEvent);
-    expect(rebound.getState().pendingUserMessages[0]?.uploadProgress?.fraction).toBe(0.75);
-    useChatStore.getState().cancelUploadingSend(pending!.tempId);
+    expect(useUploadProgressStore.getState().uploads[uploadKey]?.loaded).toBe(3);
+    useUploadProgressStore.getState().uploads[uploadKey]!.cancel!();
     expect(await send).toBe(false);
     expect(rebound.getState().pendingUserMessages).toEqual([]);
-    expect(rebound.getState().failedSendDraft).toMatchObject({ text: "side draft", files: [file] });
+    expect(rebound.getState().failedUploads).toMatchObject([
+      {
+        tempId: pending!.tempId,
+        uploadFailure: { message: "Upload cancelled" },
+      },
+    ]);
+    expect(rebound.getState().failedSendDraft).toBeNull();
     expect(useChatStore.getState().failedSendDraft).toBeNull();
     expect(xhr.aborted).toBe(true);
     expect(
@@ -8734,6 +8430,7 @@ describe("chatStore — send (file attachments)", () => {
   });
 
   it("uploads attachment-bearing Codex /side as a main message and still forks plain /side", async () => {
+    useUploadProgressStore.setState({ uploads: {} });
     const id = "conv_existing";
     useChatStore.setState({
       conversationId: id,
@@ -8754,7 +8451,8 @@ describe("chatStore — send (file attachments)", () => {
     const send = useChatStore.getState().send(text, "agent_xyz", [file]);
     await vi.waitFor(() => expect(resolveUpload).toBeDefined());
     const [bubble] = useChatStore.getState().pendingUserMessages;
-    expect(bubble?.uploadProgress?.filename).toBe(file.name);
+    const progress = Object.values(useUploadProgressStore.getState().uploads);
+    expect(progress[0]?.name).toBe(file.name);
     expect(useChatStore.getState().awaitingSideChatFor).toBeNull();
     resolveUpload(mockResponse({ id: "picture", name: file.name }));
     expect(await send).toBe(true);
@@ -8778,6 +8476,7 @@ describe("chatStore — send (file attachments)", () => {
   });
 
   it("starts a queued attachment at idle and keeps the next automatic send queued", async () => {
+    useUploadProgressStore.setState({ uploads: {} });
     useChatStore.setState({
       conversationId: "conv_existing",
       boundAgentId: "agent_xyz",
@@ -8803,7 +8502,7 @@ describe("chatStore — send (file attachments)", () => {
     useChatStore.setState({ status: "idle", sessionStatus: "idle" });
     useChatStore.getState().maybeFlushQueuedHead();
     await vi.waitFor(() =>
-      expect(useChatStore.getState().pendingUserMessages[0]?.uploadProgress).toBeDefined(),
+      expect(Object.keys(useUploadProgressStore.getState().uploads).length).toBeGreaterThan(0),
     );
     useChatStore.getState().maybeFlushQueuedHead();
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["queued follow-up"]);
@@ -8891,27 +8590,29 @@ describe("chatStore — send (file attachments)", () => {
       (name) => new File(["fake-bytes"], name, { type: "image/png" }),
     );
     const sendPromise = useChatStore.getState().send("replace me", "agent_xyz", files);
+    const tempId = useChatStore.getState().pendingUserMessages[0]!.tempId;
     await vi.waitFor(() =>
-      expect(useChatStore.getState().pendingUserMessages[0]?.uploadProgress).toMatchObject({
-        filename: "second.png",
-        fileIndex: 2,
-        fileCount: 3,
-      }),
+      expect(
+        Object.values(useUploadProgressStore.getState().uploads).some(
+          (u) => u.name === "second.png",
+        ),
+      ).toBe(true),
     );
     expect(peekUnsentSend("conv_existing")?.text).toBe("replace me");
-    const tempId = useChatStore.getState().pendingUserMessages[0]!.tempId;
-    useChatStore.getState().cancelUploadingSend(tempId);
+    const activeUpload = Object.values(useUploadProgressStore.getState().uploads).find(
+      (u) => u.cancel,
+    )!;
+    activeUpload.cancel!();
     await sendPromise;
 
-    expect(peekUnsentSend("conv_existing")).toBeNull();
+    expect(peekUnsentSend("conv_existing")?.text).toBe("replace me");
     expect(useChatStore.getState().blocks.filter((block) => block.type === "error")).toEqual([]);
     expect(FetchBackedXHR.instances.at(-1)?.aborted).toBe(true);
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "replace me",
-      files,
-      replaceComposer: true,
-    });
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+    expect(useChatStore.getState().failedUploads).toMatchObject([
+      { tempId, uploadFailure: { message: "Upload cancelled" } },
+    ]);
     expect(
       fetchMock.mock.calls.filter(
         ([url, init]) =>
@@ -8987,32 +8688,23 @@ describe("chatStore — send (file attachments)", () => {
     const state = useChatStore.getState();
     expect(state.failedSendDraft).toBeNull();
     expect(state.pendingUserMessages).toEqual([]);
-    expect(state.blocks).toContainEqual(
-      expect.objectContaining({
-        ctx: expect.objectContaining({ itemId: "first_send" }),
-        failedAttachmentSend: expect.objectContaining({ replyDraft }),
-      }),
-    );
+    expect(state.failedUploads).toHaveLength(2);
     const view = render(
       createElement(
         QueryClientProvider,
         { client },
-        buildBubbles(state.blocks, null).map((bubble, index) =>
+        buildPendingBubbles(state.failedUploads, null).map((bubble, index) =>
           createElement(BubbleView, { bubble, key: index, isLastAssistant: false }),
         ),
       ),
     );
     try {
-      const retries = view.getAllByRole("button", { name: "Retry" });
-      const cardIds = state.blocks.flatMap((block) =>
-        block.type === "error" && block.failedAttachmentSend ? [block.ctx.itemId] : [],
-      );
-      const retryFirst = retries[cardIds.indexOf("first_send")];
-      const retrySecond = retries[cardIds.indexOf("second_send")];
+      const retrySecond = view.getByRole("button", { name: "Retry upload of second.png" });
+      const retryFirst = view.getByRole("button", { name: "Retry upload of first.png" });
       retrying = true;
-      fireEvent.click(retrySecond!);
+      fireEvent.click(retrySecond);
       await vi.waitFor(() => expect(posts).toHaveLength(1));
-      fireEvent.click(retryFirst!);
+      fireEvent.click(retryFirst);
       await vi.waitFor(() => expect(posts).toHaveLength(2));
       expect(posts).toEqual([
         expect.objectContaining({
@@ -9031,6 +8723,7 @@ describe("chatStore — send (file attachments)", () => {
           ],
         }),
       ]);
+      // Partial batch uploads are cleaned up on failure (#14828), so Retry re-uploads cached.png too.
       expect(uploadNames).toEqual([
         "cached.png",
         "first.png",
@@ -9153,24 +8846,19 @@ describe("chatStore — send (file attachments)", () => {
 
     await vi.waitFor(() =>
       expect(
-        buildPendingBubbles(useChatStore.getState().pendingUserMessages, null)[0],
+        Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+          key.startsWith(`${useChatStore.getState().pendingUserMessages[0]?.tempId}/`),
+        )?.[1],
       ).toMatchObject({
-        uploadProgress: {
-          filename: "clip.mp4",
-          fileIndex: 1,
-          fileCount: 1,
-          loaded: 1,
-          total: 2,
-          fraction: 0.5,
-        },
+        name: "clip.mp4",
+        loaded: 1,
+        total: 2,
       }),
     );
 
     releaseUpload();
     await sendPromise;
-    expect(
-      buildPendingBubbles(useChatStore.getState().pendingUserMessages, null)[0],
-    ).not.toHaveProperty("uploadProgress");
+    expect(useUploadProgressStore.getState().uploads).toEqual({});
   });
 
   it("gives same-named attachments distinct optimistic ids", async () => {
@@ -9485,278 +9173,6 @@ describe("chatStore — send (file attachments)", () => {
     expect(uploads).toBe(1);
   });
 
-  it.each(["foreground", "background"])(
-    "releases a failed %s upload batch's quota and reuploads its files on retry",
-    async (path) => {
-      seedConversationsCache([conv("conv_active", "running"), conv("conv_existing", "idle")]);
-      useChatStore.setState({
-        conversationId: path === "foreground" ? "conv_existing" : "conv_active",
-        abortController: new AbortController(),
-      });
-      const stored = new Set<string>();
-      const deleted: string[] = [];
-      const posted: unknown[] = [];
-      let uploads = 0;
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-          uploads += 1;
-          if (stored.size === 2) {
-            return mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 });
-          }
-          const id = `file_${uploads}`;
-          stored.add(id);
-          return mockResponse({ id });
-        }
-        if (url.includes("/resources/files/") && init?.method === "DELETE") {
-          const id = url.split("/").at(-1)!;
-          deleted.push(id);
-          stored.delete(id);
-          return mockResponse({ deleted: true });
-        }
-        if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-          posted.push(JSON.parse(init.body as string).data.content);
-        }
-        return defaultFetchHandler(input, init);
-      });
-      const files = ["first.zip", "second.zip", "third.zip"].map(
-        (name) => new File(["content"], name, { type: "application/zip" }),
-      );
-      const submit = async (batch: File[]) => {
-        if (path === "foreground") {
-          await useChatStore.getState().send("read these", "agent_xyz", batch);
-        } else {
-          initChatStore(client);
-          useChatStore.setState({
-            queuedMessages: [
-              {
-                queueId: "q_batch",
-                conversationId: "conv_existing",
-                text: "read these",
-                files: batch,
-              },
-            ],
-          });
-          useChatStore.getState().flushBackgroundQueues();
-          await tick();
-          await tick();
-        }
-      };
-
-      await submit(files);
-
-      expect(uploads).toBe(3);
-      expect(deleted.sort()).toEqual(["file_1", "file_2"]);
-      expect(stored.size).toBe(0);
-      expect(posted).toEqual([]);
-      if (path === "foreground") {
-        expect(useChatStore.getState().blocks).toContainEqual(
-          expect.objectContaining({
-            failedAttachmentSend: expect.objectContaining({ text: "read these" }),
-          }),
-        );
-      } else {
-        expect(conversationRegistry.peek("conv_existing")?.getState().blocks).toContainEqual(
-          expect.objectContaining({
-            failedAttachmentSend: expect.objectContaining({ text: "read these" }),
-          }),
-        );
-      }
-
-      await submit([files[0]!]);
-      await submit([files[1]!]);
-
-      expect(uploads).toBe(5);
-      expect([...stored]).toEqual(["file_4", "file_5"]);
-      expect(posted).toEqual([
-        [
-          { type: "input_file", file_id: "file_4", filename: "first.zip" },
-          { type: "input_text", text: "read these" },
-        ],
-        [
-          { type: "input_file", file_id: "file_5", filename: "second.zip" },
-          { type: "input_text", text: "read these" },
-        ],
-      ]);
-    },
-  );
-
-  it("keeps previously posted attachments when a later upload batch fails", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const uploaded: string[] = [];
-    const deleted: string[] = [];
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-        const name = ((init.body as FormData).get("file") as File).name;
-        uploaded.push(name);
-        if (name === "rejected.zip") {
-          return mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 });
-        }
-        return mockResponse({ id: `file_${uploaded.length}` });
-      }
-      if (url.includes("/resources/files/") && init?.method === "DELETE") {
-        deleted.push(url.split("/").at(-1)!);
-        return mockResponse({ deleted: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const files = ["posted.zip", "new.zip", "rejected.zip"].map(
-      (name) => new File(["content"], name, { type: "application/zip" }),
-    );
-
-    await useChatStore.getState().send("first", "agent_xyz", [files[0]!]);
-    await useChatStore.getState().send("second", "agent_xyz", files);
-    await useChatStore.getState().send("reuse posted", "agent_xyz", [files[0]!]);
-
-    expect(uploaded).toEqual(["posted.zip", "new.zip", "rejected.zip"]);
-    expect(deleted).toEqual(["file_2"]);
-    expect(useChatStore.getState().pendingUserMessages.at(-1)?.content).toContainEqual({
-      type: "input_file",
-      file_id: "file_1",
-      filename: "posted.zip",
-    });
-  });
-
-  it("keeps an overlapping send's attachment when an earlier upload batch fails", async () => {
-    vi.useFakeTimers();
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const deleted: string[] = [];
-    const posted: unknown[] = [];
-    let uploads = 0;
-    let rejectUpload!: () => void;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-        if (((init.body as FormData).get("file") as File).name === "rejected.zip") {
-          return new Promise<Response>((resolve) => {
-            rejectUpload = () =>
-              resolve(
-                mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 }),
-              );
-          });
-        }
-        uploads += 1;
-        return mockResponse({ id: `file_${uploads}` });
-      }
-      if (url.includes("/resources/files/") && init?.method === "DELETE") {
-        deleted.push(url.split("/").at(-1)!);
-        return mockResponse({ deleted: true });
-      }
-      if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        posted.push(JSON.parse(init.body as string).data.content);
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const shared = new File(["content"], "shared.zip", { type: "application/zip" });
-    const rejected = new File(["content"], "rejected.zip", { type: "application/zip" });
-
-    const firstSend = useChatStore.getState().send("first", "agent_xyz", [shared, rejected]);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(rejectUpload).toBeDefined();
-    expect(uploads).toBe(1);
-
-    const secondSend = useChatStore.getState().send("second", "agent_xyz", [shared]);
-    await vi.advanceTimersByTimeAsync(1);
-    await secondSend;
-
-    expect(uploads).toBe(2);
-    expect(posted).toEqual([
-      [
-        { type: "input_file", file_id: "file_2", filename: "shared.zip" },
-        { type: "input_text", text: "second" },
-      ],
-    ]);
-    rejectUpload();
-    await firstSend;
-
-    expect(deleted).toEqual(["file_1"]);
-  });
-
-  it("continues failed-batch cleanup after a deletion fails and preserves the upload error", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const deleted: string[] = [];
-    let uploads = 0;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-        uploads += 1;
-        return uploads === 3
-          ? mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 })
-          : mockResponse({ id: `file_${uploads}` });
-      }
-      if (url.includes("/resources/files/") && init?.method === "DELETE") {
-        const id = url.split("/").at(-1)!;
-        deleted.push(id);
-        return id === "file_1"
-          ? mockResponse({ detail: "Cleanup unavailable" }, { ok: false, status: 503 })
-          : mockResponse({ deleted: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const files = ["first.zip", "second.zip", "third.zip"].map(
-      (name) => new File(["content"], name, { type: "application/zip" }),
-    );
-
-    await useChatStore.getState().send("read these", "agent_xyz", files);
-
-    expect(deleted.sort()).toEqual(["file_1", "file_2"]);
-    expect(useChatStore.getState().blocks).toContainEqual(
-      expect.objectContaining({ type: "error", message: "Attachment quota reached" }),
-    );
-  });
-
-  it("keeps the rejected upload's text and the server's reason in its retry card", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse(
-          {
-            detail:
-              "Unsupported attachment type 'application/zip'. Only images, " +
-              "PDF, and text/code files can be attached.",
-          },
-          { ok: false, status: 415 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const zip = new File([new Uint8Array(4)], "photos.zip", { type: "application/zip" });
-    await useChatStore.getState().send("summarize these photos", "agent_xyz", [zip]);
-
-    const state = useChatStore.getState();
-    // Never reached the server, so nothing is in the transcript's pending queue either.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.blocks.at(-1)).toMatchObject({
-      failedAttachmentSend: {
-        text: "summarize these photos",
-        parts: expect.arrayContaining([{ type: "attachment", file: zip }]),
-      },
-    });
-    const error = state.blocks.at(-1) as { type: string; message: string };
-    expect(error.type).toBe("error");
-    expect(error.message).toContain("Unsupported attachment type 'application/zip'");
-    await retryFailedAttachmentSend("conv_existing", state.blocks.at(-1)!.ctx.itemId);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "summarize these photos",
-      files: [zip],
-    });
-  });
-
   it("keeps quote provenance client-side and returns it with a failed send", async () => {
     const replyDraft: StoredReplyDraft = {
       version: 1,
@@ -9795,6 +9211,11 @@ describe("chatStore — delivered-but-unacked send", () => {
 
   const errorCards = () =>
     useChatStore.getState().blocks.filter((block): block is ErrorBlock => block.type === "error");
+  const pendingNativeIds = () =>
+    useChatStore
+      .getState()
+      .pendingUserMessages.filter((message) => message.nativeSendStartedAtMs !== undefined)
+      .map((message) => message.stableId);
 
   it.each([
     ["message", () => useChatStore.getState().send("summarize the deploy status", "agent_xyz")],
@@ -9901,21 +9322,16 @@ describe("chatStore — delivered-but-unacked send", () => {
       isNativeTerminalSession: true,
     });
     commitMirror("0".repeat(32), "file a single PR");
-    dropEventPosts();
-    await useChatStore.getState().send("file a single PR", "agent_xyz");
-    expect(errorCards()).toEqual([
-      expect.objectContaining({
-        level: "info",
-        unansweredSend: expect.objectContaining({ stableId: expect.any(String) }),
-      }),
-    ]);
+    const stableId = await dropNativeSend("file a single PR");
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
 
-    const stableId = errorCards()[0]!.unansweredSend!.stableId;
     commitMirror("0".repeat(32), "file a single PR");
     commitMirror("1".repeat(32), "file a single PR");
-    expect(errorCards()).toHaveLength(1);
+    expect(pendingNativeIds()).toEqual([stableId]);
     commitNamedMirror("2".repeat(32), "file a single PR", stableId);
     expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([]);
   });
 
   /** Commit a native mirror the server ties to the web send it delivered. */
@@ -9939,7 +9355,10 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
     dropEventPosts();
     await useChatStore.getState().send(text, "agent_xyz");
-    return errorCards().at(-1)!.unansweredSend!.stableId;
+    const post = fetchMock.mock.calls.findLast(
+      ([input, init]) => String(input).endsWith("/events") && init?.method === "POST",
+    );
+    return (JSON.parse(String(post?.[1]?.body)) as { data: { stable_id: string } }).data.stable_id;
   }
 
   function refuseNativeSend(stableId: string): void {
@@ -10006,12 +9425,13 @@ describe("chatStore — delivered-but-unacked send", () => {
       await useChatStore.getState().send("ship it", "agent_xyz");
 
       const [card] = errorCards();
-      requestNativeSendDraft("conv_existing", card!.unansweredSend!.stableId);
       if (status === 400) {
+        requestNativeSendDraft("conv_existing", card!.unansweredSend!.stableId);
         expect(card!.title).toBe("Message could not be delivered");
         expect(takeFailedSendDraft("conv_existing", false)).toMatchObject({ text: "ship it" });
       } else {
-        expect(card).toMatchObject({ title: "Sending…", level: "info" });
+        expect(errorCards()).toEqual([]);
+        expect(pendingNativeIds()).toHaveLength(1);
         expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
       }
     },
@@ -10083,8 +9503,9 @@ describe("chatStore — delivered-but-unacked send", () => {
   );
 
   /** Send "ship it" with its POST held open; returns its stable id and a way to drop the POST. */
-  async function holdNativeSend(): Promise<{
+  async function holdNativeSend(text = "ship it"): Promise<{
     stableId: string;
+    accept: (pendingId?: string) => void;
     drop: () => void;
     refuse: () => void;
     sent: Promise<boolean>;
@@ -10095,6 +9516,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       isNativeTerminalSession: true,
     });
     let drop: (() => void) | undefined;
+    let accept: ((pendingId?: string) => void) | undefined;
     let refuse: (() => void) | undefined;
     let stableId = "";
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
@@ -10103,6 +9525,8 @@ describe("chatStore — delivered-but-unacked send", () => {
           .stable_id;
         return new Promise<Response>((resolve, reject) => {
           drop = () => reject(new TypeError("Load failed"));
+          accept = (pendingId = stableId) =>
+            resolve(mockResponse({ queued: true, forwarded: true, pending_id: pendingId }));
           refuse = () =>
             resolve(
               mockResponse(
@@ -10114,17 +9538,297 @@ describe("chatStore — delivered-but-unacked send", () => {
       }
       return defaultFetchHandler(input, init);
     });
-    const sent = useChatStore.getState().send("ship it", "agent_xyz");
+    const sent = useChatStore.getState().send(text, "agent_xyz");
     await vi.waitFor(() => expect(drop).toBeDefined());
-    return { stableId, drop: drop!, refuse: refuse!, sent };
+    return { stableId, accept: accept!, drop: drop!, refuse: refuse!, sent };
   }
+
+  it("clears a restored draft on a late receipt naming only the pending input", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stableId, accept, sent } = await holdNativeSend();
+    accept("runner_pending");
+    await sent;
+    await vi.advanceTimersByTimeAsync(300_000);
+    requestNativeSendDraft("conv_existing", stableId);
+    expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
+
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "runner_pending",
+      data: { role: "user", content: [{ type: "input_text", text: "ship it" }] },
+    });
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
+  });
+
+  it.each(["accepted", "lost"] as const)(
+    "keeps a received native input queued past the recovery deadline (%s POST reply)",
+    async (reply) => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { stableId, accept, drop, sent } = await holdNativeSend();
+      handleSessionEvent({
+        type: "session_input_sending",
+        pendingId: "runner_pending",
+        sinceMs: null,
+        stableId,
+        received: true,
+      });
+      if (reply === "accepted") accept("runner_pending");
+      else drop();
+      await sent;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(errorCards()).toEqual([]);
+      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+        { stableId, received: true },
+      ]);
+    },
+  );
+
+  it("links a runner-accepted snapshot to a later pending-ID-only receipt", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    onTestFinished(() => {
+      hidden.mockRestore();
+    });
+    const { stableId, drop, sent } = await holdNativeSend();
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(360_000);
+    seedPendingInputs("conv_existing", [
+      {
+        stable_id: stableId,
+        pending_id: "runner_pending",
+        received: true,
+        content: [{ type: "input_text", text: "ship it" }],
+      },
+    ]);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+        { stableId, pendingId: "runner_pending", received: true },
+      ]),
+    );
+    drop();
+    await sent;
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "runner_pending",
+      data: { role: "user", content: [{ type: "input_text", text: "ship it" }] },
+    });
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("does not consume an unanswered send for an independent same-text legacy shell echo", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stableId, drop, sent } = await holdNativeSend("!ls");
+    handleSessionEvent({
+      type: "terminal_command",
+      itemId: "legacy_shell",
+      kind: "input",
+      input: "ls",
+      responseId: "legacy_response",
+      stdout: null,
+      stderr: null,
+    });
+    drop();
+    await sent;
+    expect(pendingNativeIds()).toEqual([stableId]);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(errorCards()).toMatchObject([{ unansweredSend: { stableId } }]);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("retracts a restored draft when a late POST links an already observed pending-ID receipt", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stableId, accept, sent } = await holdNativeSend();
+    await vi.advanceTimersByTimeAsync(300_000);
+    requestNativeSendDraft("conv_existing", stableId);
+    expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "runner_pending",
+      data: { role: "user", content: [{ type: "input_text", text: "ship it" }] },
+    });
+    accept("runner_pending");
+    await sent;
+    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
+  });
+
+  it("waits for a successful readback if the first visibility-return snapshot fails", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    onTestFinished(() => {
+      hidden.mockRestore();
+    });
+    const { stableId, drop, sent } = await holdNativeSend();
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(360_000);
+    let failed = false;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/v1/sessions/conv_existing/items")) {
+        failed = true;
+        return Promise.reject(new TypeError("still offline"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(failed).toBe(true));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
+    seedSession("conv_existing", [
+      { ...userMessage("recovered", "ship it"), web_stable_id: stableId },
+    ]);
+    fetchMock.mockImplementation(defaultFetchHandler);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(pendingNativeIds()).toEqual([]);
+    expect(errorCards()).toEqual([]);
+    drop();
+    await sent;
+  });
+
+  it("shows sending at one minute and settles a native receipt at two minutes", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const startedAt = Date.now();
+    const { stableId, accept, sent } = await holdNativeSend();
+    accept();
+    await sent;
+    await vi.advanceTimersByTimeAsync(60_000 - (Date.now() - startedAt));
+    const [bubble] = buildPendingBubbles(useChatStore.getState().pendingUserMessages, null);
+    render(
+      createElement(
+        QueryClientProvider,
+        { client },
+        createElement(BubbleView, {
+          bubble: bubble!,
+          isLastAssistant: false,
+        }),
+      ),
+    );
+    expect(screen.getByTestId("message-still-sending")).toHaveTextContent("Sending 01:00");
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    commitNamedMirror("native-receipt", "ship it", stableId);
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(useChatStore.getState().blocks).toContainEqual(
+      expect.objectContaining({
+        type: "user_message",
+        ctx: expect.objectContaining({ webStableId: stableId }),
+      }),
+    );
+  });
+
+  it("only offers draft recovery at five minutes after an accepted native POST", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const startedAt = Date.now();
+    const { stableId, accept, sent } = await holdNativeSend();
+    accept();
+    await sent;
+    await vi.advanceTimersByTimeAsync(299_999 - (Date.now() - startedAt));
+    expect(errorCards()).toEqual([]);
+    requestNativeSendDraft("conv_existing", stableId);
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(errorCards()).toMatchObject([{ unansweredSend: { stableId } }]);
+    requestNativeSendDraft("conv_existing", stableId);
+    expect(takeFailedSendDraft("conv_existing", false)).toMatchObject({
+      stableId,
+      nativeDelivery: "unconfirmed",
+    });
+    commitNamedMirror("native-receipt", "ship it", stableId);
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
+  });
+
+  it("reconciles an exact receipt on visibility return before showing any recovery card", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    onTestFinished(() => {
+      hidden.mockRestore();
+    });
+    const { stableId, drop, sent } = await holdNativeSend();
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(errorCards()).toEqual([]);
+    seedSession("conv_existing", [
+      {
+        ...userMessage("native-receipt", "ship it"),
+        web_stable_id: stableId,
+      },
+    ]);
+    const seen = vi.fn();
+    const unsubscribe = useChatStore.subscribe((state) => {
+      if (
+        state.blocks.some(
+          (block) => block.type === "error" && block.unansweredSend?.stableId === stableId,
+        )
+      )
+        seen();
+    });
+    onTestFinished(unsubscribe);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(useChatStore.getState().pendingUserMessages).toEqual([]));
+    expect(seen).not.toHaveBeenCalled();
+    expect(useChatStore.getState().blocks).toContainEqual(
+      expect.objectContaining({
+        type: "user_message",
+        ctx: expect.objectContaining({ webStableId: stableId }),
+      }),
+    );
+    drop();
+    await sent;
+  });
 
   it("keeps a native send pending after the connection drops until its named receipt arrives", async () => {
     const { stableId, drop, sent } = await holdNativeSend();
     drop();
     await sent;
 
-    expect(errorCards()).toMatchObject([{ level: "info", title: "Sending…" }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
     expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
     expect(useChatStore.getState().pendingRetryStableId).toBeNull();
 
@@ -10147,7 +9851,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
     const { stableId, drop, sent } = await holdNativeSend();
 
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(300_000);
     requestNativeSendDraft("conv_existing", stableId);
     expect(takeFailedSendDraft("conv_existing", false)).toMatchObject({
       stableId,
@@ -10167,7 +9871,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       vi.useRealTimers();
     });
     const { stableId, drop, sent } = await holdNativeSend();
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(300_000);
     requestNativeSendDraft("conv_existing", stableId);
     expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
     useChatStore.setState({ sessionStatus: "running", boundAgentId: "agent_xyz" });
@@ -10190,7 +9894,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       clearUnsentSends();
     });
     const { stableId, drop, sent } = await holdNativeSend();
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(300_000);
     requestNativeSendDraft("conv_existing", stableId);
     expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
     const resend = useChatStore.getState().send("ship it", "agent_xyz");
@@ -10213,7 +9917,7 @@ describe("chatStore — delivered-but-unacked send", () => {
         vi.useRealTimers();
       });
       const { stableId, drop, sent } = await holdNativeSend();
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(300_000);
       requestNativeSendDraft("conv_existing", stableId);
       expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
       drop();
@@ -10250,7 +9954,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       clearUnsentSends();
     });
     const { stableId, drop, sent } = await holdNativeSend();
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(300_000);
     requestNativeSendDraft("conv_existing", stableId);
     expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
     refuseNativeSend(stableId);
@@ -10273,7 +9977,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       clearUnsentSends();
     });
     const { stableId, refuse, sent } = await holdNativeSend();
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(300_000);
     requestNativeSendDraft("conv_existing", stableId);
     expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
     refuse();
@@ -10308,7 +10012,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       });
       const sending = useChatStore.getState().send(control, "agent_xyz");
       await vi.waitFor(() => expect(accept).toBeDefined());
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(300_000);
       expect(errorCards()).toEqual([]);
       accept!();
       await sending;
@@ -10344,7 +10048,8 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
     drop();
     await sent;
-    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
     expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
   });
 
@@ -10367,7 +10072,8 @@ describe("chatStore — delivered-but-unacked send", () => {
     drop();
     await sent;
 
-    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
     expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
   });
 
@@ -10378,20 +10084,22 @@ describe("chatStore — delivered-but-unacked send", () => {
 
     commitNamedMirror("mirror_first", "ship it", first);
 
-    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
   });
 
   it("tells identical native sends apart by the send each mirror names", async () => {
     const first = await dropNativeSend("ship it");
     const second = await dropNativeSend("ship it");
-    expect(errorCards()).toHaveLength(2);
+    expect(pendingNativeIds()).toEqual([first, second]);
 
     commitNamedMirror("1".repeat(32), "ship it", second);
-    expect(errorCards().map((card) => card.unansweredSend?.stableId)).toEqual([first]);
+    expect(pendingNativeIds()).toEqual([first]);
     expect(useChatStore.getState().failedSendDraft).toBeNull();
 
     commitNamedMirror("2".repeat(32), "ship it", first);
     expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([]);
   });
 
   it("leaves a native send alone when the mirror names another send with the same words", async () => {
@@ -10405,7 +10113,8 @@ describe("chatStore — delivered-but-unacked send", () => {
 
     commitNamedMirror("1".repeat(32), "ship it", "f".repeat(32));
 
-    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
   });
 
   it("keeps the recoverable send neutral after server uncertainty and identical terminal input", async () => {
@@ -10425,7 +10134,8 @@ describe("chatStore — delivered-but-unacked send", () => {
     commitMirror("independent-terminal-record", "ship it");
 
     expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
-    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
   });
 
   it("keeps a lost retry pending despite a refusal of the previous attempt", async () => {
@@ -10440,16 +10150,11 @@ describe("chatStore — delivered-but-unacked send", () => {
     commitMirror("retry-record", "ship it");
 
     expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
-    expect(errorCards()).toContainEqual(
-      expect.objectContaining({
-        level: "info",
-        unansweredSend: expect.objectContaining({ stableId: retry }),
-      }),
-    );
+    expect(pendingNativeIds()).toEqual([retry]);
   });
 
   it("keeps a turn running when it starts before the native POST drops", async () => {
-    const { drop, sent } = await holdNativeSend();
+    const { stableId, drop, sent } = await holdNativeSend();
     handleSessionEvent({
       type: "session_status",
       conversationId: "conv_existing",
@@ -10459,7 +10164,8 @@ describe("chatStore — delivered-but-unacked send", () => {
     await sent;
 
     expect(useChatStore.getState().sessionStatus).toBe("running");
-    expect(errorCards()).toMatchObject([{ level: "info" }]);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
   });
 
   it("flips a restored draft to delivered and stops the stable-id reuse", () => {
@@ -11063,6 +10769,24 @@ describe("chatStore — stop", () => {
   });
 });
 
+/** Stub whether the session a viewer was moved on from had a loop to stop. */
+function stubLoopStop(hadLoop: boolean | Error, loopSupport: boolean | null = true) {
+  const serverInfo = vi.spyOn(capabilities, "getCachedServerInfo").mockReturnValue({
+    ...capabilities.FALLBACK_SERVER_INFO,
+    session_loops: loopSupport ?? undefined,
+    session_loop_creation: false,
+  });
+  const stop = vi.spyOn(sessionTimersApi, "stopSupersededSessionLoop");
+  if (hadLoop instanceof Error) stop.mockRejectedValue(hadLoop);
+  else stop.mockResolvedValue(hadLoop);
+  const info = vi.spyOn(toast, "info").mockReturnValue("loop-stopped");
+  onTestFinished(() => {
+    stop.mockRestore();
+    info.mockRestore();
+    serverInfo.mockRestore();
+  });
+  return { stop, info };
+}
 describe("chatStore — handleSessionEvent (session.* events)", () => {
   // These cases call `handleSessionEvent` directly, without the stream that
   // normally names the delivering conversation. Bind `conv_abc` — the id their
@@ -11368,6 +11092,72 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(spy).toHaveBeenCalledWith({ queryKey: childSessionsQueryKey("conv_other") });
       expect(spy).toHaveBeenCalledWith({ queryKey: childSessionsQueryKey("conv_new") });
     });
+
+    it.each(["clear", "rewind"] as const)(
+      "stops the source session's loop after /%s and says so",
+      async (reason) => {
+        const { stop, info } = stubLoopStop(true);
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason,
+        });
+        await vi.waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+        expect(stop).toHaveBeenCalledExactlyOnceWith("conv_old");
+        expect(info.mock.calls[0]?.[0]).toBe(
+          "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        );
+      },
+    );
+
+    it.each([
+      ["the session had no loop", false],
+      ["cleanup failed", new Error("Not Found")],
+    ])("says nothing about a loop when %s", async (_, answer) => {
+      const { stop, info } = stubLoopStop(answer);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+      await tick();
+      expect(info).not.toHaveBeenCalled();
+      // The redirect never waits on it.
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it.each([false, null])("redirects without loop cleanup when support is %s", async (support) => {
+      const { stop, info } = stubLoopStop(true, support);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it("leaves a loop alone in a session the viewer is not being moved on from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_current", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_other",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("clearContext", () => {
@@ -11448,6 +11238,46 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
 
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each([
+      ["once, from the reply, when the live redirect was missed", false, 1],
+      ["once more, to no effect, when the live redirect lands after the reply", true, 2],
+    ])("reports the session's stopped loop %s", async (_, lateRedirect, asked) => {
+      const { stop, info } = stubLoopStop(true);
+      // A second ask finds the loop already stopped.
+      stop.mockResolvedValueOnce(true).mockResolvedValue(false);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      answerClear({ queued: false, session_id: "conv_new" })();
+
+      await useChatStore.getState().clearContext();
+      if (lateRedirect) {
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason: "clear",
+        });
+      }
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(asked));
+      await tick();
+
+      expect(stop).toHaveBeenCalledWith("conv_old");
+      expect(info).toHaveBeenCalledTimes(1);
+    });
+
+    it("says nothing about a loop for a clear the viewer switched away from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      const acknowledge = answerClear({ queued: false, session_id: "conv_new" });
+
+      const clearing = useChatStore.getState().clearContext();
+      useChatStore.setState({ conversationId: "conv_other" });
+      acknowledge();
+      await clearing;
+      await tick();
+
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("rewindToPrompt", () => {
@@ -11498,6 +11328,26 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         });
       },
     );
+
+    it.each([
+      ["from its reply", null, 1],
+      ["only once when the live redirect already did", "conv_new", 0],
+    ])("reports the session's stopped loop %s", async (_, pending, asked) => {
+      onTestFinished(() => {
+        clearSessionDrafts();
+        useChatStore.setState({ rewindPrefill: null });
+      });
+      const { stop, info } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: pending });
+      answerRewind(Response.json({ session_id: "conv_new", prompt: "Add parser tests" }));
+
+      await useChatStore.getState().rewindToPrompt("msg_second");
+      await tick();
+
+      expect(stop).toHaveBeenCalledTimes(asked);
+      expect(info).toHaveBeenCalledTimes(asked);
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
 
     it("stays put when the user switched away before the rewind was acknowledged", async () => {
       onTestFinished(() => {
@@ -12568,6 +12418,65 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
 
     it.each([
+      ["failed", false],
+      ["is still waiting", true],
+    ])(
+      "rereads the Files panel once the sandbox is ready, after a read that %s",
+      async (_case, pending) => {
+        // A still-waiting read is answered, with stale data, only after the reread lands.
+        const lateAnswers: (() => void)[] = [];
+        const readBeforeLaunch = () =>
+          pending
+            ? new Promise((resolve) => {
+                lateAnswers.push(() => resolve({ available: false }));
+              })
+            : Promise.reject(new Error("409 "));
+        const observe = (queryKey: string[]) => {
+          const read = vi
+            .fn()
+            .mockImplementationOnce(readBeforeLaunch)
+            .mockResolvedValue({ available: true });
+          const observer = new QueryObserver(client, {
+            queryKey,
+            queryFn: read,
+            staleTime: 60_000,
+          });
+          onTestFinished(observer.subscribe(() => {}));
+          return read;
+        };
+        const keys = [
+          ["workspace-environment", "conv_abc"],
+          ["workspace-changed-files", "conv_abc"],
+          ["workspace-all-files", "conv_abc", ""],
+        ];
+        const reads = keys.map(observe);
+        const otherSessionRead = observe(["workspace-environment", "other-session"]);
+        await tick();
+
+        handleSessionEvent({
+          type: "session_sandbox_status",
+          conversationId: "conv_abc",
+          stage: "ready",
+          error: null,
+        });
+
+        await vi.waitFor(() => {
+          for (const queryKey of keys) {
+            expect(client.getQueryData(queryKey)).toEqual({ available: true });
+          }
+        });
+        expect(lateAnswers).toHaveLength(pending ? keys.length + 1 : 0);
+        for (const answer of lateAnswers) answer();
+        await tick();
+        for (const queryKey of keys) {
+          expect(client.getQueryData(queryKey)).toEqual({ available: true });
+        }
+        for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
+        expect(otherSessionRead).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
       ["clears it when the launch moved on", "provisioning", null],
       ["keeps it while the launch still asks", "action_required", "Sign in."],
     ] as const)(
@@ -12609,12 +12518,12 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         conversationId: "conv_abc",
         stage: "cloning",
         error: null,
-        provider: "arclet",
+        provider: "example-provider",
       });
       expect(useChatStore.getState().sandboxStatus).toEqual({
         stage: "cloning",
         error: null,
-        provider: "arclet",
+        provider: "example-provider",
       });
       expect(useChatStore.getState().runnerLaunchedAt).toBeNull();
     });
@@ -14403,6 +14312,25 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(promoted.stableKey).toBe("pend_1");
     });
 
+    it("keeps a consumed message's origin, so a /loop tick's bubble can be labelled", () => {
+      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        data: {
+          role: "user",
+          origin: "loop",
+          user_authored: true,
+          content: [{ type: "input_text", text: "check CI" }],
+        },
+      });
+
+      const [tickBlock] = useChatStore.getState().blocks as UserMessageBlock[];
+      expect(tickBlock).toMatchObject({ type: "user_message", origin: "loop" });
+    });
+
     it("promotes using server file_ids, replacing 'pending:' placeholders", () => {
       // When the user attaches an image, the optimistic pending block carries
       // a "pending:<filename>" file_id as a placeholder. Once the server
@@ -15012,7 +14940,11 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         itemId: "msg_newer",
         itemType: "message",
         clearedPendingId: "pending_new",
-        data: { role: "user", content: [{ type: "input_text", text: "newer" }] },
+        data: {
+          role: "user",
+          origin: "loop",
+          content: [{ type: "input_text", text: "newer" }],
+        },
       });
 
       const state = useChatStore.getState();
@@ -15023,6 +14955,8 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       const promoted = state.blocks[0] as UserMessageBlock;
       expect(promoted.ctx.itemId).toBe("msg_newer");
       expect(promoted.content).toEqual([{ type: "input_text", text: "newer" }]);
+      // A /loop run's label survives the promotion.
+      expect(promoted.origin).toBe("loop");
     });
 
     it("drops the matched entry by id even when the consumed text was reformatted", () => {
@@ -15129,6 +15063,58 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         { type: "input_text", text: "typed in terminal" },
       ]);
     });
+
+    it.each([
+      ["names no pending entry", null],
+      ["names an entry this client never held", "pending_tick"],
+    ])("a /loop run that %s leaves the user's own pending message alone", (_, cleared) => {
+      // A tick queued behind a busy turn is consumed before the message the user sent
+      // after it. It was never an optimistic bubble here, so the FIFO head is not its.
+      const mine = {
+        tempId: "pend_mine",
+        content: [
+          { type: "input_image" as const, file_id: "file_1", filename: "shot.png" },
+          { type: "input_text" as const, text: "look at this" },
+        ],
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [mine] });
+
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        clearedPendingId: cleared,
+        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
+      });
+
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual([mine]);
+      const [tickBlock] = state.blocks as UserMessageBlock[];
+      expect(tickBlock).toMatchObject({ type: "user_message", origin: "loop" });
+      expect(tickBlock?.content).toEqual([{ type: "input_text", text: "check CI" }]);
+    });
+
+    it("a replayed /loop run leaves the user's own pending message alone", () => {
+      // The run is already committed, e.g. its mirrored item beat this event through the
+      // stream. Acknowledging it again must not drop the message the user has pending.
+      const tickEvent: SessionInputConsumedEvent = {
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        clearedPendingId: null,
+        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+      handleSessionEvent(tickEvent);
+      const mine = { tempId: "pend_mine", content: [{ type: "input_text" as const, text: "hi" }] };
+      useChatStore.setState({ pendingUserMessages: [mine] });
+
+      handleSessionEvent(tickEvent);
+
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual([mine]);
+      expect(state.blocks).toHaveLength(1);
+    });
   });
 
   describe("slash_command (claude-native skill / surfaced command)", () => {
@@ -15233,6 +15219,142 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       );
       expect(useChatStore.getState().pendingUserMessages).toEqual([unrelated]);
     });
+
+    const command = (clearedPendingId: string | null, name = "review"): StreamEvent => ({
+      type: "slash_command",
+      kind: "skill",
+      name,
+      arguments: "the parser",
+      output: null,
+      agentName: "claude-native-ui",
+      clearedPendingId,
+      itemId: "item_slash_named",
+      responseId: "resp_slash_named",
+    });
+    const mine: PendingUserMessage = {
+      tempId: "pend_mine",
+      pendingId: "pending_mine",
+      posted: true,
+      content: [{ type: "input_text", text: "also check the logs" }],
+    };
+    const queuedRun: PendingUserMessage = {
+      tempId: "pending_loop",
+      replayed: true,
+      content: [{ type: "input_text", text: "/review the parser" }],
+    };
+
+    it.each<[string, PendingUserMessage[], string | null]>([
+      // The run has no bubble here, so the message the user sent meanwhile is not its.
+      ["a /loop run recorded as a command", [mine], "pending_loop"],
+      ["a /loop run this tab replayed as pending", [mine, queuedRun], "pending_loop"],
+      ["a command typed in the terminal", [mine], null],
+    ])("%s leaves the user's own pending message alone", (_, pending, cleared) => {
+      useChatStore.setState({ blocks: [], pendingUserMessages: pending });
+
+      handleSessionEvent(command(cleared));
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
+    });
+
+    it("settles the bubble the receipt names, not the oldest one", () => {
+      const typedCommand: PendingUserMessage = {
+        tempId: "pend_command",
+        pendingId: "pending_command",
+        posted: true,
+        content: [{ type: "input_text", text: "/review the parser" }],
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [mine, typedCommand] });
+
+      handleSessionEvent(command("pending_command"));
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
+    });
+
+    it.each(["review", "tools:review"])(
+      "uses only a unique posted local command after correlation expires (%s)",
+      (name) => {
+        const typed = {
+          ...mine,
+          content: [{ type: "input_text" as const, text: "/review the parser" }],
+        };
+        const draft = {
+          ...typed,
+          tempId: "draft",
+          initialDraft: { text: "/review the parser", files: [] },
+        };
+        const inflight = { ...typed, tempId: "inflight", posted: false };
+        useChatStore.setState({ pendingUserMessages: [mine, queuedRun, draft, inflight, typed] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([
+          mine,
+          queuedRun,
+          draft,
+          inflight,
+        ]);
+        // A duplicate receipt cannot settle the next identical submission.
+        useChatStore.setState({ pendingUserMessages: [typed] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+      },
+    );
+
+    it.each(["review", "tools:review"])(
+      "leaves ambiguous duplicates and another author's command alone (%s)",
+      (name) => {
+        const typed = {
+          ...mine,
+          author: "owner@example.com",
+          content: [{ type: "input_text" as const, text: "/review the parser" }],
+        };
+        const later = {
+          ...typed,
+          tempId: "later",
+          pendingId: "pending_later",
+          content: [{ type: "input_text" as const, text: `/${name} the parser` }],
+        };
+        useChatStore.setState({ pendingUserMessages: [typed, later] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed, later]);
+        useChatStore.setState({ settledCommandIds: [], pendingUserMessages: [typed] });
+        handleSessionEvent({
+          ...command(null),
+          name,
+          createdBy: "editor@example.com",
+        } as StreamEvent);
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+      },
+    );
+
+    it("settles a command whose receipt beat its POST acknowledgement", async () => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        pendingUserMessages: [mine],
+      });
+      let resolvePost: (() => void) | null = null;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).endsWith("/v1/sessions/conv_existing/events") &&
+          init?.method === "POST"
+        ) {
+          return new Promise<Response>((resolve) => {
+            resolvePost = () =>
+              resolve(mockResponse({ queued: true, pending_id: "pending_command" }));
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const sending = useChatStore.getState().send("/review the parser", "agent_xyz");
+      await vi.waitFor(() => expect(resolvePost).not.toBeNull());
+
+      // The bubble has no server id yet, so the receipt can't name it: nothing moves.
+      handleSessionEvent(command("pending_command"));
+      expect(useChatStore.getState().pendingUserMessages).toHaveLength(2);
+
+      resolvePost!();
+      await sending;
+      expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
+    });
   });
 
   describe("terminal_command (claude-native !cmd)", () => {
@@ -15261,6 +15383,71 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       ...bubble(`pend_${n}`, text),
       posted: true,
       pendingId: `pending_${n}`,
+    });
+
+    it.each([
+      { submission: { pendingId: "pending_2" }, stableId: undefined },
+      { submission: { pendingId: "pending_2", stableId: "submit_2" }, stableId: "submit_2" },
+    ])(
+      "settles the named submission among identical commands: $submission",
+      ({ submission, stableId }) => {
+        const first = sent(1, "!ls");
+        const second = {
+          ...sent(2, "!ls"),
+          pendingId: stableId ? undefined : "pending_2",
+          stableId,
+        };
+        useChatStore.setState({ pendingUserMessages: [first, second] });
+        const event = { ...shellEvent("input"), submission };
+        handleSessionEvent(event);
+        handleSessionEvent(event);
+        expect(useChatStore.getState().pendingUserMessages).toEqual([first]);
+        handleSessionEvent(receipt("legacy_second", "!ls", "pending_2"));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([first]);
+      },
+    );
+
+    it.each([{}, { pendingId: "another_client" }])(
+      "does not guess from text when submission is %j",
+      (submission) => {
+        const pending = [sent(1, "!ls")];
+        useChatStore.setState({ pendingUserMessages: pending });
+        handleSessionEvent({ ...shellEvent("input"), submission });
+        expect(useChatStore.getState().pendingUserMessages).toEqual(pending);
+      },
+    );
+
+    it.each([true, false])(
+      "settles already-restored send drafts only by stable ID (match: %s)",
+      (matches) => {
+        const stableId = "a".repeat(32);
+        const failed = { conversationId: "conv_existing", stableId, text: "!ls", files: [] };
+        const restored = { ...failed, delivered: false };
+        useChatStore.setState({
+          failedSendDraft: failed,
+          restoredSendDraft: restored,
+          pendingRetryStableId: stableId,
+        });
+        handleSessionEvent({
+          ...shellEvent("input"),
+          submission: { pendingId: "pending_shell", stableId: matches ? stableId : "b".repeat(32) },
+        });
+        const state = useChatStore.getState();
+        expect(state.failedSendDraft).toEqual(matches ? null : failed);
+        expect(state.restoredSendDraft).toEqual({ ...restored, delivered: matches });
+        expect(state.pendingRetryStableId).toBe(matches ? null : stableId);
+      },
+    );
+
+    it("does not give a later same-text receipt credit for a modern shell", () => {
+      useChatStore.setState({ pendingUserMessages: [sent(1, "!ls")] });
+      handleSessionEvent({ ...shellEvent("input"), submission: { pendingId: "pending_1" } });
+      useChatStore.setState({
+        pendingUserMessages: [sent(2, "!ls"), sent(3, "thanks"), sent(4, "more")],
+      });
+      handleSessionEvent(receipt("skipped_second", "!ls", "pending_2"));
+      handleSessionEvent(receipt("thanks", "thanks", "pending_3"));
+      expect(useChatStore.getState().pendingUserMessages).toEqual([sent(4, "more")]);
     });
 
     it("pops the queued bubble whose command was mirrored", () => {
@@ -16797,48 +16984,6 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
     });
   });
 });
-
-const regionSignature = askUserQuestionSignature([
-  { question: "Pick a region", options: [], multiSelect: false },
-]);
-const savedRegionDrafts = new Set<string>();
-
-afterEach(() => {
-  for (const elicitationId of savedRegionDrafts) clearAskUserQuestionDraft(elicitationId);
-  savedRegionDrafts.clear();
-});
-
-function saveRegionDraft(elicitationId: string): void {
-  savedRegionDrafts.add(elicitationId);
-  saveAskUserQuestionDraft(elicitationId, regionSignature, {
-    currentIndex: 0,
-    selections: { "Pick a region": "" },
-    customSelected: { "Pick a region": true },
-    customInputs: { "Pick a region": "eu-west" },
-  });
-}
-
-function elicitationBlock(id: string): ElicitationBlock {
-  return {
-    type: "elicitation",
-    ctx: {
-      agent: null,
-      depth: 0,
-      turn: 0,
-      timestamp: 0,
-      responseId: "resp_1",
-      itemId: null,
-    },
-    elicitationId: id,
-    message: "Approve?",
-    phase: "tool_call",
-    policyName: "test_policy",
-    contentPreview: "",
-    requestedSchema: {},
-    status: "pending",
-    response: null,
-  };
-}
 
 describe("chatStore — submitApproval", () => {
   it("keeps an async question draft visible until success and retryable after failure", async () => {
@@ -20518,7 +20663,6 @@ describe("chatStore — pumpStreamEvents end reasons", () => {
     expect(await done).toBe("aborted");
   });
 });
-
 describe("chatStore — startStreamPump reconnect loop", () => {
   const setState = useChatStore.setState as unknown as Parameters<typeof startStreamPump>[2];
   const getState = useChatStore.getState as unknown as Parameters<typeof startStreamPump>[3];
@@ -22441,7 +22585,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
-  it("clears a pending native send when scrollback finds the only receipt for its lost POST", async () => {
+  it("settles a lost native POST on reconnect when its receipt is older than the visible window", async () => {
     const id = "conv_draft_scrollback";
     const before = userMessage("scrollback_start", "before the gap");
     seedSession(id, [before]);
@@ -22463,16 +22607,13 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     const loop = startStreamPump(id, controller, setState, getState);
     await drainAsync();
     await useChatStore.getState().send("ship it", "agent_xyz");
-    const pendingCard = () =>
-      getState().blocks.find(
-        (block): block is ErrorBlock => block.type === "error" && Boolean(block.unansweredSend),
-      );
-    const stableId = pendingCard()!.unansweredSend!.stableId;
-    expect(getState().pendingUserMessages).toEqual([]);
+    const pending = () =>
+      getState().pendingUserMessages.find((p) => p.nativeSendStartedAtMs !== undefined);
+    const stableId = pending()!.stableId!;
     expect(takeFailedSendDraft(id, false)).toBeNull();
 
-    // No consumed event reaches the stream. Reconnect shows a full window
-    // of newer items, leaving the echoed send reachable only by scrollback.
+    // The reconnect scan can settle the send from an older page while
+    // keeping the visible window on the latest items.
     const mirror = { ...userMessage("scrollback_mirror", "ship it"), web_stable_id: stableId };
     const gap = Array.from({ length: 120 }, (_, index) => gapUser("scrollback_gap", index));
     seedSessionItems(id, [before, mirror, ...gap]);
@@ -22481,11 +22622,11 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(sinks).toHaveLength(2);
     expect(getState().hasMoreHistory).toBe(true);
     expect(getState().blocks.some((block) => block.ctx.itemId === mirror.id)).toBe(false);
-    expect(pendingCard()).toBeDefined();
+    expect(pending()).toBeUndefined();
 
     await useChatStore.getState().loadMoreHistory();
     expect(getState().blocks.some((block) => block.ctx.itemId === mirror.id)).toBe(true);
-    expect(pendingCard()).toBeUndefined();
+    expect(pending()).toBeUndefined();
     expect(getState().pendingRetryStableId).toBeNull();
 
     const last = sinks[1]!;
@@ -24415,6 +24556,154 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     return userMessage(`${prefix}_${idx.toString().padStart(4, "0")}`, `${prefix} ${idx}`);
   }
 
+  it.each([
+    { fetched: "with a visible anchor", fetchedCount: 2 },
+    { fetched: "hidden only", fetchedCount: 1 },
+  ])(
+    "keeps fetched history before a reconnect page that overlaps only live items ($fetched)",
+    async ({ fetchedCount }) => {
+      const [hidden, anchor] = [{ ...gapUser("hidden", 0), is_meta: true }, gapUser("anchor", 0)];
+      // More than a page arrived over the live stream: rendered, but never fetched.
+      const live = Array.from({ length: SESSION_HISTORY_PAGE_SIZE + 5 }, (_, i) =>
+        gapUser("live", i),
+      );
+      const gap = gapUser("gap", 0);
+      // Streamed after the reconnect page was read, so the page doesn't have it.
+      const late = gapUser("late", 0);
+      seedSession("conv_live_gap", [hidden, anchor, ...live]);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_live_gap",
+        abortController: controller,
+        blocks: itemsToBlocks([hidden, anchor, ...live, late]),
+        loadedItemIds: [hidden.id, anchor.id].slice(0, fetchedCount),
+        hasMoreHistory: false,
+        oldestItemId: hidden.id,
+      });
+      const loop = startStreamPump("conv_live_gap", controller, setState, getState);
+      await drainAsync();
+      seedSessionItems("conv_live_gap", [hidden, anchor, ...live, gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      expect(sinks).toHaveLength(2);
+
+      const state = useChatStore.getState();
+      expect(state.loadedItemIds).toEqual([hidden, anchor, ...live, gap].map((item) => item.id));
+      const placed = withUncommittedUserBubbles(
+        buildBubbles(state.blocks, state.activeResponse),
+        [],
+        [
+          {
+            pendingId: "pending_first",
+            content: [],
+            precedingItemIds: [hidden.id],
+            followingItemIds: [anchor.id],
+          },
+        ],
+        null,
+        [],
+        orderedTranscriptItemIds(state.loadedItemIds, state.blocks),
+      );
+      expect(
+        placed.slice(0, 2).map((bubble) => (bubble.kind === "user" ? bubble.itemId : null)),
+      ).toEqual(["pending_first", anchor.id]);
+
+      const last = sinks[1]!;
+      last.push("data: [DONE]\n\n");
+      last.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
+
+  it("keeps a streamed thought exactly once when its answer is still streaming across a reconnect", async () => {
+    const question = gapUser("question", 0);
+    const thought = {
+      id: "rs_gap",
+      type: "reasoning",
+      status: "completed",
+      response_id: "resp_gap",
+      content: [{ type: "reasoning_text", text: "plan the answer\n" }],
+      summary: [],
+    } as ConversationItem;
+    seedSession("conv_thought_gap", [question]);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: "conv_thought_gap",
+      abortController: controller,
+      blocks: itemsToBlocks([question]),
+    });
+    const loop = startStreamPump("conv_thought_gap", controller, setState, getState);
+    await drainAsync();
+    const first = sinks[0]!;
+    first.push(sse("response.created", { id: "resp_gap", status: "in_progress", output: [] }));
+    first.push(sse("response.reasoning.started", {}));
+    first.push(sse("response.reasoning_text.delta", { delta: "plan the answer\n" }));
+    first.push(sse("response.output_item.done", { item: thought }));
+    first.push(sse("response.output_text.delta", { delta: "Answer so far" }));
+    await drainAsync();
+    expect(useChatStore.getState().activeResponse?.state).toBe("streaming");
+
+    // The answer is still streaming when the connection drops; history now holds the thought.
+    seedSessionItems("conv_thought_gap", [question, thought]);
+    first.error();
+    await drainAsync();
+    expect(sinks).toHaveLength(2);
+    const thoughts = useChatStore
+      .getState()
+      .blocks.filter(
+        (block) =>
+          (block.type === "reasoning_chunk" && block.text.includes("plan the answer")) ||
+          (block.type === "reasoning_block" && block.reasoningText.includes("plan the answer")),
+      );
+    expect(thoughts).toHaveLength(1);
+
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it.each([5, 100])(
+    "retains hidden item ids after a reconnect gap of %i items",
+    async (gapLength) => {
+      const preGap = Array.from({ length: 30 }, (_, index) => gapUser("pre_hidden", index));
+      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
+      seedSession("conv_hidden_gap", preGap);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_hidden_gap",
+        abortController: controller,
+        blocks: itemsToBlocks(windowItems),
+        loadedItemIds: windowItems.map((item) => item.id),
+        hasMoreHistory: true,
+        oldestItemId: windowItems[0]!.id,
+      });
+      const loop = startStreamPump("conv_hidden_gap", controller, setState, getState);
+      await drainAsync();
+      const gap = Array.from({ length: gapLength }, (_, index) => ({
+        ...gapUser("gap_hidden", index),
+        ...(index === gapLength - 2 ? { is_meta: true } : {}),
+      }));
+      seedSessionItems("conv_hidden_gap", [...preGap, ...gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      const expected = gapLength > 80 ? gap.slice(-INITIAL_WINDOW_ITEMS) : [...windowItems, ...gap];
+      expect(useChatStore.getState().loadedItemIds).toEqual(expected.map((item) => item.id));
+      expect(
+        useChatStore.getState().blocks.some((block) => block.ctx.itemId === gap.at(-2)!.id),
+      ).toBe(false);
+      sinks[1]!.push("data: [DONE]\n\n");
+      sinks[1]!.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
+
   it("backfills a multi-page disconnect gap until it reaches the rendered transcript", async () => {
     // 30 committed items; the rendered window is the newest 20.
     const preGap = Array.from({ length: 30 }, (_, i) => gapUser("pre", i));
@@ -24583,6 +24872,99 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   });
 
   it.each([
+    {
+      path: "ordinary backfill",
+      gapLength: 5,
+      submission: { pending_id: "pending_shell", stable_id: "a".repeat(32) },
+      clears: true,
+    },
+    {
+      path: "the fresh-window fallback",
+      gapLength: 100,
+      submission: { pending_id: "pending_shell" },
+      clears: true,
+    },
+    // Settles legacy (`submission: undefined`) and outside-window shell records on reconnect,
+    // while direct-terminal records (`submission: {}`) stay unclaimed.
+    { path: "legacy history", gapLength: 5, submission: undefined, clears: true },
+    { path: "direct terminal history", gapLength: 100, submission: {}, clears: false },
+    {
+      path: "an input before the fresh history window",
+      gapLength: 101,
+      submission: { pending_id: "pending_shell" },
+      clears: true,
+      shellFirst: true,
+    },
+  ])(
+    "recovers a shell submission by identity through $path",
+    async ({ gapLength, submission, clears, ...placement }) => {
+      const id = `conv_shell_identity_${gapLength}`;
+      const preGap = Array.from({ length: 30 }, (_, i) => gapUser("pre", i));
+      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
+      seedSession(id, preGap);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      const queued = (tempId: string) => ({
+        tempId,
+        content: [{ type: "input_text" as const, text: "!ls" }],
+      });
+      const later = queued("pending_later");
+      const pending = [queued("pending_shell"), later];
+      useChatStore.setState({
+        conversationId: id,
+        abortController: controller,
+        isNativeTerminalSession: true,
+        blocks: itemsToBlocks(windowItems),
+        pendingUserMessages: pending,
+        hasMoreHistory: true,
+        oldestItemId: windowItems[0]!.id,
+      });
+      const loop = startStreamPump(id, controller, setState, getState);
+      await drainAsync();
+      const shell: ConversationItem = {
+        id: "shell_gap",
+        response_id: "resp_shell",
+        status: "completed",
+        type: "terminal_command",
+        kind: "input",
+        input: "ls",
+        submission,
+      };
+      const gap = Array.from({ length: gapLength - 1 }, (_, i) => ({
+        ...gapUser("gap", i),
+        role: "assistant" as const,
+      }));
+      const shellFirst = "shellFirst" in placement && placement.shellFirst;
+      seedSessionItems(id, [...preGap, ...(shellFirst ? [shell, ...gap] : [...gap, shell])]);
+      sinks[0]!.error();
+      await drainAsync();
+      const expected = clears ? [later] : pending;
+      expect(useChatStore.getState().pendingUserMessages).toEqual(expected);
+      expect(useChatStore.getState().blocks.filter((b) => b.ctx.itemId === shell.id)).toHaveLength(
+        shellFirst ? 0 : 1,
+      );
+      if (shellFirst) {
+        await useChatStore.getState().loadMoreHistory();
+        expect(useChatStore.getState().blocks.some((b) => b.ctx.itemId === shell.id)).toBe(true);
+        expect(useChatStore.getState().pendingUserMessages).toEqual(expected);
+      }
+      if (clears)
+        handleSessionEvent({
+          type: "session_input_consumed",
+          itemId: "legacy_shell",
+          itemType: "message",
+          clearedPendingId: "pending_shell",
+          data: { role: "user", content: [{ type: "input_text", text: "!ls" }] },
+        });
+      expect(useChatStore.getState().pendingUserMessages).toEqual(expected);
+      sinks[1]!.push("data: [DONE]\n\n");
+      sinks[1]!.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
+
+  it.each([
     { path: "ordinary backfill", gapLength: 5 },
     { path: "the fresh-window fallback", gapLength: 100 },
   ])("recovers the sending timer by pending id through $path", async ({ gapLength }) => {
@@ -24685,7 +25067,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     { snapshot: "a stale snapshot", serverHasInput: false },
     { snapshot: "a fresh snapshot", serverHasInput: true },
   ])(
-    "ignores an early received frame through a reconnect with $snapshot, then commits the send once",
+    "retains an early native receipt through a reconnect with $snapshot, then commits the send once",
     async ({ serverHasInput }) => {
       const id = "conv_early_received";
       seedSession(id, []);
@@ -24724,8 +25106,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         },
         id,
       );
-      // Ignored: no bubble carries that pending id before the POST returns.
-      expect(useChatStore.getState().pendingUserMessages).toEqual([sent]);
+      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+        { tempId: sent!.tempId, pendingId: "pending_early", received: true },
+      ]);
 
       seedPendingInputs(
         id,
@@ -24752,8 +25135,11 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await sendPromise;
       const [posted] = useChatStore.getState().pendingUserMessages;
       expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-      expect(posted).toMatchObject({ tempId: sent!.tempId, pendingId: "pending_early" });
-      expect(posted).not.toHaveProperty("received");
+      expect(posted).toMatchObject({
+        tempId: sent!.tempId,
+        pendingId: "pending_early",
+        received: true,
+      });
       handleSessionEvent(
         {
           type: "session_input_consumed",
@@ -25627,6 +26013,80 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       setSessionHost(id, null);
     });
 
+    it.each([
+      { replayedLoop: false, humanCommitted: false, replayedHuman: true },
+      { replayedLoop: true, humanCommitted: false, replayedHuman: true },
+      { replayedLoop: true, humanCommitted: true, replayedHuman: false },
+      { replayedLoop: true, humanCommitted: true, replayedHuman: true },
+    ])(
+      "reconciles a /loop gap (replayed loop: $replayedLoop, human committed: $humanCommitted, replayed human: $replayedHuman)",
+      async ({ replayedLoop, humanCommitted, replayedHuman }) => {
+        workspaceMode();
+        const id = "conv_rekey_loop";
+        const before = userMessage("loop_pre", "before the gap");
+        seedSession(id, [before]);
+        const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
+        routeKeyedStreamOpens({ snapshotExtras: extras });
+        const controller = new AbortController();
+        const queued = replayedLoop
+          ? [
+              {
+                tempId: "pending_loop",
+                replayed: true,
+                origin: "loop",
+                content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+              },
+            ]
+          : [];
+        const waiting = replayedHuman
+          ? {
+              tempId: "pending_waiting",
+              replayed: true,
+              content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+            }
+          : postedBubble("pending_waiting", "check\r\nCI");
+        const mine = postedBubble("pend_mine", "still on its way");
+        useChatStore.setState({
+          conversationId: id,
+          abortController: controller,
+          blocks: itemsToBlocks([before]),
+          pendingUserMessages: [...queued, waiting, mine],
+        });
+
+        const loop = startStreamPump(id, controller, setState, getState);
+        try {
+          await drainAsync();
+
+          // The run was delivered while this stream sat on the wrong replica.
+          const run = { ...userMessage("loop_gap", "[attachment]\ncheck\nCI"), origin: "loop" };
+          const committed = humanCommitted
+            ? [userMessage("human_gap", "[attachment]\ncheck\nCI")]
+            : [];
+          seedSessionItems(id, [before, run, ...committed]);
+          extras.set(id, {
+            host_id: "host_b",
+            pending_inputs: humanCommitted
+              ? []
+              : [{ pending_id: "pending_waiting", content: waiting.content }],
+          });
+          setSessionHost(id, "host_b");
+          await drainAsync(50);
+
+          // Each delivered input settles once; a later local send stays pending.
+          const state = useChatStore.getState();
+          expect(state.pendingUserMessages).toEqual(humanCommitted ? [mine] : [waiting, mine]);
+          expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([
+            before.id,
+            run.id,
+            ...committed.map((item) => item.id),
+          ]);
+        } finally {
+          await teardown(controller, loop);
+          setSessionHost(id, null);
+        }
+      },
+    );
+
     it("forces gap reconciliation when the host is learned while the first open is still pending", async () => {
       workspaceMode();
       const id = "conv_rekey_pending_open";
@@ -25964,12 +26424,9 @@ describe("pending initial prompt transport", () => {
   it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
     const heard: string[] = [];
     const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
-    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
     setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
     stop();
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
     expect(heard).toEqual(["conv_listened"]);
     expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");
@@ -26210,6 +26667,137 @@ describe("chatStore — live delta streaming (claude-native)", () => {
     expect(useChatStore.getState().blocks.filter((b) => b.type === "text_chunk")).toEqual([]);
 
     controller.abort();
+  });
+
+  it("keeps every chunk in order when a frame's chunks commit together", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_order",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_order");
+    sink.push(sse("response.created", { id: "resp_o", status: "in_progress", output: [] }));
+    const chunks = ["# Title\n\n", "- one ", "- two ", "```py\n", "x = 1\n", "```\n"];
+    chunks.forEach((chunk, index) => sink.push(nativeDelta("m1", index, chunk, false)));
+    await tick();
+    manual.fire();
+
+    expect(provisional()).toMatchObject({
+      fullText: chunks.join(""),
+      streamIndex: chunks.length - 1,
+      hasCodeBlocks: true,
+    });
+    expect(provisional()?.previewInterrupted).toBeUndefined();
+
+    sink.push(nativeDelta("m1", chunks.length, "done", true));
+    await tick();
+    expect(provisional()?.fullText).toBe(`${chunks.join("")}done`);
+    controller.abort();
+  });
+
+  it("commits a frame's later chunks in one store update", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_frame",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_frame");
+    sink.push(nativeDelta("m1", 0, "a ", false));
+    await tick();
+    // The first chunk paints without waiting for a frame.
+    expect(provisional()?.fullText).toBe("a ");
+
+    let commits = 0;
+    const unsubscribe = useChatStore.subscribe(() => {
+      commits += 1;
+    });
+    for (const [index, chunk] of ["b ", "c ", "d "].entries()) {
+      sink.push(nativeDelta("m1", index + 1, chunk, false));
+    }
+    await tick();
+    expect(commits).toBe(0);
+    manual.fire();
+    unsubscribe();
+    expect(commits).toBe(1);
+    expect(provisional()?.fullText).toBe("a b c d ");
+    controller.abort();
+  });
+
+  it("lands buffered chunks before the authoritative item replaces the preview", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_buffered_done",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_buffered_done");
+    sink.push(sse("response.created", { id: "resp_d", status: "in_progress", output: [] }));
+    sink.push(nativeDelta("m1", 0, "one ", false));
+    sink.push(nativeDelta("m1", 1, "two ", false));
+    sink.push(nativeDelta("m1", 2, "three", false));
+    const seen: string[] = [];
+    const unsubscribe = useChatStore.subscribe(() => {
+      const text = provisional()?.fullText;
+      if (text !== undefined) seen.push(text);
+    });
+    sink.push(messageDone("ci_1", "resp_d", "one two three", "m1"));
+    await tick();
+    manual.fire();
+    unsubscribe();
+
+    // The buffered chunks land before the item, which replaces the preview
+    // without a later frame recreating it.
+    expect(seen).toContain("one two three");
+    expect(provisional()).toBeUndefined();
+    const text = useChatStore.getState().blocks.filter((b) => b.type === "text_done");
+    expect(text).toHaveLength(1);
+    expect(text[0]).toMatchObject({ ctx: { itemId: "ci_1" }, fullText: "one two three" });
+    controller.abort();
+  });
+
+  it("shows the text before an approval card without waiting for a frame", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_card",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller } = startPump("conv_live_card");
+    sink.push(sse("response.created", { id: "resp_c", status: "in_progress", output: [] }));
+    sink.push(nativeDelta("m1", 0, "a ", false));
+    sink.push(nativeDelta("m1", 1, "b ", false));
+    sink.push(nativeDelta("m1", 2, "c ", false));
+    sink.push(elicitationReq("elicit_card"));
+    await tick();
+
+    // No frame has fired: the card's arrival alone must land the text before it.
+    const blocks = useChatStore.getState().blocks;
+    const textAt = blocks.findIndex((b) => b.ctx.itemId === "live:m1");
+    const cardAt = blocks.findIndex((b) => b.type === "elicitation");
+    expect(provisional()?.fullText).toBe("a b c ");
+    expect(cardAt).toBeGreaterThan(-1);
+    expect(textAt).toBeLessThan(cardAt);
+    controller.abort();
+  });
+
+  it("never lands a released conversation's chunks in the one bound after it", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_released",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_released");
+    sink.push(sse("response.created", { id: "resp_r", status: "in_progress", output: [] }));
+    sink.push(nativeDelta("m1", 0, "a ", false));
+    sink.push(nativeDelta("m1", 1, "b ", false));
+    await tick();
+
+    conversationRegistry.release("conv_live_released");
+    useChatStore.setState({ conversationId: "conv_live_next", blocks: [] });
+    manual.fire();
+    controller.abort();
+    await tick();
+
+    expect(useChatStore.getState().conversationId).toBe("conv_live_next");
+    expect(provisional()).toBeUndefined();
   });
 
   it("marks a skipped native chunk until the authoritative message arrives", async () => {
@@ -28890,17 +29478,13 @@ describe("chatStore — client-side message queue", () => {
         useChatStore.getState().steerAllQueuedMessages("conv_abc");
         await vi.waitFor(() => expect(posted).toContain("third"));
         const state = useChatStore.getState();
-        if (phase === "upload") {
-          expect(state.queuedMessages).toEqual([]);
-          expect(state.blocks).toContainEqual(
-            expect.objectContaining({
-              ctx: expect.objectContaining({ itemId: failed.stableId }),
-              failedAttachmentSend: expect.objectContaining({ text: failed.text }),
-            }),
-          );
-        } else {
-          expect(state.queuedMessages).toEqual([{ ...failed, requiresRetry: true }]);
-        }
+        expect(state.queuedMessages).toEqual([
+          expect.objectContaining({
+            queueId: failed.queueId,
+            text: failed.text,
+            requiresRetry: true,
+          }),
+        ]);
         expect(useChatStore.getState().failedSendDraft).toBeNull();
       },
     );
@@ -29565,15 +30149,16 @@ describe("chatStore — background cross-session flush", () => {
     await tick();
     await tick();
 
-    // The failure belongs to the background chat and can't automatically resend.
+    // The failure belongs to the background queue row until retried.
     expect(events).toBe(0);
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-    expect(conversationRegistry.peek("conv_bg")?.getState().blocks).toContainEqual(
-      expect.objectContaining({
-        ctx: expect.objectContaining({ itemId: "background_send" }),
-        failedAttachmentSend: expect.objectContaining({ text: "with-image" }),
-      }),
-    );
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      {
+        queueId: "q_1",
+        stableId: "background_send",
+        text: "with-image",
+        requiresRetry: true,
+      },
+    ]);
   });
 
   it("does not re-upload an attachment when a retry follows a post-phase failure", async () => {
@@ -29668,18 +30253,20 @@ describe("chatStore — background cross-session flush", () => {
     await vi.waitFor(() => expect(answer).toBeDefined());
     await useChatStore.getState().switchTo("conv_upload");
     const [bubble] = useChatStore.getState().pendingUserMessages;
-    expect(bubble?.uploadProgress?.filename).toBe(file.name);
-    useChatStore.getState().cancelUploadingSend(bubble!.tempId);
+    const uploadKey = Object.keys(useUploadProgressStore.getState().uploads).find((key) =>
+      key.startsWith(`${bubble!.tempId}/`),
+    )!;
+    expect(useUploadProgressStore.getState().uploads[uploadKey]?.name).toBe(file.name);
+    useUploadProgressStore.getState().uploads[uploadKey]!.cancel!();
     answer(mockResponse({ id: "file_photo", name: file.name }));
     await tick();
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     expect(state.queuedMessages).toEqual([]);
-    expect(state.failedSendDraft).toMatchObject({
-      text: "queued image",
-      files: [file],
-      replaceComposer: true,
-    });
+    expect(state.failedUploads).toMatchObject([
+      { tempId: bubble!.tempId, uploadFailure: { message: "Upload cancelled" } },
+    ]);
+    expect(state.failedSendDraft).toBeNull();
     expect(
       fetchMock.mock.calls.some(
         ([url, init]) => String(url).endsWith("/events") && init?.method === "POST",
@@ -31014,6 +31601,56 @@ describe("a send cut off by a reload", () => {
     expect(takeFailedSendDraft(id, false)).toBeNull();
   });
 
+  it("restores a recent native send as one timed bubble after a reload", async () => {
+    const id = "conv_reload";
+    const stableId = "stable_reload_pending";
+    const started = Date.now() - 60_000;
+    seedSession(id, []);
+    seedPendingInputs(id, [
+      {
+        pending_id: "server_pending",
+        stable_id: stableId,
+        content: [{ type: "input_text", text: "ship it" }],
+        sending_since_ms: started + 59_000,
+      },
+    ]);
+    rememberUnsentSend(id, {
+      stableId,
+      text: "ship it",
+      authorId: "user_a",
+      awaitingDelivery: true,
+      nativeSendStartedAtMs: started,
+      deliveryDeadline: started + 300_000,
+    });
+
+    await useChatStore.getState().switchTo(id);
+    expect(buildPendingBubbles(useChatStore.getState().pendingUserMessages, null)).toMatchObject([
+      { itemId: "server_pending", stableId, sendingSinceMs: started },
+    ]);
+    expect(useChatStore.getState().blocks).toEqual([]);
+    requestNativeSendDraft(id, stableId);
+    expect(takeFailedSendDraft(id, false)).toBeNull();
+  });
+
+  it("keeps recovery when an exact-ID history item has no native delivery proof", async () => {
+    const id = "conv_reload";
+    const stableId = "stable_reload_delivered";
+    const started = Date.now() - 60_000;
+    seedSession(id, [{ ...userMessage("settled", "ship it"), id: stableId }]);
+    rememberUnsentSend(id, {
+      stableId,
+      text: "ship it",
+      authorId: "user_a",
+      awaitingDelivery: true,
+      nativeSendStartedAtMs: started,
+      deliveryDeadline: started + 300_000,
+    });
+    await useChatStore.getState().switchTo(id);
+    expect(useChatStore.getState().pendingUserMessages).toMatchObject([{ stableId }]);
+    expect(useChatStore.getState().blocks).toEqual([]);
+    expect(peekUnsentSend(id)?.stableId).toBe(stableId);
+  });
+
   it("retains both refused sends on a snapshot and keeps either draft while the composer is occupied", async () => {
     const id = "conv_reload";
     const stableIds = ["first", "second"];
@@ -31646,6 +32283,74 @@ describe("a send cut off by a reload", () => {
     expect(peekQueuedSends("conv_reload").map((send) => send.stableId)).toEqual(["stable_held"]);
   });
 
+  it.each([
+    { identified: true, remaining: "none" },
+    { identified: false, remaining: "none" },
+    { identified: true, remaining: "unsent" },
+    { identified: false, remaining: "unsent" },
+    { identified: true, remaining: "queued" },
+    { identified: false, remaining: "queued" },
+    { identified: false, remaining: "none", delivery: "event" },
+    { identified: false, remaining: "none", delivery: "history" },
+  ])(
+    "filters delivered shells before reload restoration ($identified, $remaining)",
+    async ({ identified, remaining, ...timing }) => {
+      const delivery = "delivery" in timing ? timing.delivery : "snapshot";
+      const stableId = "a".repeat(32);
+      const unresolvedId = "b".repeat(32);
+      const shell: ConversationItem = {
+        id: "terminal_mirror",
+        response_id: "resp_shell",
+        type: "terminal_command",
+        status: "completed",
+        kind: "input",
+        input: "echo hello",
+        submission: { pending_id: "pending_shell", stable_id: stableId },
+      };
+      seedSession("conv_reload", delivery === "snapshot" ? [shell] : []);
+      rememberUnsentSend("conv_reload", { stableId, text: "!echo hello", authorId: "user_a" });
+      const unresolved = { stableId: unresolvedId, text: "still unsent", authorId: "user_a" };
+      if (remaining === "unsent") rememberUnsentSend("conv_reload", unresolved);
+      if (remaining === "queued") rememberQueuedSends("conv_reload", [unresolved]);
+      let identityChanged: (() => void) | undefined;
+      if (!identified) {
+        vi.mocked(getCurrentUserId).mockReturnValue(null);
+        vi.mocked(subscribeIdentity).mockImplementationOnce((listener) => {
+          identityChanged = listener;
+          return () => {};
+        });
+      }
+      await useChatStore.getState().switchTo("conv_reload");
+      if (!identified) {
+        expect(useChatStore.getState().failedSendDraft).toBeNull();
+        if (delivery === "event") {
+          handleSessionEvent({
+            type: "terminal_command",
+            kind: "input",
+            itemId: "terminal_mirror",
+            responseId: "resp_shell",
+            input: "echo hello",
+            stdout: null,
+            stderr: null,
+            submission: { pendingId: "pending_shell", stableId },
+          });
+        } else if (delivery === "history") {
+          useChatStore.setState({ blocks: itemsToBlocks([shell]) });
+        }
+        vi.mocked(getCurrentUserId).mockReturnValue("user_a");
+        identityChanged!();
+      }
+      if (remaining === "none") expect(useChatStore.getState().failedSendDraft).toBeNull();
+      else
+        expect(useChatStore.getState().failedSendDraft).toMatchObject({
+          text: "still unsent",
+          stableId: unresolvedId,
+        });
+      expect(peekUnsentSends("conv_reload")).toEqual([]);
+      expect(peekQueuedSends("conv_reload")).toEqual([]);
+    },
+  );
+
   it("drops a send the snapshot shows persisted", async () => {
     seedSession("conv_reload", [
       { ...userMessage("resp_reload", "rerun the failing test"), id: "stable_reload" },
@@ -32212,14 +32917,12 @@ describe("chatStore — viewing marker queuing and inclusion", () => {
       viewingBaseDraft: retryInitial.viewingBaseDraft,
       viewingEligible: true,
     });
-    const failedCard = useChatStore
-      .getState()
-      .blocks.find((block) => block.type === "error" && block.failedAttachmentSend);
-    expect(failedCard).toMatchObject({
-      failedAttachmentSend: { text: "describe shot", viewingEligible: true },
-    });
+    const failedUpload = useChatStore.getState().failedUploads[0];
+    expect(failedUpload?.uploadFailure).toBeDefined();
     writeViewingMarkerMode("hidden");
-    await retryFailedAttachmentSend(convId, failedCard!.ctx.itemId);
+    failedUpload!.uploadFailure!.retry();
+    await vi.waitFor(() => expect(useChatStore.getState().failedUploads).toEqual([]));
+    await vi.waitFor(() => expect(posted).toHaveLength(7));
 
     // 6. Mixed inline + tray attachment + `@session` hint places `[Viewing: ...]` once before hint and keeps tray file last.
     writeViewingMarkerMode("checked");

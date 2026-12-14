@@ -109,4 +109,54 @@ describe("ChatTasksPreview", () => {
     const { container } = render(<ChatTasksPreview conversationId="c" tasks={view(TODOS)} />);
     expect(container.firstElementChild).toHaveClass("chat-tasks-preview");
   });
+
+  it("shows the lead state's semantic glyph and Paused label when idle", () => {
+    const plan = journalPlan(0, ["deploy"]);
+    const statuses = [
+      journalEntry(1, { kind: "status", step: "deploy", content: { status: "started", text: "" } }),
+    ];
+    const progress = stepProgress(planSteps(plan), statuses, false);
+    render(
+      <ChatTasksPreview
+        conversationId="c"
+        tasks={view([], {
+          plan,
+          progress,
+          native: false,
+          sessionWorking: false,
+          paused: "Paused",
+        })}
+      />,
+    );
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview.textContent).toBe("Tasks0/1·Paused: deploy");
+    expect(preview.querySelector("svg.lucide-circle-pause")).not.toBeNull();
+  });
+
+  it("shows Queued with Clock glyph when a queued step leads", () => {
+    const plan = journalPlan(0, ["hold"]);
+    const statuses = [
+      journalEntry(1, {
+        kind: "status",
+        step: "hold",
+        content: { status: "queued", text: "Wait for child slot" },
+      }),
+    ];
+    const progress = stepProgress(planSteps(plan), statuses, false);
+    render(
+      <ChatTasksPreview
+        conversationId="c"
+        tasks={view([], {
+          plan,
+          progress,
+          native: false,
+          sessionWorking: false,
+          paused: null,
+        })}
+      />,
+    );
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview.textContent).toBe("Tasks0/1·Queued: hold");
+    expect(preview.querySelector("svg.lucide-clock")).not.toBeNull();
+  });
 });

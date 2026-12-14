@@ -1,4 +1,4 @@
-import { useState, type ReactElement, type ReactNode } from "react";
+import { useRef, useState, type ReactElement, type ReactNode } from "react";
 
 import { HelpTip } from "@/components/HelpTip";
 import { AgentNameTag, nonNativeAgentKind } from "@/components/AgentNameTag";
@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import type { AgentControlsSnapshot } from "@/lib/agentControlsApi";
 import { interfaceText } from "@/lib/interfaceText";
 import { Link } from "@/lib/routing";
+import { uiLanguage } from "@/lib/uiLanguage";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredOwn, LayeredTable, type LayeredTableProps } from "@/components/LayeredTable";
 import { SettingsFormRow } from "@/components/SettingsFields";
@@ -15,7 +16,6 @@ import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/ha
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
-import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -129,15 +129,22 @@ export interface AgentDefaultsTableProps {
   linkToDetails?: boolean;
   visibleHostId?: string;
   foldUnavailable?: boolean;
-  detail?: { harness: string; host: string; readOnly?: boolean; cellOnly?: boolean };
+  detail?: {
+    harness: string;
+    host: string;
+    readOnly?: boolean;
+    cellOnly?: boolean;
+    settingsOwned?: boolean;
+  };
   onEditAgentPermissions?: (harness: string) => void;
   onEditAgentModels?: (harness: string) => void;
-  onChange: (table: CallingDefaultsTable) => void;
-  onLoadCatalog?: (host: string, harness: string) => void;
+  onChange: (table: CallingDefaultsTable, before: CallingDefaultsTable) => void | Promise<void>;
+  onRefreshCatalog?: (host: string | undefined, harness: string) => Promise<void>;
 }
 
 function AgentLayerEditor({
   trigger,
+  master,
   title,
   field,
   harness,
@@ -148,11 +155,10 @@ function AgentLayerEditor({
   header,
   acpHarness,
   startOnlyEffort,
-  catalogError,
+  onRefreshCatalog,
   hostWins,
   skipped,
   canPromote,
-  onOpen,
   onSave,
   onClear,
   onPromote,
@@ -160,6 +166,7 @@ function AgentLayerEditor({
   onClearBelow,
 }: {
   trigger: ReactElement;
+  master: CallingDefaultsTable;
   title: string;
   field: AgentField;
   harness: string;
@@ -170,26 +177,44 @@ function AgentLayerEditor({
   header: boolean;
   acpHarness?: boolean;
   startOnlyEffort?: boolean;
-  catalogError?: string | null;
+  onRefreshCatalog?: () => Promise<void>;
   hostWins?: boolean;
   skipped: (value: string) => string[];
   canPromote: boolean;
-  onOpen: () => void;
-  onSave: (value: string | null, hostWins?: boolean) => void;
-  onClear: () => void;
-  onPromote: (value: string) => void;
+  onSave: (value: string | null, hostWins: boolean, before: CallingDefaultsTable) => void;
+  onClear: (before: CallingDefaultsTable) => void;
+  onPromote: (value: string, before: CallingDefaultsTable) => void;
   belowCount: number;
-  onClearBelow: () => void;
+  onClearBelow: (before: CallingDefaultsTable) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const openedMaster = useRef(master);
   const [value, setValue] = useState(initial ?? "");
   const [marked, setMarked] = useState(hostWins ?? false);
-  const [custom, setCustom] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const effective = value || inherited;
   const skippedRows = header && effective ? skipped(effective) : [];
-  const valid =
-    !value ||
-    (field === "model" ? !/\s/.test(value) : options.some((option) => option.value === value));
+  const offered = options.some((option) => option.value === value);
+  const valid = !value || offered || (field === "model" && value === initial);
+  const missingModel =
+    field === "model" && !!effective && !options.some((option) => option.value === effective);
+  const savedModelLabel =
+    field === "model" && options.length === 0
+      ? value
+      : interfaceText("modelCatalogUnlisted", { model: value });
+  const refresh = async () => {
+    if (!onRefreshCatalog) return;
+    setRefreshing(true);
+    setRefreshFailed(false);
+    try {
+      await onRefreshCatalog();
+    } catch {
+      setRefreshFailed(true);
+    } finally {
+      setRefreshing(false);
+    }
+  };
   const selectOptions = [
     {
       key: "__inherit__",
@@ -199,9 +224,7 @@ function AgentLayerEditor({
           : ""
       }`,
     },
-    ...(value && !options.some((option) => option.value === value)
-      ? [{ key: value, label: `Unavailable (${value})`, disabled: true }]
-      : []),
+    ...(value && !offered ? [{ key: value, label: savedModelLabel, disabled: true }] : []),
     ...options.map((option) => ({
       key: option.value,
       label: option.label,
@@ -215,34 +238,34 @@ function AgentLayerEditor({
       open={open}
       onOpenChange={(next) => {
         if (next) {
+          openedMaster.current = master;
           setValue(initial ?? "");
           setMarked(hostWins ?? false);
-          setCustom(!!initial && !options.some((option) => option.value === initial));
-          onOpen();
+          setRefreshFailed(false);
         }
         setOpen(next);
       }}
       from={from}
       savedHere={initial !== undefined && initial === inherited}
       onUseInherited={() => {
-        onSave(null, marked);
+        onSave(null, marked, openedMaster.current);
         setOpen(false);
       }}
       useInheritedLabel="Use inherited"
       clearBelowCount={belowCount}
       onClearBelow={() => {
-        onClearBelow();
+        onClearBelow(openedMaster.current);
         setOpen(false);
       }}
       onClear={() => {
-        onClear();
+        onClear(openedMaster.current);
         setOpen(false);
       }}
       actions={
-        canPromote && effective ? (
+        canPromote && effective && (field !== "model" || valid) ? (
           <LayeredEditorAction
             onClick={() => {
-              onPromote(effective);
+              onPromote(effective, openedMaster.current);
               setOpen(false);
             }}
           >
@@ -259,7 +282,7 @@ function AgentLayerEditor({
             size="sm"
             disabled={!valid}
             onClick={() => {
-              onSave(value || null, marked);
+              onSave(value || null, marked, openedMaster.current);
               setOpen(false);
             }}
           >
@@ -277,16 +300,30 @@ function AgentLayerEditor({
           {field === "speed" && ["claude-native", "claude-sdk"].includes(harness) && (
             <ClaudeFastModeHelp />
           )}
+          {onRefreshCatalog && (
+            <Button
+              {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "refreshCellCatalog")}
+              type="button"
+              variant="ghost"
+              size="sm"
+              loading={refreshing}
+              onClick={() => void refresh()}
+            >
+              {interfaceText("modelCatalogRefresh")}
+            </Button>
+          )}
         </span>
-        {catalogError && <span className="text-sm text-muted-foreground">{catalogError}</span>}
-        {field === "model" && (custom || options.length === 0) ? (
-          <Input
-            aria-label="Model"
-            value={value}
-            placeholder={inherited || "Agent's default"}
-            onChange={(event) => setValue(event.target.value.trim())}
-          />
-        ) : field !== "permission" && options.length > COMBOBOX_OPTION_THRESHOLD ? (
+        {field === "model" && (options.length === 0 || refreshFailed) && (
+          <span role="status" className="text-sm text-muted-foreground">
+            {interfaceText("modelCatalogUnavailable")}
+          </span>
+        )}
+        {missingModel && options.length > 0 && !value && inherited && (
+          <span className="text-sm text-muted-foreground">
+            {interfaceText("modelCatalogUnlisted", { model: inherited })}
+          </span>
+        )}
+        {field !== "permission" && options.length > COMBOBOX_OPTION_THRESHOLD ? (
           <Combobox
             mode="select"
             options={selectOptions}
@@ -313,9 +350,9 @@ function AgentLayerEditor({
                   ? ` (${options.find((option) => option.value === inherited)?.label ?? inherited})`
                   : ""}
               </SelectItem>
-              {value && !options.some((option) => option.value === value) && (
+              {value && !offered && (
                 <SelectItem value={value} disabled>
-                  Unavailable ({value})
+                  {savedModelLabel}
                 </SelectItem>
               )}
               {options.map((option) => (
@@ -332,11 +369,6 @@ function AgentLayerEditor({
           {acpPermissionOptionDescription(options.find((option) => option.value === value) ?? {})}
         </p>
       )}
-      {field === "model" && options.length > 0 && (
-        <LayeredEditorAction onClick={() => setCustom(!custom)}>
-          {custom ? "Choose a model" : "Enter another model"}
-        </LayeredEditorAction>
-      )}
       {hostWins !== undefined && (
         <label className="flex min-h-11 items-center justify-between gap-3 text-sm">
           <span>Host wins</span>
@@ -348,7 +380,7 @@ function AgentLayerEditor({
       )}
       {!valid && (
         <p role="alert" className="text-sm text-destructive">
-          Choose an available value{field === "model" ? " without spaces" : ""}.
+          Choose an available value.
         </p>
       )}
     </LayeredEditor>
@@ -374,7 +406,7 @@ export function AgentDefaultsTable({
   onEditAgentPermissions,
   onEditAgentModels,
   onChange,
-  onLoadCatalog,
+  onRefreshCatalog,
 }: AgentDefaultsTableProps) {
   const [selectedField, setSelectedField] = useState<AgentField>("permission");
   const [undo, setUndo] = useState<{
@@ -382,6 +414,7 @@ export function AgentDefaultsTable({
     after: CallingDefaultsTable;
   } | null>(null);
   const [status, setStatus] = useState("");
+  const saving = useRef(false);
   const field = fixedField ?? selectedField;
   const hostList = hosts.filter((host) => host.host_id !== "*");
   const harnesses = groupAgentHarnesses(
@@ -409,6 +442,7 @@ export function AgentDefaultsTable({
   const models = (row: string, col?: string) => [
     ...new Map(
       catalog(row, col)
+        .filter((item) => field !== "model" || !item.error)
         .flatMap((item) => item.models)
         .map((item) => [item.id, item]),
     ).values(),
@@ -485,13 +519,34 @@ export function AgentDefaultsTable({
       );
     return fullAccess ? <span className="text-destructive">{labelText}</span> : labelText;
   };
-  function save(next: CallingDefaultsTable, message = "Saved") {
-    setUndo({ before: master, after: next });
-    onChange(next);
-    setStatus(message);
+  function apply(next: CallingDefaultsTable, before: CallingDefaultsTable, completed: () => void) {
+    if (saving.current) return;
+    saving.current = true;
+    setStatus("Saving…");
+    const finish = () => {
+      saving.current = false;
+      completed();
+    };
+    const fail = (error: unknown) => {
+      saving.current = false;
+      setStatus(error instanceof Error ? error.message : String(error));
+    };
+    try {
+      const writing = onChange(next, before);
+      if (writing) void writing.then(finish, fail);
+      else finish();
+    } catch (error) {
+      fail(error);
+    }
+  }
+  function save(next: CallingDefaultsTable, message = "Saved", before = master) {
+    apply(next, before, () => {
+      setUndo({ before, after: next });
+      setStatus(message);
+    });
   }
   function undoSave() {
-    if (!undo) return;
+    if (!undo || saving.current) return;
     const changed = Object.keys(undo.after).filter(
       (host) => !sameCallingHost(undo.before[host], undo.after[host]),
     );
@@ -500,12 +555,17 @@ export function AgentDefaultsTable({
       setUndo(null);
       return;
     }
-    onChange({
-      ...master,
-      ...Object.fromEntries(changed.map((host) => [host, undo.before[host] ?? {}])),
-    });
-    setUndo(null);
-    setStatus("Undone");
+    apply(
+      {
+        ...master,
+        ...Object.fromEntries(changed.map((host) => [host, undo.before[host] ?? {}])),
+      },
+      master,
+      () => {
+        setUndo(null);
+        setStatus("Undone");
+      },
+    );
   }
   function renderEditor(at: LayeredLevel, trigger: ReactElement) {
     const header = at.level === "corner" || at.level === "col";
@@ -578,6 +638,7 @@ export function AgentDefaultsTable({
             : `${label(row)} on ${hostLabel(col)}`;
     return (
       <AgentLayerEditor
+        master={master}
         key={field}
         trigger={trigger}
         title={title}
@@ -593,7 +654,11 @@ export function AgentDefaultsTable({
         options={options}
         header={header}
         acpHarness={isAcpHarness(row, capabilities)}
-        catalogError={at.level === "cell" ? catalog(row, col)[0]?.error : undefined}
+        onRefreshCatalog={
+          field === "model" && onRefreshCatalog
+            ? () => onRefreshCatalog(col === "*" ? undefined : col, row)
+            : undefined
+        }
         startOnlyEffort={
           field === "effort" &&
           isAcpHarness(row, capabilities) &&
@@ -617,9 +682,19 @@ export function AgentDefaultsTable({
           hostList.filter((host) => agentConfiguredOnHost(row, host, capabilities)).length > 1
         }
         belowCount={below.length}
-        onClearBelow={() => {
-          let next = master;
-          for (const level of below)
+        onClearBelow={(before) => {
+          let next = before;
+          for (const level of levelsBelow(callingDefaultsLayers(before), at)) {
+            const [host, harness] = callingLevelKeys(level);
+            if (
+              before[host]?.[harness]?.[field] === undefined &&
+              !(
+                field === "permission" &&
+                level.level === "col" &&
+                before[host]?.[harness]?.host_wins
+              )
+            )
+              continue;
             next = setCallingLayer(
               next,
               level,
@@ -627,21 +702,15 @@ export function AgentDefaultsTable({
               null,
               field === "permission" && level.level === "col" ? false : undefined,
             );
-          save(next, "Cleared values below");
+          }
+          save(next, "Cleared values below", before);
         }}
-        onOpen={() => {
-          if (!header)
-            for (const host of hostList.filter(
-              (candidate) => col === "*" || col === candidate.host_id,
-            ))
-              onLoadCatalog?.(host.host_id, row);
-        }}
-        onSave={(value, marked) => {
-          let next = setCallingLayer(master, at, field, value, marked);
+        onSave={(value, marked, before) => {
+          let next = setCallingLayer(before, at, field, value, marked);
           if (field === "model" && at.level === "cell") {
-            const own = master[col]?.[row];
+            const own = before[col]?.[row];
             const choices = models(row, col);
-            if (own?.effort)
+            if (own?.effort && value !== (own.model ?? null))
               next = setCallingLayer(
                 next,
                 at,
@@ -650,26 +719,32 @@ export function AgentDefaultsTable({
               );
             if (
               own?.speed &&
+              value !== (own.model ?? null) &&
               sessionModeHandler(row, "speed", capabilities) === "codex-service-tier"
             )
               next = setCallingLayer(next, at, "speed", reconcileSpeed(own.speed, choices, value));
           }
-          save(next);
+          save(next, "Saved", before);
         }}
-        onClear={() =>
+        onClear={(before) =>
           save(
-            setCallingLayer(master, at, field, null, at.level === "col" ? false : undefined),
+            setCallingLayer(before, at, field, null, at.level === "col" ? false : undefined),
             "Cleared",
+            before,
           )
         }
-        onPromote={(value) =>
-          save(promoteCallingValueOnAllHosts(master, row, field, value), "Saved on all hosts")
+        onPromote={(value, before) =>
+          save(
+            promoteCallingValueOnAllHosts(before, row, field, value),
+            "Saved on all hosts",
+            before,
+          )
         }
       />
     );
   }
   if (detail) {
-    const { harness: row, host: col, readOnly, cellOnly = false } = detail;
+    const { harness: row, host: col, readOnly, cellOnly = false, settingsOwned } = detail;
     if (
       (field === "model" && !callingDefaultHasModels(row, capabilities)) ||
       (field !== "model" && optionsFor(row, col).length === 0 && !master[col]?.[row]?.[field])
@@ -687,6 +762,7 @@ export function AgentDefaultsTable({
           renderEditor(
             { level: "cell", row, col },
             <Button
+              data-settings-row-action={settingsOwned ? "edit" : undefined}
               variant="outline"
               size="sm"
               className="h-auto min-h-6 max-w-full justify-start py-0.5 text-left whitespace-normal"
@@ -726,12 +802,18 @@ export function AgentDefaultsTable({
             onChange={setSelectedField}
           />
         )}
-        <HelpTip label="About agent defaults">
+        <HelpTip
+          label="About agent defaults"
+          data-settings-control={
+            linkToDetails ? `${AGENT_CALLING_DEFAULTS_ENTRY.id}:defaultsHelp` : undefined
+          }
+        >
           A cell beats its headers. The agent row beats an unmarked host; Host wins reverses those
           headers. A project can override these in its settings.
         </HelpTip>
       </div>
       <LayeredTable
+        settingsAgents={linkToDetails}
         label={`${FIELDS.find((item) => item.value === field)?.label} defaults`}
         cornerLabel={field === "permission" ? "All agents" : "Agent"}
         cornerDetail={
@@ -787,7 +869,9 @@ export function AgentDefaultsTable({
                   row,
                   agentSettingsHost(row, hostList, visibleHostId, capabilities),
                 )}
-                aria-label={`${label(row)} details`}
+                {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentLink", {
+                  runtime: label(row),
+                })}
                 aria-description={kind ?? undefined}
                 className="flex min-h-11 min-w-0 items-center justify-between gap-1 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 componentId="settings.agents.detail"
@@ -801,9 +885,16 @@ export function AgentDefaultsTable({
                 {canEditPermissions && (
                   <button
                     type="button"
-                    aria-label={interfaceText("agentControlsEditAgentPermissions", {
-                      agent: label(row),
-                    })}
+                    {...(linkToDetails
+                      ? settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentModels", {
+                          runtime: label(row),
+                          variant: uiLanguage === "zh-CN" ? "permissionsZh" : "permissions",
+                        })
+                      : {
+                          "aria-label": interfaceText("agentControlsEditAgentPermissions", {
+                            agent: label(row),
+                          }),
+                        })}
                     title={interfaceText("agentControlsEditAgentPermissions", {
                       agent: label(row),
                     })}
@@ -820,9 +911,16 @@ export function AgentDefaultsTable({
                 {canEditModels && (
                   <button
                     type="button"
-                    aria-label={interfaceText("agentControlsEditAgentModels", {
-                      agent: label(row),
-                    })}
+                    {...(linkToDetails
+                      ? settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentModels", {
+                          runtime: label(row),
+                          variant: uiLanguage === "zh-CN" ? "modelsZh" : undefined,
+                        })
+                      : {
+                          "aria-label": interfaceText("agentControlsEditAgentModels", {
+                            agent: label(row),
+                          }),
+                        })}
                     title={interfaceText("agentControlsEditAgentModels", {
                       agent: label(row),
                     })}

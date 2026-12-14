@@ -29,7 +29,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
@@ -38,11 +38,11 @@ import httpx
 from fastapi import (
     HTTPException,
     Request,
-    UploadFile,
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
+from starlette.datastructures import UploadFile
 
 from omnigent.calling_defaults import resolve_calling
 from omnigent.codex_approval_modes import (
@@ -97,6 +97,7 @@ from omnigent.harness_plugins import (
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.member_snapshot import (
     MEMBER_LABEL_KEY_MAX_CHARS,
@@ -144,7 +145,13 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
-from omnigent.server import presence, session_live_state, session_pull_requests, shutdown_state
+from omnigent.server import (
+    background_session_titles,
+    presence,
+    session_live_state,
+    session_pull_requests,
+    shutdown_state,
+)
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_parked_elicitations,
@@ -152,6 +159,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -249,6 +257,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _KIMI_NATIVE_HARNESS,
     _LABEL_VALUE_MAX_LEN,
     _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_AT_LABEL_KEY,
     _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
     _LAST_TASK_ERROR_CODE_LABEL_KEY,
     _LAST_TASK_ERROR_DELIVERY_ATTEMPT_ID_LABEL_KEY,
@@ -363,6 +372,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.session_default_modes import CODEX_NATIVE_PERMISSION_DEFAULT_ARGS
@@ -396,6 +406,7 @@ from omnigent.stores.conversation_store import (
     is_artifact_link_key,
     is_codex_permission_observation_label_key,
     is_touched_label_key,
+    muted_label_key,
     touched_label_key,
 )
 from omnigent.stores.file_store import FileStore
@@ -406,6 +417,7 @@ from omnigent.stores.usage_hours_store import (
     record_turn_usage,
     usage_hours_recorder,
 )
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -1695,6 +1707,7 @@ def _store_background_task_tally(
     else:
         _session_background_task_count_cache.pop(session_id, None)
         _session_background_tasks_cache.pop(session_id, None)
+    session_live_state.note_shell_count(session_id, count)
 
 
 def _set_background_tasks(
@@ -3316,6 +3329,10 @@ def _record_daily_cost(
     if conv is None or delta_usd <= 0:
         return
     owner = _session_owner_authority(conv, conversation_store)
+    from omnigent.server.session_hooks import notify_cost_delta
+
+    # Also for sessions without an owner grant, such as a single-user server's.
+    notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
     if owner is None:
         return
     from omnigent.db.account_authority import target_account_scope
@@ -3400,6 +3417,179 @@ def _record_usage_hours(
         _logger.warning("usage_hours attribution failed; continuing the turn", exc_info=True)
 
 
+def _project_usage_owner_authority(
+    conv: Conversation | None,
+    conversation_store: ConversationStore,
+    *,
+    root_id: str | None = None,
+) -> Any | None:
+    """Resolve the owner-level authority for per-project usage attribution.
+
+    Requires an explicit owner grant (never a lower-level share grant) on the
+    session or, for sub-agents without their own owner grant, on its live root.
+    """
+    if conv is None:
+        return None
+    owner = conversation_store.get_session_owner_authority(conv.id, owner_only=True)
+    effective_root = root_id if root_id is not None else conv.root_conversation_id
+    if owner is None and effective_root and effective_root != conv.id:
+        owner = conversation_store.get_session_owner_authority(effective_root, owner_only=True)
+    return owner
+
+
+def _resolve_live_child_root_and_project(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    committed_project_id: str | None,
+) -> tuple[str | None, str]:
+    """Resolve the live root id and project id at the failure-isolated rollup boundary.
+
+    Top-level sessions use the ``project_id`` captured under the usage write lock
+    with zero additional reads. Child sessions re-read their current root so a
+    committed succession updates both inherited project and owner attribution.
+    """
+    is_child = conv.parent_conversation_id is not None or (
+        bool(conv.root_conversation_id) and conv.root_conversation_id != conv.id
+    )
+    if not is_child:
+        return conv.root_conversation_id, committed_project_id or ""
+    live_conv = conversation_store.get_conversation(conv.id)
+    live_root_id = (
+        live_conv.root_conversation_id if live_conv is not None else conv.root_conversation_id
+    )
+    own_project = (
+        committed_project_id
+        if committed_project_id
+        else (live_conv.project_id if live_conv is not None else conv.project_id)
+    )
+    if own_project:
+        return live_root_id, own_project
+    if live_root_id and live_root_id != conv.id:
+        root = conversation_store.get_conversation(live_root_id)
+        if root is not None and root.project_id:
+            return live_root_id, root.project_id
+    return live_root_id, ""
+
+
+def _project_usage_target(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    project_id: str | None,
+) -> tuple[str, Any, str] | None:
+    """Resolve ``(owner_id, generation, project_id)`` for a per-project rollup write.
+
+    :returns: ``None`` when the session has no owning account and the server is
+        not in local single-user mode.
+    """
+    live_root_id, resolved_project = _resolve_live_child_root_and_project(
+        conv, conversation_store, project_id
+    )
+    owner = _project_usage_owner_authority(conv, conversation_store, root_id=live_root_id)
+    if owner is not None:
+        return owner.user_id, owner.generation, resolved_project
+    from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+
+    if not local_single_user_enabled():
+        return None
+    return RESERVED_USER_LOCAL, None, resolved_project
+
+
+def _record_project_usage(
+    conv: Conversation | None,
+    conversation_store: ConversationStore,
+    *,
+    model: str | None,
+    growth: TokenGrowth,
+    cost_usd: float,
+    priced: bool,
+    project_id: str | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
+) -> None:
+    """Add one turn's usage delta to the per-project daily rollup table.
+
+    Never raises into the turn: recording usage is bookkeeping, and a store
+    or attribution-lookup failure must not fail the request that produced the usage.
+    """
+    if conv is None:
+        return
+    if not (growth.any() or growth.total_tokens) and (not priced or cost_usd <= 0):
+        return
+    try:
+        store = (
+            project_usage_store
+            if project_usage_store is not None
+            else conversation_store.project_usage_store
+        )
+        if store is None:
+            return
+        target = _project_usage_target(conv, conversation_store, project_id)
+        if target is None:
+            return
+        owner_id, generation, resolved_project = target
+        from omnigent.db.account_authority import target_account_scope
+
+        with target_account_scope(owner_id, generation):
+            store.add_growth(
+                owner=owner_id,
+                project_id=resolved_project,
+                model=model or "",
+                session_id=conv.id,
+                growth=growth,
+                cost_usd=cost_usd,
+                priced=priced,
+            )
+    except Exception:  # noqa: BLE001 — bookkeeping must never fail the turn
+        _logger.warning(
+            "usage_project_days attribution failed; continuing the turn", exc_info=True
+        )
+
+
+def _record_project_active_time(
+    session_id: str,
+    seconds: int,
+    conversation_store: ConversationStore,
+    *,
+    ended_at: float | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
+) -> None:
+    """Add one finished turn's running time to its project's day in the usage rollup.
+
+    The turn counts on the UTC day it ended. Never raises: running time is
+    bookkeeping and must not fail the status edge that reported it.
+
+    :param session_id: Session whose running period just ended.
+    :param seconds: Length of the running period.
+    :param conversation_store: Store used to resolve the session's project and owner.
+    :param ended_at: Epoch seconds the period ended; defaults to now.
+    :param project_usage_store: Rollup store; defaults to the conversation store's.
+    """
+    if seconds <= 0:
+        return
+    try:
+        store = (
+            project_usage_store
+            if project_usage_store is not None
+            else conversation_store.project_usage_store
+        )
+        if store is None:
+            return
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            return
+        target = _project_usage_target(conv, conversation_store, conv.project_id)
+        if target is None:
+            return
+        owner_id, generation, resolved_project = target
+        end = ended_at if ended_at is not None else time.time()
+        day = datetime.fromtimestamp(end, tz=UTC).date().isoformat()
+        from omnigent.db.account_authority import target_account_scope
+
+        with target_account_scope(owner_id, generation):
+            store.add_active_seconds(owner_id, resolved_project, day, int(seconds))
+    except Exception:  # noqa: BLE001 — bookkeeping must never fail the status edge
+        _logger.warning("usage_project_days running time failed; continuing", exc_info=True)
+
+
 def _record_native_hours(
     conv: Conversation | None,
     conversation_store: ConversationStore,
@@ -3412,6 +3602,7 @@ def _record_native_hours(
     price_ref: str | None = None,
     tokens_by_model_reported: bool,
     token_growth_by_model: Mapping[str, TokenGrowth],
+    project_id: str | None = None,
 ) -> None:
     """Record one native report's growth as hourly rows.
 
@@ -3465,6 +3656,15 @@ def _record_native_hours(
                 priced=True,
                 price_ref=price_ref,
             )
+            _record_project_usage(
+                conv,
+                conversation_store,
+                model=token_model,
+                growth=growth,
+                cost_usd=cost_growth if carries_cost else 0.0,
+                priced=True,
+                project_id=project_id,
+            )
         if priced and cost_growth > 0 and not attributed:
             # The active model has no token growth of its own this report, so
             # the cost needs a row: a model switch mid-run, or a statusLine
@@ -3477,6 +3677,15 @@ def _record_native_hours(
                 cost_usd=cost_growth,
                 priced=True,
                 price_ref=price_ref,
+            )
+            _record_project_usage(
+                conv,
+                conversation_store,
+                model=active or None,
+                growth=TokenGrowth(),
+                cost_usd=cost_growth,
+                priced=True,
+                project_id=project_id,
             )
         return
     growth = TokenGrowth(
@@ -3508,6 +3717,15 @@ def _record_native_hours(
         cost_usd=cost_growth,
         priced=priced,
         price_ref=price_ref,
+    )
+    _record_project_usage(
+        conv,
+        conversation_store,
+        model=model,
+        growth=growth,
+        cost_usd=cost_growth,
+        priced=priced,
+        project_id=project_id,
     )
 
 
@@ -4367,6 +4585,16 @@ async def _persist_external_permission_mode_change(
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import (
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+
+    if role_requires_approval(conv.labels):
+        role_permission_args("claude-native", mode)
+        role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
+
     # Legacy forwarders omit provenance; their reports may be passive startup
     # observations, so only explicitly observed transitions add a launch flag.
     initial_observation = body.data.get("initial_observation", True)
@@ -4554,7 +4782,7 @@ async def _persist_external_codex_approval_mode_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
-    runner_router: RunnerRouter | None,
+    runner_router: RunnerRouter | None = None,
 ) -> None:
     """Keep producer readback separate from legacy explicit control fields."""
     if "permission_observation" in body.data:
@@ -4606,6 +4834,16 @@ async def _persist_external_codex_approval_mode_change(
             f"{sorted(CODEX_NATIVE_PERMISSION_VALUES)}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import (
+        role_codex_report_args,
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+
+    is_role = role_requires_approval(conv.labels)
+    if is_role and raw_mode is not None:
+        role_permission_args("codex-native", raw_mode)
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(
@@ -4614,6 +4852,9 @@ async def _persist_external_codex_approval_mode_change(
             )
         try:
             permission_args = _validate_terminal_launch_args(raw_args)
+            if is_role:
+                permission_args = role_codex_report_args(conv.labels, permission_args or [])
+                role_relaunch_args("codex-native", conv.labels, conv.terminal_launch_args)
             terminal_launch_args = _validate_terminal_launch_args(
                 _merge_codex_permission_launch_args(
                     conv.terminal_launch_args, permission_args or []
@@ -4624,6 +4865,10 @@ async def _persist_external_codex_approval_mode_change(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        if is_role:
+            terminal_launch_args = role_relaunch_args(
+                "codex-native", conv.labels, terminal_launch_args
+            )
         if conv.terminal_launch_args != terminal_launch_args:
             await asyncio.to_thread(
                 conversation_store.update_conversation,
@@ -4958,9 +5203,9 @@ def _publish_external_conversation_item(
 
     :param session_id: Session/conversation identifier.
     :param item: Persisted conversation item.
-    :param cleared_pending_id: For a native user message, the id of the
-        optimistic pending-input entry the caller drained for it (so
-        clients drop that bubble by id), or ``None``. The drain happens
+    :param cleared_pending_id: For a native user message or slash command,
+        the id of the optimistic pending-input entry the caller drained for
+        it (so clients drop that bubble by id), or ``None``. The drain happens
         at the persist site — see :func:`_persist_external_conversation_item`
         — because it also folds the entry's file blocks into the durable
         item before append.
@@ -4992,6 +5237,10 @@ def _publish_external_conversation_item(
     payload = event.model_dump()
     if message_id is not None:
         payload["message_id"] = message_id
+    if item.type == _SLASH_COMMAND_TYPE:
+        # A command has no consumed receipt, so its item names the queued entry it
+        # settles: ``None`` when no client queued it (typed in the terminal).
+        payload["cleared_pending_id"] = cleared_pending_id
     session_stream.publish(session_id, payload)
 
 
@@ -5411,6 +5660,9 @@ def _parse_external_conversation_item(
     # Cap a native tool result so a multi-MB output isn't persisted + broadcast as one frame.
     if item_type == "function_call_output" and isinstance(item_data.get("output"), str):
         item_data = {**item_data, "output": cap_tool_output(item_data["output"])}
+    if item_type == "terminal_command":
+        # Only the pending-input drain can establish submission ownership.
+        item_data = {key: value for key, value in item_data.items() if key != "submission"}
     try:
         data = parse_item_data(item_type, {"type": item_type, **item_data})
     except (ValueError, TypeError) as exc:
@@ -7070,7 +7322,18 @@ def _note_running_edge(session_id: str, previous_status: str | None, status: str
     :param status: The incoming status.
     """
     if status in ("idle", "failed"):
-        _session_running_since_cache.pop(session_id, None)
+        started = _session_running_since_cache.pop(session_id, None)
+        if started is not None:
+            ended = int(time.time())
+            store = session_live_state.conversation_store()
+            if store is not None and ended > started:
+                session_live_state.submit_bookkeeping(
+                    "project_active_time",
+                    partial(_record_project_active_time, ended_at=float(ended)),
+                    session_id,
+                    ended - started,
+                    store,
+                )
         return
     if status not in ("running", "waiting") or previous_status in ("running", "waiting"):
         return
@@ -7209,9 +7472,11 @@ def _publish_status(
     else:
         _session_background_agents_cache.pop(session_id, None)
     if status == "idle" and previous_status in ("running", "waiting") and persist_live_status:
-        # A turn can open or merge a PR while nobody watches; refresh what the server
-        # stores. Stops and archives publish idle without persisting it, and skip this.
+        # A turn can open or merge a PR while nobody watches, and the first turn's
+        # reply can name a session better than its first message did. Stops and
+        # archives publish idle without persisting it, and skip both.
         session_pull_requests.notify_turn_end(session_id)
+        background_session_titles.notify_turn_end(session_id)
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.
@@ -7380,6 +7645,7 @@ def reconcile_orphaned_running_status(
     )
     if not conversation_store.settle_orphaned_live_status(session_id, stale_before):
         return False
+    session_live_state.note_liveness_edge(session_id)
     if interrupted is not None and host_session_recoverer is not None:
         host_session_recoverer.record_interruption(interrupted)
         if host_session_recoverer.enabled(interrupted.host_id):
@@ -7497,6 +7763,7 @@ async def _persist_session_status_error_labels(
     # must not leak onto a later, unclassified one.
     updates = (
         {
+            _LAST_TASK_ERROR_AT_LABEL_KEY: str(int(time.time())),
             _LAST_TASK_ERROR_CODE_LABEL_KEY: _truncate_label(error.code),
             _LAST_TASK_ERROR_MESSAGE_LABEL_KEY: _truncate_error_message_label(error.message),
             _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY: _truncate_label(agent_name or ""),
@@ -7514,6 +7781,7 @@ async def _persist_session_status_error_labels(
         }
         if error is not None
         else {
+            _LAST_TASK_ERROR_AT_LABEL_KEY: "",
             _LAST_TASK_ERROR_CODE_LABEL_KEY: "",
             _LAST_TASK_ERROR_MESSAGE_LABEL_KEY: "",
             _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY: "",
@@ -7565,9 +7833,21 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
     raw_error_code = labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY)
     raw_error_message = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY)
     if raw_error_code and raw_error_message:
+        from omnigent.router_refusal import (
+            ROUTER_QUOTA_EXHAUSTED_CODE,
+            sanitize_router_error_fields,
+        )
+        from omnigent.runner.launch_failure import turn_error_display_message
+
+        classified = classify_native_turn_error(raw_error_code, raw_error_message)
+        message = (
+            turn_error_display_message(classified, raw_error_message)
+            if classified == ROUTER_QUOTA_EXHAUSTED_CODE
+            else raw_error_message
+        )
         error: dict[str, str] = {
-            "code": classify_native_turn_error(raw_error_code, raw_error_message),
-            "message": raw_error_message,
+            "code": classified,
+            "message": message,
         }
         for key, label in (
             ("agent_name", _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY),
@@ -7581,6 +7861,8 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
             value = labels.get(label)
             if value:
                 error[key] = value
+        if (sanitized := sanitize_router_error_fields(error)) is not None:
+            return {k: v for k, v in sanitized.items() if isinstance(v, str)}
         return error
     return None
 
@@ -7871,6 +8153,23 @@ def _publish_interrupted(session_id: str, response_id: str | None = None) -> Non
         if isinstance(data, dict):
             data.pop("response_id", None)
     session_stream.publish(session_id, payload)
+
+
+async def _stop_superseded_loops(session_id: str, conversation_store: ConversationStore) -> None:
+    """Retire loops after a move without making its success depend on loop cleanup."""
+    from omnigent.stores.conversation_store import LOOP_TIMER_SUPERSEDED_LABEL_KEY
+
+    try:
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"}
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Failed to stop loops after moving session %s; stop them in the old session",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 def _publish_session_superseded(
@@ -9491,6 +9790,7 @@ async def _wait_for_managed_runner_tunnel(
     settle_failure: bool = True,
     conversation_store: ConversationStore | None = None,
     host_id: str | None = None,
+    acknowledged: bool = False,
 ) -> bool:
     """
     Wait for a launched managed runner to connect, failing the launch on timeout.
@@ -9511,12 +9811,17 @@ async def _wait_for_managed_runner_tunnel(
         from after a timeout, or ``None`` to wait only for *runner_id*.
     :param host_id: Host the runner was launched on. A binding to any other
         host is not followed.
+    :param acknowledged: Whether the host confirmed it spawned *runner_id*. A
+        spawned runner may still be booting or retrying a slow tunnel
+        handshake, so it gets the same longer wait a message relaunch gives it.
     :returns: ``True`` when the runner connected; ``False`` on timeout.
     """
     from omnigent.server.managed_hosts import is_move_claim
     from omnigent.server.routes import sessions as _facade
 
     connect_timeout_s = _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+    if acknowledged:
+        connect_timeout_s *= _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
     follow_deadline = time.monotonic() + _facade._MANAGED_RUNNER_REPLACEMENT_WAIT_S
     awaited_runner_ids: set[str] = set()
     while True:
@@ -10683,8 +10988,12 @@ def _build_new_item(
     :raises OmnigentError: When ``body.data`` does not satisfy the
         payload schema for ``body.type``.
     """
+    item_data = {"type": body.type, **body.data}
+    if body.type == "terminal_command":
+        # Direct events do not drain a web submission, regardless of producer claims.
+        item_data["submission"] = {} if item_data.get("kind") == "input" else None
     try:
-        data = parse_item_data(body.type, {"type": body.type, **body.data})
+        data = parse_item_data(body.type, item_data)
     except ValidationError as exc:
         raise OmnigentError(
             f"invalid data for {body.type!r} item: {exc}",
@@ -11401,7 +11710,7 @@ async def _emit_server_routing_decision(
         data=parsed_data,
     )
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [routing_item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [routing_item])
         persisted_id: str | None = persisted[0].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
@@ -11445,6 +11754,10 @@ class _SessionEventDispatchResult:
     :param native_receipt_pending: ``True`` when a claim-capable Claude runner
         accepted a peer copy before claiming or pasting it; only its mirrored
         envelope proves delivery, whether or not the pending entry still exists.
+    :param rejected: Why the session could not take the message, when its
+        native terminal definitively cannot start: the message is consumed
+        into a failed turn and nothing will deliver it. Told to the sender,
+        which otherwise reads the reply as a send that went through.
     """
 
     item_id: str | None
@@ -11452,10 +11765,14 @@ class _SessionEventDispatchResult:
     forwarded: bool = True
     native_receipt_pending: bool = False
     delivery_outcome: str | None = None
+    accepted: bool | None = None
+    rejected: str | None = None
 
-    @property
-    def accepted(self) -> bool:
-        return self.forwarded
+    def __post_init__(self) -> None:
+        if self.accepted is None:
+            self.accepted = self.forwarded and self.rejected is None
+        elif not self.accepted and self.forwarded:
+            self.forwarded = False
 
 
 def _extract_persistent_item_from_sse(
@@ -11802,22 +12119,24 @@ async def _relay_persist(
     conversation_store: ConversationStore | None,
     session_id: str,
     item: NewConversationItem,
-) -> None:
+) -> str | None:
     """
     Persist a single conversation item from the relay.
 
     :param conversation_store: Store instance, or ``None`` to skip.
     :param session_id: Session/conversation identifier.
     :param item: The item to persist.
+    :returns: Its persisted id, or None when persistence was unavailable.
     """
     if conversation_store is None:
-        return
+        return None
     try:
-        await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             conversation_store.append,
             session_id,
             [item],
         )
+        return persisted[-1].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Relay persist failed for session=%s",
@@ -11915,7 +12234,7 @@ async def _flush_relay_text(
     deny_reason: str | None = None,
     evaluate_response_phase: bool = False,
     turn_final: bool = False,
-) -> None:
+) -> str | None:
     """
     Persist buffered assistant text as a message item and clear the buffer.
 
@@ -11981,17 +12300,17 @@ async def _flush_relay_text(
         segment. Empty segments never invoke policies.
     """
     if not text_acc:
-        return
+        return None
     text = "".join(text_acc)
     if not text.strip():
         # Whitespace-only: nothing worth persisting. Drop it so it neither
         # accumulates into the next segment nor replays as an empty bubble.
         text_acc.clear()
         inflight_text.reset_text(session_id)
-        return
+        return None
     if conversation_store is None:
         text_acc.clear()
-        return
+        return None
     if deny_reason is None and evaluate_response_phase:
         deny_reason = await _relay_response_policy_deny_reason(
             conversation_store, session_id, text, turn_final=turn_final
@@ -12038,7 +12357,7 @@ async def _flush_relay_text(
             session_id,
             extra={"session_id": session_id},
         )
-        return
+        return None
     # Confirmed persisted — now safe to clear. Synchronous (no await before
     # the next yield), so no reconnect observes the committed message and a
     # stale replay together.
@@ -12054,6 +12373,8 @@ async def _flush_relay_text(
         item=persisted[0].to_api_dict(),
     )
     session_stream.publish(session_id, done_event.model_dump())
+
+    return persisted[-1].id if persisted else None
 
 
 def _agent_provider_family(agent: Agent) -> str | None:
@@ -13027,6 +13348,13 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                if event_type == "session.child_session.updated":
+                    try:
+                        await require_session_scope(request, event["child_session_id"], "read")
+                    except OmnigentError as error:
+                        if error.code == ErrorCode.NOT_FOUND:
+                            continue
+                        raise
                 payload = validated.model_dump()
                 if isinstance(validated, SessionCodexApprovalModeEvent):
                     # The typed model re-materializes absent optional fields as null;
@@ -14483,6 +14811,25 @@ def _reject_model_resolution_label_seed(labels: dict[str, str] | None) -> None:
         )
 
 
+def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None:
+    """
+    Store a create request's mute for its caller alone, as a PATCH does.
+
+    The client writes the bare ``omnigent.muted`` key. Left under that key it
+    would be an ordinary label that no reader treats as a mute, so the session
+    would start unmuted. Call after :func:`_reject_server_reserved_label_seed`,
+    which refuses a per-user key sent by the client.
+
+    :param labels: The create request's labels; updated in place.
+    :param user_id: The caller, e.g. ``"alice@example.com"``, or ``None`` in
+        single-user mode.
+    """
+    value = labels.pop(MUTED_LABEL_KEY, None)
+    # Empty is how a PATCH unmutes; a new session has no mute to clear.
+    if value:
+        labels[muted_label_key(user_id)] = value
+
+
 def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
@@ -14498,12 +14845,13 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        (a native ``/clear`` replacement) may carry its predecessor's browser-tool
-        label.
+        may carry its predecessor's browser-tool label and copied loop labels
+        are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
         return
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.sdk_permission_modes import (
         ACP_SESSION_ID_LABEL_KEY,
         ACP_SESSION_MODE_LABEL_KEY,
@@ -14565,12 +14913,14 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    from omnigent.server.restart_resume import RESTART_RESUME_LABEL
     from omnigent.stores.conversation_store import ACP_SESSION_ID_HISTORY_LABEL_KEY
 
     for reserved in (
         ACP_SESSION_ID_LABEL_KEY,
         ACP_SESSION_ID_HISTORY_LABEL_KEY,
         AUTO_TITLE_DISABLED_LABEL_KEY,
+        RESTART_RESUME_LABEL,
     ):
         if any(_may_collate_to(key, reserved, prefix=False) for key in labels):
             raise OmnigentError(
@@ -14650,6 +15000,10 @@ def _reject_server_reserved_label_seed(
         )
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 
+    if ROLE_CONTINUATION_SOURCE_LABEL_KEY in labels:
+        raise OmnigentError(
+            "Role continuation requires a validated source", code=ErrorCode.INVALID_INPUT
+        )
     if any(key.startswith(PROFILE_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Sandbox profile labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -14670,11 +15024,13 @@ def _reject_server_reserved_label_seed(
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
         FORK_SOURCE_LABEL_KEY,
+        LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
@@ -14683,12 +15039,38 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    if any(
+        key in labels
+        for key in (
+            PROJECT_IDENTITY_LABEL_KEY,
+            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        )
+    ):
+        raise OmnigentError(
+            "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
+        )
+    for key in list(labels):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                )
+            # Native /clear may copy loop labels exposed by an older server.
+            del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
         )
     for key in (
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -15671,10 +16053,13 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = build_runner_session_init_payload(
+                body = await with_session_instructions(
+                    build_runner_session_init_payload(
+                        conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
+                    ),
                     conversation,
-                    server_version=VERSION,
-                    suppress_recovery_turn=True,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
@@ -17461,6 +17846,7 @@ __all__ = [
     "_read_upload_capped",
     "_record_daily_cost",
     "_record_native_hours",
+    "_record_project_usage",
     "_record_usage_hours",
     "_recorded_token_total",
     "_registered_runner_id",
@@ -17488,6 +17874,7 @@ __all__ = [
     "_routing_decision_item_from_sse",
     "_same_provider_family",
     "_same_provider_family_impl",
+    "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
     "_session_background_activity_count",
@@ -17505,6 +17892,7 @@ __all__ = [
     "_stop_session_host_runner",
     "_stop_session_host_runner_outcome",
     "_stop_session_via_runner",
+    "_stop_superseded_loops",
     "_stored_file_to_resource",
     "_stream_live_events",
     "_strip_succession_operation_labels",

@@ -13,6 +13,7 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
+const { setImmediate: nextTurn } = require("node:timers/promises");
 
 const {
   attachNavListeners,
@@ -795,7 +796,17 @@ function makeWebContents({
       listeners.get(evt).add(fn);
     },
     removeListener: (evt, fn) => {
-      listeners.get(evt)?.delete(fn);
+      for (const registered of listeners.get(evt) ?? []) {
+        if (registered === fn || registered.listener === fn) listeners.get(evt).delete(registered);
+      }
+    },
+    once(evt, fn) {
+      function callOnce(...args) {
+        listeners.get(evt)?.delete(callOnce);
+        fn(...args);
+      }
+      callOnce.listener = fn;
+      this.on(evt, callOnce);
     },
     listenerCount: (evt) => listeners.get(evt)?.size ?? 0,
     emit: (evt, ...eventArgs) => {
@@ -2277,13 +2288,7 @@ describe("browserIpc — url live-tracking", () => {
       fetch: async (url) => {
         fetchedUrls.push(url);
         const bytes = url.includes("good.png") ? altBytes : pngBytes;
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map([["content-type", "image/png; charset=utf-8"]]),
-          arrayBuffer: async () =>
-            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
-        };
+        return new Response(bytes, { headers: { "content-type": "image/png; charset=utf-8" } });
       },
     };
 
@@ -2309,6 +2314,21 @@ describe("browserIpc — url live-tracking", () => {
       conversationId: "conv_fav",
     });
     assert.equal(view.faviconUrl, expectedPngDataUrl);
+
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const inlineJpeg = `data:image/jpg;base64,${jpeg.toString("base64")}`;
+    const fetchPng = wc.session.fetch;
+    wc.emit("page-favicon-updated", [inlineJpeg]);
+    assert.equal(sent.at(-1).payload.faviconUrl, inlineJpeg);
+    wc.session.fetch = async () =>
+      new Response(jpeg, { headers: { "content-type": "image/pjpeg" } });
+    wc.emit("page-favicon-updated", ["https://example.com/icon.jpg"]);
+    await nextTurn();
+    assert.equal(
+      sent.at(-1).payload.faviconUrl,
+      `data:image/pjpeg;base64,${jpeg.toString("base64")}`,
+    );
+    wc.session.fetch = fetchPng;
 
     // Credential-bearing URL is rejected BEFORE picking a candidate, so clean candidate wins.
     fetchedUrls.length = 0;
@@ -2349,6 +2369,145 @@ describe("browserIpc — url live-tracking", () => {
     const lastUrlEvent = sent.filter((s) => s.channel === "browser-url-changed").at(-1);
     assert.equal(lastUrlEvent.payload.faviconUrl, null);
   });
+
+  it("shrinks oversized favicons before delivering page metadata", async () => {
+    const { ipcMain, registry, sent, event } = setup({ conversationId: null });
+    const viewId = "conv_large_favicon";
+    await ipcMain.invoke("omnigent:browser-open-or-navigate", event, {
+      conversationId: viewId,
+      url: "https://example.com",
+    });
+    const wc = registry.get(viewId).view.webContents;
+    wc.getURL = () => "https://example.com/page";
+    const icoBytes = Buffer.alloc(114 * 1024);
+    wc.session = {
+      fetch: async () => new Response(icoBytes, { headers: { "content-type": "image/x-icon" } }),
+    };
+    const smallPng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8sAAAAAASUVORK5CYII=";
+    wc.executeJavaScriptInIsolatedWorld = async () => smallPng;
+    wc.emit("page-favicon-updated", ["https://example.com/favicon.ico"]);
+    await nextTurn();
+    assert.equal(sent.at(-1).payload.faviconUrl, smallPng);
+    const view = await ipcMain.invoke("omnigent:browser-has-view", event, {
+      conversationId: viewId,
+    });
+    assert.equal(view.faviconUrl, smallPng);
+    wc.emit("did-navigate", wc.getURL());
+    assert.equal(
+      sent.findLast(({ channel }) => channel === "browser-url-changed").payload.faviconUrl,
+      null,
+    );
+    wc.emit("page-favicon-updated", [`data:image/x-icon;base64,${icoBytes.toString("base64")}`]);
+    await nextTurn();
+    assert.equal(sent.at(-1).payload.faviconUrl, smallPng);
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${" ".repeat(19 * 1024)} --></svg>`;
+    wc.session.fetch = async () =>
+      new Response(svg, { headers: { "content-type": "image/svg+xml" } });
+    wc.emit("page-favicon-updated", ["https://example.com/icon.svg"]);
+    await nextTurn();
+    assert.equal(sent.at(-1).payload.faviconUrl, smallPng);
+  });
+
+  it("cancels favicon work before a replacement document loads and falls back when decoding stalls", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { ipcMain, registry, sent, event } = setup({ conversationId: null });
+    const viewId = "conv_loading_favicon";
+    await ipcMain.invoke("omnigent:browser-open-or-navigate", event, {
+      conversationId: viewId,
+      url: "https://example.com",
+    });
+    const wc = registry.get(viewId).view.webContents;
+    let loading = true;
+    wc.isLoadingMainFrame = () => loading;
+    wc.session = {
+      fetch: async () =>
+        new Response(Buffer.alloc(64 * 1024), { headers: { "content-type": "image/x-icon" } }),
+    };
+    const decode = Promise.withResolvers();
+    let decodes = 0;
+    wc.executeJavaScriptInIsolatedWorld = async () => {
+      decodes += 1;
+      return decode.promise;
+    };
+
+    wc.emit("page-favicon-updated", ["https://example.com/old.ico"]);
+    await nextTurn();
+    wc.getURL = () => "https://example.com/new-page";
+    wc.emit("did-navigate", wc.getURL());
+    await nextTurn();
+    assert.equal(wc.listenerCount("did-stop-loading"), 0);
+    loading = false;
+    wc.emit("did-stop-loading");
+    await nextTurn();
+    assert.equal(decodes, 0);
+
+    const favicon = "data:image/png;base64,iVBORw0KGgo=";
+    loading = true;
+    wc.emit("page-favicon-updated", [favicon]);
+    wc.emit("page-favicon-updated", ["https://example.com/before-error.ico"]);
+    await nextTurn();
+    const failedUrl = "https://unavailable.example/";
+    wc.getURL = () => failedUrl;
+    wc.emit("did-fail-provisional-load", -105, "ERR_NAME_NOT_RESOLVED", failedUrl, true);
+    wc.emit("did-fail-load", -105, "ERR_NAME_NOT_RESOLVED", failedUrl, true);
+    loading = false;
+    wc.emit("did-stop-loading");
+    await nextTurn();
+    assert.equal(decodes, 0);
+    assert.equal(
+      sent.findLast(({ channel }) => channel === "browser-url-changed").payload.faviconUrl,
+      null,
+    );
+
+    wc.emit("page-favicon-updated", [favicon]);
+    wc.emit("page-favicon-updated", ["https://example.com/new.ico"]);
+    await nextTurn();
+    assert.equal(decodes, 1);
+    assert.equal(sent.at(-1).payload.faviconUrl, favicon);
+    t.mock.timers.tick(5000);
+    await nextTurn();
+    assert.equal(sent.at(-1).payload.faviconUrl, null);
+
+    decode.resolve(favicon);
+    await nextTurn();
+    assert.equal(sent.at(-1).payload.faviconUrl, null);
+  });
+
+  for (const contentLength of ["65536", null]) {
+    const size = contentLength ? "advertised" : "streamed";
+    it(`cancels an oversized pass-through favicon with ${size} length and tries the next icon`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const wc = makeWebContents();
+      const sent = [];
+      attachNavListeners({
+        conversationId: "conv",
+        webContents: wc,
+        send: (channel, payload) => sent.push({ channel, payload }),
+      });
+      const favicon = "data:image/png;base64,iVBORw0KGgo=";
+      let cancelled = false;
+      const headers = { "content-type": "image/tiff" };
+      if (contentLength) headers["content-length"] = contentLength;
+      wc.session = {
+        fetch: async () =>
+          new Response(
+            new ReadableStream({
+              start: (controller) => controller.enqueue(new Uint8Array(20 * 1024)),
+              cancel: () => {
+                cancelled = true;
+              },
+            }),
+            { headers },
+          ),
+      };
+      wc.emit("page-favicon-updated", ["https://example.com/icon.tiff", favicon]);
+      await nextTurn();
+      assert.equal(cancelled, true);
+      assert.equal(sent.at(-1).payload.faviconUrl, favicon);
+    });
+  }
 
   it("isolates credentials across favicon redirects, aborts on destroy/post-policy check, and cancels discarded bodies", async () => {
     const pngBytes = Buffer.from([137, 80, 78, 71]);
@@ -2413,13 +2572,7 @@ describe("browserIpc — url live-tracking", () => {
           body: { cancel: async () => cancelledBodies.push("redirect") },
         };
       }
-      return {
-        ok: true,
-        status: 200,
-        headers: new Map([["content-type", "image/png"]]),
-        arrayBuffer: async () =>
-          pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength),
-      };
+      return new Response(pngBytes, { headers: { "content-type": "image/png" } });
     };
     wc.emit("page-favicon-updated", ["https://example.com/redirect-icon.png"]);
     await waitTick();
@@ -2449,7 +2602,7 @@ describe("browserIpc — url live-tracking", () => {
     assert.ok(cancelledBodies.includes("redirect"));
     assert.equal(sent.at(-1).payload.faviconUrl, expectedPngDataUrl);
 
-    // 2. Discarded bodies (non-image MIME and oversized stream) must cancel response body.
+    // 2. Discarded bodies must cancel on type, advertised size, and streamed size.
     cancelledBodies.length = 0;
     fetchHandler = async (url) => {
       if (url.endsWith("html-mime.png")) {
@@ -2460,26 +2613,37 @@ describe("browserIpc — url live-tracking", () => {
           body: { cancel: async () => cancelledBodies.push("non-image-mime") },
         };
       }
-      const bigChunk = new Uint8Array(16 * 1024 + 10);
+      if (url.endsWith("oversized-svg.svg")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([
+            ["content-type", "image/svg+xml"],
+            ["content-length", String(256 * 1024 + 1)],
+          ]),
+          body: { cancel: async () => cancelledBodies.push("oversized-svg") },
+        };
+      }
+      const bigChunk = new Uint8Array(256 * 1024 + 1);
       return {
         ok: true,
         status: 200,
         headers: new Map([["content-type", "image/png"]]),
-        body: {
-          cancel: async () => cancelledBodies.push("oversized-stream"),
-          getReader: () => ({
-            read: async () => ({ done: false, value: bigChunk }),
-            cancel: async () => cancelledBodies.push("oversized-reader"),
-          }),
-        },
+        body: new ReadableStream({
+          start: (controller) => controller.enqueue(bigChunk),
+          cancel: () => {
+            cancelledBodies.push("oversized-reader");
+          },
+        }),
       };
     };
     wc.emit("page-favicon-updated", [
       "https://example.com/html-mime.png",
+      "https://example.com/oversized-svg.svg",
       "https://example.com/oversized.png",
     ]);
     await waitTick();
-    assert.deepEqual(cancelledBodies, ["non-image-mime", "oversized-reader"]);
+    assert.deepEqual(cancelledBodies, ["non-image-mime", "oversized-svg", "oversized-reader"]);
     assert.equal(sent.at(-1).payload.faviconUrl, null);
 
     // 3. Re-checking signal/isDestroyed after checkNavigation prevents calling session.fetch on destroy.

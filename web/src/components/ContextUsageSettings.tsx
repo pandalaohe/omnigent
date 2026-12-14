@@ -1,4 +1,20 @@
 import { interfaceText } from "@/lib/interfaceText";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  refreshCallingDefaultCatalogs,
+  useCallingDefaultCatalogs,
+} from "@/lib/callingDefaultCatalogQuery";
+import { nativeModelLabel } from "@/lib/composerModelLabel";
+import {
+  HARNESS_DETAIL_OTHER_ENTRY,
+  type AgentMatrixOwner,
+} from "@/pages/settings/search/catalog/harnesses";
+import { CONTEXT_LIMITS_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  SettingsDataRegion,
+  settingsOverlayProps,
+} from "@/pages/settings/search/settingsOwnership";
 import { ChevronRightIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import {
   useEffect,
@@ -900,13 +916,29 @@ export function AgentContextLimits({
   agentName,
   harness,
   readOnly,
+  owner = HARNESS_DETAIL_OTHER_ENTRY,
 }: {
   agentName: string;
   harness: string;
   readOnly?: boolean;
+  owner?: AgentMatrixOwner;
 }) {
   const preferences = useUsageContextPreferences();
   const { data: hosts = [] } = useHosts();
+  const { data: catalogs } = useCallingDefaultCatalogs();
+  const offeredModels = useMemo(() => {
+    const all = new Set<string>();
+    const byHost = new Map<string, Set<string>>();
+    for (const catalog of catalogs ?? []) {
+      if (catalog.error || catalog.stale || catalog.harness !== harness) continue;
+      const ids = new Set(
+        catalog.models.flatMap((row) => (row.model ? [row.id, row.model] : [row.id])),
+      );
+      byHost.set(catalog.host_id, ids);
+      for (const id of ids) all.add(id);
+    }
+    return { all, byHost };
+  }, [catalogs, harness]);
   const { capabilities, items } = useAgentRegistry();
   const [open, setOpen] = useState<{ key: string; model: string; wasInherited: boolean } | null>(
     null,
@@ -1005,7 +1037,11 @@ export function AgentContextLimits({
       entry: { agentName: storageName, harness, model },
       label: model || "All models",
     };
-    const warning = cellWarning(effective, row, column, resolved, reported, agentName);
+    const offered = column.all ? offeredModels.all : offeredModels.byHost.get(column.hostId);
+    const warning =
+      model && offered?.size && !offered.has(model)
+        ? interfaceText("modelCatalogUnlisted", { model })
+        : cellWarning(effective, row, column, resolved, reported, agentName);
     return { source, level, key, own, editorPreferences, reported, resolved, warning };
   };
 
@@ -1053,7 +1089,10 @@ export function AgentContextLimits({
   const renderMatrixRow = (model: string, hiddenRow = false) => {
     const rowLabel = model || "All models";
     return (
-      <tr
+      <SettingsDataRegion
+        as="tr"
+        entry={owner}
+        region="contextCells"
         key={model || "__all_models__"}
         hidden={hiddenRow}
         data-testid={`agent-context-row-${slug(model || "all-models")}`}
@@ -1081,6 +1120,7 @@ export function AgentContextLimits({
           return (
             <td
               key={key}
+              data-settings-region-row={owner ? true : undefined}
               data-narrow-selected={selectedNarrow ? "true" : undefined}
               className={cn(
                 TABLE_CELL,
@@ -1100,6 +1140,7 @@ export function AgentContextLimits({
                     trigger={
                       <button
                         type="button"
+                        data-settings-row-action="edit"
                         aria-label={interfaceText("agentDetailEditContext", { target: title })}
                         data-testid={`agent-context-cell-${slug(model || "all-models")}-${column.id}`}
                         className={cn(
@@ -1161,7 +1202,7 @@ export function AgentContextLimits({
             </td>
           );
         })}
-      </tr>
+      </SettingsDataRegion>
     );
   };
 
@@ -1186,11 +1227,12 @@ export function AgentContextLimits({
               id={pickerId}
               size="sm"
               className="min-w-0 flex-1"
+              {...settingsControlProps(owner, "contextComputer")}
               aria-label={interfaceText("agentDetailContextColumnPicker")}
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent {...settingsOverlayProps(owner, "contextComputer")}>
               {columns.map((column) => (
                 <SelectItem key={column.id} value={column.id}>
                   {column.label}
@@ -1204,6 +1246,7 @@ export function AgentContextLimits({
         role="region"
         tabIndex={0}
         aria-label="Context limits"
+        {...settingsControlProps(owner, "contextMatrix")}
         data-testid="agent-context-matrix"
         className="max-w-full overflow-x-auto rounded-lg border border-border outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
@@ -1286,6 +1329,7 @@ export function AgentContextLimits({
               <tr data-testid="agent-context-inherited-row">
                 <td colSpan={2} className={cn(TABLE_CELL, "bg-muted/30 px-3 py-1")}>
                   <button
+                    {...settingsControlProps(owner, "contextInheritedToggle")}
                     ref={inheritedToggleRef}
                     type="button"
                     aria-expanded={showInherited}
@@ -1342,7 +1386,7 @@ function EntryPicker({
   placeholder,
   heading,
   options,
-  typedEntry,
+  footer,
   emptyText,
   testId,
   opensEditor = false,
@@ -1353,8 +1397,7 @@ function EntryPicker({
   placeholder: string;
   heading: string;
   options: readonly PickerOption[];
-  /** The entry the search itself would add, or null when it adds nothing. */
-  typedEntry?: (typed: string) => UsageContextListEntry | null;
+  footer?: ReactNode;
   emptyText: (typed: string) => string;
   testId: string;
   /** The choice opens a cell editor, which keeps the focus the closing picker would take back. */
@@ -1365,7 +1408,6 @@ function EntryPicker({
   const [search, setSearch] = useState("");
   const chosenRef = useRef(false);
   const typed = search.trim().slice(0, 256);
-  const typedChoice = typed && typedEntry ? typedEntry(typed) : null;
   const choose = (entry: UsageContextListEntry) => {
     chosenRef.current = true;
     setOpen(false);
@@ -1408,17 +1450,9 @@ function EntryPicker({
                 ))}
               </CommandGroup>
             ) : null}
-            {typedChoice ? (
-              <CommandGroup forceMount>
-                <CommandItem forceMount value={`add ${typed}`} onSelect={() => choose(typedChoice)}>
-                  <span className="min-w-0 wrap-anywhere">
-                    Add <span className="font-medium">{typed}</span>
-                  </span>
-                </CommandItem>
-              </CommandGroup>
-            ) : null}
           </CommandList>
         </Command>
+        {footer}
       </PopoverContent>
     </Popover>
   );
@@ -1566,6 +1600,11 @@ export function ContextUsageSettings() {
   const registry = useAgentRegistry();
   const sessions = useAgentsWithSessions();
   const { data: hosts = [] } = useHosts();
+  const { data: catalogs = [] } = useCallingDefaultCatalogs();
+  const client = useQueryClient();
+  const refreshCatalog = useMutation({
+    mutationFn: (harness: string) => refreshCallingDefaultCatalogs(client, { harness }),
+  });
   const conversationId = useChatStore((state) => state.conversationId);
   const liveAgentName = useChatStore((state) => state.boundAgentName);
   const liveHarness = useChatStore((state) => state.sessionHarness);
@@ -1651,7 +1690,7 @@ export function ContextUsageSettings() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registryReady, registry.items, preferences, sessionAddedGroups]);
 
-  const { groups, columns, rowById, entries } = useMemo(() => {
+  const { groups, columns, rowById } = useMemo(() => {
     const listed = usageContextRows(preferences).filter((entry) => {
       if (!registryReady) return true;
       const item = registryItemFor(registry.items, entry);
@@ -1664,7 +1703,6 @@ export function ContextUsageSettings() {
     const grouped = contextGroups(listed, registry.items);
     const rows = [ALL_ROW, ...grouped.flatMap((group) => [group.agent, ...group.models])];
     return {
-      entries: listed,
       groups: grouped,
       columns: hostColumns(hosts, preferences, liveHostId),
       rowById: new Map(rows.map((row) => [row.id, row])),
@@ -2180,12 +2218,8 @@ export function ContextUsageSettings() {
     </button>
   );
 
-  const listedKeys = new Set(entries.map(usageContextEntryKey));
   const listedGroups = new Set(groups.map((group) => group.id));
   const recorded = usageContextRecordedEntries(preferences);
-  const uniqueOf = (items: readonly UsageContextListEntry[]) => [
-    ...new Map(items.map((item) => [usageContextEntryKey(item), item])).values(),
-  ];
   const uniqueGroupsOf = (items: readonly UsageContextListEntry[]) => [
     ...new Map(items.map((item) => [groupIdOf(item, registry.items), item])).values(),
   ];
@@ -2283,20 +2317,22 @@ export function ContextUsageSettings() {
   ];
   const modelOptions = (group: ContextGroup): PickerOption[] => {
     const listedModelNames = new Set(group.models.map((row) => row.entry.model.toLowerCase()));
-    return uniqueOf(
-      recorded.filter(
-        (item) =>
-          item.model &&
-          groupIdOf(item, registry.items) === group.id &&
-          !listedModelNames.has(item.model.toLowerCase()) &&
-          !listedKeys.has(usageContextEntryKey(item)),
-      ),
-    ).map((item) => ({
-      key: usageContextEntryKey(item),
-      value: `model ${item.model}`,
-      entry: item,
-      content: <span className="min-w-0 wrap-anywhere">{item.model}</span>,
-    }));
+    const choices = new Map<string, PickerOption>();
+    for (const catalog of catalogs) {
+      if (catalog.error || catalog.harness !== group.agent.entry.harness) continue;
+      for (const model of catalog.models) {
+        const id = model.model ?? model.id;
+        if (listedModelNames.has(id.toLowerCase()) || choices.has(id)) continue;
+        const label = nativeModelLabel(model);
+        choices.set(id, {
+          key: id,
+          value: `${id} ${label}`,
+          entry: { ...group.agent.entry, model: id },
+          content: <span className="min-w-0 wrap-anywhere">{label}</span>,
+        });
+      }
+    }
+    return [...choices.values()];
   };
 
   const agentHeader = (group: ContextGroup, open: boolean) => {
@@ -2352,15 +2388,32 @@ export function ContextUsageSettings() {
                 </button>
               }
               label={`Add a model to ${label}`}
-              placeholder="Type a model"
-              heading="Used before"
+              placeholder="Search models"
+              heading="Models"
               options={options}
-              typedEntry={(typed) => {
-                const entry = { ...group.agent.entry, model: typed };
-                if (listedKeys.has(usageContextEntryKey(entry))) return null;
-                return options.some((option) => option.entry.model === typed) ? null : entry;
-              }}
-              emptyText={(typed) => (typed ? `${typed} is already listed.` : "Type a model name.")}
+              emptyText={(typed) =>
+                typed ||
+                catalogs.some(
+                  (catalog) =>
+                    catalog.harness === group.agent.entry.harness &&
+                    !catalog.error &&
+                    catalog.models.length,
+                )
+                  ? "No matching models"
+                  : interfaceText("modelCatalogUnavailable")
+              }
+              footer={
+                <Button
+                  {...settingsControlProps(CONTEXT_LIMITS_ENTRY, "refreshModelCatalog")}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => refreshCatalog.mutate(group.agent.entry.harness)}
+                  loading={refreshCatalog.isPending}
+                >
+                  {interfaceText("modelCatalogRefresh")}
+                </Button>
+              }
               testId="context-model-picker"
               opensEditor
               onAdd={addModel}

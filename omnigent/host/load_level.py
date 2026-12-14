@@ -111,11 +111,19 @@ class LevelState:
     def __init__(self) -> None:
         self.reading_at: float | None = None
         self.decision_reading: tuple[float, float] | None = None
-        self._buckets: dict[int, tuple[float, float, int]] = {}
+        self.decision_pressure: str | None = None
+        # bucket -> (load sum, memory sum, samples, warn-or-worse samples, critical samples)
+        self._buckets: dict[int, tuple[float, float, int, int, int]] = {}
         self._next_bucket: int | None = None
         self._flags = [_Flag(), _Flag(), _Flag()]
 
-    def add_sample(self, at: float, load_per_core: float | None, mem_pct: float) -> None:
+    def add_sample(
+        self,
+        at: float,
+        load_per_core: float | None,
+        mem_pct: float,
+        pressure: str | None = None,
+    ) -> None:
         if (
             load_per_core is None
             or not math.isfinite(load_per_core)
@@ -128,12 +136,19 @@ class LevelState:
         if self.reading_at is not None and at - self.reading_at > MAX_READING_AGE_S:
             self._flags = [_Flag(), _Flag(), _Flag()]
             self.decision_reading = None
+            self.decision_pressure = None
             self._buckets.clear()
             self._next_bucket = bucket
         if self._next_bucket is not None and bucket < self._next_bucket:
             return
-        load, memory, count = self._buckets.get(bucket, (0.0, 0.0, 0))
-        self._buckets[bucket] = (load + load_per_core, memory + mem_pct, count + 1)
+        load, memory, count, elevated, critical = self._buckets.get(bucket, (0.0, 0.0, 0, 0, 0))
+        self._buckets[bucket] = (
+            load + load_per_core,
+            memory + mem_pct,
+            count + 1,
+            elevated + (pressure in ("warn", "critical")),
+            critical + (pressure == "critical"),
+        )
         if self._next_bucket is None:
             self._next_bucket = bucket
         self.reading_at = at
@@ -145,26 +160,39 @@ class LevelState:
             if bucket != self._next_bucket:
                 for flag in self._flags:
                     flag.run = 0
-            load, memory, count = self._buckets.pop(bucket)
+            load, memory, count, elevated, critical = self._buckets.pop(bucket)
             load /= count
             memory /= count
+            # A minute's grade is the worst grade held by at least half of its samples.
+            grade = (
+                "critical"
+                if critical * 2 >= count
+                else "warn"
+                if elevated * 2 >= count
+                else "none"
+            )
             new_session, heavy, spare = self._flags
-            new_session.update(load >= lines.new_session, "load")
+            new_session.update(
+                load >= lines.new_session or grade == "critical",
+                "load" if load >= lines.new_session else "memory",
+            )
             heavy.update(
-                load >= lines.heavy or memory >= lines.mem_pct,
+                load >= lines.heavy or memory >= lines.mem_pct or grade != "none",
                 "load" if load >= lines.heavy else "memory",
             )
-            spare.update(load < 1 and memory < lines.mem_pct, "load")
+            spare.update(load < 1 and memory < lines.mem_pct and grade == "none", "load")
             next_status = self._status()
             old_level, new_level = status[0], next_status[0]
             if old_level == "new_session_hold" and new_level == "heavy_hold":
                 # This minute cleared the new-session hold. The heavy flag can predate it.
                 self.decision_reading = None
+                self.decision_pressure = None
             elif old_level != new_level and (
                 old_level in _HOLD_LEVELS or new_level in _HOLD_LEVELS
             ):
                 # Spare/normal changes do not trigger scheduling notices.
                 self.decision_reading = (load, memory)
+                self.decision_pressure = grade
             status = next_status
             self._next_bucket = bucket + 1
         if self._next_bucket is not None and self._next_bucket < current:
@@ -174,6 +202,7 @@ class LevelState:
         if self.reading_at is None or now - self.reading_at > MAX_READING_AGE_S:
             self._flags = [_Flag(), _Flag(), _Flag()]
             self.decision_reading = None
+            self.decision_pressure = None
             self._buckets.clear()
             self._next_bucket = current
             return "unknown", None
@@ -193,7 +222,9 @@ class CpuLevelState:
     def __init__(self) -> None:
         self.reading_at: float | None = None
         self.decision_reading: tuple[float, float] | None = None
+        self.decision_pressure: str | None = None
         self._new_session = False
+        self._new_session_reason: str | None = None
         self._heavy = False
         self._heavy_reason: str | None = None
         self._spare = False
@@ -201,11 +232,13 @@ class CpuLevelState:
 
     def _reset(self) -> None:
         self._new_session = False
+        self._new_session_reason = None
         self._heavy = False
         self._heavy_reason = None
         self._spare = False
         self._level = "unknown"
         self.decision_reading = None
+        self.decision_pressure = None
 
     def step(
         self,
@@ -216,8 +249,13 @@ class CpuLevelState:
         mem_pct: float | None,
         reading_at: float | None,
         lines: CpuLoadLines,
+        pressure: str | None = None,
     ) -> tuple[Level, str | None]:
-        """Evaluate current 60 s rolling CPU % and memory % against *lines*."""
+        """Evaluate current 60 s rolling CPU %, memory % and pressure grade against *lines*.
+
+        The pressure grade carries its own clear line, so ``warn`` / ``critical``
+        hold directly; ``unknown`` behaves as ``none``.
+        """
         if (
             reading_at is None
             or not math.isfinite(reading_at)
@@ -243,37 +281,53 @@ class CpuLevelState:
         db_spare = min(5.0, max(1.0, (lines.heavy - spare_below) / 2.0))
         db_mem = min(2.0, lines.mem_pct / 10.0)
 
+        elevated = pressure in ("warn", "critical")
+        critical = pressure == "critical"
+
         if not self._new_session:
             if cpu_pct_60s >= lines.new_session:
                 self._new_session = True
-        elif cpu_pct_60s < lines.new_session - db_new:
+                self._new_session_reason = "cpu"
+            elif critical:
+                self._new_session = True
+                self._new_session_reason = "memory"
+        elif cpu_pct_60s < lines.new_session - db_new and not critical:
             self._new_session = False
+            self._new_session_reason = None
+        elif cpu_pct_60s >= lines.new_session:
+            self._new_session_reason = "cpu"
+        elif critical:
+            self._new_session_reason = "memory"
 
         if not self._heavy:
             if cpu_pct_60s >= lines.heavy:
                 self._heavy = True
                 self._heavy_reason = "cpu"
-            elif mem_pct >= lines.mem_pct:
+            elif mem_pct >= lines.mem_pct or elevated:
                 self._heavy = True
                 self._heavy_reason = "memory"
         else:
-            if cpu_pct_60s < lines.heavy - db_heavy and mem_pct < lines.mem_pct - db_mem:
+            if (
+                cpu_pct_60s < lines.heavy - db_heavy
+                and mem_pct < lines.mem_pct - db_mem
+                and not elevated
+            ):
                 self._heavy = False
                 self._heavy_reason = None
             elif cpu_pct_60s >= lines.heavy:
                 self._heavy_reason = "cpu"
-            elif mem_pct >= lines.mem_pct:
+            elif mem_pct >= lines.mem_pct or elevated:
                 self._heavy_reason = "memory"
 
         if not self._spare:
-            if cpu_pct_60s < spare_below and mem_pct < lines.mem_pct - db_mem:
+            if cpu_pct_60s < spare_below and mem_pct < lines.mem_pct - db_mem and not elevated:
                 self._spare = True
-        elif cpu_pct_60s >= spare_below + db_spare or mem_pct >= lines.mem_pct:
+        elif cpu_pct_60s >= spare_below + db_spare or mem_pct >= lines.mem_pct or elevated:
             self._spare = False
 
         if self._new_session:
             new_level: Level = "new_session_hold"
-            reason: str | None = "cpu"
+            reason: str | None = self._new_session_reason or "cpu"
         elif self._heavy:
             new_level = "heavy_hold"
             reason = self._heavy_reason or "cpu"
@@ -286,8 +340,10 @@ class CpuLevelState:
 
         if old_level == "new_session_hold" and new_level == "heavy_hold":
             self.decision_reading = None
+            self.decision_pressure = None
         elif old_level != new_level and (old_level in _HOLD_LEVELS or new_level in _HOLD_LEVELS):
             self.decision_reading = (cpu_pct_60s, mem_pct)
+            self.decision_pressure = pressure
 
         self._level = new_level
         return new_level, reason
@@ -349,6 +405,10 @@ def _valid_aware_iso(value: object, *, allow_none: bool) -> bool:
 
 def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
     """Read schema 2 (or legacy schema 1); unreadable, invalid or stale data becomes unknown."""
+    from omnigent.host.memory_pressure import (
+        unknown_memory_pressure_dict,
+        valid_memory_pressure_dict,
+    )
     from omnigent.host.presence import (
         normalize_presence_dict,
         unknown_presence_dict,
@@ -382,6 +442,7 @@ def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
         "user_idle_s": None,
         "active_cpu_share": None,
         "presence": unknown_presence_dict(),
+        "memory_pressure": unknown_memory_pressure_dict(),
         "path": str(path),
     }
     v1_required = {
@@ -474,6 +535,10 @@ def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
             payload.setdefault("gpu", None)
             payload.setdefault("user_idle_s", None)
 
+        # Optional additive object: absent on older writers, validated when present.
+        raw_pressure = payload.get("memory_pressure")
+        if raw_pressure is not None and not valid_memory_pressure_dict(raw_pressure):
+            return fallback, False
         reading = payload["reading_at"]
         age = now - datetime.fromisoformat(reading).timestamp() if reading else math.inf
         fresh = payload["level"] != "unknown" and 0 <= age <= MAX_READING_AGE_S
@@ -492,6 +557,11 @@ def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
         raw_share = payload.get("active_cpu_share")
         payload["active_cpu_share"] = (
             valid_active_cpu_share(raw_share) if file_fresh and raw_share is not None else None
+        )
+        payload["memory_pressure"] = (
+            raw_pressure
+            if file_fresh and raw_pressure is not None
+            else unknown_memory_pressure_dict()
         )
         payload["path"] = str(path)
         if not fresh:

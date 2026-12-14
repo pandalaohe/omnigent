@@ -178,10 +178,18 @@ export function Key({ children }: { children: ReactNode }) {
 }
 
 /** Annotate's hint while nothing is picked. */
-export function PickHint({ rect, onClose }: { rect: LayerRect; onClose?: () => void }) {
+export function PickHint({
+  rect,
+  onClose,
+  text = "Pick an element to change",
+}: {
+  rect: LayerRect;
+  onClose?: () => void;
+  text?: string;
+}) {
   return (
     <ToolBar rect={rect} icon={MousePointerClickIcon} closeLabel="Close Annotate" onClose={onClose}>
-      <span className="truncate">Pick an element to change</span>
+      <span className="truncate">{text}</span>
       <span className={onClose ? undefined : "pr-2"}>
         <Key>Esc</Key>
       </span>

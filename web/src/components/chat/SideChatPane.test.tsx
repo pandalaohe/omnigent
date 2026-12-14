@@ -21,7 +21,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import * as filesApi from "@/lib/filesApi";
-import { ATTACHMENT_UPLOAD_FAILED } from "@/lib/blocks";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
@@ -43,7 +42,9 @@ import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { gridCellComposerKey, useChatStore, type ChatState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
+import { uploadProgressKey, useUploadProgressStore } from "@/store/uploadProgress";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
   codeMirrorComposerLoad,
@@ -56,7 +57,6 @@ import {
   resetDesignOutbox,
   useDesignOutbox,
 } from "@/components/BrowserPane/designTools/core/designOutbox";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   publishActiveViewingTarget,
   recordSentViewingSource,
@@ -814,6 +814,76 @@ describe("side chat opened from a + button", () => {
   });
 });
 
+describe("typing after a click in a side chat", () => {
+  function typeKey(target: Element, character: string) {
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key: character, bubbles: true, cancelable: true }),
+    );
+  }
+
+  it("moves typing in the side chat's transcript into its own composer", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    // A click on transcript text focuses the nearest focusable ancestor: the side chat itself.
+    act(() => pane.focus());
+    expect(pane).toHaveFocus();
+
+    act(() => typeKey(pane, "h"));
+
+    expect(screen.getByTestId("side-chat-input")).toHaveFocus();
+  });
+
+  it("leaves keys typed with focus on nothing, and in other fields, where they are", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(
+      <>
+        <textarea data-testid="main-composer" />
+        <SideChatPane childId={childId} />
+      </>,
+    );
+
+    act(() => typeKey(document.body, "h"));
+    expect(screen.getByTestId("side-chat-input")).not.toHaveFocus();
+
+    const main = screen.getByTestId("main-composer");
+    act(() => main.focus());
+    act(() => typeKey(main, "h"));
+    expect(main).toHaveFocus();
+  });
+
+  it("leaves a full session's transcript and keys as they were", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} fullSession />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    expect(pane).not.toHaveAttribute("tabindex");
+    expect(pane).not.toHaveClass("outline-none");
+    const input = screen.getByTestId("side-chat-input");
+    expect(input).toBeEnabled();
+    // Typed from a control in its transcript, a side chat's keys would move to its composer.
+    const control = document.createElement("button");
+    pane.firstElementChild!.append(control);
+    act(() => control.focus());
+
+    act(() => typeKey(control, "h"));
+
+    expect(control).toHaveFocus();
+    expect(input).not.toHaveFocus();
+  });
+
+  it("doesn't move typing to an input that can't take text yet", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: null, sessionStatus: "idle" });
+    renderPane(<SideChatPane childId={childId} />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    act(() => pane.focus());
+
+    act(() => typeKey(pane, "h"));
+
+    expect(screen.getByTestId("side-chat-input")).toBeDisabled();
+    expect(pane).toHaveFocus();
+  });
+});
+
 describe("side-chat selection reply", () => {
   function selectText(element: HTMLElement) {
     const range = document.createRange();
@@ -1379,9 +1449,9 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).toHaveBeenCalledTimes(1);
   });
 
-  it("steers a follow-up into the running side chat when Always steer is on", () => {
+  it.each([false, true])("steers mid-turn (full session: %s)", (fullSession) => {
     writeAlwaysSteer(true);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "Steer this side answer" } });
     fireEvent.keyDown(input, { key: "Enter" });
@@ -1396,9 +1466,9 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
   });
 
-  it("queues a follow-up with Mod+Enter when Always steer is on, and sends it when the turn ends", async () => {
+  it.each([false, true])("queues with Mod+Enter (full session: %s)", async (fullSession) => {
     writeAlwaysSteer(true);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "After this answer" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
@@ -1437,21 +1507,27 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).toHaveBeenLastCalledWith(childId, "codex_turn_side");
   });
 
-  it("queues a follow-up while the side chat runs and sends it when the turn ends", async () => {
+  it.each([false, true])("queues, then drains (full session: %s)", async (fullSession) => {
     writeAlwaysSteer(false);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     expect(screen.queryByTestId("side-chat-send")).toBeNull();
     fireEvent.change(input, { target: { value: "Also check the tests" } });
     expect(screen.queryByTestId("side-chat-interrupt")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: fullSession ? "Send message" : "Send side question" }),
+    );
 
     expect(send).not.toHaveBeenCalled();
     expect(input).toHaveValue("");
     expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
       "Also check the tests",
     );
-    expect(screen.getByRole("button", { name: "Interrupt side chat" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", {
+        name: fullSession ? "Interrupt session" : "Interrupt side chat",
+      }),
+    ).toBeEnabled();
     expect(useChatStore.getState().queuedMessages).toEqual([
       expect.objectContaining({ conversationId: childId, agentId: "agent_side" }),
     ]);
@@ -1467,29 +1543,38 @@ describe("side-chat interrupt", () => {
     expect(screen.queryByRole("list", { name: "Queued messages" })).toBeNull();
   });
 
-  it("drains a queued follow-up after its side-chat tab unmounts", async () => {
-    writeAlwaysSteer(false);
-    const view = renderPane(<SideChatPane childId={childId} />);
-    const input = screen.getByTestId("side-chat-input");
-    fireEvent.change(input, { target: { value: "Send after I switch tabs" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    view.unmount();
-    expect(send).not.toHaveBeenCalled();
+  it.each([
+    { fullSession: false, activeConversationId: "conv_main" },
+    { fullSession: false, activeConversationId: childId },
+    { fullSession: true, activeConversationId: "conv_main" },
+    { fullSession: true, activeConversationId: childId },
+  ])(
+    "drains after unmount (full session: $fullSession, active: $activeConversationId)",
+    async ({ fullSession, activeConversationId }) => {
+      useChatStore.setState({ conversationId: activeConversationId });
+      writeAlwaysSteer(false);
+      const view = renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
+      const input = screen.getByTestId("side-chat-input");
+      fireEvent.change(input, { target: { value: "Send after I switch tabs" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      view.unmount();
+      expect(send).not.toHaveBeenCalled();
 
-    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
-    await waitFor(() => expect(send).toHaveBeenCalledOnce());
-    expect(send).toHaveBeenCalledWith(
-      "Send after I switch tabs",
-      "agent_side",
-      undefined,
-      expect.objectContaining({ pinnedConversationId: childId }),
-    );
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
+      conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(send).toHaveBeenCalledWith(
+        "Send after I switch tabs",
+        "agent_side",
+        undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      );
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    },
+  );
 
-  it("edits, steers, and steers all queued follow-ups like the main composer", () => {
+  it.each([false, true])("edits and steers its queue (full session: %s)", (fullSession) => {
     writeAlwaysSteer(false);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     for (const text of ["first", "second", "third"]) {
       fireEvent.change(input, { target: { value: text } });
@@ -1514,7 +1599,7 @@ describe("side-chat interrupt", () => {
     expect(useChatStore.getState().queuedMessages).toEqual([]);
   });
 
-  it("restores a queued follow-up's quote when it is edited", () => {
+  it.each([false, true])("restores a queued quote (full session: %s)", (fullSession) => {
     writeAlwaysSteer(false);
     useChatStore.setState({
       sideChatComposers: {
@@ -1525,7 +1610,7 @@ describe("side-chat interrupt", () => {
         },
       },
     });
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.queryByRole("textbox", { name: "Reply text before quote 1" })).toBeNull();
@@ -1572,18 +1657,17 @@ describe("side-chat interrupt", () => {
     expect(input).toHaveValue("/compact");
   });
 
-  it("keeps a running grid session's draft until its turn ends", () => {
+  it("keeps a full session's draft without interrupting on Escape", () => {
     renderPane(<SideChatPane childId={childId} fullSession />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "Wait for this turn" } });
-    fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.keyDown(input, { key: "Escape" });
 
     expect(send).not.toHaveBeenCalled();
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
     expect(input).toHaveValue("Wait for this turn");
-    expect(screen.queryByTestId("side-chat-send")).toBeNull();
-    expect(screen.getByRole("button", { name: "Interrupt session" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+    expect(screen.queryByTestId("side-chat-interrupt")).toBeNull();
   });
 
   it.each([
@@ -2458,25 +2542,28 @@ describe("side chat composer attachments", () => {
 
   it("puts upload progress on the child bubble", () => {
     renderPane(<SideChatPane childId={childId} />);
-    act(() =>
+    const fileId = "pending:clip.mp4";
+    act(() => {
       conversationRegistry.acquire(childId).setState({
         pendingUserMessages: [
           {
             tempId: "uploading",
-            content: [{ type: "input_text", text: "see attached" }],
-            uploadProgress: {
-              filename: "clip.mp4",
-              fileIndex: 1,
-              fileCount: 1,
-              loaded: 42,
-              total: 100,
-              fraction: 0.42,
-            },
+            content: [{ type: "input_file", file_id: fileId, filename: "clip.mp4" }],
           },
         ],
-      }),
-    );
-    expect(screen.getByTestId("pending-upload-row")).toHaveTextContent("42%");
+      });
+      useUploadProgressStore.setState({
+        uploads: {
+          [uploadProgressKey("uploading", fileId)]: {
+            name: "clip.mp4",
+            size: 100,
+            loaded: 42,
+            total: 100,
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId("uploading-attachment")).toHaveTextContent("42");
     expect(screen.queryByTestId("side-chat-upload-progress")).toBeNull();
   });
 
@@ -2507,54 +2594,6 @@ describe("side chat composer attachments", () => {
     expect(screen.getByTestId("side-chat-input")).toHaveValue("Original side reply");
     expect(screen.getByText("Original quote")).toBeInTheDocument();
     expect(useChatStore.getState().sideChatComposers[childId].files).toEqual([original]);
-  });
-
-  it("replaces a newer side draft on rejected upload Retry before removing the card", async () => {
-    const photo = new File(["photo"], "photo.png", { type: "image/png" });
-    const replyDraft: StoredReplyDraft = {
-      version: 1,
-      text: "Original reply",
-      quotes: [{ before: "", text: "Original quote" }],
-    };
-    useChatStore.getState().updateSideChatComposer(childId, () => ({
-      text: "Newer side draft",
-      files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
-    }));
-    const entry = conversationRegistry.acquire(childId);
-    entry.setState({
-      blocks: [
-        {
-          type: "error",
-          ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId: "rejected" },
-          code: ATTACHMENT_UPLOAD_FAILED,
-          source: "",
-          message: "File exceeds the upload limit",
-          failedAttachmentSend: {
-            text: serializeReplyDraft(replyDraft),
-            replyDraft,
-            parts: [{ type: "attachment", file: photo }],
-            restoreToComposer: true,
-          },
-        },
-      ],
-    });
-    const onDismiss = vi.fn();
-    const unsubscribe = conversationRegistry.subscribe((id) => {
-      if (id === childId && entry.getState().blocks.length === 0) {
-        onDismiss(useChatStore.getState().sideChatComposers[childId]?.text);
-      }
-    });
-    try {
-      renderPane(<SideChatPane childId={childId} />);
-      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-      await waitFor(() => expect(onDismiss).toHaveBeenCalledWith("Original reply"));
-      expect(screen.getByTestId("side-chat-input")).toHaveValue("Original reply");
-      expect(screen.getByText("Original quote")).toBeInTheDocument();
-      expect(useChatStore.getState().sideChatComposers[childId].files).toEqual([photo]);
-      expect(screen.queryByTestId("error-pill")).toBeNull();
-    } finally {
-      unsubscribe();
-    }
   });
 });
 
@@ -2602,6 +2641,37 @@ describe("history a side chat copied from its parent", () => {
     expect(screen.queryByText("Copied reply")).toBeNull();
     expect(screen.queryByText("Hidden input")).toBeNull();
     expect(screen.getByText("Asked in the side chat")).toBeInTheDocument();
+  });
+
+  it("keeps a copied hidden anchor before later side-chat turns", () => {
+    listSideChat();
+    const copied = userItem(`${childId.slice(0, 12)}copy`, "resp_copy", "Copied context");
+    const later = userItem("side_later", "resp_later", "Later side turn");
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "openai-agents",
+      loadingConversation: false,
+      blocks: itemsToBlocks([copied, later]),
+      loadedItemIds: [copied.id, later.id],
+      failedInputs: [
+        {
+          pendingId: "pending_first",
+          content: [{ type: "input_text", text: "Lost send" }],
+          precedingItemIds: [copied.id],
+          followingItemIds: [],
+        },
+      ],
+    });
+    renderPane(
+      <MemoryRouter>
+        <SideChatPane childId={childId} />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText("Copied context")).toBeNull();
+    const notice = screen.getByTestId("message-undelivered");
+    const laterText = screen.getByText("Later side turn");
+    expect(notice.compareDocumentPosition(laterText) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+      0,
+    );
   });
 
   it("waits for the session before choosing which history to hide", () => {
@@ -2798,6 +2868,48 @@ describe("side chat closed by the server", () => {
     await waitFor(() =>
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ["session", childId] }),
     );
+  });
+});
+
+describe("side-chat context ring", () => {
+  const renderWithTooltips = (ui: ReactNode) =>
+    renderPane(
+      <MemoryRouter>
+        <TooltipProvider>{ui}</TooltipProvider>
+      </MemoryRouter>,
+    );
+
+  it("hides the ring while the side chat matches the main chat's usage", () => {
+    useChatStore.setState({ contextWindow: 1000, tokensUsed: 400 });
+    conversationRegistry.acquire(childId).setState({ contextWindow: 1000, tokensUsed: 402 });
+    renderWithTooltips(<SideChatPane childId={childId} />);
+
+    expect(screen.queryByTestId("composer-context-ring")).toBeNull();
+  });
+
+  it("shows the side chat's own usage once it differs from the main chat", () => {
+    useChatStore.setState({ contextWindow: 1000, tokensUsed: 400 });
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({ contextWindow: 1000, tokensUsed: 400 });
+    renderWithTooltips(<SideChatPane childId={childId} />);
+    expect(screen.queryByTestId("composer-context-ring")).toBeNull();
+
+    act(() => entry.setState({ tokensUsed: 120 }));
+    expect(screen.getByLabelText("12% of context used")).toBeInTheDocument();
+  });
+
+  it("shows the ring when the main chat has no usage figures", () => {
+    conversationRegistry.acquire(childId).setState({ contextWindow: 1000, tokensUsed: 250 });
+    renderWithTooltips(<SideChatPane childId={childId} />);
+
+    expect(screen.getByLabelText("25% of context used")).toBeInTheDocument();
+  });
+
+  it("leaves a sub-agent's full session without a ring", () => {
+    conversationRegistry.acquire(childId).setState({ contextWindow: 1000, tokensUsed: 250 });
+    renderWithTooltips(<SideChatPane childId={childId} fullSession />);
+
+    expect(screen.queryByTestId("composer-context-ring")).toBeNull();
   });
 });
 

@@ -14,7 +14,6 @@ import { isSessionSharedWithOthers } from "@/lib/permissionsApi";
 import {
   consumePendingInitialPrompt,
   isCompactControl,
-  isListeningForInitialPrompt,
   setPendingInitialPrompt,
   type PendingInitialPrompt,
 } from "@/store/chatStore";
@@ -24,6 +23,7 @@ import {
   mergeSlashCommandCatalog,
   matchesAdvertisedAgentCommand,
   composerOffersClear,
+  composerOffersLoop,
   composerOffersRewind,
   buildSlashCommandWithArgsSet,
   collectBubbleMarkdown,
@@ -1524,8 +1524,53 @@ describe("composer /clear and /rewind gating", () => {
   });
 });
 
+describe("composer /loop gating", () => {
+  const info = (overrides: Partial<ServerInfo>) => ({ ...FALLBACK_SERVER_INFO, ...overrides });
+  const topLevel = { parentSessionId: null, labels: {} };
+
+  it.each([
+    ["claude-native", true],
+    ["claude-sdk", true],
+    ["codex-native", true],
+    ["codex", true],
+    ["pi-native", false],
+    ["openai-agents", false],
+    [null, false],
+  ] as const)("offers /loop for %s when the server manages loops", (harness, offered) => {
+    const manages = info({ session_timers: true, session_loops: true });
+    expect(composerOffersLoop(harness, manages, topLevel)).toBe(offered);
+  });
+
+  it("needs the server to manage loops, not merely save timers", () => {
+    // An older server saves timers but can't replace or stop a loop.
+    expect(composerOffersLoop("claude-sdk", info({ session_timers: true }), topLevel)).toBe(false);
+    // Loops already running still stop once saving timers is turned off.
+    expect(composerOffersLoop("claude-sdk", info({ session_loops: true }), topLevel)).toBe(true);
+    expect(composerOffersLoop("claude-sdk", "loading", topLevel)).toBe(false);
+  });
+
+  it("withholds /loop from a sub-agent's session and a side chat, whose timers aren't saved", () => {
+    const saves = info({ session_timers: true, session_loops: true });
+    expect(composerOffersLoop("claude-sdk", saves, { parentSessionId: "conv_parent" })).toBe(false);
+    expect(composerOffersLoop("claude-sdk", saves, { labels: { "omnigent.side_chat": "1" } })).toBe(
+      false,
+    );
+    // The session snapshot may still be loading; the server confirms on arm.
+    expect(composerOffersLoop("claude-sdk", saves, null)).toBe(true);
+  });
+});
+
 describe("buildSlashCommandMap", () => {
-  const gatedOffByDefault = ["/btw", "/side", "/mcp", "/clear", "/permissions", "/rewind", "/goal"];
+  const gatedOffByDefault = [
+    "/btw",
+    "/side",
+    "/mcp",
+    "/clear",
+    "/permissions",
+    "/rewind",
+    "/goal",
+    "/loop",
+  ];
 
   it("returns the built-ins unchanged when no skills are loaded", () => {
     const map = buildSlashCommandMap([], true, true);
@@ -1685,6 +1730,15 @@ describe("buildSlashCommandMap", () => {
 });
 
 describe("buildSlashCommandWithArgsSet", () => {
+  it("includes /loop only when the session offers it, so selecting it fills the interval", () => {
+    expect(
+      buildSlashCommandWithArgsSet([], false, false, false, false, "/", undefined, true),
+    ).toEqual(new Set(["/loop"]));
+    expect(buildSlashCommandWithArgsSet([], false, false, false, false, "/").has("/loop")).toBe(
+      false,
+    );
+  });
+
   it("includes /effort even when no skills are loaded", () => {
     const s = buildSlashCommandWithArgsSet([], true, false);
     // ``/effort`` is the built-in that requires an arg; selecting it
@@ -2245,11 +2299,10 @@ describe("useInitialPromptDispatch", () => {
   });
 
   it("listens for its conversation's prompts only while mounted", () => {
-    const { unmount } = renderDispatch(loaded("conv_listen_1"));
-    expect(isListeningForInitialPrompt("conv_listen_1")).toBe(true);
+    const { dispatch, unmount } = renderDispatch(loaded("conv_listen_1"));
     unmount();
-    expect(isListeningForInitialPrompt("conv_listen_1")).toBe(false);
     setPendingInitialPrompt("conv_listen_1", prompt);
+    expect(dispatch).not.toHaveBeenCalled();
     expect(consumePendingInitialPrompt("conv_listen_1")).toEqual(prompt);
   });
 });

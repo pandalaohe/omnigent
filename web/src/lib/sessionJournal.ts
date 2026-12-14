@@ -9,9 +9,9 @@ import { relativeTime } from "@/lib/relativeTime";
 export type JournalEntryKind =
   "status" | "note" | "dispatch" | "dispatch_result" | "plan" | "plan_status";
 
-export type StepStatus = "started" | "done" | "needs_input" | "failed";
+export type StepStatus = "started" | "queued" | "done" | "needs_input" | "failed";
 
-const STEP_STATUSES: readonly string[] = ["started", "done", "needs_input", "failed"];
+const STEP_STATUSES: readonly string[] = ["started", "queued", "done", "needs_input", "failed"];
 
 /** What a task waiting for the user says, in pink. */
 export const WAITING_FOR_YOU = "Waiting for you";
@@ -158,6 +158,11 @@ export function planDescription(entry: JournalEntry): string | null {
   return typeof description === "string" && description.trim() ? description : null;
 }
 
+/** Whether *entry* is an explicit clear revision that leaves no active plan. */
+export function isClearedPlan(entry: JournalEntry | null): boolean {
+  return entry?.kind === "plan" && entry.content.cleared === true;
+}
+
 /** The label a step's status shows. A started step runs only while the session works. */
 export function stepStatusLabel(
   status: StepStatus,
@@ -166,11 +171,13 @@ export function stepStatusLabel(
   nowMs: number = Date.now(),
 ): string {
   if (status === "started") {
-    if (sessionWorking) return "Running";
+    if (sessionWorking) return "In progress";
     const ago = relativeTime(createdAtSeconds * 1000, nowMs);
     return ago === "now" ? "Started just now" : `Started ${ago} ago`;
   }
-  return { done: "Done", needs_input: WAITING_FOR_YOU, failed: "Failed" }[status];
+  return { queued: "Queued", done: "Completed", needs_input: WAITING_FOR_YOU, failed: "Failed" }[
+    status
+  ];
 }
 
 /** Whether *entry* is the session's first plan, which the agent writes when it starts a workflow. */
@@ -209,14 +216,21 @@ export function planGraphRevision(entries: readonly JournalEntry[]): string | nu
   return position;
 }
 
+/** Entries belonging to the current run (after the latest run boundary or cleared plan). */
+export function currentRunEntries(entries: readonly JournalEntry[]): JournalEntry[] {
+  const boundary = entries.findLastIndex(
+    (entry) => entry.kind === "plan_status" || isClearedPlan(entry),
+  );
+  return boundary < 0 ? [...entries] : entries.slice(boundary + 1);
+}
+
 /**
  * The saved workflow the current plan came from. Only the plan that starts a
  * run names it, so a replan that keeps one of that plan's steps came from it
  * too; a plan that shares none, such as one that replaced it, didn't.
  */
 export function planWorkflowId(entries: readonly JournalEntry[]): string | null {
-  const boundary = entries.findLastIndex((entry) => entry.kind === "plan_status");
-  const invocation = entries.slice(boundary + 1);
+  const invocation = currentRunEntries(entries);
   const plan = currentPlan(invocation);
   if (!plan) return null;
   if (plan.workflow_id) return plan.workflow_id;
@@ -233,7 +247,7 @@ export function planWorkflowId(entries: readonly JournalEntry[]): string | null 
  * with a question or permission prompt waiting for an answer.
  */
 export type StepState =
-  "waiting" | "ready" | "running" | "stopped" | "needs_input" | "done" | "failed";
+  "waiting" | "ready" | "running" | "stopped" | "queued" | "needs_input" | "done" | "failed";
 
 /** One task, a plan step or an item of the agent's own task list, and where it stands. */
 export interface StepProgress {
@@ -267,11 +281,17 @@ function attemptStart(statuses: readonly JournalEntry[]): JournalEntry | null {
 
 /**
  * Whether a status restarts its step: a start after the step was done or
- * failed. A start after waiting, a block or an earlier start resumes it.
+ * failed. A start after waiting, a block, a queued pause or an earlier start
+ * resumes it.
  */
 export function isRestart(entry: JournalEntry, earlier: readonly JournalEntry[]): boolean {
   if (statusOf(entry) !== "started") return false;
-  const previous = earlier.findLast((other) => other.step === entry.step && statusOf(other));
+  // A queued pause between a terminal status and a retry stays part of the retry check.
+  const previous = earlier.findLast((other) => {
+    if (other.step !== entry.step) return false;
+    const status = statusOf(other);
+    return status !== null && status !== "queued";
+  });
   const status = previous ? statusOf(previous) : null;
   return status === "done" || status === "failed";
 }
@@ -291,7 +311,7 @@ export function stepProgress(
 ): StepProgress[] {
   const statuses = new Map<string, JournalEntry[]>();
   for (const entry of entries) {
-    if (entry.kind === "plan_status") {
+    if (entry.kind === "plan_status" || isClearedPlan(entry)) {
       statuses.clear();
       continue;
     }
@@ -331,7 +351,9 @@ export function stepProgress(
 /** The steps to show when the agent wrote statuses but no plan: one per step it named. */
 export function stepsWithoutPlan(entries: readonly JournalEntry[]): JournalPlanStep[] {
   const ids = new Set<string>();
-  for (const entry of entries) if (entry.kind === "status" && entry.step) ids.add(entry.step);
+  for (const entry of currentRunEntries(entries)) {
+    if (entry.kind === "status" && entry.step) ids.add(entry.step);
+  }
   return [...ids].map((id) => ({ id, name: id, goal: null, depends_on: [] }));
 }
 
@@ -370,6 +392,7 @@ export function planTally(progress: readonly StepProgress[]): Record<StepState, 
     ready: 0,
     running: 0,
     stopped: 0,
+    queued: 0,
     needs_input: 0,
     done: 0,
     failed: 0,
@@ -482,6 +505,19 @@ export function sessionTaskList(
   awaitingUser = false,
 ): SessionTaskList {
   const plan = currentPlan(entries);
+  if (plan && isClearedPlan(plan)) {
+    const afterClear = entries.filter((entry) => entry.position > plan.position);
+    const steps = stepsWithoutPlan(afterClear);
+    if (steps.length > 0) {
+      const progress = stepProgress(steps, afterClear, sessionWorking, awaitingUser);
+      return { plan: null, progress, native: false };
+    }
+    if (nativeTasks.length > 0) {
+      const progress = nativeTaskProgress(nativeTasks, sessionWorking, awaitingUser);
+      return { plan: null, progress, native: true };
+    }
+    return { plan: null, progress: [], native: false };
+  }
   const steps = plan ? planSteps(plan) : stepsWithoutPlan(entries);
   if (steps.length > 0) {
     const progress = stepProgress(steps, entries, sessionWorking, awaitingUser);
@@ -492,12 +528,12 @@ export function sessionTaskList(
 }
 
 /** Why an idle list isn't moving: see {@link pausedLabel}. */
-export type PausedLabel = "Stopped" | "Run ended";
+export type PausedLabel = "Paused" | "Run ended";
 
 /**
  * What an idle list says when it has tasks the agent could run and none waits
  * for the user, so it never looks about to run: "Run ended" when an automation
- * run wrote the newest entry, else "Stopped". Null while the session works.
+ * run wrote the newest entry, else "Paused". Null while the session works.
  */
 export function pausedLabel(
   progress: readonly StepProgress[],
@@ -518,7 +554,33 @@ export function pausedLabel(
       (item.native && item.state === "waiting"),
   );
   if (!runnable) return null;
-  return entries.at(-1)?.scheduled_task_run_id ? "Run ended" : "Stopped";
+  return entries.at(-1)?.scheduled_task_run_id ? "Run ended" : "Paused";
+}
+
+/** The state the chat's one-line preview leads with, for its shared state glyph. */
+export function taskPreviewLead(
+  progress: readonly StepProgress[],
+  planRevision?: string | number,
+): { state: StepState; blocked: boolean } | null {
+  if (progress.length === 0) return null;
+  const failedCount = progress.filter((item) => item.state === "failed").length;
+  const finishedState: StepState = failedCount === 0 ? "done" : "failed";
+  const livePrompt = progress.some(
+    (item) => item.state === "needs_input" && item.status && statusOf(item.status) === "started",
+  );
+  if (!livePrompt && isPlanComplete(progress, planRevision)) {
+    return { state: finishedState, blocked: false };
+  }
+  const order: StepState[] = ["needs_input", "running", "stopped", "queued", "ready", "waiting"];
+  for (const state of order) {
+    const item = progress.find((candidate) => candidate.state === state);
+    if (!item) continue;
+    if (state === "waiting" && failedUpstream(progress).get(item.step.id)?.[0]) {
+      return { state: "failed", blocked: false };
+    }
+    return { state, blocked: false };
+  }
+  return { state: finishedState, blocked: false };
 }
 
 /**
@@ -541,13 +603,14 @@ export function taskPreviewText(
     (item) => item.state === "needs_input" && item.status && statusOf(item.status) === "started",
   );
   if (!livePrompt && isPlanComplete(progress, planRevision)) return finished;
-  const order: StepState[] = ["needs_input", "running", "stopped", "ready", "waiting"];
+  const order: StepState[] = ["needs_input", "running", "stopped", "queued", "ready", "waiting"];
   for (const state of order) {
     const item = progress.find((candidate) => candidate.state === state);
     if (!item) continue;
     if (state === "needs_input") return `${WAITING_FOR_YOU}: ${item.step.name}`;
     if (state === "running") return item.activeForm ?? item.step.name;
-    if (state === "stopped") return `Stopped: ${item.step.name}`;
+    if (state === "stopped") return `Paused: ${item.step.name}`;
+    if (state === "queued") return `Queued: ${item.step.name}`;
     if (state === "waiting") {
       // Nothing else can run, so name the failure that holds the rest up.
       const failedId = failedUpstream(progress).get(item.step.id)?.[0];

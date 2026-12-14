@@ -13,7 +13,8 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { useContext, useMemo } from "react";
+import { createContext, useContext, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BotIcon,
   CopyIcon,
@@ -50,7 +51,7 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { VideoPlayer } from "@/components/VideoPlayer";
+import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
@@ -73,9 +74,25 @@ import {
   useWorkspaceFileExists,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { parentDirectoryOf } from "@/hooks/useSelectionFileMatch";
-import { useQueryClient } from "@tanstack/react-query";
-import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type PullRequestInfo,
+  pullRequestInfoQueryKey,
+  usePullRequestInfoSnapshot,
+} from "@/hooks/usePullRequests";
+import {
+  sessionGithubHosts,
+  sessionPullRequestTarget,
+} from "@/lib/pullRequestReferences/reference";
+import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
 import { showToast } from "@/components/ui/toast";
+import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
+import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
+import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
+import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -120,6 +137,8 @@ interface WorkspaceFileOpener {
   copyPath: string;
   /** True when `open` shows a folder in the Files tree rather than a file. */
   isFolder: boolean;
+  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
+  targetPath: string | null;
 }
 
 /**
@@ -155,6 +174,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const pathShaped =
     !!linkPath && ((resolution?.trusted ?? false) || looksLikeWorkspaceFilePath(linkPath));
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
+  // Only paths accepted by the resolver get shared file actions.
+  const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
@@ -190,6 +211,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       reveal: () => openFolder(copyPath),
       copyPath,
       isFolder: true,
+      targetPath,
     };
   }
 
@@ -214,6 +236,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       reveal: openResolved,
       copyPath,
       isFolder: false,
+      targetPath,
     };
   }
   return {
@@ -227,6 +250,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     reveal: openResolved,
     copyPath,
     isFolder: false,
+    targetPath,
   };
 }
 
@@ -470,6 +494,7 @@ function WorkspaceFileLink({
     resolvedPath,
     copyPath,
     isFolder,
+    targetPath,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
@@ -489,15 +514,6 @@ function WorkspaceFileLink({
         </PullRequestRefLink>
       );
     }
-    if (typeof href === "string" && isRemoteVideoUrl(href)) {
-      return (
-        <VideoPlayer
-          compact
-          src={href}
-          title={typeof children === "string" ? children : "Video recording"}
-        />
-      );
-    }
     const sessionPath = currentServerSessionPath(href);
     if (sessionPath) {
       return (
@@ -515,11 +531,12 @@ function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
-    return (
+    const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+    const link = (
       <a
         href={rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={title ?? (pullRequest ? rebased : undefined)}
+        title={title ?? (pullRequest || video ? rebased : undefined)}
         data-streamdown="link"
         {...props}
         onClick={
@@ -537,6 +554,16 @@ function WorkspaceFileLink({
           children
         )}
       </a>
+    );
+    if (!video) return <WithChatPullRequestMenu href={rebased}>{link}</WithChatPullRequestMenu>;
+    return (
+      <>
+        {link}
+        <MessageVideo
+          src={video}
+          title={typeof children === "string" ? children : "Video recording"}
+        />
+      </>
     );
   }
 
@@ -559,7 +586,12 @@ function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FileLinkContextMenu path={copyPath}>
+        <FileLinkContextMenu
+          copyPath={copyPath}
+          targetPath={targetPath}
+          directory={isFolder}
+          onOpen={null}
+        >
           <span
             role="button"
             tabIndex={0}
@@ -584,25 +616,16 @@ function WorkspaceFileLink({
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FileLinkContextMenu path={copyPath}>
+      <FileLinkContextMenu
+        copyPath={copyPath}
+        targetPath={targetPath}
+        directory={isFolder}
+        onOpen={null}
+      >
         <span className={className} title={title ?? path}>
           {children}
         </span>
       </FileLinkContextMenu>
-    );
-  }
-
-  if (conversationId && !isFolder && isVideoFile(resolvedPath)) {
-    return (
-      <VideoPlayer
-        compact
-        conversationId={conversationId}
-        path={resolvedPath}
-        title={
-          typeof children === "string" ? children : (resolvedPath.split("/").pop() ?? resolvedPath)
-        }
-        onOpenFile={openWorkspaceFile}
-      />
     );
   }
 
@@ -616,8 +639,13 @@ function WorkspaceFileLink({
 
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
-  return (
-    <FileLinkContextMenu path={copyPath}>
+  const link = (
+    <FileLinkContextMenu
+      copyPath={copyPath}
+      targetPath={targetPath}
+      directory={isFolder}
+      onOpen={openWorkspaceFile}
+    >
       <a
         {...props}
         role="button"
@@ -641,6 +669,27 @@ function WorkspaceFileLink({
       </a>
     </FileLinkContextMenu>
   );
+  if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
+  return (
+    <>
+      {link}
+      <MessageVideo
+        conversationId={conversationId}
+        path={resolvedPath}
+        title={linkText ?? resolvedPath.split("/").pop() ?? resolvedPath}
+        onOpenFile={openWorkspaceFile}
+      />
+    </>
+  );
+}
+
+/** The element after a message's text that holds its video players. */
+const MessageVideoRowContext = createContext<HTMLElement | null>(null);
+
+/** Plays a linked video below the message, so the player never splits the text. */
+function MessageVideo(props: VideoPlayerProps) {
+  const row = useContext(MessageVideoRowContext);
+  return row ? createPortal(<VideoPlayer compact className="shrink-0" {...props} />, row) : null;
 }
 
 /** Resolve a parked PR reference once session repo data arrives; text until then. */
@@ -656,28 +705,112 @@ function PullRequestRefLink({
   const fileViewerConversationId = useFileViewerConversationId();
   const { data } = usePullRequestInfoSnapshot(scopedConversationId ?? fileViewerConversationId);
   const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
+  const prs = data?.prs;
+  // A `#N` the session's own PR answered keeps that PR's provider and host, Enterprise included.
+  const resolved = useMemo(
+    () => (url ? sessionPullRequestTarget(url, prs ?? []) : null),
+    [url, prs],
+  );
   if (!url) return <span className={className}>{children}</span>;
   return (
-    <a
-      {...props}
-      href={url}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={cn(STREAMDOWN_LINK_CLASS, className)}
-      title={title ?? url}
-      data-streamdown="link"
-      onClick={(event) => {
-        props.onClick?.(event);
-        followLinkWithPopupFallback(event, url, fileViewerConversationId);
-      }}
-    >
-      <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
-    </a>
+    <WithChatPullRequestMenu href={url} resolved={resolved}>
+      <a
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={cn(STREAMDOWN_LINK_CLASS, className)}
+        title={title ?? url}
+        data-streamdown="link"
+        onClick={(event) => {
+          props.onClick?.(event);
+          followLinkWithPopupFallback(event, url, fileViewerConversationId);
+        }}
+      >
+        <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
+      </a>
+    </WithChatPullRequestMenu>
   );
 }
 
+/**
+ * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
+ * to the session, open it, or copy it. A side chat's links act for the side chat's own session.
+ */
+function WithChatPullRequestMenu({
+  href,
+  resolved = null,
+  children,
+}: {
+  href: string | undefined;
+  /** The PR as the session's own stored PR has it, for a reference resolved from one. */
+  resolved?: CodeHostPullRequest | null;
+  children: React.ReactElement;
+}) {
+  const scopedConversationId = useContext(ConversationScopeContext);
+  const viewerConversationId = useFileViewerConversationId();
+  const pullRequestsV2 = usePullRequestsV2();
+  const sessionId = scopedConversationId ?? viewerConversationId;
+  const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
+  // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
+  const pullRequest = useMemo(() => {
+    if (!pullRequestsV2) return null;
+    if (resolved) return resolved;
+    return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
+  }, [pullRequestsV2, resolved, href, githubHosts]);
+  if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
+  return (
+    <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
+      {children}
+    </ChatPullRequestLinkMenu>
+  );
+}
+
+/**
+ * A file link's right-click menu: the shared file actions for a resolved path where a host runs
+ * them, as with the tabs sidebar; otherwise it copies the path as cited.
+ */
+function FileLinkContextMenu({
+  copyPath,
+  targetPath,
+  directory,
+  onOpen,
+  children,
+}: {
+  copyPath: string;
+  targetPath: string | null;
+  directory: boolean;
+  /** Opens the file at the cited position; `null` while the link can't open it. */
+  onOpen: (() => void) | null;
+  children: React.ReactElement;
+}) {
+  const hostMounted = useFileActionHostMounted();
+  if (!hostMounted || targetPath === null) {
+    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
+  }
+  return (
+    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
+      {children}
+    </FileCommandsMenu>
+  );
+}
+
+/**
+ * The GitHub hosts the session's PRs are on, from its PR info already cached: an Enterprise PR's
+ * link reads as GitHub's only where the session has one there. Reads nothing new.
+ */
+function useSessionGithubHosts(sessionId: string | undefined): readonly string[] {
+  const { data } = useQuery<PullRequestInfo>({
+    queryKey: pullRequestInfoQueryKey(sessionId),
+    queryFn: skipToken,
+  });
+  const prs = data?.prs;
+  const joined = useMemo(() => sessionGithubHosts(prs ?? []).join("\n"), [prs]);
+  return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
+}
+
 /** Right-click menu that copies the path a file link names. */
-function FileLinkContextMenu({ path, children }: { path: string; children: React.ReactElement }) {
+function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
   const copyPath = () =>
     void copyText(path).then(
       () => toast.success("Copied path"),
@@ -694,6 +827,45 @@ function FileLinkContextMenu({ path, children }: { path: string; children: React
       </ContextMenuContent>
     </ContextMenu>
   );
+}
+
+/** The shared file actions for the file a link names. */
+function FileCommandsMenu({
+  path,
+  directory,
+  onOpen,
+  children,
+}: {
+  path: string;
+  directory: boolean;
+  onOpen: (() => void) | null;
+  children: React.ReactElement;
+}) {
+  const target = useFileCommandTarget(path, { directory });
+  if (!target) return children;
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuContent>
+        <FileLinkMenuItems target={target} onOpen={onOpen} />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+/** Mounted only while the menu is open, so links at rest don't derive their actions. */
+function FileLinkMenuItems({
+  target,
+  onOpen,
+}: {
+  target: FileCommandTarget;
+  onOpen: (() => void) | null;
+}) {
+  // Opening from the menu keeps the link's cited line.
+  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
+  return commands.map((command) => (
+    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
+  ));
 }
 
 function citesSamePlace(
@@ -1002,7 +1174,7 @@ function remarkHtmlAsText() {
  * When `literalHtml` is set, raw HTML shows as written instead of rendering,
  * so markup or comments in a tool's text can't hide part of it.
  *
- * When `linkPullRequestRefs` is set, `#1234` and `owner/repo#12` link to the
+ * When `linkPullRequestRefs` is set, `#1234`, `PR 1234` and `owner/repo#12` link to the
  * PR in the session's repo. Opt-in because tool output often contains non-PR `#N`.
  *
  * `leadingCommand` tints that token where it opens the text, without changing
@@ -1024,6 +1196,7 @@ export function FilePathAwareMessageResponse({
 }) {
   const components =
     leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
@@ -1072,19 +1245,27 @@ export function FilePathAwareMessageResponse({
   }
 
   return (
-    <MessageResponse
-      // Streamdown's memo ignores plugin changes, so a command published after
-      // the first render needs a fresh tree.
-      key={leadingCommand}
-      {...props}
-      components={components}
-      remarkPlugins={remarkPlugins}
-      markFileLinks
-      // The shown text can trail the latest by one interval after the stream ends.
-      isStreaming={isStreaming || throttledText !== normalizedText}
-    >
-      {isString ? throttledText : children}
-    </MessageResponse>
+    <MessageVideoRowContext.Provider value={videoRow}>
+      <MessageResponse
+        // Streamdown's memo ignores plugin changes, so a command published after
+        // the first render needs a fresh tree.
+        key={leadingCommand}
+        {...props}
+        components={components}
+        remarkPlugins={remarkPlugins}
+        markFileLinks
+        // The shown text can trail the latest by one interval after the stream ends.
+        isStreaming={isStreaming || throttledText !== normalizedText}
+      >
+        {isString ? throttledText : children}
+      </MessageResponse>
+      {/* Several videos scroll sideways instead of stacking. */}
+      <div
+        ref={setVideoRow}
+        data-testid="message-videos"
+        className="flex gap-2 overflow-x-auto empty:hidden"
+      />
+    </MessageVideoRowContext.Provider>
   );
 }
 

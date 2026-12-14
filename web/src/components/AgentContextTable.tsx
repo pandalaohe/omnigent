@@ -139,6 +139,7 @@ function ContextTable({
 }) {
   return (
     <LayeredTable
+      settingsAgents
       label={`${field === "prompt" ? "Prompt" : "Provider"} by agent and host`}
       cornerLabel="Agent"
       readOnly
@@ -158,7 +159,9 @@ function ContextTable({
                   capabilities,
                 ),
               )}
-              aria-label={`${names[harness] ?? harness} details`}
+              {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentLink", {
+                runtime: names[harness] ?? harness,
+              })}
               aria-description={kind ?? undefined}
               componentId="settings.agents.detail"
               className="flex min-h-11 min-w-0 items-center justify-between gap-1 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"

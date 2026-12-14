@@ -308,7 +308,7 @@ async def test_policy_invalidation_during_read_does_not_cache_stale_specs(
             "policy_id": uuid4().hex,
             "name": name,
             "type": "python",
-            "handler": "probe.allow",
+            "handler": f"{__name__}._allow",
         }
         if scope == "default":
             store.create_default(**kwargs)

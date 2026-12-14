@@ -36,6 +36,7 @@ import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginat
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { initChatStore } from "./store/chatStore";
+import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
@@ -120,6 +121,8 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+// The floating panel is a second window on this origin; it follows a palette changed in another.
+followThemePaletteChanges();
 
 // Probe /v1/info BEFORE the first render so the route table knows
 // whether to mount accounts routes. The probe is unauthed and the
@@ -163,9 +166,12 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
-    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    document.getElementById("site-favicon-ico")?.remove();
+    document.getElementById("site-favicon-png")?.remove();
+    let link = document.querySelector<HTMLLinkElement>("#site-favicon");
     if (!link) {
       link = document.createElement("link");
+      link.id = "site-favicon";
       link.rel = "icon";
       document.head.appendChild(link);
     }

@@ -572,3 +572,46 @@ async def test_catalog_keeps_enabled_fable_and_future_picker_models(
         },
         {"id": "future", "model": "vendor-future", "displayName": "Future model"},
     ]
+
+
+async def test_launch_catalog_resolves_effort_from_current_host_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        "omnigent.host.agent_settings.agent_settings_launch_env",
+        lambda _: {"CLAUDE_CONFIG_DIR": str(tmp_path)},
+    )
+    _stub_picker(
+        monkeypatch,
+        [
+            {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable"},
+            {"value": "opus[1m]", "resolvedModel": "claude-opus-4-7[1m]", "displayName": "Opus"},
+            {"value": "future", "resolvedModel": "vendor-future", "displayName": "Future"},
+        ],
+        default="claude-fable-5-2",
+    )
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {"modelSettings": {"claude-fable-5-2": {"effortLevel": "xhigh"}}, "effortLevel": "low"}
+        ),
+        encoding="utf-8",
+    )
+
+    rows = await claude_native.claude_launch_catalog(None)
+    assert rows is not None
+    assert {row["id"]: row.get("defaultReasoningEffort") for row in rows} == {
+        "fable": "xhigh",
+        "opus[1m]": "low",
+        "future": "low",
+    }
+
+    settings.write_text('{"effortLevel": "invalid"}', encoding="utf-8")
+    rows = await claude_native.claude_launch_catalog(None)
+    assert rows is not None
+    assert {row["id"]: row.get("defaultReasoningEffort") for row in rows} == {
+        "fable": "medium",
+        "opus[1m]": "xhigh",
+        "future": None,
+    }

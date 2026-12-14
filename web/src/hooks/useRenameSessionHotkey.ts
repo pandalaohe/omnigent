@@ -19,5 +19,5 @@ export function useRenameSessionHotkey(
   enabled = true,
   isMac = isMacPlatform(),
 ): void {
-  useCurrentSessionShortcut("session.rename", onRename, enabled, isMac);
+  useCurrentSessionShortcut("session.rename", onRename, enabled, isMac, isRenameSessionHotkey);
 }

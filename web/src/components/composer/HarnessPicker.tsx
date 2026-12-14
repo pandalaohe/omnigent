@@ -618,6 +618,7 @@ export function HarnessPickerConfigRow({
   valueTestId,
   configTestId,
   children,
+  settingsControl,
 }: {
   label: string;
   value: string;
@@ -629,6 +630,7 @@ export function HarnessPickerConfigRow({
   valueTestId?: string;
   configTestId: string;
   children: ReactNode;
+  settingsControl?: { "data-settings-control": string; "aria-label"?: string };
 }) {
   const content = (
     <>
@@ -649,6 +651,7 @@ export function HarnessPickerConfigRow({
     "aria-label": `${label}: ${value}`,
     textValue: label,
     disabled,
+    ...settingsControl,
   };
   if (isMobile) {
     return (

@@ -195,7 +195,6 @@ export function dailyRepositoryFixture(timeZone = "Asia/Taipei") {
       },
     ],
     history: [],
-    counts: [],
   };
   return { cache, now: Date.parse(stamp) };
 }

@@ -16,6 +16,7 @@ export interface RowMark {
   state: MarkState;
   awaitingCount: number;
   background: boolean;
+  backgroundWork?: true;
   goal: "active" | "paused" | "none";
 }
 
@@ -24,6 +25,7 @@ export interface RowMarkContext {
   latestError: LatestSessionError | null;
   showGoalMarkers: boolean;
   starting: boolean;
+  foregroundActive?: boolean;
 }
 
 export function rowMark(
@@ -33,6 +35,7 @@ export function rowMark(
     | "foreground_status"
     | "pending_elicitations_count"
     | "child_pending_elicitations_count"
+    | "background_work_running"
     | "goal_state"
     | "warm_state"
     | "background_activity_count"
@@ -50,18 +53,24 @@ export function rowMark(
   const awaitingCount = derived?.kind === "awaiting" ? derived.count : 0;
 
   let state: MarkState;
+  let backgroundWork: true | undefined;
   if (derived?.kind === "awaiting") state = "awaiting";
-  else if (derived?.kind === "running") state = "running";
-  else if (ctx.starting) state = "starting";
+  else if (derived?.kind === "running" && (!derived.background || ctx.foregroundActive)) {
+    state = "running";
+  } else if (ctx.starting) state = "starting";
   else if (derived?.kind === "error" || derived?.kind === "disconnected") state = derived.kind;
   else if (hasUnseen) state = "unseen";
-  else if (conversation.warm_state === "cold") state = "cold";
+  else if (derived?.kind === "running") {
+    state = "running";
+    backgroundWork = true;
+  } else if (conversation.warm_state === "cold") state = "cold";
   else state = "none";
 
   return {
     state,
     awaitingCount,
     background: (conversation.background_activity_count ?? 0) > 0,
+    ...(backgroundWork ? { backgroundWork } : {}),
     goal,
   };
 }

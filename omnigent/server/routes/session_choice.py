@@ -31,6 +31,7 @@ from omnigent.server.session_choice import (
     choice_revision,
     floor_off_active,
     parse_session_choice,
+    peek_state_for,
     revalidate_drain_locks,
     state_for,
     tile_line,
@@ -393,14 +394,17 @@ def create_session_choice_router(
                 ),
                 None,
             )
+            check_message = result["check"].get("message")
             return {
-                "notice": (
+                "notice": check_message
+                or (
                     f"{line['window'] or 'Quota'}: {line['state']} "
                     f"({line['remaining_pct']}% left)."
-                )
-                if line
-                else None,
-                "pool": result["legacyChecks"]["pool"],
+                    if line
+                    else None
+                ),
+                "pool": result["check"].get("pool") or result["legacyChecks"]["pool"],
+                "clears_at": result["check"].get("clearsAt"),
                 "effectiveLimits": result["effectiveLimits"],
                 "legacyChecks": result["legacyChecks"],
                 "lines": result["lines"],
@@ -507,8 +511,15 @@ def create_session_choice_router(
             result = await asyncio.to_thread(
                 preferences().session_choice, owner, include_runtime=True
             )
+            # A pool a failure cooled is this owner's live state, not part of
+            # the saved document: it clears itself when the selector prunes it.
+            state = peek_state_for(request.app)
+            now = time.time()
+            cooldowns = state.cooldowns_for(owner, now) if state is not None else {}
             return {
                 **result,
+                "cooldowns": cooldowns,
+                "poolAdmission": state.pool_admission.payload(owner, now) if state else [],
                 "capabilities": {
                     "documentVersions": [1, 2],
                     "limitRules": True,

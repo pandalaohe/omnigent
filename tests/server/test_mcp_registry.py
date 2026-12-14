@@ -167,6 +167,33 @@ async def test_tool_and_service_rules_are_checked_before_credential_resolution(
 
 
 @pytest.mark.asyncio
+async def test_expired_oauth_state_returns_to_mcp_settings(oauth_app, monkeypatch, caplog):
+    from omnigent.server.routes import mcp_registry
+
+    oauth_app.state.base_path = "/example"
+    exchange = AsyncMock()
+    monkeypatch.setattr(oauth_app.state.mcp_registry, "exchange", exchange)
+    monkeypatch.setattr(mcp_registry, "_STATE_TTL_S", -1)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=oauth_app),
+        base_url="http://test",
+        headers={"x-test-user": "alice"},
+    ) as browser:
+        start = await browser.get("/v1/connections/mcp-tracker/connect")
+        assert start.status_code == 302
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        expired = await browser.get(
+            "/v1/connections/mcp-tracker/callback",
+            params={"code": "synthetic-code", "state": state},
+        )
+    assert expired.status_code == 302
+    assert expired.headers["location"] == "/example/settings/mcp?mcp-tracker=error"
+    assert "callback with expired state" in caplog.text
+    assert state not in caplog.text
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "refresh_response", [{}, {"refresh_token": None}, {"refresh_token": "rotated"}]
 )
@@ -630,6 +657,7 @@ async def test_bearer_rejects_oversized_ciphertext_after_expansion(registry, mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["kms", "expanding"])
 async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backend):
+    import hashlib
     from unittest.mock import Mock
 
     from omnigent.server.mcp_registry import McpOAuthHooks
@@ -637,14 +665,24 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
 
     kms = Mock()
     kms.encrypt.return_value = {"CiphertextBlob": b"test-cipher"}
-    kms.decrypt.return_value = {"Plaintext": b'{"nonce": "nonce", "verifier": "verifier"}'}
+    kms.decrypt.return_value = {
+        "Plaintext": (
+            b'{"nonce": "nonce", "verifier": "verifier", '
+            b'"token_url": "https://auth.example.test/token", "client_id": "demo"}'
+        )
+    }
     cipher = KmsSecretCipher("test-key", client=kms) if backend == "kms" else _FakeCipher()
     store = CredentialStore(db_uri, cipher)
     store.upsert(
         "alice",
         "mcp-pending:tracker",
-        secret={"nonce": "nonce", "verifier": "verifier"},
-        metadata={},
+        secret={
+            "nonce": "nonce",
+            "verifier": "verifier",
+            "token_url": "https://auth.example.test/token",
+            "client_id": "demo",
+        },
+        metadata={"nonce_hash": hashlib.sha256(b"nonce").hexdigest()},
     )
     kms.encrypt.reset_mock()
     monkeypatch.setattr(store._engine.dialect, "name", "mysql")

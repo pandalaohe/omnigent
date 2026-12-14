@@ -56,6 +56,7 @@ from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import (
     MAX_USAGE_REQUEST_CURSOR_LENGTH,
+    POOL_ADMISSION_CLOCK_SKEW_SECONDS,
     UsageActivityView,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
@@ -76,6 +77,9 @@ _Period = Annotated[
     str, Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 ]
 _ACCOUNT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_POOL_ADMISSION_ONLY_FIELDS = frozenset(
+    {"schema_version", "observed_at", "source", "pool_admission"}
+)
 _AccountKey = Annotated[str, Field(pattern=_ACCOUNT_ID.pattern)]
 _logger = logging.getLogger(__name__)
 _OTLP_CONTENT = {
@@ -546,9 +550,27 @@ def create_agent_quota_router(
         payload: Any = None
         try:
             payload, event = await _usage_report_body(request)
+            if (
+                isinstance(payload, dict)
+                and "pool_admission" in payload
+                and (
+                    type(payload.get("schema_version")) is not int
+                    or payload["schema_version"] != 2
+                )
+            ):
+                raise HTTPException(422, "pool_admission requires usage schema_version 2")
             body = parse_usage_report(payload)
         except ValidationError as exc:
-            await reject_report(owner, account_id)
+            admission_error = any(
+                error["loc"][:1] == ("pool_admission",)
+                for error in exc.errors(include_input=False, include_url=False)
+            )
+            if not admission_error and not (
+                isinstance(payload, dict)
+                and "pool_admission" in payload
+                and payload.keys() <= _POOL_ADMISSION_ONLY_FIELDS
+            ):
+                await reject_report(owner, account_id)
             raise HTTPException(422, _report_validation_detail(payload, exc)) from None
         except ValueError:
             await reject_report(owner, account_id)
@@ -557,10 +579,49 @@ def create_agent_quota_router(
         if retirement is not None and retirement.account_id != account_id:
             await reject_report(owner, account_id)
             raise HTTPException(422, "quota_lockout_retirement_account_mismatch")
+        admission = body.pool_admission if isinstance(body, UsageReportV2) else None
+        admission_only = (
+            admission is not None and body.model_fields_set <= _POOL_ADMISSION_ONLY_FIELDS
+        )
         now = time.time()
         if not accept_snapshot(body.observed_at, now=now):
-            await reject_report(owner, account_id)
+            if not admission_only:
+                await reject_report(owner, account_id)
             raise HTTPException(422, "observed_at must be within the last hour or 300s ahead")
+        observations = ()
+        if admission is not None:
+            if any(
+                item.observed_at.timestamp() > now + POOL_ADMISSION_CLOCK_SKEW_SECONDS
+                for item in admission.observations
+            ):
+                raise HTTPException(422, "pool_admission observedAt must be within 300s ahead")
+
+            host_ids = dict.fromkeys(item.host for item in admission.observations)
+
+            def authorized_hosts() -> dict[str, str]:
+                if host_store is None:
+                    raise HTTPException(404, "Host not found")
+                resolved = {}
+                for host_id in host_ids:
+                    try:
+                        host = host_store.get_host(host_id)
+                    except (StatementError, ValueError):
+                        host = None
+                    if host is None or host.user_id != owner:
+                        raise HTTPException(404, "Host not found")
+                    resolved[host_id] = host.host_id
+                return resolved
+
+            hosts = await asyncio.to_thread(authorized_hosts)
+            observations = tuple(
+                item.model_copy(update={"host": hosts[item.host]})
+                for item in admission.observations
+            )
+            if admission_only:
+                from omnigent.server.session_choice import state_for
+
+                state_for(request.app).pool_admission.record(owner, observations, time.time())
+                return Response(status_code=204)
         products = {agent.key for agent in native_agents()}
         if body.product is not None and body.product not in products:
             await reject_report(owner, account_id)
@@ -588,6 +649,10 @@ def create_agent_quota_router(
             raise HTTPException(422, str(exc)) from None
         except (UsageAccountLimitError, UsageWriterConflictError) as exc:
             raise HTTPException(409, str(exc)) from None
+        if observations:
+            from omnigent.server.session_choice import state_for
+
+            state_for(request.app).pool_admission.record(owner, observations, time.time())
         if outcome is not None:
             return JSONResponse(outcome.model_dump(mode="json"))
         return Response(status_code=204)

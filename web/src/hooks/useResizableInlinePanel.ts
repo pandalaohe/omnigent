@@ -754,7 +754,7 @@ export function useResizableInlinePanel(
         bumpViewport();
       }
     } else if (target?.kind === null) {
-      if (sessionId === currentSessionId) setStoredWidthRaw(preferredWidth);
+      setStoredWidthRaw(preferredWidth);
     } else if (target?.itemId) {
       if (target.previousItemState !== undefined) {
         itemStates.current.set(target.itemId, target.previousItemState);

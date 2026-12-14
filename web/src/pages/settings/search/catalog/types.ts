@@ -198,6 +198,8 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** The server offers task board native attention settings. */
+  taskBoardAttention: boolean;
 }
 
 export interface SettingsEntry {

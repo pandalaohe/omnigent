@@ -243,7 +243,7 @@ describe("keyboardShortcutPreferences", () => {
       ["newBrowserTab", [{ code: "KeyB", modifiers: ["primary", "alt"] }]],
       ["newShell", [{ code: "Backquote", modifiers: ["control"] }]],
       ["searchWorkspaceContents", [{ code: "KeyF", modifiers: ["primary", "shift"] }]],
-      ["toggleAnnotationMode", [{ code: "Period", modifiers: ["primary", "shift"] }]],
+      ["toggleAnnotationMode", [{ code: "Period", modifiers: ["meta", "shift"] }]],
     ];
 
     for (const [actionId, bindings] of expected) {
@@ -256,7 +256,7 @@ describe("keyboardShortcutPreferences", () => {
       { code: "Period", ctrl: false, meta: true, alt: false, shift: true },
     ]);
     expect(resolvedShortcutChords("toggleAnnotationMode", "windows")).toEqual([
-      { code: "Period", ctrl: true, meta: false, alt: false, shift: true },
+      { code: "Period", ctrl: false, meta: false, alt: true, shift: true },
     ]);
 
     writeShortcutPreference("toggleAnnotationMode", { enabled: false });
@@ -371,12 +371,16 @@ describe("keyboardShortcutPreferences", () => {
 
   describe("Windows key positions on macOS", () => {
     it("leaves every default unchanged while the switch is off", () => {
+      const macDefaults: Partial<Record<ShortcutActionId, ShortcutChord[]>> = {
+        focusQuestionCard: [{ code: "KeyG", modifiers: ["meta", "shift"] }],
+        stackComment: [{ code: "Enter", modifiers: ["meta"] }],
+        toggleAnnotationMode: [{ code: "Period", modifiers: ["meta", "shift"] }],
+      };
       for (const actionId of SHORTCUT_ACTION_IDS) {
         for (const platform of ALL_PLATFORMS) {
           expect(resolveShortcutBindings(actionId, platform)).toEqual(
-            actionId === "focusQuestionCard" && platform === "macos"
-              ? [{ code: "KeyG", modifiers: ["meta", "shift"] }]
-              : DEFAULT_SHORTCUT_DEFINITIONS[actionId].defaultBindings,
+            (platform === "macos" && macDefaults[actionId]) ||
+              DEFAULT_SHORTCUT_DEFINITIONS[actionId].defaultBindings,
           );
         }
       }
@@ -391,6 +395,9 @@ describe("keyboardShortcutPreferences", () => {
     it("maps macOS defaults onto Windows key positions when enabled", () => {
       writeMacWindowsKeyPositions(true);
 
+      expect(resolveShortcutBindings("stackComment", "macos")).toEqual([
+        { code: "Enter", modifiers: ["meta"] },
+      ]);
       expect(resolveShortcutBindings("pollSessions", "macos")).toEqual([
         { code: "Backquote", modifiers: ["meta"] },
       ]);

@@ -3,12 +3,15 @@
 import json
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Page, Request, Route, expect
 
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.routes.artifacts import _inject_in_frame_assets
 from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui.chat._geometry_helpers import open_live
@@ -19,6 +22,7 @@ from tests.browser_ui.chat.session_contract import (
     message_item,
 )
 from tests.browser_ui.conftest import BrowserContract
+from tests.browser_ui.task_board_contract import empty_task_board_overview
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
@@ -39,7 +43,7 @@ _SETTINGS = {
     "import": ("Import sessions", "Import from a machine"),
     "instructions": ("Startup prompts", "Route total"),
     "integrations": ("Sandbox Integrations", "Connect GitHub"),
-    "mcp": ("MCP", "No managed services are available for your account."),
+    "mcp": ("MCP", "No MCP services configured yet. Click Add service to add one."),
     "members": ("Members", "No members yet."),
     "model-providers": (
         "Model providers",
@@ -56,7 +60,62 @@ _SETTINGS = {
 }
 
 
-@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+@pytest.mark.parametrize(("width", "height"), [(1440, 1000), (390, 844)])
+def test_project_settings_save_footer_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    project = {"id": "example", "name": "Example", "config": {}}
+    project_api = "/v1/projects/example"
+    browser_contract.json("/v1/sessions/projects", [project])
+    browser_contract.json(project_api, project)
+    browser_contract.json(f"{project_api}/entries", {"entries": []})
+    browser_contract.json(f"{project_api}/host-roots", {"roots": []})
+    browser_contract.json(
+        f"{project_api}/collaboration", {"repositories": [], "bindings": [], "problems": []}
+    )
+    browser_contract.json("/v1/calling-defaults/sync", {"rows": []}, method="POST")
+
+    def save_config(request):
+        project["config"] = request.post_data_json["config"]
+        return project
+
+    browser_contract.json(project_api, save_config, method="PATCH")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url)
+    if width == 390:
+        page.get_by_role("button", name="Open sidebar", exact=True).click()
+    actions = page.get_by_role("button", name="Project actions for Example", exact=True)
+    actions.click()
+    page.get_by_test_id("project-settings").click()
+
+    dialog = page.get_by_role("dialog", name="Project settings", exact=True)
+    dialog.get_by_role("tab", name="Code", exact=True).click()
+    worktree = dialog.get_by_test_id("project-settings-worktree")
+    expect(worktree).to_have_attribute("data-state", "unchecked")
+    worktree.click()
+    defaults = dialog.get_by_role("tab", name="Session defaults", exact=True)
+    defaults.click()
+    dialog.get_by_role("button", name="Save project", exact=True).click()
+    footer = dialog.locator('[data-slot="dialog-footer"]')
+    saved = footer.get_by_role("status").filter(has_text=re.compile(r"^Saved$"))
+    expect(saved).to_have_text("Saved")
+    expect(defaults).to_have_attribute("aria-selected", "true")
+    assert project["config"] == {"use_worktree": True}
+    expect(saved).to_be_in_viewport(ratio=1)
+    for button in ("Archive project", "Cancel", "Save project"):
+        expect(footer.get_by_role("button", name=button, exact=True)).to_be_in_viewport(ratio=1)
+    assert_layout(footer, f"project-settings-save-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"project-settings-saved-{width}.png"))
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(dialog).to_be_hidden()
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
 def test_task_board_status_and_detail_layout(
     page: Page,
     appearance_url: str,
@@ -68,42 +127,518 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json(
         "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
     )
+    now_epoch = time.time()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
+    past_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400))
+    future_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 43_200))
     title = "Review the retry policy for uploads interrupted by a slow connection"
     task = {
         "uid": "retry",
         "title": title,
-        "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "updated": now_iso,
         "progress": "in-process",
         "omnigent.ai:source": "example",
+        "omnigent.ai:key": "ENG-1",
         "omnigent.ai:waiting": {
             "on": "user",
             "note": "Choose the maximum number of retry attempts.",
         },
         "omnigent.ai:sourceFields": {"team": {"label": "Team", "value": "File transfers"}},
     }
+    overview_payload = {
+        "asOf": now_iso,
+        "project": None,
+        "tiles": {
+            "done24": 3,
+            "done24Projects": 2,
+            "now": 4,
+            "otherOpen": 7,
+            "shelved": 1,
+            "stalled": 1,
+            "waitingTasks": 1,
+            "runningTasks": 1,
+        },
+        "waiting": {
+            "decide": [
+                {
+                    "source": "example",
+                    "uid": "retry",
+                    "projectKey": "proj-alpha",
+                    "groupId": "g1",
+                    "key": "ENG-1",
+                    "title": title,
+                    "progress": "in-process",
+                    "state": "waiting",
+                    "scheduled": False,
+                    "plannedAt": None,
+                    "waitingNote": "Choose the maximum number of retry attempts.",
+                    "at": now_iso,
+                    "stale": False,
+                    "liveSessions": [],
+                    "workedSessions": [],
+                }
+            ],
+            "stalled": [
+                {
+                    "source": "example",
+                    "uid": "stalled-1",
+                    "projectKey": "proj-alpha",
+                    "groupId": "g1",
+                    "key": "ENG-9",
+                    "title": "Audit retry backoff metrics",
+                    "progress": "in-process",
+                    "state": "stalled",
+                    "scheduled": False,
+                    "plannedAt": None,
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 300_000)),
+                    "liveSessions": [],
+                    "workedSessions": [],
+                }
+            ],
+        },
+        "now": {"total": 4, "items": []},
+        "timeline": {
+            "pastFrom": past_iso,
+            "now": now_iso,
+            "futureTo": future_iso,
+            "done24Total": 3,
+            "started24Total": 2,
+            "done6h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 21_600)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now_epoch - 86_400 + (idx + 1) * 21_600),
+                    ),
+                    "count": 1 if idx == 1 else (2 if idx == 3 else 0),
+                    "items": (
+                        [
+                            {
+                                "source": "example",
+                                "uid": f"done-{idx}",
+                                "projectKey": "proj-alpha",
+                                "groupId": "g1",
+                                "key": f"ENG-{10 + idx}",
+                                "title": f"Completed transfer check {idx}",
+                                "progress": "completed",
+                                "closedAt": time.strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ",
+                                    time.gmtime(now_epoch - 86_400 + idx * 21_600 + 3600),
+                                ),
+                            }
+                        ]
+                        if idx in {1, 3}
+                        else []
+                    ),
+                }
+                for idx in range(4)
+            ],
+            "done2h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 7200)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + (idx + 1) * 7200)
+                    ),
+                    "count": 1 if idx in {4, 10} else 0,
+                    "items": [],
+                }
+                for idx in range(12)
+            ],
+            "started6h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 21_600)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now_epoch - 86_400 + (idx + 1) * 21_600),
+                    ),
+                    "count": 2 if idx == 3 else 0,
+                    "items": [],
+                }
+                for idx in range(4)
+            ],
+            "started3h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 10_800)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now_epoch - 86_400 + (idx + 1) * 10_800),
+                    ),
+                    "count": 2 if idx == 7 else 0,
+                    "items": [],
+                }
+                for idx in range(8)
+            ],
+            "earlier": {"count": 2, "items": []},
+            "future12h": {
+                "count": 2,
+                "items": [
+                    {
+                        "source": "example",
+                        "uid": "plan-1",
+                        "projectKey": "proj-alpha",
+                        "groupId": "g1",
+                        "key": "ENG-20",
+                        "title": "Deploy staging batch",
+                        "progress": "needs-action",
+                        "state": "todo",
+                        "scheduled": True,
+                        "plannedAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 7200)
+                        ),
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    },
+                    {
+                        "source": "example",
+                        "uid": "plan-2",
+                        "projectKey": "proj-beta",
+                        "groupId": "g2",
+                        "key": "OPS-4",
+                        "title": "Verify snapshot checksums",
+                        "progress": "needs-action",
+                        "state": "todo",
+                        "scheduled": True,
+                        "plannedAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 21_600)
+                        ),
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    },
+                ],
+            },
+            "later": {
+                "count": 1,
+                "items": [
+                    {
+                        "source": "example",
+                        "uid": "later-1",
+                        "projectKey": "proj-beta",
+                        "groupId": "g2",
+                        "key": "OPS-9",
+                        "title": "Rotate archive keys",
+                        "progress": "needs-action",
+                        "state": "todo",
+                        "scheduled": True,
+                        "plannedAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 90_000)
+                        ),
+                        "laterKind": "planned",
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    }
+                ],
+            },
+            "unplannedTodo": {"count": 3, "items": []},
+            "sourcesWithoutPlanned": [],
+        },
+        "projects": [
+            {
+                "key": "proj-alpha",
+                "name": "File Transfers",
+                "now": 3,
+                "wait": 1,
+                "run": 1,
+                "rest": 4,
+                "open": 7,
+                "shelved": 1,
+                "done24": 2,
+                "stalled": 1,
+            },
+            {
+                "key": "proj-beta",
+                "name": "Archive Ops",
+                "now": 1,
+                "wait": 0,
+                "run": 0,
+                "rest": 2,
+                "open": 3,
+                "shelved": 0,
+                "done24": 1,
+                "stalled": 0,
+            },
+            {
+                "key": "proj-quiet",
+                "name": "Legacy Docs",
+                "now": 0,
+                "wait": 0,
+                "run": 0,
+                "rest": 1,
+                "open": 1,
+                "shelved": 0,
+                "done24": 0,
+                "stalled": 0,
+            },
+        ],
+    }
+    task_api_paths: list[str] = []
+    continue_requests: list[str] = []
+    stopped_session = {
+        "id": "stopped-review",
+        "title": "Stopped retry review",
+        "status": "idle",
+        "foreground_status": "idle",
+        "liveness": "stopped",
+        "state": "idle",
+        "idle_since": int(now_epoch) - 300,
+        "updated_at": int(now_epoch) - 300,
+        "project_id": "proj-alpha",
+        "host_id": "workstation-a",
+        "agent_id": "example-agent",
+        "permission_level": LEVEL_OWNER,
+        "last_message_preview": "Choose the maximum number of retry attempts.",
+        "linked_task": {"source": "example", "uid": "retry", "key": "ENG-1", "title": title},
+    }
+    overview_payload["sessions"] = {
+        "stopped": 1,
+        "failed": 0,
+        "moving": {"running": 0, "background": 0, "timer": 0, "stuck": 0},
+        "by_project": [{"project": "proj-alpha", "stopped": 1, "moving": 0}],
+    }
+    browser_contract.json("/v1/me/sessions", {"items": [stopped_session], "next_cursor": None})
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: {
+            "data": (
+                [
+                    {
+                        **stopped_session,
+                        "id": "archived-review",
+                        "title": "Archived retry review",
+                        "liveness": "archived",
+                        "archived": True,
+                        "archived_at": int(now_epoch),
+                    }
+                ]
+                if "archived_only=true" in request.url
+                else [stopped_session]
+            ),
+            "has_more": False,
+            "last_id": None,
+        },
+    )
+    browser_contract.json("/v1/sessions/stopped-review", stopped_session)
+
+    def record_continue(request: Request) -> dict[str, bool]:
+        continue_requests.append(request.url)
+        return {"queued": True, "forwarded": True}
+
+    browser_contract.json("/v1/sessions/stopped-review/events", record_continue, method="POST")
+    page.on(
+        "request",
+        lambda req: task_api_paths.append(req.url) if "/v1/me/tasks" in req.url else None,
+    )
+    browser_contract.json("/v1/me/tasks/overview", overview_payload)
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/me/tasks/attention/item",
+        {
+            "ref": "example/retry",
+            "star": 0,
+            "watch": False,
+            "checklist": [],
+            "events": [],
+            "updated_at": int(now_epoch),
+        },
+    )
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
+    )
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": now_iso,
+            "openProject": "src:example",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example",
+                    "open": 1,
+                    "activeOpen": 1,
+                    "shelved": 0,
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "transfers",
+                            "name": "File transfers",
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 1,
+                            "run": 0,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
     )
     browser_contract.json("/v1/me/tasks", {"entries": [task], "updated": task["updated"]})
     browser_contract.json("/v1/me/tasks/item", task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "", "entries": []})
     browser_contract.json("/v1/me/usage", {"accounts": []})
-    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                {
+                    "host_id": "workstation-a",
+                    "owner": None,
+                    "name": "workstation-a.example.test",
+                    "state": "online",
+                    "since": int(now_epoch - 3600),
+                    "last_snapshot": None,
+                    "last_runner_count": 2,
+                    "load_per_core": 1.6,
+                    "cpu_count": 12,
+                    "cpu_pct": {"10s": 34.0, "60s": 31.0},
+                    "level_basis": "load",
+                    "level": "spare",
+                    "lines": {"heavy": 4.0, "new_session": 5.0},
+                    "queued_children": 0,
+                    "mem_pct": 52.0,
+                },
+                {
+                    "host_id": "windows-b",
+                    "owner": None,
+                    "name": "windows-b.example.test",
+                    "state": "online",
+                    "since": int(now_epoch - 3600),
+                    "last_snapshot": None,
+                    "last_runner_count": 1,
+                    "cpu_count": 16,
+                    "cpu_pct": {"10s": 42.0, "60s": 38.0},
+                    "level_basis": "cpu",
+                    "level": "normal",
+                    "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+                    "queued_children": 0,
+                    "mem_pct": 61.0,
+                },
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    page.clock.install()
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
-    band = page.get_by_role("region", name="Status", exact=True)
-    waiting = band.get_by_role("button", name="1 Waiting on me")
-    expect(waiting).to_have_css("cursor", "pointer")
-    expect(waiting.get_by_text("1 item", exact=True)).to_be_visible()
-    assert_layout(band, f"task-board-status-{width}", Path(output_path))
-    waiting.click()
-    panel = page.get_by_role("region", name="Waiting on me")
-    trigger = panel.get_by_role("button", name=re.compile("Choose the maximum number"))
+    overview_region = page.get_by_role("region", name="Overview", exact=True)
+    expect(overview_region).to_be_visible()
+    expect(overview_region.get_by_role("button", name=title, exact=True)).to_be_visible()
+    tabs = page.get_by_role("navigation", name="Board views")
+    expect(tabs.get_by_role("radio")).to_have_count(6)
+    assert tabs.evaluate("element => element.scrollWidth <= element.clientWidth + 1")
+    assert len(task_api_paths) == 1, f"Expected strictly 1 task API request, got: {task_api_paths}"
+    assert "/v1/me/tasks/overview" in task_api_paths[0]
+    assert_layout(overview_region, f"task-board-overview-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-overview-{width}.png"), full_page=True
+    )
+
+    # Quiet-projects fold has >= 34 px hit area and toggles open/closed reliably.
+    quiet_summary = overview_region.locator("details.tb-ov-fold > summary")
+    expect(quiet_summary).to_be_visible()
+    summary_box = quiet_summary.bounding_box()
+    assert summary_box is not None and summary_box["height"] >= 34
+    for _ in range(2):
+        quiet_summary.click()
+        expect(overview_region.get_by_text("Legacy Docs")).to_be_visible()
+        quiet_summary.click()
+        expect(overview_region.get_by_text("Legacy Docs")).not_to_be_visible()
+
+    # Expand to dedicated Timeline page (#tab=tl), open detail without losing #tab=tl, then close.
+    overview_region.get_by_role("button", name="Expand", exact=True).click()
+    tl_page = page.get_by_role("region", name="Timeline · All projects", exact=True)
+    expect(tl_page).to_be_visible()
+    assert "#tab=tl" in page.url
+    assert_layout(tl_page, f"task-board-timeline-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
+    )
+    tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
+    side_tl = page.get_by_role("complementary", name="Selected item details")
+    expect(side_tl).to_be_visible()
+    assert "#tab=tl" in page.url
+    details_box = side_tl.bounding_box()
+    assert details_box
+    assert abs(details_box["y"] + details_box["height"] - height) <= 1, details_box
+    if width > 760:
+        header_box = page.locator(".tb-page-header").bounding_box()
+        assert header_box
+        assert details_box["y"] >= header_box["y"] + header_box["height"] - 1
+    side_tl.get_by_role("button", name="Close details panel", exact=True).click()
+    assert "#tab=tl" in page.url
+    expect(page.get_by_role("radio", name="Timeline", exact=True)).to_be_checked()
+    page.go_back()
+    expect(overview_region).to_be_visible()
+
+    stopped_tile = overview_region.get_by_role("button", name=re.compile(r"^Stopped 1"))
+    stopped_tile.click()
+    expect(overview_region.get_by_role("region", name="Stopped")).to_be_visible()
+    stopped_chip = page.get_by_role("button", name="Stopped 1", exact=True)
+    stopped_chip.click()
+    panel = page.get_by_role("complementary", name="Selected item details")
+    stopped_panel = panel.get_by_role("region", name="Stopped", exact=True)
+    expect(stopped_panel).to_be_visible()
+    stopped_panel.get_by_role("button", name="Continue", exact=True).click()
+    page.get_by_role("button", name="Undo", exact=True).click(timeout=2000)
+    page.clock.fast_forward(4100)
+    stopped_panel.get_by_role("button", name=title, exact=True).click()
+    expect(panel.get_by_text("What determines this status")).to_be_visible()
+    panel.get_by_role("button", name="Back in details", exact=True).click()
+    expect(stopped_panel).to_be_visible()
+    expect(panel).to_be_visible()
+    trigger = stopped_panel.get_by_role("button", name="ENG-1", exact=True)
     trigger.click()
     side = page.get_by_role("complementary", name="Selected item details")
     detail = side.get_by_role("region", name=f"Details: {title}")
     expect(detail.get_by_text("Choose the maximum number of retry attempts.")).to_be_visible()
+    side.get_by_role("button", name="Back in details", exact=True).click()
+    expect(stopped_panel).to_be_visible()
+    trigger.click()
     detail.get_by_text("More details", exact=True).click()
     expect(detail.get_by_text("File transfers")).to_be_visible()
     close = detail.get_by_role("button", name=f"Close details for {title}")
@@ -115,8 +650,51 @@ def test_task_board_status_and_detail_layout(
     )
     close.click()
     expect(detail).to_have_count(0)
-    expect(trigger).to_be_focused()
+    expect(stopped_chip).to_be_focused()
 
+    overview_region.get_by_role("button", name=re.compile(r"^Moving 0")).click()
+    sessions_region = page.get_by_role("region", name="Sessions", exact=True)
+    scopes = sessions_region.get_by_role("group", name="Session scope")
+    expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
+        "aria-pressed", "true"
+    )
+    scopes.get_by_role("button", name=re.compile(r"^Stopped")).click()
+    expect(
+        sessions_region.get_by_role("button", name="Session details: Stopped retry review")
+    ).to_be_visible()
+    assert_layout(sessions_region, f"task-board-stopped-sessions-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-stopped-sessions-{width}.png"), full_page=True
+    )
+    scopes.get_by_role("button", name="Archived", exact=True).click()
+    expect(sessions_region.get_by_text("Newest archive first")).to_be_visible()
+    expect(sessions_region.get_by_role("combobox", name="Sort sessions")).to_have_count(0)
+
+    # Switch to Tasks (S7 project -> series tree) and check layout contract at both widths.
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="Tasks", exact=True
+    ).click()
+    tasks_region = page.get_by_role("region", name="Tasks", exact=True)
+    expect(tasks_region).to_be_visible()
+    expect(tasks_region.get_by_text(title, exact=True)).to_be_visible()
+    resize = tasks_region.get_by_role("separator", name="Resize project tree")
+    if width > 1100:
+        expect(resize).to_have_attribute("aria-valuenow", "300")
+        resize.focus()
+        resize.press("ArrowRight")
+        expect(resize).to_have_attribute("aria-valuenow", "316")
+        page.reload()
+        expect(resize).to_have_attribute("aria-valuenow", "316")
+        resize.dblclick()
+        expect(resize).to_have_attribute("aria-valuenow", "300")
+    else:
+        expect(resize).not_to_be_visible()
+    assert_layout(tasks_region, f"task-board-tasks-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"task-board-tasks-{width}.png"), full_page=True)
+    assert continue_requests == []
+
+    # Exercise the legacy reply drawer with a server that omits session activity totals.
+    overview_payload.pop("sessions")
     projects = [
         {
             "id": f"project-{index}",
@@ -147,7 +725,10 @@ def test_task_board_status_and_detail_layout(
     preferences = {
         "user_id": "local",
         "is_admin": True,
-        "preferences": {"version": 1, "settings": {"task_board": {"replyTier": True}}},
+        "preferences": {
+            "version": 1,
+            "settings": {"task_board": {"defaultView": "sessions", "replyTier": True}},
+        },
     }
     task["omnigent.ai:workedBy"] = [{"session": "session-0", "from": task["updated"]}]
     browser_contract.json("/v1/me", preferences)
@@ -160,9 +741,10 @@ def test_task_board_status_and_detail_layout(
     for row in session_rows:
         browser_contract.json(f"/v1/sessions/{row['id']}", row)
     page.reload()
-    waiting = band.get_by_role("button", name="2 Waiting on me")
-    expect(waiting.get_by_text("2 items", exact=True)).to_be_visible()
+    tabs.get_by_role("radio", name="Sessions", exact=True).click()
+    waiting = page.get_by_role("button", name="1 Waiting on me", exact=True)
     waiting.click()
+    panel = page.get_by_role("region", name="Waiting on me", exact=True)
     reply_name = re.compile("Recovery 0.*Waiting for your reply")
     reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
     reply = reply_row.get_by_role("link", name=reply_name)
@@ -178,30 +760,697 @@ def test_task_board_status_and_detail_layout(
     if width == 390:
         panel.get_by_text("Ready for your review", exact=True).last.scroll_into_view_if_needed()
         panel.screenshot(path=str(Path(output_path) / "task-board-reply-tiers-scrolled-390.png"))
-    waiting.click()
+    side.get_by_role("button", name="Close details panel", exact=True).click()
     tree = page.get_by_role("region", name="Sessions", exact=True)
-    expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
     expect(
         tree.get_by_role("button", name="Session details: Recovery 0")
     ).to_have_accessible_description("Waiting for your reply")
-    pane = tree.locator(".tb-fixed-pane-body").first
-    next_page = tree.get_by_role("button", name="Next page", exact=True)
+    # Default Running scope shows Recovery 0; switch to Online to inspect all 7.
+    tree.get_by_role("button", name=re.compile(r"^Online")).click()
     page.mouse.move(0, 0)
+    assert_layout(tree, f"task-board-session-tree-{width}", Path(output_path))
     tree.screenshot(path=str(Path(output_path) / f"task-board-session-tree-{width}.png"))
-    seen = set()
-    for _ in projects:
-        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1"), pane.evaluate(
-            "pane => [pane.scrollHeight, pane.clientHeight]"
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    seen = set(
+        tree.locator(".tb-session-line.root").evaluate_all(
+            "rows => rows.map(row => row.dataset.sessionId)"
         )
-        seen.update(
-            pane.locator(".tb-session-line.root").evaluate_all(
-                "rows => rows.map(row => row.dataset.sessionId)"
-            )
-        )
-        if next_page.is_disabled():
-            break
-        next_page.click()
+    )
     assert seen == {row["id"] for row in session_rows}
+    long_project = "project-with-an-uncommonly-long-name-for-history-layout"
+    browser_contract.json(
+        "/v1/me/tasks/summary",
+        {
+            "projects": [
+                {
+                    "project": f"src:{long_project}",
+                    "open": 62,
+                    "done": 1065,
+                    "cancelled": 81,
+                    "firstAt": "2026-09-12T00:00:00Z",
+                    "lastDoneAt": task["updated"],
+                }
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/account-spend", {"cost_usd": 0, "priced_days": 0})
+    today = datetime.now(UTC).date()
+    browser_contract.json(
+        "/v1/me/tasks/counts",
+        {
+            "closed": 12,
+            "opened": 0,
+            "done": 11,
+            "failed": 0,
+            "cancelled": 1,
+            "groups": 3,
+            "days": [
+                {
+                    "day": (today - timedelta(days=offset)).isoformat(),
+                    "project": f"src:{long_project}",
+                    "closed": 1,
+                    "opened": 0,
+                    "done": 1,
+                    "failed": 0,
+                    "cancelled": 0,
+                }
+                for offset in range(12)
+            ],
+            "projects": [
+                {
+                    "project": f"src:{long_project}",
+                    "closed": 12,
+                    "opened": 0,
+                    "done": 11,
+                    "failed": 0,
+                    "cancelled": 1,
+                    "groups": 3,
+                }
+            ],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/project-usage",
+        {
+            "projects": [
+                {
+                    "project_id": f"src:{long_project}",
+                    "cost_usd": 42.5,
+                    "input_tokens": 120000,
+                    "cached_tokens": 30000,
+                    "cache_write_tokens": 5000,
+                    "output_tokens": 25000,
+                    "total_tokens": 180000,
+                    "active_seconds": 3258000,
+                    "active_since": "2026-12-09",
+                    "first_day": "2026-09-12",
+                    "last_day": "2026-11-06",
+                    "models": {
+                        "claude-sonnet": {"cost_usd": 30.0, "total_tokens": 120000},
+                        "codex": {"cost_usd": 12.5, "total_tokens": 60000},
+                    },
+                }
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/search/options", {"hosts": ["alpha"], "agents": ["codex"]})
+    browser_contract.json(
+        "/v1/me/tasks/search",
+        {
+            "entries": [
+                {
+                    **task,
+                    "omnigent.ai:project": f"src:{long_project}",
+                    "omnigent.ai:key": "26KEY-479",
+                    "progress": "completed",
+                    "progressUpdated": task["updated"],
+                }
+            ],
+            "more": False,
+        },
+    )
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="History", exact=True
+    ).click()
+    history = page.get_by_role("region", name="History", exact=True)
+    expect(history.get_by_role("radio", name="Query", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
+    history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
+    expect(history.locator(".hq-result-table tbody tr")).to_have_count(1)
+    assert_layout(history, f"task-board-history-query-{width}", Path(output_path))
+    history.screenshot(path=str(Path(output_path) / f"task-board-history-query-{width}.png"))
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    summary = history.locator(".hq-summary")
+    expect(summary.locator(".s-project")).to_have_count(1)
+    expect(summary.locator(".hc svg")).to_be_visible()
+    expect(summary.locator(".hq-kpis .hq-kpi")).to_have_count(5)
+    # Every KPI, filter and row control sits inside the viewport; the layout contract
+    # also refuses clipped or overlapping text inside the summary.
+    for selector in (".s-range", ".hq-kpis", ".hc", ".s-filters", ".s-project .s-row"):
+        box = summary.locator(selector).first.bounding_box()
+        assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
+    assert_layout(summary, f"task-board-history-summary-{width}", Path(output_path))
+    summary.screenshot(path=str(Path(output_path) / f"task-board-history-summary-{width}.png"))
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_task_board_sessions_and_hosts_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    now_ts = time.time()
+    browser_contract.json(
+        "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
+    )
+    browser_contract.json("/v1/me/tasks/overview", empty_task_board_overview(now_iso))
+    browser_contract.json(
+        "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
+    )
+    bound_task = {
+        "uid": "sess-task-1",
+        "title": "Build aligned sessions view and vertical host cards",
+        "updated": now_iso,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:key": "APP-104",
+        "omnigent.ai:next": "Verify desktop and 390 px layout",
+        "omnigent.ai:workedBy": [{"session": "child-1", "from": now_iso}],
+    }
+    wait_task = {
+        "uid": "sess-task-wait",
+        "title": "Design review for vertical host cards",
+        "updated": now_iso,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:key": "LONG-KEY-1234567890X",
+        "omnigent.ai:sourceDisplay": {
+            "version": 1,
+            "identity": {
+                "key": "LONG-KEY-1234567890X",
+                "label": "Design review for vertical host cards",
+                "groupId": "review",
+                "groupBadge": "R",
+            },
+            "sessions": [
+                {
+                    "id": "wait-1",
+                    "task": {"source": "example", "uid": "sess-task-wait"},
+                    "role": "root",
+                    "agentId": "claude",
+                    "label": "Design review",
+                    "title": "Design review",
+                    "status": "idle",
+                    "createdAt": now_iso,
+                    "lastActivityAt": now_iso,
+                }
+            ],
+        },
+    }
+    browser_contract.json("/v1/me/tasks", {"entries": [bound_task, wait_task], "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/item", bound_task)
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    by_session_calls: list[str] = []
+
+    def by_session_handler(request: Request) -> dict[str, object]:
+        by_session_calls.append(request.url)
+        sid = (parse_qs(urlparse(request.url).query).get("session") or [""])[0]
+        if sid == "child-1":
+            return {
+                "session": sid,
+                "entries": [
+                    {
+                        **bound_task,
+                        "omnigent.ai:sessionWork": {"firstAt": now_iso, "lastAt": now_iso},
+                    }
+                ],
+            }
+        return {"session": sid, "entries": []}
+
+    browser_contract.json("/v1/me/tasks/by-session", by_session_handler)
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                {
+                    "host_id": "h-mac",
+                    "owner": None,
+                    "name": "mac-station.example.test",
+                    "state": "online",
+                    "since": None,
+                    "last_snapshot": {
+                        "sampled_at": now_iso,
+                        "interval_s": 60,
+                        "machine": {
+                            "cpu_pct": 88,
+                            "cpu_pct_60s": 88,
+                            "mem_used": 70,
+                            "mem_total": 100,
+                            "disk_used": 50,
+                            "disk_total": 100,
+                            "load1": 82.8,
+                            "user_idle_s": 1800,
+                        },
+                        "processes": [],
+                        "runner_count": 3,
+                        "sampler_cpu_ms": 5,
+                        "monitor_rss_delta": 0,
+                    },
+                    "last_runner_count": 3,
+                    "load_per_core": 6.9,
+                    "cpu_count": 12,
+                    "cpu_pct": {"10s": 90, "60s": 88},
+                    "level_basis": "load",
+                    "level": "new_session_hold",
+                    "level_since": now_iso,
+                    "lines": {"heavy": 4, "new_session": 5},
+                    "mem_pct": 70,
+                    "queued_children": 1,
+                },
+                {
+                    "host_id": "h-win",
+                    "owner": None,
+                    "name": "win-station.example.test",
+                    "state": "online",
+                    "since": None,
+                    "last_snapshot": {
+                        "sampled_at": now_iso,
+                        "interval_s": 60,
+                        "machine": {
+                            "cpu_pct": 56,
+                            "cpu_pct_60s": 56,
+                            "mem_used": 49,
+                            "mem_total": 100,
+                            "disk_used": 40,
+                            "disk_total": 100,
+                            "load1": None,
+                            "user_idle_s": 30,
+                        },
+                        "processes": [],
+                        "runner_count": 1,
+                        "sampler_cpu_ms": 4,
+                        "monitor_rss_delta": 0,
+                    },
+                    "last_runner_count": 1,
+                    "load_per_core": None,
+                    "cpu_count": 24,
+                    "cpu_pct": {"10s": 52, "60s": 56},
+                    "level_basis": "cpu",
+                    "level": "spare",
+                    "cpu_lines": {"heavy": 85, "new_session": 95},
+                    "mem_pct": 49,
+                    "gpu": {"util_pct": 74, "vram_used_mb": 8000, "vram_total_mb": 16000},
+                    "queued_children": 0,
+                },
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    browser_contract.json(
+        "/v1/sessions/projects",
+        [
+            {"id": "p-app", "name": "Core App"},
+            {"id": "p-docs", "name": "Docs"},
+        ],
+    )
+    sessions_data = [
+        {
+            "id": "parent-1",
+            "title": "Release coordinator",
+            "status": "idle",
+            "agent_id": "claude",
+            "host_id": "h-mac",
+            "project_id": "p-app",
+            "updated_at": now_ts - 60,
+            "last_message_preview": "Tracking active slices across workers.",
+        },
+        {
+            "id": "child-1",
+            "title": "Sessions page worker",
+            "status": "running",
+            "parent_session_id": "parent-1",
+            "agent_id": "codex",
+            "host_id": "h-mac",
+            "project_id": "p-app",
+            "updated_at": now_ts - 5,
+            "last_message_preview": "Implementing aligned columns and detail drawer.",
+            "todos": [
+                {"content": "Write RED tests", "status": "completed"},
+                {
+                    "content": "Implement UI",
+                    "status": "in_progress",
+                    "activeForm": "Implementing UI",
+                },
+                {"content": "Verify layout", "status": "pending"},
+            ],
+        },
+        {
+            "id": "wait-1",
+            "title": "Design review",
+            "status": "idle",
+            "pending_approval_ids": ["e-wait-1"],
+            "pending_elicitations_count": 1,
+            "agent_id": "claude",
+            "host_id": "h-win",
+            "project_id": "p-docs",
+            "updated_at": now_ts - 120,
+            "last_message_preview": "Ready for your sign-off on the vertical host card.",
+        },
+        {
+            "id": "idle-1",
+            "title": "Background helper",
+            "status": "idle",
+            "agent_id": "pi",
+            "host_id": "h-win",
+            "project_id": "p-docs",
+            "updated_at": now_ts - 600,
+        },
+    ]
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: list_payload([] if "archived_only" in request.url else sessions_data),
+    )
+    for row in sessions_data:
+        browser_contract.json(f"/v1/sessions/{row['id']}", row)
+
+    # The board opens on Overview by default; this check is about the Sessions page.
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {"version": 1, "settings": {"task_board": {"defaultView": "sessions"}}},
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+    region = page.get_by_role("region", name="Sessions", exact=True)
+    expect(
+        region.get_by_role("button", name="Session details: Sessions page worker")
+    ).to_be_visible()
+    expect(region.get_by_role("button", name="Session details: Background helper")).to_have_count(
+        0
+    )
+    # 20-column key + waiting badge must leave the title readable and non-overlapping at 390 px too
+    wait_row = region.locator('[data-session-id="wait-1"]')
+    expect(wait_row.locator(".tb-s2-key")).to_have_text("LONG-KEY-1234567890X")
+    title_box = wait_row.locator(".tb-s2-title").bounding_box()
+    act_box = wait_row.locator(".tb-s2-act").bounding_box()
+    assert title_box is not None and title_box["width"] >= 40
+    assert act_box is not None and (title_box["x"] + title_box["width"] <= act_box["x"] + 1)
+    assert by_session_calls == []
+    assert_layout(region, f"tkb-s10-sessions-{width}", Path(output_path))
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(Path(output_path) / f"tkb-s10-sessions-{width}.png"), full_page=True)
+
+    # Open child-1 detail and verify S9 by-session fetch + Plan steps
+    region.get_by_role("button", name="Session details: Sessions page worker").click()
+    side = page.get_by_role("complementary", name="Selected item details")
+    expect(side.get_by_text("Build aligned sessions view and vertical host cards")).to_be_visible()
+    expect(side.get_by_text("Write RED tests")).to_be_visible()
+    assert len(by_session_calls) >= 1
+    assert_layout(side, f"tkb-s10-session-detail-{width}", Path(output_path))
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(
+        path=str(Path(output_path) / f"tkb-s10-session-detail-{width}.png"), full_page=True
+    )
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # Hosts live in the Overview rail (its own layout check); the board header has no Hosts band.
+
+
+def _rail_usage_account(
+    index: int, name: str, percent: float | None, now_epoch: float
+) -> dict[str, Any]:
+    def window(window_id: str, used: float | None, minutes: int) -> dict[str, Any]:
+        return {
+            "id": window_id,
+            "kind": "weekly" if window_id == "7d" else "session",
+            "label": window_id,
+            "group": None,
+            "percent_used": used,
+            "remaining_pct": None if used is None else 100 - used,
+            "window_minutes": minutes,
+            "resets_at": int(now_epoch + 3 * 3600),
+            "time_left_s": 3 * 3600,
+            "pace_pct": None,
+            "state": "ok",
+            "ahead_pts": None,
+            "used_value": None,
+        }
+
+    fresh = percent is not None
+    return {
+        "id": f"account-{index}",
+        "kind": "native",
+        "display_name": name,
+        "plan": "Pro" if index % 2 else None,
+        "band": None,
+        "product": "codex",
+        "details_url": None,
+        "renews_at": None,
+        "state": "ok" if fresh else "stale",
+        "reason": None if fresh else "stale_report",
+        "deciding_window": "7d",
+        "pace_pct": None,
+        "read_at": int(now_epoch - 60),
+        "age_s": 60,
+        "freshness": "fresh" if fresh else "old",
+        "mark": None,
+        "period": None,
+        "windows": [window("7d", percent, 10_080), window("5h", 9.0, 300)] if fresh else [],
+        "hosts": [],
+    }
+
+
+def _rail_host(host_id: str, level: str, now_epoch: float, *, cpu_basis: bool = False) -> dict:
+    return {
+        "host_id": host_id,
+        "owner": None,
+        "name": f"{host_id}.example.test",
+        "state": "online",
+        "since": int(now_epoch - 3600),
+        "last_snapshot": None,
+        "last_runner_count": 1,
+        "load_per_core": None if cpu_basis else 0.6,
+        "cpu_count": 8,
+        "cpu_pct": {"10s": 30.0, "60s": 28.0},
+        "level_basis": "cpu" if cpu_basis else "load",
+        "level": level,
+        "lines": {"heavy": 4.0, "new_session": 5.0},
+        "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+        "queued_children": 0,
+        "mem_pct": 48.0,
+    }
+
+
+@pytest.mark.parametrize(("width", "height"), [*_VIEWPORTS, (1440, 900)])
+def test_task_board_overview_rail_squeeze_and_account_order(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Hosts and Usage squeeze each other in the Overview rail; the account order is per user."""
+    now_epoch = time.time()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
+
+    def buckets(count: int, hours: int) -> list[dict[str, Any]]:
+        start = now_epoch - 86_400
+        return [
+            {
+                "index": index,
+                "from": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(start + index * hours * 3600)
+                ),
+                "to": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(start + (index + 1) * hours * 3600)
+                ),
+                "count": 0,
+                "items": [],
+            }
+            for index in range(count)
+        ]
+
+    empty = {"count": 0, "items": []}
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": dict.fromkeys(
+                (
+                    "done24",
+                    "done24Projects",
+                    "now",
+                    "otherOpen",
+                    "shelved",
+                    "stalled",
+                    "waitingTasks",
+                    "runningTasks",
+                ),
+                0,
+            ),
+            "waiting": {"decide": [], "stalled": []},
+            "now": {"total": 0, "items": []},
+            "timeline": {
+                "pastFrom": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400)),
+                "now": now_iso,
+                "futureTo": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 43_200)),
+                "done24Total": 0,
+                "started24Total": 0,
+                "done6h": buckets(4, 6),
+                "done2h": buckets(12, 2),
+                "started6h": buckets(4, 6),
+                "started3h": buckets(8, 3),
+                "earlier": empty,
+                "future12h": empty,
+                "later": empty,
+                "unplannedTodo": empty,
+                "sourcesWithoutPlanned": [],
+            },
+            "projects": [],
+        },
+    )
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
+    browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                _rail_host("alpha", "spare", now_epoch),
+                _rail_host("bravo", "spare", now_epoch, cpu_basis=True),
+                _rail_host("charlie", "heavy_hold", now_epoch),
+                _rail_host("delta", "new_session_hold", now_epoch),
+                _rail_host("echo", "normal", now_epoch),
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    names = [
+        "Codex team workspace",
+        "Claude personal plan with a long account name",
+        "Gemini",
+        "Kimi Code",
+        "DeepSeek gateway",
+        "Example research pool",
+        "Example batch pool",
+    ]
+    accounts = [
+        _rail_usage_account(index, name, [98, 44, 31, 21.5, 12, 6, 3][index], now_epoch)
+        for index, name in enumerate(names)
+    ]
+    accounts.append(_rail_usage_account(7, "Stale example", None, now_epoch))
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "schema_version": 1,
+            "generated_at": int(now_epoch),
+            "tiers": {},
+            "accounts": accounts,
+            "agents": {},
+        },
+    )
+    # The account order is stored with the board preferences on the server.
+    stored: dict[str, Any] = {"defaultView": "overview"}
+
+    def me(_request: Any) -> dict[str, Any]:
+        return {
+            "user_id": "local",
+            "is_admin": True,
+            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+        }
+
+    def save(request: Any) -> dict[str, Any]:
+        stored.update(json.loads(request.post_data)["value"])
+        return {"version": 1, "settings": {"task_board": dict(stored)}}
+
+    browser_contract.json("/v1/me", me)
+    browser_contract.json("/v1/me/preferences", lambda request: me(request)["preferences"])
+    browser_contract.json("/v1/me/preferences/task_board", save, method="PATCH")
+
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+    rail = page.get_by_role("complementary", name="Hosts and usage", exact=True)
+    hosts = rail.get_by_role("region", name="Hosts", exact=True)
+    usage = rail.get_by_role("region", name="Usage", exact=True)
+    expect(usage).to_be_visible()
+    shots = Path(output_path)
+
+    def shoot(name: str) -> None:
+        # The rail can be taller than the viewport; shoot it whole, then restore the contract size.
+        page.set_viewport_size({"width": width, "height": 2400})
+        rail.screenshot(path=str(shots / f"task-board-rail-{name}-{width}.png"))
+        page.set_viewport_size({"width": width, "height": height})
+
+    def toggle_box_ok(name: str) -> None:
+        box = rail.get_by_role("button", name=re.compile(name)).bounding_box()
+        assert box is not None and box["height"] >= 34, box
+
+    # Folded: two hosts (those needing a look first) and five accounts; no links anywhere.
+    expect(hosts.get_by_role("article")).to_have_count(2)
+    expect(hosts.get_by_role("article").first).to_contain_text("charlie")
+    expect(usage.get_by_role("listitem")).to_have_count(5)
+    expect(rail.get_by_role("link")).to_have_count(0)
+    host_toggle = rail.get_by_role("button", name=re.compile("3 more hosts"))
+    expect(host_toggle).to_have_attribute("aria-expanded", "false")
+    expect(host_toggle).to_contain_text("usage steps aside while open")
+    usage_toggle = rail.get_by_role("button", name=re.compile("2 more accounts"))
+    expect(usage_toggle).to_contain_text("1 without a reading")
+    toggle_box_ok("3 more hosts")
+    toggle_box_ok("2 more accounts")
+    assert_layout(rail, f"task-board-rail-folded-{width}", shots)
+    shoot("folded")
+
+    # Hosts take the column; the usage block is not rendered.
+    host_toggle.click()
+    expect(usage).to_have_count(0)
+    expect(hosts.get_by_role("article")).to_have_count(5)
+    fold_hosts = rail.get_by_role("button", name=re.compile("Fold hosts"))
+    expect(fold_hosts).to_be_focused()
+    assert_layout(rail, f"task-board-rail-hosts-open-{width}", shots)
+    shoot("hosts-open")
+    fold_hosts.click()
+    expect(usage).to_be_visible()
+
+    # Usage takes the column from the top; the hosts are not rendered.
+    rail.get_by_role("button", name=re.compile("2 more accounts")).click()
+    expect(hosts).to_have_count(0)
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    expect(usage.get_by_text(re.compile("No reading: Stale example"))).to_be_visible()
+    fold_usage = rail.get_by_role("button", name=re.compile("Fold usage"))
+    expect(fold_usage).to_be_focused()
+    assert_layout(rail, f"task-board-rail-usage-open-{width}", shots)
+    shoot("usage-open")
+    fold_usage.click()
+    expect(hosts).to_be_visible()
+
+    # Reorder: arrows on every account; the order is saved and survives a reload.
+    usage.get_by_role("button", name="Reorder", exact=True).click()
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    expect(usage.get_by_role("button", name=f"Move {names[0]} up")).to_be_disabled()
+    move = usage.get_by_role("button", name="Move Kimi Code up")
+    move.click()
+    expect(usage.get_by_role("button", name="Move Kimi Code up")).to_be_focused()
+    assert_layout(rail, f"task-board-rail-order-{width}", shots)
+    shoot("order")
+    usage.get_by_role("button", name="Done", exact=True).click()
+    expect(usage.get_by_role("listitem").nth(2)).to_contain_text("Kimi Code")
+    deadline = time.monotonic() + 10
+    while "quotaOrder" not in stored and time.monotonic() < deadline:
+        page.wait_for_timeout(100)
+    assert stored.get("quotaOrder", [])[:4] == [
+        "account-0",
+        "account-1",
+        "account-3",
+        "account-2",
+    ], stored
+    assert stored.get("pinnedQuota") == []
+    page.reload()
+    expect(usage.get_by_role("listitem").nth(2)).to_contain_text("Kimi Code")
+    page.screenshot(path=str(shots / f"task-board-rail-page-{width}.png"), full_page=True)
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
@@ -488,6 +1737,19 @@ def test_settings_layout(
     browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": True})
     browser_contract.json("/v1/connections/github/status", {"enabled": True, "connected": False})
     browser_contract.json("/v1/mcp-registry/services", {"data": [], "next_cursor": None})
+    browser_contract.json(
+        "/v1/mcp-registry/admin/services",
+        {
+            "services": [],
+            "capabilities": {
+                "cipher_configured": True,
+                "cipher_backend": "local",
+                "oauth_state_secret_configured": True,
+                "public_url_configured": True,
+                "max_services": 40,
+            },
+        },
+    )
     browser_contract.json("/v1/policies", list_payload([]))
     browser_contract.json("/v1/policy-registry", list_payload([]))
     browser_contract.json(
@@ -495,10 +1757,10 @@ def test_settings_layout(
         {
             "object": "session_archive",
             "archive_dir": "/opt/work/omnigent/cold",
-            "retention_months": 2,
-            "retention_months_config_default": 2,
-            "retention_months_override": None,
-            "retention_months_max": 120,
+            "retention_days": 60,
+            "retention_days_config_default": 60,
+            "retention_days_override": None,
+            "retention_days_max": 3650,
             "dry_run": True,
             "state": "dry-run",
             "folder_ready": True,
@@ -660,6 +1922,72 @@ def test_settings_layout(
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
     assert_layout(main, f"settings-{section}", Path(output_path))
+    if section == "mcp":
+        main.get_by_role("button", name="Add service").click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("button", name="OAuth", exact=True).click()
+        hint = dialog.get_by_text("Save the service and connect your account before testing.")
+        hint.scroll_into_view_if_needed()
+        expect(hint).to_be_visible()
+        expect(dialog.get_by_role("button", name="Test connection")).to_have_count(0)
+        if width == 390:
+            assert dialog.evaluate("(el, width) => el.offsetWidth === width", width)
+        actions = dialog.locator('[data-slot="dialog-footer"]')
+        for label in ("Cancel", "Add service"):
+            button = actions.get_by_role("button", name=label, exact=True)
+            expect(button).to_be_in_viewport(ratio=1)
+            assert button.evaluate("""element => {
+                const panel = element.closest('[role="dialog"]').getBoundingClientRect();
+                const button = element.getBoundingClientRect();
+                return button.left >= panel.left && button.right <= panel.right
+                    && button.top >= panel.top && button.bottom <= panel.bottom;
+            }""")
+        page.screenshot(path=str(Path(output_path) / f"mcp-add-oauth-{width}.png"))
+        actions.get_by_role("button", name="Cancel", exact=True).click()
+        expect(dialog).to_have_count(0)
+        service = {
+            "id": "assets",
+            "title": "Asset catalog",
+            "description": "",
+            "url": "https://mcp.example.test/mcp",
+            "source": "settings",
+            "auth": "oauth",
+            "timeout": 60,
+            "tools": [],
+            "oauth": {
+                "authorize_url": "https://auth.example.test/authorize",
+                "token_url": "https://auth.example.test/token",
+                "client_id": "example-client",
+                "scopes": ["read"],
+            },
+            "status": "available",
+        }
+        browser_contract.json(
+            "/v1/mcp-registry/services",
+            {"data": [{**service, "connected": True, "connect_provider": "mcp-assets"}]},
+        )
+        browser_contract.json(
+            "/v1/mcp-registry/admin/services",
+            {
+                "services": [service],
+                "capabilities": {"cipher_configured": True, "oauth_state_secret_configured": True},
+            },
+        )
+        browser_contract.json(
+            "/v1/mcp-registry/admin/services/test",
+            {"tools": ["read_asset"]},
+            method="POST",
+        )
+        page.reload()
+        main.get_by_role("button", name="Edit", exact=True).click()
+        dialog.get_by_role("button", name="Test connection").click()
+        expect(dialog.get_by_role("status")).to_have_text(re.compile("Tools found: 1"))
+        tool_option = dialog.get_by_role("checkbox", name="read_asset")
+        expect(tool_option).not_to_be_checked()
+        tool_option.scroll_into_view_if_needed()
+        for label in ("Cancel", "Save changes"):
+            expect(actions.get_by_role("button", name=label)).to_be_in_viewport(ratio=1)
+        page.screenshot(path=str(Path(output_path) / f"mcp-edit-oauth-{width}.png"))
     if section == "agents":
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")
@@ -880,6 +2208,7 @@ def test_session_terminal_layout(
     chat.update_session(labels={"omnigent.ui": "terminal", "omnigent.wrapper": "codex-native-ui"})
     session = f"/v1/sessions/{chat.session_id}"
     terminal_id = "terminal_codex_main"
+    chat.contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     chat.contract.json(f"{session}/codex_goal", {"goal": None})
     chat.contract.json(
         f"{session}/resources/terminals",
@@ -3095,3 +4424,290 @@ def test_settings_model_providers_compact_split(
         path=str(shot_dir / f"lay010-s5-create-{lang}-{width}.png"),
         full_page=True,
     )
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (1180, 860), (390, 844)])
+def test_task_board_documents_layout(
+    page: Page,
+    browser_contract: BrowserContract,
+    appearance_url: str,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    from tests.browser_ui.test_task_board_documents import _setup_documents_contract
+
+    _setup_documents_contract(browser_contract)
+    shots = Path(output_path)
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board#tab=documents")
+
+    docs_root = page.get_by_test_id("task-board-documents")
+    expect(docs_root).to_be_visible()
+    if width >= 1180:
+        tree = docs_root.get_by_role("navigation", name="Documents")
+        tree.get_by_role("button", name=re.compile("Omnigent")).click()
+        expect(tree.get_by_text("Task board")).to_be_visible()
+    task_btn = docs_root.get_by_role("button", name=re.compile("Documents web"))
+    expect(task_btn).to_be_visible()
+    task_btn.click()
+    md_btn = docs_root.get_by_role("button", name=re.compile("design-r6.md"))
+    expect(md_btn).to_be_visible()
+    md_btn.click()
+    expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_visible()
+    expect(docs_root.get_by_text("Rendered via Documents viewer.")).to_be_visible()
+
+    assert_layout(docs_root, f"task-board-documents-{width}", shots)
+    page.screenshot(path=str(shots / f"task-board-documents-{width}.png"), full_page=True)
+    if width < 720:
+        docs_root.get_by_role("button", name="Back").click()
+        assert_layout(docs_root, f"task-board-documents-list-{width}", shots)
+        page.screenshot(path=str(shots / f"task-board-documents-list-{width}.png"), full_page=True)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_rendering_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Tasks tab state icons, one-line reasons, summary, and ? legend fit desktop and phone."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    now_epoch = int(time.time())
+    chat.seed_transcript(1)
+    chat.update_session(status="running")
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json("/v1/workflows", list_payload([]))
+
+    entries = [
+        {
+            "id": "j0",
+            "position": 0,
+            "created_at": now_epoch - 600,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {
+                "name": "Ship Tasks tab P1a rendering",
+                "version": 1,
+                "source": "agent",
+                "steps": [
+                    {
+                        "id": "fetch",
+                        "name": "Fetch upstream diff",
+                        "goal": "Check fork drift",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "review",
+                        "name": "Confirm rollout window",
+                        "goal": "Pick deploy slot",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "render",
+                        "name": "Build state icons and legend",
+                        "goal": "Replace numbered circles",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "hold",
+                        "name": "Wait for child session slot",
+                        "goal": "Hold until worker slot clears",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "pack",
+                        "name": "Verify Chinese UI pack keys",
+                        "goal": "Check missing keys",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "smoke",
+                        "name": "Run mobile layout check",
+                        "goal": "Verify 390px viewport",
+                        "depends_on": ["render"],
+                    },
+                    {
+                        "id": "deploy",
+                        "name": "Publish preview build",
+                        "goal": "Upload preview bundle",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "notify",
+                        "name": "Send release summary",
+                        "goal": "Post rollout receipt",
+                        "depends_on": ["deploy"],
+                    },
+                ],
+            },
+        },
+        {
+            "id": "j1",
+            "position": 1,
+            "created_at": now_epoch - 540,
+            "scheduled_task_run_id": None,
+            "step": "fetch",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "done", "text": "Checked 14 changed files"},
+        },
+        {
+            "id": "j2",
+            "position": 2,
+            "created_at": now_epoch - 480,
+            "scheduled_task_run_id": None,
+            "step": "review",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {
+                "status": "needs_input",
+                "text": "Pick whether to ship tonight or tomorrow",
+            },
+        },
+        {
+            "id": "j3",
+            "position": 3,
+            "created_at": now_epoch - 300,
+            "scheduled_task_run_id": None,
+            "step": "render",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "started", "text": "Updating row detail lines and state legend"},
+        },
+        {
+            "id": "j4",
+            "position": 4,
+            "created_at": now_epoch - 240,
+            "scheduled_task_run_id": None,
+            "step": "deploy",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "failed", "text": "Registry timed out on upload"},
+        },
+        {
+            "id": "j5",
+            "position": 5,
+            "created_at": now_epoch - 180,
+            "scheduled_task_run_id": None,
+            "step": "hold",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "queued", "text": "Waiting for child session slot"},
+        },
+    ]
+    newest_first = list(reversed(entries))
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": newest_first,
+            "first_id": newest_first[0]["id"],
+            "last_id": newest_first[-1]["id"],
+            "has_more": False,
+        },
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    assert_layout(preview, f"tasks-preview-{width}", shots)
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    expect(panel.get_by_text("1 / 8 completed")).to_be_visible()
+    expect(panel.get_by_text("1 queued")).to_be_visible()
+    expect(panel.get_by_text("Ready to start")).to_be_visible()
+    expect(panel.get_by_text("Waiting for Build state icons and legend to finish")).to_be_visible()
+    expect(panel.get_by_text("Can't start · Publish preview build failed")).to_be_visible()
+    # Every row detail stays clamped to one line (line-clamp-1, ~20px line height).
+    for detail_text in (
+        "Pick whether to ship tonight or tomorrow",
+        "Waiting for child session slot",
+        "Updating row detail lines and state legend",
+        "Waiting for Build state icons and legend to finish",
+    ):
+        box = panel.get_by_text(detail_text).bounding_box()
+        assert box is not None and box["height"] <= 26, (detail_text, box)
+    assert_layout(panel, f"tasks-tab-active-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-tab-active-{width}.png"), full_page=False)
+
+    legend_trigger = panel.get_by_test_id("tasks-legend-trigger")
+    expect(legend_trigger).to_be_visible()
+    legend_trigger.click()
+    legend = page.get_by_test_id("tasks-legend-popover")
+    expect(legend).to_be_visible()
+    for state_label in (
+        "In progress",
+        "Waiting for you",
+        "Queued",
+        "Ready",
+        "Not started",
+        "Paused",
+        "Completed",
+        "Failed",
+        "Can't start",
+    ):
+        expect(legend.get_by_text(state_label, exact=True)).to_be_visible()
+    legend_box = legend.bounding_box()
+    assert legend_box is not None
+    assert legend_box["x"] >= 0
+    assert legend_box["x"] + legend_box["width"] <= width
+    assert legend_box["y"] >= 0
+    assert legend_box["y"] + legend_box["height"] <= height
+    page.screenshot(path=str(shots / f"tasks-tab-legend-{width}.png"), full_page=False)
+    page.keyboard.press("Escape")
+    expect(legend).to_have_count(0)
+
+    chat.emit_idle()
+    expect(panel.get_by_role("img", name="Paused")).to_be_visible(timeout=5_000)
+    expect(
+        panel.get_by_text(re.compile(r"Started .* ago · Updating row detail lines"))
+    ).to_be_visible()
+    assert_layout(panel, f"tasks-tab-paused-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-tab-paused-{width}.png"), full_page=False)

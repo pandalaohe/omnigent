@@ -254,13 +254,17 @@ function ModelMappingRow({
           {interfaceText("agentControlsModelSend")}
         </label>
         <Combobox
-          mode="editable"
-          options={modelOptions}
+          mode="select"
+          options={
+            modelOptions.some((model) => model.key === target)
+              ? modelOptions
+              : [{ key: target, label: target, disabled: true }, ...modelOptions]
+          }
           value={target}
           onValueChange={(next) => void commitTarget(next)}
           aria-label={`${interfaceText("agentControlsModelSend")}: ${requested}`}
           placeholder={interfaceText("agentControlsModelTargetPlaceholder")}
-          emptyText={() => interfaceText("agentControlsModelCatalogEmptyHint")}
+          emptyText={() => interfaceText("modelCatalogUnavailable")}
         />
       </div>
 
@@ -318,7 +322,6 @@ export function AgentModelEditorSheet({
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [draftRequested, setDraftRequested] = useState("");
   const [draftTarget, setDraftTarget] = useState("");
-  const draftTargetRef = useRef("");
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
 
@@ -448,10 +451,13 @@ export function AgentModelEditorSheet({
       setAddError(interfaceText("agentControlsModelInvalidName"));
       return;
     }
-    const rawTarget = draftTargetRef.current || draftTarget;
-    const targetCheck = validateModelIdValue(rawTarget);
+    const targetCheck = validateModelIdValue(draftTarget);
     if (!targetCheck.ok) {
       setAddError(interfaceText("agentControlsModelInvalidName"));
+      return;
+    }
+    if (!modelOptions.some((option) => option.key === targetCheck.value)) {
+      setAddError(interfaceText("modelCatalogUnlisted", { model: targetCheck.value }));
       return;
     }
     if (reqCheck.value in currentMap) {
@@ -478,7 +484,6 @@ export function AgentModelEditorSheet({
       });
       setDraftRequested("");
       setDraftTarget("");
-      draftTargetRef.current = "";
     } catch (error) {
       setAddError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -587,9 +592,9 @@ export function AgentModelEditorSheet({
               {interfaceText("agentControlsModelNoHosts")}
             </p>
           )}
-          {selectedCatalog?.error && (
-            <p className="text-[11px] text-destructive" role="alert">
-              {selectedCatalog.error}
+          {!hasVerifiedCatalog && (
+            <p className="text-[11px] text-muted-foreground" role="status">
+              {interfaceText("modelCatalogUnavailable")}
             </p>
           )}
           {syncStatus && syncStatus.hostId === selectedHostId && syncStatus.harness === harness && (
@@ -651,16 +656,13 @@ export function AgentModelEditorSheet({
                   {interfaceText("agentControlsModelSend")}
                 </label>
                 <Combobox
-                  mode="editable"
+                  mode="select"
                   options={modelOptions}
                   value={draftTarget}
-                  onValueChange={(next) => {
-                    draftTargetRef.current = next;
-                    setDraftTarget(next);
-                  }}
+                  onValueChange={setDraftTarget}
                   aria-label={interfaceText("agentControlsModelSend")}
                   placeholder={interfaceText("agentControlsModelTargetPlaceholder")}
-                  emptyText={() => interfaceText("agentControlsModelCatalogEmptyHint")}
+                  emptyText={() => interfaceText("modelCatalogUnavailable")}
                 />
               </div>
             </div>
@@ -668,7 +670,7 @@ export function AgentModelEditorSheet({
               <Button
                 type="button"
                 size="sm"
-                disabled={adding}
+                disabled={adding || !modelOptions.some((model) => model.key === draftTarget)}
                 onClick={() => void handleAddRule()}
                 data-testid="agent-model-add-rule"
               >

@@ -201,6 +201,9 @@ def test_pending_profile_update_recovers_before_instruction_base_restore(
     codex_home.mkdir()
     source_home.mkdir()
     (codex_home / "config.toml").write_text('developer_instructions = "USER"\n')
+    (source_home / "config.toml").write_text(
+        "model_context_window = 900000\nmodel_auto_compact_token_limit = 450000\n"
+    )
     (source_home / "first.config.toml").write_text('developer_instructions = "FIRST"\n')
     (source_home / "second.config.toml").write_text('developer_instructions = "SECOND"\n')
 
@@ -235,6 +238,7 @@ def test_pending_profile_update_recovers_before_instruction_base_restore(
                 agent_instructions="AGENT",
             )
 
+    _populate_codex_home_config(codex_home, source_home)
     compose_profile_instructions = _materialize_codex_profile_for_start(
         codex_home,
         source_home,

@@ -9,6 +9,14 @@ import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
+import { VOICE_INPUT_ENTRY } from "@/pages/settings/search/catalog/general";
+import type { SettingsEntry } from "@/pages/settings/search/catalog/types";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  SettingsOwner,
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 import {
   Select,
   SelectContent,
@@ -28,6 +36,11 @@ import {
 const rowClass = "grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-ui";
 const controlClass = "w-full min-w-0 max-w-64";
 
+interface SelectOwnership {
+  entry: SettingsEntry;
+  part: string;
+}
+
 export function SettingsSelect({
   label,
   name = label,
@@ -37,6 +50,7 @@ export function SettingsSelect({
   disabled = false,
   rowClassName = rowClass,
   controlClassName = controlClass,
+  ownership,
 }: {
   label: string;
   name?: string;
@@ -46,8 +60,25 @@ export function SettingsSelect({
   disabled?: boolean;
   rowClassName?: string;
   controlClassName?: string;
+  ownership?: SelectOwnership;
 }) {
   const id = useId();
+  const runtimeChoices = ownership?.entry.overlays?.[ownership.part]?.runtimeChoices;
+  const searchable = (
+    <Combobox
+      mode="select"
+      options={options.map((option) => ({
+        key: option.value || "__empty",
+        label: option.label,
+        disabled: option.disabled,
+      }))}
+      value={value || "__empty"}
+      aria-label={name}
+      settingsRuntimeName={ownership ? name : undefined}
+      className={controlClassName}
+      onValueChange={(next) => onChange(next === "__empty" ? "" : next)}
+    />
+  );
   return (
     <div className={rowClassName}>
       <label htmlFor={id} className="min-w-0">
@@ -55,18 +86,7 @@ export function SettingsSelect({
       </label>
       {options.length > COMBOBOX_OPTION_THRESHOLD ? (
         <fieldset disabled={disabled} className={controlClassName}>
-          <Combobox
-            mode="select"
-            options={options.map((option) => ({
-              key: option.value || "__empty",
-              label: option.label,
-              disabled: option.disabled,
-            }))}
-            value={value || "__empty"}
-            aria-label={name}
-            className={controlClassName}
-            onValueChange={(next) => onChange(next === "__empty" ? "" : next)}
-          />
+          {searchable}
         </fieldset>
       ) : (
         <Select
@@ -76,12 +96,24 @@ export function SettingsSelect({
           }
           disabled={disabled}
         >
-          <SelectTrigger id={id} aria-label={name} className={controlClassName}>
+          <SelectTrigger
+            id={id}
+            aria-label={name}
+            {...(ownership ? settingsControlProps(ownership.entry, ownership.part as never) : {})}
+            className={controlClassName}
+          >
             <SelectValue />
           </SelectTrigger>
-          <SelectContent position="popper" align="start">
+          <SelectContent
+            {...(ownership ? settingsOverlayProps(ownership.entry, ownership.part) : {})}
+            position="popper"
+            align="start"
+          >
             {options.map((option) => (
               <SelectItem
+                {...(ownership && runtimeChoices
+                  ? settingsRuntimeChoiceProps(ownership.entry, ownership.part)
+                  : {})}
                 key={option.value || "__empty"}
                 value={option.value || "__empty"}
                 disabled={option.disabled}
@@ -109,6 +141,7 @@ export function ModelPicker({
   rowClassName,
   wrapperClassName = "flex min-w-0 flex-col gap-2",
   warningClassName = "text-sm text-amber-600",
+  ownership,
 }: {
   label: string;
   name: string;
@@ -122,6 +155,7 @@ export function ModelPicker({
   rowClassName?: string;
   wrapperClassName?: string;
   warningClassName?: string;
+  ownership?: SelectOwnership;
 }) {
   const selected = rowKey
     ? models.find((row) => row.key === rowKey)
@@ -130,6 +164,7 @@ export function ModelPicker({
   return (
     <div className={wrapperClassName}>
       <SettingsSelect
+        ownership={ownership}
         label={label}
         name={name}
         disabled={disabled}
@@ -157,6 +192,10 @@ export function ModelPicker({
       )}
     </div>
   );
+}
+
+function voiceSelect(part: keyof typeof VOICE_INPUT_ENTRY.parts): SelectOwnership {
+  return { entry: VOICE_INPUT_ENTRY, part };
 }
 
 export function VoiceInputSettings() {
@@ -272,6 +311,7 @@ export function VoiceInputSettings() {
     <fieldset disabled={disabled} className="flex min-w-0 flex-col gap-3">
       <div role="group" aria-label="Speech to text" className="flex min-w-0 flex-col gap-3">
         <SettingsSelect
+          ownership={voiceSelect("source")}
           label="Speech to text"
           name="Speech source"
           value={draft.speech_source}
@@ -287,48 +327,56 @@ export function VoiceInputSettings() {
         />
         {draft.speech_source === "third" && (
           <>
+            <SettingsOwner entry={VOICE_INPUT_ENTRY} part="speechProvider">
+              <SettingsSelect
+                ownership={voiceSelect("speechProvider")}
+                label="Speech provider"
+                value={draft.speech_connection}
+                disabled={disabled}
+                options={[
+                  { value: "", label: "Select provider" },
+                  ...connections
+                    .filter((connection) => connection.editable)
+                    .map((connection) => ({
+                      value: connection.name,
+                      label: connection.display_name,
+                    })),
+                ]}
+                onChange={(value) => {
+                  clearTestResult("speech");
+                  setDraft({
+                    ...draft,
+                    speech_connection: value,
+                    speech_row: "",
+                    speech_model: "",
+                    speech_method:
+                      connections.find((connection) => connection.name === value)?.wire_api ===
+                      "chat"
+                        ? draft.speech_method
+                        : "transcription",
+                  });
+                }}
+              />
+            </SettingsOwner>
+            <SettingsOwner entry={VOICE_INPUT_ENTRY} part="speechModel">
+              <ModelPicker
+                ownership={voiceSelect("speechModel")}
+                key={`speech-${draft.speech_connection}`}
+                label="Speech model"
+                name="Speech model"
+                value={draft.speech_model}
+                rowKey={draft.speech_row}
+                previous={speechProvider?.model_previous_ids}
+                models={speechProvider?.models ?? []}
+                disabled={disabled}
+                onChange={(value, key) => {
+                  clearTestResult("speech");
+                  setDraft({ ...draft, speech_model: value, speech_row: key });
+                }}
+              />
+            </SettingsOwner>
             <SettingsSelect
-              label="Speech provider"
-              value={draft.speech_connection}
-              disabled={disabled}
-              options={[
-                { value: "", label: "Select provider" },
-                ...connections
-                  .filter((connection) => connection.editable)
-                  .map((connection) => ({
-                    value: connection.name,
-                    label: connection.display_name,
-                  })),
-              ]}
-              onChange={(value) => {
-                clearTestResult("speech");
-                setDraft({
-                  ...draft,
-                  speech_connection: value,
-                  speech_row: "",
-                  speech_model: "",
-                  speech_method:
-                    connections.find((connection) => connection.name === value)?.wire_api === "chat"
-                      ? draft.speech_method
-                      : "transcription",
-                });
-              }}
-            />
-            <ModelPicker
-              key={`speech-${draft.speech_connection}`}
-              label="Speech model"
-              name="Speech model"
-              value={draft.speech_model}
-              rowKey={draft.speech_row}
-              previous={speechProvider?.model_previous_ids}
-              models={speechProvider?.models ?? []}
-              disabled={disabled}
-              onChange={(value, key) => {
-                clearTestResult("speech");
-                setDraft({ ...draft, speech_model: value, speech_row: key });
-              }}
-            />
-            <SettingsSelect
+              ownership={voiceSelect("speechMethod")}
               label="Speech API"
               name="Speech method"
               value={draft.speech_method}
@@ -346,6 +394,11 @@ export function VoiceInputSettings() {
             />
             <div className="flex items-center gap-3">
               <Button
+                {...settingsControlProps(
+                  VOICE_INPUT_ENTRY,
+                  "speechTest",
+                  testing === "speech" ? { alternative: "busy" } : undefined,
+                )}
                 type="button"
                 variant="outline"
                 disabled={disabled}
@@ -366,7 +419,7 @@ export function VoiceInputSettings() {
                   </span>
                 </span>
                 <Switch
-                  aria-label="Also clean up in the same request"
+                  {...settingsControlProps(VOICE_INPUT_ENTRY, "oneStep")}
                   checked={oneStep}
                   disabled={disabled}
                   onCheckedChange={(checked) => {
@@ -382,7 +435,7 @@ export function VoiceInputSettings() {
             <label className="flex flex-col gap-2 text-ui">
               Transcription instructions
               <Textarea
-                aria-label="Transcription instructions"
+                {...settingsControlProps(VOICE_INPUT_ENTRY, "transcriptInstructions")}
                 rows={4}
                 maxLength={4000}
                 value={draft.speech_instructions}
@@ -392,6 +445,7 @@ export function VoiceInputSettings() {
               />
             </label>
             <Button
+              {...settingsControlProps(VOICE_INPUT_ENTRY, "transcriptRestore")}
               variant="outline"
               className="self-start"
               onClick={() =>
@@ -412,7 +466,7 @@ export function VoiceInputSettings() {
           value={draft.words}
           maxLength={8000}
           rows={4}
-          aria-label="Voice word list"
+          {...settingsControlProps(VOICE_INPUT_ENTRY, "words")}
           placeholder="ExampleApp may be heard as example app"
           onChange={(event) => setDraft({ ...draft, words: event.target.value })}
         />
@@ -431,10 +485,17 @@ export function VoiceInputSettings() {
           disabled={disabled || oneStep}
           onValueChange={(value) => setDraft({ ...draft, mode: value as typeof draft.mode })}
         >
-          <SelectTrigger aria-label="Voice cleanup mode" className={controlClass}>
+          <SelectTrigger
+            {...settingsControlProps(VOICE_INPUT_ENTRY, "cleanup")}
+            className={controlClass}
+          >
             <SelectValue />
           </SelectTrigger>
-          <SelectContent position="popper" align="start">
+          <SelectContent
+            {...settingsOverlayProps(VOICE_INPUT_ENTRY, "cleanup")}
+            position="popper"
+            align="start"
+          >
             <SelectItem value="automatic">On</SelectItem>
             <SelectItem value="off">Off</SelectItem>
           </SelectContent>
@@ -446,43 +507,57 @@ export function VoiceInputSettings() {
       </p>
       {!oneStep && (
         <>
-          <SettingsSelect
-            label="Cleanup provider"
-            value={draft.cleanup_connection}
-            disabled={disabled || oneStep}
-            options={[
-              { value: "server-llm", label: "Server LLM (configuration file)" },
-              ...connections
-                .filter((connection) => connection.name !== "server-llm")
-                .map((connection) => ({ value: connection.name, label: connection.display_name })),
-            ]}
-            onChange={(value) => {
-              clearTestResult("cleanup");
-              setDraft({ ...draft, cleanup_connection: value, cleanup_row: "", model: "" });
-            }}
-          />
-          <ModelPicker
-            key={`cleanup-${draft.cleanup_connection}`}
-            label="Cleanup model"
-            name="Voice cleanup model"
-            value={draft.model}
-            rowKey={draft.cleanup_row}
-            previous={
-              connections.find((connection) => connection.name === draft.cleanup_connection)
-                ?.model_previous_ids
-            }
-            models={
-              connections.find((connection) => connection.name === draft.cleanup_connection)
-                ?.models ?? []
-            }
-            disabled={disabled || oneStep}
-            onChange={(value, key) => {
-              clearTestResult("cleanup");
-              setDraft({ ...draft, model: value, cleanup_row: key });
-            }}
-          />
+          <SettingsOwner entry={VOICE_INPUT_ENTRY} part="cleanupProvider">
+            <SettingsSelect
+              ownership={voiceSelect("cleanupProvider")}
+              label="Cleanup provider"
+              value={draft.cleanup_connection}
+              disabled={disabled || oneStep}
+              options={[
+                { value: "server-llm", label: "Server LLM (configuration file)" },
+                ...connections
+                  .filter((connection) => connection.name !== "server-llm")
+                  .map((connection) => ({
+                    value: connection.name,
+                    label: connection.display_name,
+                  })),
+              ]}
+              onChange={(value) => {
+                clearTestResult("cleanup");
+                setDraft({ ...draft, cleanup_connection: value, cleanup_row: "", model: "" });
+              }}
+            />
+          </SettingsOwner>
+          <SettingsOwner entry={VOICE_INPUT_ENTRY} part="cleanupModel">
+            <ModelPicker
+              ownership={voiceSelect("cleanupModel")}
+              key={`cleanup-${draft.cleanup_connection}`}
+              label="Cleanup model"
+              name="Voice cleanup model"
+              value={draft.model}
+              rowKey={draft.cleanup_row}
+              previous={
+                connections.find((connection) => connection.name === draft.cleanup_connection)
+                  ?.model_previous_ids
+              }
+              models={
+                connections.find((connection) => connection.name === draft.cleanup_connection)
+                  ?.models ?? []
+              }
+              disabled={disabled || oneStep}
+              onChange={(value, key) => {
+                clearTestResult("cleanup");
+                setDraft({ ...draft, model: value, cleanup_row: key });
+              }}
+            />
+          </SettingsOwner>
           <div className="flex items-center gap-3">
             <Button
+              {...settingsControlProps(
+                VOICE_INPUT_ENTRY,
+                "cleanupTest",
+                testing === "cleanup" ? { alternative: "busy" } : undefined,
+              )}
               type="button"
               variant="outline"
               disabled={disabled || draft.mode === "off"}
@@ -502,7 +577,7 @@ export function VoiceInputSettings() {
           type="number"
           min={1}
           max={60}
-          aria-label="Voice cleanup timeout"
+          {...settingsControlProps(VOICE_INPUT_ENTRY, "timeout")}
           value={draft.timeout}
           className="w-24 rounded-lg border border-input bg-background px-2.5 py-2"
           disabled={disabled || oneStep}
@@ -512,7 +587,7 @@ export function VoiceInputSettings() {
       <label className="flex flex-col gap-2 text-ui">
         Cleanup instructions
         <Textarea
-          aria-label="Voice cleanup instructions"
+          {...settingsControlProps(VOICE_INPUT_ENTRY, "instructions")}
           rows={8}
           maxLength={4000}
           value={draft.instructions}
@@ -520,6 +595,7 @@ export function VoiceInputSettings() {
         />
       </label>
       <Button
+        {...settingsControlProps(VOICE_INPUT_ENTRY, "restore")}
         type="button"
         variant="outline"
         className="self-start"
@@ -528,7 +604,16 @@ export function VoiceInputSettings() {
         Restore default
       </Button>
       <div className="flex flex-wrap items-center gap-3">
-        <Button type="button" onClick={() => void save()} disabled={!ready || saving}>
+        <Button
+          {...settingsControlProps(
+            VOICE_INPUT_ENTRY,
+            "save",
+            saving ? { alternative: "busy" } : undefined,
+          )}
+          type="button"
+          onClick={() => void save()}
+          disabled={!ready || saving}
+        >
           {saving ? "Saving…" : "Save voice settings"}
         </Button>
         <span role="status" className="text-sm text-muted-foreground">

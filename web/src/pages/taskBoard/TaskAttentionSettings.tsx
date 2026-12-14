@@ -25,6 +25,8 @@ import {
   type ProjectAttentionSettings,
 } from "./taskAttentionApi";
 import { t } from "./taskBoardText";
+import { TASK_BOARD_ATTENTION_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import "./taskAttention.css";
 
 const ALL_REASONS: DigestReason[] = [
@@ -250,6 +252,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
         </div>
         <div className="tb-setting-control">
           <select
+            {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "timezone")}
             aria-label={t("attn.settings.timezone")}
             disabled={busy}
             value={personal.timezone}
@@ -263,6 +266,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
           </select>
           {personal.timezone !== browserTimezone() && (
             <Button
+              {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "useBrowserTz")}
               size="sm"
               variant="ghost"
               type="button"
@@ -282,6 +286,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
         </div>
         <div className="tb-setting-control">
           <select
+            {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "windowMinutes")}
             aria-label={t("attn.settings.window")}
             disabled={busy}
             value={personal.window_minutes}
@@ -302,6 +307,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
         </div>
         <div className="tb-setting-control">
           <select
+            {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "capHour")}
             aria-label={t("attn.settings.capHour")}
             disabled={busy}
             value={personal.wake_cap_hour}
@@ -322,6 +328,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
         </div>
         <div className="tb-setting-control">
           <select
+            {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "capDay")}
             aria-label={t("attn.settings.capDay")}
             disabled={busy}
             value={personal.wake_cap_day}
@@ -343,6 +350,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
         </div>
         <div className="tb-setting-control">
           <Switch
+            {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "quietHours")}
             aria-label={t("attn.settings.quietHours")}
             disabled={busy}
             checked={personal.quiet_hours.enabled}
@@ -351,6 +359,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
           {personal.quiet_hours.enabled && (
             <>
               <input
+                {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "quietStart")}
                 type="time"
                 aria-label={t("attn.settings.quietStart")}
                 value={personal.quiet_hours.start}
@@ -361,6 +370,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 }
               />
               <input
+                {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "quietEnd")}
                 type="time"
                 aria-label={t("attn.settings.quietEnd")}
                 value={personal.quiet_hours.end}
@@ -381,21 +391,48 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
           <small>{t("attn.settings.autoWatchHint")}</small>
         </div>
         <div className="tb-setting-control">
-          {(["created", "dispatched", "replied"] as const).map((key) => (
-            <label key={key} className="tb-fchip">
-              <input
-                type="checkbox"
-                disabled={busy}
-                checked={personal.auto_watch[key]}
-                onChange={(event) =>
-                  void savePersonal({
-                    auto_watch: { [key]: event.target.checked },
-                  })
-                }
-              />
-              {t(`attn.settings.autoWatch.${key}`)}
-            </label>
-          ))}
+          <label className="tb-fchip">
+            <input
+              {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "autoWatchCreated")}
+              type="checkbox"
+              disabled={busy}
+              checked={personal.auto_watch.created}
+              onChange={(event) =>
+                void savePersonal({
+                  auto_watch: { created: event.target.checked },
+                })
+              }
+            />
+            {t("attn.settings.autoWatch.created")}
+          </label>
+          <label className="tb-fchip">
+            <input
+              {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "autoWatchDispatched")}
+              type="checkbox"
+              disabled={busy}
+              checked={personal.auto_watch.dispatched}
+              onChange={(event) =>
+                void savePersonal({
+                  auto_watch: { dispatched: event.target.checked },
+                })
+              }
+            />
+            {t("attn.settings.autoWatch.dispatched")}
+          </label>
+          <label className="tb-fchip">
+            <input
+              {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "autoWatchReplied")}
+              type="checkbox"
+              disabled={busy}
+              checked={personal.auto_watch.replied}
+              onChange={(event) =>
+                void savePersonal({
+                  auto_watch: { replied: event.target.checked },
+                })
+              }
+            />
+            {t("attn.settings.autoWatch.replied")}
+          </label>
         </div>
       </div>
 
@@ -405,10 +442,22 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
           <div className="tb-digest-card-head">
             <b>{t("attn.digest.title")}</b>
             <div className="tb-attn-sugg-actions">
-              <Button size="sm" variant="secondary" type="button" onClick={openMorningPreset}>
+              <Button
+                {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "addMorningDigest")}
+                size="sm"
+                variant="secondary"
+                type="button"
+                onClick={openMorningPreset}
+              >
                 {t("attn.digest.addMorning")}
               </Button>
-              <Button size="sm" variant="ghost" type="button" onClick={openBlankDigest}>
+              <Button
+                {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "addCustomDigest")}
+                size="sm"
+                variant="ghost"
+                type="button"
+                onClick={openBlankDigest}
+              >
                 {t("attn.digest.addCustom")}
               </Button>
             </div>
@@ -424,6 +473,9 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 <strong>{digest.name}</strong>
                 <div className="tb-attn-sugg-actions">
                   <Button
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "previewDigest", {
+                      runtime: digest.name,
+                    })}
                     size="sm"
                     variant="ghost"
                     type="button"
@@ -433,6 +485,9 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     {t("attn.digest.preview")}
                   </Button>
                   <Button
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "editDigest", {
+                      runtime: digest.name,
+                    })}
                     size="sm"
                     variant="ghost"
                     type="button"
@@ -441,6 +496,9 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     {t("attn.digest.edit")}
                   </Button>
                   <Button
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "deleteDigest", {
+                      runtime: digest.name,
+                    })}
                     size="sm"
                     variant="ghost"
                     type="button"
@@ -466,6 +524,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
               <label className="tb-qadd-field">
                 {t("attn.digest.name")}
                 <input
+                  {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestName")}
                   type="text"
                   value={editingDigest.name}
                   onChange={(event) =>
@@ -477,6 +536,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 <label className="tb-qadd-field">
                   {t("attn.digest.rrule")}
                   <input
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestRrule")}
                     type="text"
                     value={editingDigest.schedule.rrule}
                     onChange={(event) =>
@@ -490,6 +550,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 <label className="tb-qadd-field">
                   {t("attn.digest.target")}
                   <select
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestTarget")}
                     value={editingDigest.target}
                     onChange={(event) =>
                       updateEditingDigest({ ...editingDigest, target: event.target.value })
@@ -509,6 +570,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   </select>
                   {sessionsQuery.hasMore && (
                     <Button
+                      {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "loadMoreSessions")}
                       size="sm"
                       variant="ghost"
                       type="button"
@@ -522,6 +584,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 <label className="tb-qadd-field">
                   {t("attn.digest.sessionKind")}
                   <select
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestSessionKind")}
                     value={editingDigest.session_kind}
                     onChange={(event) =>
                       updateEditingDigest({
@@ -545,6 +608,11 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                       return (
                         <label key={p.id}>
                           <input
+                            {...settingsControlProps(
+                              TASK_BOARD_ATTENTION_ENTRY,
+                              "digestScopeProject",
+                              { runtime: p.name },
+                            )}
                             type="checkbox"
                             checked={scoped}
                             onChange={(event) => {
@@ -571,6 +639,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
               <label className="tb-qadd-field">
                 {t("attn.digest.scopeSources")}
                 <input
+                  {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestScopeSources")}
                   type="text"
                   placeholder={t("attn.digest.scopeSourcesPlaceholder")}
                   value={scopeSourcesDraft}
@@ -588,6 +657,9 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   return (
                     <label key={reason}>
                       <input
+                        {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestReason", {
+                          runtime: reason,
+                        })}
                         type="checkbox"
                         checked={checked}
                         onChange={(event) =>
@@ -607,6 +679,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
               <div className="tb-attn-meta-row">
                 <label className="tb-fchip">
                   <input
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestUnseenOnly")}
                     type="checkbox"
                     checked={editingDigest.unseen_only}
                     onChange={(event) =>
@@ -617,6 +690,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 </label>
                 <label className="tb-fchip">
                   <input
+                    {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "digestSkipEmpty")}
                     type="checkbox"
                     checked={editingDigest.skip_empty}
                     onChange={(event) =>
@@ -628,6 +702,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
               </div>
               <div className="tb-qadd-actions">
                 <Button
+                  {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "previewEditingDigest")}
                   size="sm"
                   variant="ghost"
                   type="button"
@@ -637,6 +712,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   {t("attn.digest.preview")}
                 </Button>
                 <Button
+                  {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "cancelDigest")}
                   size="sm"
                   variant="ghost"
                   type="button"
@@ -645,6 +721,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   {t("attn.cancel")}
                 </Button>
                 <Button
+                  {...settingsControlProps(TASK_BOARD_ATTENTION_ENTRY, "saveDigest")}
                   size="sm"
                   type="button"
                   disabled={busy}

@@ -16,7 +16,8 @@ The Task board is **read-only** with respect to external sources: Omnigent never
 | `GET /v1/me/tasks` | List or incrementally sync tasks (`state=open\|closed\|all`, `source`, `group`, `closed_after`, `closed_before`, `changed_after`, `include_gone=0\|1`, `include_history=0\|1`, `snapshot`, `source_generation`, `limit`, `cursor`). |
 | `GET /v1/me/tasks/item?source={source_id}&uid={uid}` | Fetch a single stored task (`snapshot` and `source_generation` pins optional) with its history events (`omnigent.ai:history`) and unresolved relation list (`omnigent.ai:unresolved`). |
 | `GET /v1/me/tasks/history` | Read the append-only event stream across tasks (`source`, `uid`, `after`, `before`, `changed_after`, `snapshot`, `source_generation`, `limit`, `cursor`). |
-| `GET /v1/me/tasks/closed-counts` | Daily closed-task counts by source (`from`, `to`, `offset` minutes `-1439..1439`, `source`, `snapshot`, `source_generation`). |
+| `GET /v1/me/tasks/counts` | Hourly UTC closed and opened task counts per project (`project`, `from`, `to`). |
+| `GET /v1/me/tasks/search` | One page of task history (`q`, `project`, `series`, `state=closed\|done\|cancelled\|open`, `from`, `to`, `host`, `agent`, `sort=relevance\|end\|key\|project`, `dir=asc\|desc`, `limit` up to 50, `cursor`). A `q` term needs at least one other filter or a time range; the reply carries `more` instead of a total. |
 | `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. Pass `source={source_id}` to inspect a single source including shadow sources. |
 | `DELETE /v1/me/tasks/sources/{source_id}` | Atomically delete a source, its tasks, and its history (`204 No Content`; login session required). |
 
@@ -28,7 +29,7 @@ Deployment operators can disable the routes and UI by setting `task_board.enable
 
 Every task-board route accepts `Authorization: Bearer <credential>`. How you obtain that credential depends on the server's authentication mode (`GET /v1/info` reports `auth_provider` and `auth_enabled`):
 
-- **Accounts mode (`auth_provider: "accounts"`)**: create a personal key in **Settings → API keys** with Task board permission (All permissions also includes usage). Copy the value when shown; it cannot be shown again. Regenerate replaces it immediately. Expiration is optional and uses UTC. For headless deployments, use a user-owned API key declared under `api_keys` in the server's `config.yaml` with `scopes: ["tasks"]` or `scopes: ["usage", "tasks"]`, or use a normal account login/session token. A `tasks`-scoped API key reaches task-board reads (`GET /v1/me/tasks`, `GET /v1/me/tasks/item`, `GET /v1/me/tasks/history`, `GET /v1/me/tasks/closed-counts`, `GET /v1/me/tasks/sources`, `GET /v1/me/tasks/attention`, `GET /v1/me/tasks/attention/item`, `GET /v1/me/schedule`), external source writes (`PUT /v1/me/tasks/sources/{id}`), and native task/attention/checklist mutations (`POST /v1/me/tasks/native`, `POST /v1/me/tasks/native/comment`, `POST /v1/me/tasks/native/close`, `POST /v1/me/tasks/native/reopen`, `PATCH /v1/me/tasks/native`, `PATCH /v1/me/tasks/attention/item`, `POST`/`PATCH`/`DELETE /v1/me/tasks/attention/checklist`). `GET /v1/me/tasks/sources/{source_id}/display`, `DELETE /v1/me/tasks/sources/{id}`, attention settings, coordinator updates, schedule reminders/merges, and digest previews require a login session (or authenticated agent origin where supported). A single key with `scopes: ["usage", "tasks"]` serves both usage reporting and task sources. The deprecated `OMNIGENT_USAGE_READ_TOKEN` environment variable is `usage`-only and is refused (`403`) on `/v1/me/tasks*`.
+- **Accounts mode (`auth_provider: "accounts"`)**: create a personal key in **Settings → API keys** with Task board permission (All permissions also includes usage). Copy the value when shown; it cannot be shown again. Regenerate replaces it immediately. Expiration is optional and uses UTC. For headless deployments, use a user-owned API key declared under `api_keys` in the server's `config.yaml` with `scopes: ["tasks"]` or `scopes: ["usage", "tasks"]`, or use a normal account login/session token. A `tasks`-scoped API key reaches task-board reads (`GET /v1/me/tasks`, `GET /v1/me/tasks/item`, `GET /v1/me/tasks/history`, `GET /v1/me/tasks/counts`, `GET /v1/me/tasks/sources`, `GET /v1/me/tasks/attention`, `GET /v1/me/tasks/attention/item`, `GET /v1/me/schedule`), external source writes (`PUT /v1/me/tasks/sources/{id}`), and native task/attention/checklist mutations (`POST /v1/me/tasks/native`, `POST /v1/me/tasks/native/comment`, `POST /v1/me/tasks/native/close`, `POST /v1/me/tasks/native/reopen`, `PATCH /v1/me/tasks/native`, `PATCH /v1/me/tasks/attention/item`, `POST`/`PATCH`/`DELETE /v1/me/tasks/attention/checklist`). `GET /v1/me/tasks/sources/{source_id}/display`, `DELETE /v1/me/tasks/sources/{id}`, attention settings, coordinator updates, schedule reminders/merges, and digest previews require a login session (or authenticated agent origin where supported). A single key with `scopes: ["usage", "tasks"]` serves both usage reporting and task sources. The deprecated `OMNIGENT_USAGE_READ_TOKEN` environment variable is `usage`-only and is refused (`403`) on `/v1/me/tasks*`.
 - **Other authenticated modes (`oidc`, `header`)**: `api_keys` in `config.yaml` are ignored with a startup warning. Authenticate with a login/session bearer token (or the proxy's identity header in `header` mode).
 - **Authentication off (`OMNIGENT_AUTH_ENABLED=0` / single-user local server)**: no `Authorization` header is needed.
 
@@ -100,7 +101,8 @@ Unknown standard JSCalendar properties (for example `recurrenceRules`, `location
 | `omnigent.ai:group` | **Omnigent-defined** | Optional object `{"id": string (<= 64), "name"?: string (<= 128)}`. Groups tasks into route/milestone cards on the **Routes** tab. |
 | `omnigent.ai:next` | **Omnigent-defined** | Optional string (`<= 500` chars). Short next-step note shown on the route card and detail drawer. |
 | `omnigent.ai:actions` | **Omnigent-defined** | Optional array (at most 8) of `{"kind": "new-session", "label": string (1..64), "project"?: string (<= 128), "prompt": string (<= 2000)}`. Buttons appear inside the task detail card. Selecting a task only opens its details. A button opens the new-session composer over the board, prefills the prompt and project, and never sends. Project resolves by Omnigent project ID first, then exact name; an unresolved project leaves no project preselected. Values round-trip unchanged. Unknown kinds and malformed entries are skipped when rendering; unsupported kinds and invalid values are rejected on write. With usable actions and no `alternate` link, the card omits the no-page message. |
-| `omnigent.ai:workedBy` | **Omnigent-defined** | Optional array (`<= 200`) of `{"session": string (1..128), "agent"?: string (<= 64), "host"?: string (<= 128), "from": UTCDateTime, "to"?: UTCDateTime}`. Links the task to Omnigent sessions so session cards, waiting prompts, and cost rollups join across both views. |
+| `omnigent.ai:workedBy` | **Omnigent-defined** | Optional array of `{"session": string (1..128, no NUL), "agent"?: string (<= 64), "host"?: string (<= 128), "from": UTCDateTime, "to"?: UTCDateTime}`. Every span is indexed in the reverse session index. When more than 200 spans are supplied, the server keeps all open spans (those without `to`, which are never folded even if > 200) and compacts closed spans in chronological order by `(from, to or from, input_index)` keeping the earliest 10 closed spans and the latest closed spans up to 200 total, adding the folded closed count to `omnigent.ai:workedByCompacted` (capped at `9007199254740991`). |
+| `omnigent.ai:workedByCompacted` | **Omnigent-defined** | Optional non-negative integer (`<= 9007199254740991`) recording how many middle closed `omnigent.ai:workedBy` spans were folded during compaction. |
 | `omnigent.ai:sourceFields` | **Omnigent-defined** | Optional map (`<= 32` entries) of field key (`1..64` chars) to `{"label": string (<= 64), "value": string (<= 2000)}` rendered in the task detail drawer. |
 | `omnigent.ai:history` | **Omnigent-defined** | Optional array (`<= 5,000` per task) of append-only events `{"id": string (1..128), "time": UTCDateTime, "kind": "created"\|"state"\|"waiting"\|"assignee"\|"parent"\|"relation"\|"field"\|"comment"\|"closed"\|"reopened"\|"commit"\|"other", "actor"?: string (<= 128), "label"?: string (<= 64), "field"?: string (<= 64), "from"?: string (<= 500), "to"?: string (<= 500), "note"?: string (<= 2000)}`. Deduplicated by `(source_id, uid, id)`. |
 
@@ -332,9 +334,17 @@ Task display badges, rows and HTTP links appear in **Source details** when popul
 with `file` uses its `value` as the copyable path and `label` as the file type label. Set
 `file.name` to supply a display name, or omit it to show the basename. Set
 `file.archived: true` to place the file under **Older versions**, with an optional
-`file.versionLabel`. An optional `file.host` names the host holding the file (up to 128 characters).
+`file.versionLabel`. An optional `file.host` names the host holding the file (up to 128 characters). An optional
+`file.modified` (UTC date-time) is the file's last change; without it the task's own
+update time stands in.
 Legacy rows with IDs starting with `path-`, `path_`, `path.`, or exactly
 `path` still display as files. Other rows may opt into fixed-width text with `monospace: true`.
+
+A task may also send its full file list as `omnigent.ai:files`: up to 200 entries
+`{path, name, modified, size, host}` (`path` required; `modified` a UTC date-time, `size` bytes).
+When present it replaces the display's file rows in the documents index. A task that uses it
+sends it with every report of that task (an empty list clears it); a report without it falls back
+to the display's file rows.
 
 A quote with `showInSummary: false` stays in task details and is skipped in the Today and
 Sessions quote summaries. All eligible quotes appear in summaries by default.
@@ -377,7 +387,14 @@ Content hashes use SHA-256 of RFC 8785 JCS UTF-8 bytes, implemented with `rfc878
 shape is `{group,tasks,removedUids}`. `group` is the exact begin Group excluding `entries`, with
 its entire `sourceDisplay.snapshot` removed. `tasks` contains every resulting stored raw task
 body (gone tasks included), sorted by uid; append-only `omnigent.ai:history` is included when
-nonempty, sorted by event id within task uid. `removedUids` is the sorted resulting tombstone
+nonempty, sorted by event id within task uid. When a task supplies more than 200
+`omnigent.ai:workedBy` spans, the server indexes every span in the reverse session index and
+stores a compacted `omnigent.ai:workedBy` array sorted chronologically by
+`(from, to or from, input_index)` (all open spans — never folded, even if more than 200 open
+spans exist — plus the earliest 10 closed spans and latest closed spans within the remaining
+`max(0, 200 - len(open))` closed budget, with the folded closed count added to
+`omnigent.ai:workedByCompacted`, capped at `9007199254740991`); snapshot `contentHash` hashes
+that resulting stored body (excluding any server-internal fields). `removedUids` is the sorted resulting tombstone
 set. Server-added observation fields are excluded. Unknown raw JSCalendar fields are retained.
 Object keys use JCS UTF-16 order; array order stays as supplied except these specified sorts.
 See the executable [golden vectors](schemas/task-board-snapshot-vectors.json) for all three

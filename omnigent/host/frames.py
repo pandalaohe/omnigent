@@ -24,6 +24,7 @@ import importlib.util
 import json
 import math
 import re
+import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
@@ -43,6 +44,7 @@ from omnigent.harness_availability import (
     HarnessAvailability,
     is_harness_availability,
 )
+from omnigent.host.cxrouter_live_route import LiveRoute, parse_live_route
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.host.host_telemetry import (
     STATUS_HOOK_MAX_FILES,
@@ -57,6 +59,7 @@ from omnigent.host.load_level import (
     LoadBasis,
     LoadLines,
 )
+from omnigent.host.memory_pressure import PRESSURE_GRADES
 from omnigent.host.presence import (
     PRESENCE_MODES,
     PresenceMode,
@@ -601,6 +604,7 @@ class HostHarnessAdmissionFrame:
     """Latest admission per harness; a harness left out has no current report."""
 
     admission: dict[str, HarnessAdmission]
+    codex_relay_route: LiveRoute | None = None
 
 
 @dataclass
@@ -902,6 +906,8 @@ class ResourceMachine:
     cpu_pct_60s: float | None = None
     gpu: ResourceGpu | None = None
     user_idle_s: float | None = None
+    # Live memory-pressure grade: none / warn / critical / unknown; absent on older hosts.
+    memory_pressure: str | None = None
 
 
 @dataclass
@@ -921,6 +927,7 @@ class LoadLevelReport:
     cpu_heavy: float | None = None
     cpu_new_session: float | None = None
     decision_cpu_pct: float | None = None
+    decision_memory_pressure: str | None = None
 
 
 @dataclass
@@ -1841,6 +1848,8 @@ class HostWorkspaceCallFrame:
         Only the server sets it; a host serves no pull request call without it.
     :param vouch: The server's vouch for a pull request call's PR, or ``None`` when the
         server stores none of the session's PRs yet, so the host's own record decides.
+    :param account_rights: Whether a review read may include what the host's account may do
+        and did. The server asks only for the session's owner; an older one never asks.
     """
 
     request_id: str
@@ -1849,6 +1858,7 @@ class HostWorkspaceCallFrame:
     request: bytes = b""
     session_id: str | None = None
     vouch: PullRequestVouch | None = None
+    account_rights: bool = False
 
 
 @dataclass
@@ -1860,6 +1870,8 @@ class HostWorkspaceReplyFrame:
     :param done: Whether this is the call's last frame.
     :param error_code: On a failed call's last frame, its Connect code, e.g. ``"not_found"``.
     :param error_message: The failure's message.
+    :param error_reason: A refused pull request call's machine-readable reason, e.g.
+        ``"comment_changed"``; ``None`` otherwise, and from hosts that send none.
     """
 
     request_id: str
@@ -1867,6 +1879,7 @@ class HostWorkspaceReplyFrame:
     done: bool = False
     error_code: str | None = None
     error_message: str | None = None
+    error_reason: str | None = None
 
 
 @dataclass
@@ -3085,6 +3098,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                     if frame.vouch is not None
                     else {}
                 ),
+                **({"account_rights": True} if frame.account_rights else {}),
             }
         )
     if isinstance(frame, HostWorkspaceReplyFrame):
@@ -3098,6 +3112,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "done": frame.done,
                 "error_code": frame.error_code,
                 "error_message": frame.error_message,
+                **({"error_reason": frame.error_reason} if frame.error_reason else {}),
             }
         )
     if isinstance(frame, HostFsResultFrame):
@@ -3410,6 +3425,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     "cpu_pct_60s": frame.machine.cpu_pct_60s,
                     "gpu": asdict(frame.machine.gpu) if frame.machine.gpu is not None else None,
                     "user_idle_s": frame.machine.user_idle_s,
+                    **(
+                        {"memory_pressure": frame.machine.memory_pressure}
+                        if frame.machine.memory_pressure is not None
+                        else {}
+                    ),
                 },
                 "processes": [
                     {
@@ -3913,7 +3933,7 @@ def _decode_known_host_frame(
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
         case HostFrameKind.HARNESS_ADMISSION:
-            return _decode_harness_admission(msg.get("admission"))
+            return _decode_harness_admission(msg.get("admission"), msg.get("codex_relay_route"))
         case HostFrameKind.CODEX_RATE_LIMITS:
             return HostCodexRateLimitsFrame(
                 codex_rate_limits=validate_codex_rate_limits_snapshot(msg.get("codex_rate_limits"))
@@ -4062,6 +4082,7 @@ def _decode_known_host_frame(
                 request=base64.b64decode(_optional_nullable_str(msg, "request") or ""),
                 session_id=_optional_nullable_str(msg, "session_id"),
                 vouch=_optional_pull_request_vouch(msg, "vouch"),
+                account_rights=_optional_bool(msg, "account_rights"),
             )
         case HostFrameKind.WORKSPACE_REPLY:
             message = _optional_nullable_str(msg, "message")
@@ -4071,6 +4092,7 @@ def _decode_known_host_frame(
                 done=_optional_bool(msg, "done"),
                 error_code=_optional_nullable_str(msg, "error_code"),
                 error_message=_optional_nullable_str(msg, "error_message"),
+                error_reason=_optional_nullable_str(msg, "error_reason"),
             )
         case HostFrameKind.FS_WRITE_REQUEST:
             return _decode_fs_write_request(msg)
@@ -4312,7 +4334,7 @@ def _optional_codex_rate_limits_snapshot(msg: _JsonObject) -> _JsonObject | None
         return None
 
 
-def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
+def _decode_harness_admission(raw: object, live_route: object) -> HostHarnessAdmissionFrame:
     if not isinstance(raw, dict) or len(raw) > ADMISSION_MAX_HARNESSES:
         raise ValueError("invalid harness admission frame")
     admission: dict[str, HarnessAdmission] = {}
@@ -4320,7 +4342,7 @@ def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
         if not isinstance(harness, str) or not harness:
             raise ValueError("invalid harness admission frame")
         admission[harness] = HarnessAdmission.from_payload(report)
-    return HostHarnessAdmissionFrame(admission)
+    return HostHarnessAdmissionFrame(admission, parse_live_route(live_route, now=time.time()))
 
 
 def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
@@ -5640,7 +5662,14 @@ def _decode_resource_machine(msg: _JsonObject) -> ResourceMachine:
         cpu_pct_60s=_optional_nullable_float(machine, "cpu_pct_60s"),
         gpu=_decode_resource_gpu(machine.get("gpu")),
         user_idle_s=_optional_nullable_float(machine, "user_idle_s"),
+        memory_pressure=_optional_pressure_grade(machine, "memory_pressure"),
     )
+
+
+def _optional_pressure_grade(msg: _JsonObject, key: str) -> str | None:
+    """Decode an optional pressure grade; unrecognized values read as absent."""
+    value = msg.get(key)
+    return value if isinstance(value, str) and value in PRESSURE_GRADES else None
 
 
 def _encode_load_level(report: LoadLevelReport) -> dict[str, Any]:
@@ -5684,6 +5713,7 @@ def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
         cpu_heavy=_optional_nullable_float(raw, "cpu_heavy"),
         cpu_new_session=_optional_nullable_float(raw, "cpu_new_session"),
         decision_cpu_pct=_optional_nullable_float(raw, "decision_cpu_pct"),
+        decision_memory_pressure=_optional_pressure_grade(raw, "decision_memory_pressure"),
     )
 
 

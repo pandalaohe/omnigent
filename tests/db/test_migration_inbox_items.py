@@ -8,11 +8,25 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.script import ScriptDirectory
 
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 
 _REVISION = "fcc79fe2b985"
 _PREVIOUS = "a8be64286ffc"
+_ATTENTION = "a82c20261206"
+
+
+def _attention_previous() -> str:
+    """Revision just below the task-attention migration, which these tests rewind to."""
+    revision = ScriptDirectory.from_config(_build_alembic_config("sqlite://")).get_revision(
+        _ATTENTION
+    )
+    assert revision is not None and isinstance(revision.down_revision, str)
+    return revision.down_revision
+
+
+_ATTENTION_PREVIOUS = _attention_previous()
 
 
 def _migrate(uri: str, engine: sa.Engine, revision: str, *, down: bool = False) -> None:
@@ -78,10 +92,10 @@ def test_attention_migration_preserves_agent_rows_and_allows_system_origin(tmp_p
     uri = f"sqlite:///{tmp_path / 'attention.db'}"
     engine = sa.create_engine(uri)
     try:
-        _migrate(uri, engine, "a81c20261204")
+        _migrate(uri, engine, _ATTENTION_PREVIOUS)
         with engine.begin() as conn:
             conn.execute(_INSERT, _row())
-        _migrate(uri, engine, "a82c20261206")
+        _migrate(uri, engine, _ATTENTION)
         with engine.begin() as conn:
             assert conn.scalar(sa.text("SELECT origin FROM inbox_items")) == "agent"
             conn.execute(_INSERT, _second(source_session_id=None, agent_id=None))
@@ -118,20 +132,35 @@ def test_attention_downgrade_refuses_system_notices_before_ddl(db_uri: str) -> N
         if context.isddl or statement.lstrip().upper().startswith(("ALTER ", "DROP ", "CREATE ")):
             ddl.append(statement)
 
-    sa.event.listen(engine, "before_cursor_execute", capture_ddl)
     try:
-        with pytest.raises(RuntimeError, match="System Inbox notices"):
-            _alembic_command(db_uri, migration_engine, "downgrade", "a81c20261204")
+        sa.event.listen(engine, "before_cursor_execute", capture_ddl)
+        try:
+            with pytest.raises(RuntimeError, match="System Inbox notices"):
+                _alembic_command(db_uri, migration_engine, "downgrade", _ATTENTION_PREVIOUS)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", capture_ddl)
+        assert ddl == []
+        assert store.get(notice.id, "owner") == notice
+        # The refusal happens before its DDL, so the attention tables are still there.
+        assert {"task_board_attention", "inbox_system_owners"} <= set(
+            sa.inspect(engine).get_table_names()
+        )
     finally:
-        sa.event.remove(engine, "before_cursor_execute", capture_ddl)
-    assert ddl == []
-    assert store.get(notice.id, "owner") == notice
-    from alembic.script import ScriptDirectory
-
-    heads = ScriptDirectory.from_config(_build_alembic_config(db_uri)).get_heads()
-    assert len(heads) == 1
-    with engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == heads[0]
+        # MySQL commits the merges it already dropped, so re-pin the head; a live
+        # system notice would block every later downgrade on this worker.
+        _alembic_command(db_uri, migration_engine, "upgrade", "head")
+        with migration_engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "DELETE FROM inbox_items "
+                    "WHERE workspace_id = 0 AND user_id = 'owner' AND dedupe_key = 'notice'"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "DELETE FROM inbox_system_owners WHERE workspace_id = 0 AND user_id = 'owner'"
+                )
+            )
 
 
 def test_attention_upgrade_refuses_legacy_native_source_before_ddl(db_uri: str) -> None:
@@ -145,26 +174,52 @@ def test_attention_upgrade_refuses_legacy_native_source_before_ddl(db_uri: str) 
         if engine.dialect.name == "cockroachdb"
         else engine
     )
-    _alembic_command(db_uri, migration_engine, "downgrade", "a81c20261204")
-    with engine.begin() as connection:
-        connection.execute(
-            SqlTaskBoardSource.__table__.insert().values(
-                workspace_id=0, owner_id="owner", source_id="native", created_at=1, issues=[]
+    try:
+        _alembic_command(db_uri, migration_engine, "downgrade", _ATTENTION_PREVIOUS)
+        with engine.begin() as connection:
+            connection.execute(
+                SqlTaskBoardSource.__table__.insert().values(
+                    workspace_id=0, owner_id="owner", source_id="native", created_at=1, issues=[]
+                )
             )
+            versions = set(
+                connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()
+            )
+        with pytest.raises(RuntimeError, match=r"Rename that feeder.*preserving its source"):
+            _alembic_command(db_uri, migration_engine, "upgrade", _ATTENTION)
+        assert "inbox_system_owners" not in sa.inspect(engine).get_table_names()
+        assert "task_board_attention" not in sa.inspect(engine).get_table_names()
+        source = sa.text(
+            "SELECT source_id FROM task_board_sources "
+            "WHERE workspace_id = 0 AND owner_id = 'owner' "
+            "AND source_id IN ('native', 'example')"
         )
-    with pytest.raises(RuntimeError, match=r"Rename that feeder.*preserving its source"):
-        _alembic_command(db_uri, migration_engine, "upgrade", "a82c20261206")
-    assert "inbox_system_owners" not in sa.inspect(engine).get_table_names()
-    assert "task_board_attention" not in sa.inspect(engine).get_table_names()
-    with engine.begin() as connection:
-        assert connection.scalar(sa.text("SELECT source_id FROM task_board_sources")) == "native"
-        assert (
-            connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "a81c20261204"
-        )
-        connection.execute(sa.text("UPDATE task_board_sources SET source_id = 'example'"))
-    _alembic_command(db_uri, migration_engine, "upgrade", "a82c20261206")
-    with engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT source_id FROM task_board_sources")) == "example"
+        with engine.begin() as connection:
+            assert connection.scalar(source) == "native"
+            # The refused upgrade changed no revision stamp on any branch.
+            assert (
+                set(
+                    connection.execute(
+                        sa.text("SELECT version_num FROM alembic_version")
+                    ).scalars()
+                )
+                == versions
+            )
+            connection.execute(sa.text("UPDATE task_board_sources SET source_id = 'example'"))
+        _alembic_command(db_uri, migration_engine, "upgrade", _ATTENTION)
+        with engine.connect() as connection:
+            assert connection.scalar(source) == "example"
+    finally:
+        # The reserved source ID and a below-head stamp would block every later upgrade.
+        _alembic_command(db_uri, migration_engine, "upgrade", "head")
+        with migration_engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "DELETE FROM task_board_sources "
+                    "WHERE workspace_id = 0 AND owner_id = 'owner' "
+                    "AND source_id IN ('native', 'example')"
+                )
+            )
 
 
 def _row(**overrides: object) -> dict[str, object]:

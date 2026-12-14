@@ -36,6 +36,10 @@ export const CUSTOM_AGENT_CREATE_ENTRY = settingsEntry({
     name: "Name",
     description: "Description",
     harness: "Harness, model, effort, speed",
+    harnessPicker: "Harness",
+    modelPicker: "Model",
+    effortPicker: "Effort",
+    speedPicker: "Speed",
     instructions: "System instructions",
     saveToLibrary: "Save to your agent library",
     showBadge: "Show badge",
@@ -55,6 +59,10 @@ export const CUSTOM_AGENT_CREATE_ENTRY = settingsEntry({
   // list for its own name; only the static names are searchable.
   nameTemplates: {
     back: BACK_TO_LIST,
+    harnessPicker: { before: "Harness: " },
+    modelPicker: { before: "Model: " },
+    effortPicker: { before: "Effort: " },
+    speedPicker: { before: "Speed: " },
     serverName: { before: "Name for server " },
     serverTransport: { before: "Transport for " },
     removeServer: { before: "Remove " },
@@ -66,6 +74,10 @@ export const CUSTOM_AGENT_CREATE_ENTRY = settingsEntry({
   },
   partChoices: { serverTransport: ["stdio", "http"] },
   presence: {
+    harnessPicker: { overlay: "harness" },
+    modelPicker: { overlay: "harness" },
+    effortPicker: { overlay: "harness", states: ["offers effort"] },
+    speedPicker: { overlay: "harness", states: ["offers speed"] },
     saveToLibrary: { states: ["supports both agent stores"] },
     serverName: { states: ["has servers"] },
     serverTransport: { states: ["has servers"] },
@@ -111,6 +123,11 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
   parts: {
     back: "Back to Agents",
     section: "Agent sections",
+    defaultsMatrix: "Defaults per host",
+    contextMatrix: "Context limits",
+    contextComputer: "Computer",
+    contextInheritedToggle: "Inherited model limits",
+    refreshModel: "Refresh models",
     delete: "Delete agent",
     confirmDelete: "Delete",
     retry: "Retry loading this agent",
@@ -132,6 +149,11 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
   // An agent you made can be deleted; one you can edit shows its form once it loads.
   presence: {
     section: { states: ["editing"] },
+    defaultsMatrix: { states: ["configured host"] },
+    contextMatrix: { states: ["has harness"] },
+    contextComputer: { states: ["multiple computers"] },
+    contextInheritedToggle: { states: ["has inherited models"] },
+    refreshModel: { states: ["refreshable host model"] },
     delete: { states: ["owned"] },
     confirmDelete: { overlay: "delete" },
     retry: { states: ["load failed"] },
@@ -151,10 +173,13 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     delete: { dialogActions: ["Cancel"], captured: true },
     // Back, Cancel and Reload latest ask before discarding a draft; Cancel names the dialog.
     cancel: { dialogActions: ["Keep editing"], captured: true },
+    contextComputer: { runtimeChoices: {} },
   },
   // The agent's MCP servers, each with its arguments and credentials; none of their data is
   // searchable. A field is named after its server, or its place in the list for a new one.
   regions: {
+    contextCells: { rowActions: { edit: { dataName: true } } },
+    defaultsCells: { rowActions: { edit: { dataName: true } } },
     servers: {
       rowActions: {
         remove: "Remove server",

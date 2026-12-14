@@ -246,3 +246,69 @@ async def test_sys_host_load_passes_through_presence_and_active_cpu_share():
     assert host_row["presence"] == presence
     assert host_row["active_cpu_share"] == 65.0
     assert host_row["busiest_process"] == busiest
+
+
+@pytest.mark.asyncio
+async def test_sys_host_load_exposes_server_machine_and_status_entries_when_present():
+    """sys_host_load includes server entry with machine metrics and server-status.d entries."""
+    server_entry = {
+        "writer": "door",
+        "label": "queue",
+        "value": "3/4 run",
+        "reason": "headroom",
+        "since": None,
+        "expires_at": "2026-12-11T01:00:00+00:00",
+    }
+    status_payload = {
+        "hosts": [],
+        "server": {
+            "state": "online",
+            "cpu_count": 32,
+            "last_point": {"t": 1_796_210_000.0, "load1": 16.0},
+            "machine": {
+                "cpu_pct": 61.5,
+                "mem_available": 9 * 1024**3,
+                "mem_total": 32 * 1024**3,
+                "mem_pct": 71.88,
+                "swap_used": 3 * 1024**3,
+                "swap_total": 4 * 1024**3,
+                "swap_used_pct": 75.0,
+                "swapout_per_s": 1024.0,
+                "memory_pressure": {"grade": "warn", "source": "linux_psi"},
+                "load1": 16.0,
+                "load_per_core": 0.5,
+                "sampled_at": "2026-12-11T00:59:00+00:00",
+            },
+            "status_entries": [server_entry],
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=status_payload)),
+        base_url="http://server",
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_host_load",
+                arguments="{}",
+                server_client=client,
+                agent_spec=AgentSpec(spec_version=1, spawn=True),
+            )
+        )
+    assert result["hosts"] == []
+    assert result["server"] == {
+        "state": "online",
+        "cpu_count": 32,
+        "cpu_pct": 61.5,
+        "mem_available": 9 * 1024**3,
+        "mem_total": 32 * 1024**3,
+        "mem_pct": 71.88,
+        "swap_used": 3 * 1024**3,
+        "swap_total": 4 * 1024**3,
+        "swap_used_pct": 75.0,
+        "swapout_per_s": 1024.0,
+        "memory_pressure": "warn",
+        "load1": 16.0,
+        "load_per_core": 0.5,
+        "status_entries": [server_entry],
+        "sampled_at": "2026-12-11T00:59:00+00:00",
+    }

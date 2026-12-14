@@ -39,13 +39,14 @@ unaffected.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
-import functools
 import logging
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
@@ -66,19 +67,23 @@ from omnigent.server.session_reply_state import (
     classify_reply_state,
     reply_generation,
 )
+from omnigent.session_liveness import RunnerLivenessEdge
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     LabelGroupChange,
 )
+from omnigent.util.uuid import uuid_to_bytes
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, ConversationItem
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores import ConversationStore
+    from omnigent.stores.host_store import HostStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+    from omnigent.stores.session_liveness_store import SessionLivenessStore
 
 _logger = logging.getLogger(__name__)
 
@@ -101,13 +106,14 @@ _executor: ThreadPoolExecutor | None = None
 # Reply classification may read preferences and transcript rows. Keep that work
 # off the worker that updates status, parked reasons and scheduled-run completion.
 _reply_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-reply-state")
+_bookkeeping_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-bookkeeping")
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
 # in-memory caches these writes mirror; entries live for the process.
 _last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Last count persisted per session, for dedupe.
-_last_pending: WorkspaceScopedCache[str, tuple[int, int]] = WorkspaceScopedCache()
+_last_pending: WorkspaceScopedCache[str, tuple[int, int, bool, bool]] = WorkspaceScopedCache()
 # Children read before lowering a stored pending count; a full page leaves it as is.
 _PENDING_COUNT_REPAIR_CHILD_LIMIT = 128
 # Sessions one repair may examine, counting the same-runner children it corrects.
@@ -136,12 +142,148 @@ LAST_REAL_TURN_SETTLED_LABEL_KEY: str = "omnigent.last_real_turn_settled"
 LAST_FAILURE_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
 
 
+@dataclass(frozen=True, slots=True)
+class PendingWork:
+    async_calls: int
+    sub_agents: int
+    queued_inputs: int
+    next_timer_at: float | None
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.async_calls or self.sub_agents or self.queued_inputs)
+
+
+_liveness_store: SessionLivenessStore | None = None
+_shell_counts: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_pending_work_lock = threading.Lock()
+_pending_work: WorkspaceScopedCache[str, dict[str, tuple[int, int, PendingWork]]] = (
+    WorkspaceScopedCache()
+)
+
+
+def _refresh_liveness(session_id: str, propagate: bool = True) -> None:
+    store = _liveness_store
+    if store is not None:
+        store.refresh(session_id, propagate=propagate)
+
+
+def _refresh_liveness_prompt(session_id: str) -> None:
+    store = _liveness_store
+    if store is not None:
+        inbox, parent_wait = pending_elicitations.own_liveness_for(session_id)
+        store.refresh(
+            session_id, prompt="inbox" if inbox else "parent_wait" if parent_wait else "none"
+        )
+
+
+def liveness_enabled() -> bool:
+    return _liveness_store is not None
+
+
+def online_liveness_hosts(host_store: HostStore | None = None) -> set[str]:
+    if host_store is not None:
+        return host_store.workspace_online_host_ids()
+    from omnigent.server.routes._sessions.common import get_server_host_registry
+
+    registry = get_server_host_registry()
+    return set(registry.online_host_ids()) if registry is not None else set()
+
+
+def note_liveness_edge(session_id: str, *, propagate: bool = True) -> None:
+    if _liveness_store is not None:
+        submit("session_liveness", _refresh_liveness, session_id, propagate)
+
+
+def note_reminder_liveness(target: str) -> None:
+    if _liveness_store is None or not target.startswith("session:"):
+        return
+    try:
+        session_id = uuid_to_bytes(target.removeprefix("session:")).hex()
+    except ValueError:
+        return
+    note_liveness_edge(session_id)
+
+
+def note_shell_count(session_id: str, count: int) -> None:
+    store = _liveness_store
+    if store is None or _shell_counts.get(session_id) == count:
+        return
+    _shell_counts[session_id] = count
+
+    def write() -> None:
+        store.refresh(session_id, shells=count)
+
+    def evict() -> None:
+        if _shell_counts.get(session_id) == count:
+            _shell_counts.pop(session_id, None)
+
+    _submit_while_owned(session_id, "session_liveness_shells", write, on_failure=evict)
+
+
+def pending_work_for(session_id: str, runner_id: str | None) -> PendingWork | None:
+    if runner_id is None:
+        return None
+    with _pending_work_lock:
+        report = _pending_work.get(runner_id, {}).get(session_id)
+    return report[2] if report is not None and report[1] == handoff_count(session_id) else None
+
+
+def report_pending_work(
+    session_id: str,
+    runner_id: str,
+    *,
+    reported_at: int,
+    handoffs: int,
+    work: PendingWork,
+    connection_at: float = 0.0,
+) -> Future[Any]:
+    store = _store
+
+    def record() -> None:
+        if store is None or store.get_runner_ids([session_id]).get(session_id) != runner_id:
+            raise ValueError("the session runner changed")
+        liveness_store = _liveness_store
+        if liveness_store is None:
+            return
+        with _pending_work_lock:
+            existing = _pending_work.get(runner_id, {}).get(session_id)
+            if existing is not None and existing[0] >= reported_at:
+                return
+        if liveness_store.refresh(
+            session_id,
+            runner_edge=RunnerLivenessEdge(
+                runner_id, reported_at, work.busy, work.next_timer_at, connection_at=connection_at
+            ),
+        ):
+            with _pending_work_lock:
+                _pending_work.setdefault(runner_id, {})[session_id] = (reported_at, handoffs, work)
+
+    return _submit_while_owned(session_id, "pending_work", record, handoffs=handoffs)
+
+
+def clear_pending_work(
+    runner_id: str, *, connection_at: float = 0.0, reconnect: bool = False
+) -> Future[Any] | None:
+    store = _liveness_store
+    if store is None:
+        return None
+
+    def clear() -> None:
+        with _pending_work_lock:
+            _pending_work.pop(runner_id, None)
+        store.clear_runner_reports(runner_id, connection_at, reconnect=reconnect)
+
+    return submit("pending_work_clear", clear)
+
+
 def configure(
     store: ConversationStore | None,
     scheduled_task_store: ScheduledTaskStore | None = None,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
     user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
+    liveness_store: SessionLivenessStore | None = None,
 ) -> None:
     """
     Wire (or clear) the stores live-state writes go to.
@@ -155,11 +297,20 @@ def configure(
         recovery lifecycle writes disabled.
     :param user_preferences_store: Owner preferences for reply-state classification.
     """
-    global _store, _scheduled_task_store, _host_session_recoverer, _preferences_store
+    global \
+        _store, \
+        _scheduled_task_store, \
+        _host_session_recoverer, \
+        _preferences_store, \
+        _liveness_store
     _store = store
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
     _preferences_store = user_preferences_store
+    _liveness_store = liveness_store
+    _shell_counts.clear()
+    with _pending_work_lock:
+        _pending_work.clear()
     _last_status.clear()
     _last_pending.clear()
     _last_blocked_on.clear()
@@ -261,8 +412,14 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
     def _run() -> Any:
         try:
             return fn(*args)
-        except Exception:
-            _logger.warning("session live-state write failed (%s)", description, exc_info=True)
+        except Exception:  # best-effort display state
+            with contextlib.suppress(Exception):
+                _logger.warning(
+                    "session live-state write failed (%s): session=%s status=%s",
+                    description,
+                    *(args if description == "live_status" else (None, None)),
+                    exc_info=True,
+                )
             if on_failure is not None:
                 on_failure()
 
@@ -319,7 +476,8 @@ def persist_live_status(
     stamp_settle = status == "idle" and check_real_turn_settle
     transition_at = int(time.time()) if status == "failed" or stamp_settle else None
 
-    def _write() -> None:
+    # Takes the ids as arguments so a failed write logs its session and status.
+    def _write(session_id: str, status: str) -> None:
         if status == "failed":
             try:
                 previous = store.get_conversation(session_id)
@@ -336,8 +494,9 @@ def persist_live_status(
                     session_id, {LAST_REAL_TURN_SETTLED_LABEL_KEY: str(transition_at)}
                 )
         store.set_session_live_status(session_id, status)
+        _refresh_liveness(session_id)
 
-    submit("live_status", _write, on_failure=_evict)
+    submit("live_status", _write, session_id, status, on_failure=_evict)
 
 
 def persist_running_since(
@@ -436,7 +595,9 @@ def forget_live_status(session_id: str) -> None:
         _handoffs[session_id] = _handoffs.get(session_id, 0) + 1
         _remove_active_child(session_id)
     _last_status.pop(session_id, None)
+    _last_pending.pop(session_id, None)
     _last_blocked_on.pop(session_id, None)
+    _shell_counts.pop(session_id, None)
 
 
 def reply_state_session_eligible(conv: Conversation) -> bool:
@@ -472,6 +633,26 @@ def submit_reply_work(fn: Callable[[], None]) -> Future[None]:
             _logger.warning("session reply-state update failed", exc_info=True)
 
     return _reply_executor.submit(context.run, run)
+
+
+def submit_bookkeeping(description: str, fn: Callable[..., object], *args: object) -> Future[Any]:
+    """Run best-effort bookkeeping off the live-state writer so it never delays a status write.
+
+    :param description: Log label on failure, e.g. ``"project_active_time"``.
+    :param fn: The callable to run inside a copy of the caller's ``contextvars``.
+    :param args: Arguments for *fn*.
+    :returns: Future of *fn*'s result, or of ``None`` after a logged failure.
+    """
+    context = contextvars.copy_context()
+
+    def run() -> Any:
+        try:
+            return fn(*args)
+        except Exception:
+            _logger.warning("session bookkeeping failed (%s)", description, exc_info=True)
+            return None
+
+    return _bookkeeping_executor.submit(context.run, run)
 
 
 def _reply_message(
@@ -789,7 +970,8 @@ def persist_pending_count(conversation_id: str, count: int) -> None:
     """
     from omnigent.runtime.pending_elicitations import display_count
 
-    signature = (count, display_count(conversation_id, count))
+    inbox, parent_wait = pending_elicitations.own_liveness_for(conversation_id)
+    signature = (count, display_count(conversation_id, count), inbox, parent_wait)
     if _store is None or _last_pending.get(conversation_id) == signature:
         return
     _last_pending[conversation_id] = signature
@@ -800,13 +982,13 @@ def persist_pending_count(conversation_id: str, count: int) -> None:
         if _last_pending.get(conversation_id) == signature:
             _last_pending.pop(conversation_id, None)
 
-    submit(
-        "pending_count",
-        _store.set_pending_elicitation_count,
-        conversation_id,
-        count,
-        on_failure=_evict,
-    )
+    store = _store
+
+    def write() -> None:
+        store.set_pending_elicitation_count(conversation_id, count)
+        _refresh_liveness_prompt(conversation_id)
+
+    submit("pending_count", write, on_failure=_evict)
 
 
 def reconcile_pending_count(
@@ -904,6 +1086,7 @@ class _PendingCountRepair:
         if not owned():
             return False
         self._store.set_pending_elicitation_count(conversation_id, count)
+        _refresh_liveness_prompt(conversation_id)
         # This replica's last write no longer describes the row, so the next
         # count change must reach the store even when it repeats that value.
         _last_pending.pop(conversation_id, None)
@@ -1000,14 +1183,18 @@ def persist_background_work_running(
     """
     if _store is None:
         return None
+    store = _store
+
+    def write() -> None:
+        store.set_background_work_running(
+            session_id, running, runner_id=runner_id, reported_at=reported_at
+        )
+        _refresh_liveness(session_id)
+
     return _submit_while_owned(
         session_id,
         "background_work_running",
-        functools.partial(
-            _store.set_background_work_running, runner_id=runner_id, reported_at=reported_at
-        ),
-        session_id,
-        running,
+        write,
         handoffs=handoffs,
     )
 
@@ -1026,14 +1213,18 @@ def clear_background_work_running(session_id: str, runner_id: str, *, unseen_sin
     """
     if _store is None:
         return
+    store = _store
+
+    def write() -> None:
+        store.set_background_work_running(
+            session_id, False, runner_id=runner_id, unseen_since=unseen_since
+        )
+        _refresh_liveness(session_id)
+
     _submit_while_owned(
         session_id,
         "background_work_running",
-        functools.partial(
-            _store.set_background_work_running, runner_id=runner_id, unseen_since=unseen_since
-        ),
-        session_id,
-        False,
+        write,
     )
 
 

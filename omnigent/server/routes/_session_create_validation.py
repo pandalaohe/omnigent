@@ -12,12 +12,14 @@ import asyncio
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from omnigent.calling_defaults import (
     CallingResolution,
+    catalog_default_model,
     check_calling_defaults,
     load_master,
     resolve_calling,
@@ -51,6 +53,8 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 if TYPE_CHECKING:
     from starlette.requests import Request
 
+    from omnigent.entities import Conversation
+    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.permission_tiers import PermissionTier
 
 _logger = logging.getLogger(__name__)
@@ -188,16 +192,49 @@ class ProjectCreateResolution:
     :param worktree_checkout: Where a worktree this create cuts is sourced —
         the request's project's checkout on the resolved host, or for a
         child that names no project, its parent project's.
+    :param project_identity_active_session_id: The identity's active session when it
+        was read, for binding the new session only if no other start bound one since.
     """
 
     body: Any
     project_id: str | None = None
     speed: str | None = None
     permission: str | None = None
+    effort_source: Literal["project_host", "master", "master_native"] | None = None
     entry: str | None = None
     checkout: str | None = None
     worktree_entry: str | None = None
     worktree_checkout: str | None = None
+    project_identity_id: str | None = None
+    project_identity_active_session_id: str | None = None
+
+
+class IdentitySessionTaken(OmnigentError):
+    """Another start of the same identity bound its session first.
+
+    :param winner_id: The session now working as the identity.
+    """
+
+    def __init__(self, winner_id: str) -> None:
+        super().__init__(
+            f"Another start of this identity won; its session is {winner_id}",
+            code=ErrorCode.CONFLICT,
+        )
+        self.winner_id = winner_id
+
+
+def agent_default_model(
+    agent_id: str, *, agent_store: AgentStore | None, agent_cache: AgentCache | None
+) -> str | None:
+    """Read the configured model a launch would inherit from its agent."""
+    from omnigent.server.routes._sessions.helpers import _resolve_llm_model
+
+    probe = Conversation(
+        id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=agent_id
+    )
+    return _resolve_llm_model(
+        probe, agent_store=agent_store, agent_cache=agent_cache, include_executor=True
+    )
 
 
 async def resolve_create_calling(
@@ -212,6 +249,9 @@ async def resolve_create_calling(
     parent_session_id: str | None = None,
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
+    routing_requested: bool = False,
+    apply_project_modes: bool = True,
+    host_from_parent: bool = False,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -249,8 +289,13 @@ async def resolve_create_calling(
         agent_cache=getattr(state, "agent_cache", None),
         preferences_store=getattr(state, "user_preferences_store", None),
         catalog_store=getattr(state, "host_model_catalog_cache_store", None),
+        permission_store=getattr(state, "permission_store", None),
+        conversation_store=getattr(state, "conversation_store", None),
         warnings=warnings,
         apply_model_map=apply_model_map,
+        routing_requested=routing_requested,
+        apply_project_modes=apply_project_modes,
+        host_from_parent=host_from_parent,
     )
 
 
@@ -268,8 +313,13 @@ async def resolve_create_calling_stores(
     agent_cache: AgentCache | None = None,
     preferences_store: Any | None = None,
     catalog_store: HostModelCatalogCacheStore | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
+    routing_requested: bool = False,
+    apply_project_modes: bool = True,
+    host_from_parent: bool = False,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -298,15 +348,30 @@ async def resolve_create_calling_stores(
         table, or ``None``.
     :param catalog_store: Cached host model catalogs for the offered check,
         or ``None``.
+    :param host_from_parent: Whether *host_id* is the parent session's host
+        rather than one the request named. A caller who may not read that host
+        gets no catalog and no readiness, instead of a refusal: a session's
+        read grant does not carry its host's telemetry.
     :returns: The resolved calling triple.
     :raises OmnigentError: ``INVALID_INPUT`` for any refused default.
     """
     from omnigent.server.library_agent_launch import is_library_agent_id
+    from omnigent.server.routes._host_launch import resolve_host_owner
     from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
 
     host = None
     if host_id is not None and host_store is not None:
-        host = await asyncio.to_thread(host_store.get_host, host_id)
+        try:
+            host = await asyncio.to_thread(
+                resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
+            )
+        except HTTPException as exc:
+            # A host this caller cannot read is unknown to this resolution: no
+            # catalog and no readiness, so nothing of its owner's leaks into the
+            # create. Only the parent-derived host degrades; a host the request
+            # itself names stays a refusal, since the create is reaching for it.
+            if exc.status_code != 404 and not (host_from_parent and exc.status_code == 403):
+                raise
 
     def get_agent(agent_id: str) -> Any | None:
         # Agent lookups only enrich the resolution (harness, display name);
@@ -338,17 +403,26 @@ async def resolve_create_calling_stores(
         )
         controls_doc = None if controls_unreadable else raw_controls_doc
     records = (
-        await asyncio.to_thread(catalog_store.list, [host_id]) if host_id and catalog_store else []
+        await asyncio.to_thread(catalog_store.list, [host_id])
+        if host_id and catalog_store and (host is not None or host_store is None)
+        else []
     )
+    offline = host is not None and not host_is_live(host)
+    records_by_harness = {
+        row["harness"]: ({**row, "stale": True} if offline else row) for row in records
+    }
     from omnigent.server.model_resolution import ResolutionContext, read_provider_groups
 
     model_context = ResolutionContext(
         host_id or "",
-        {row["harness"]: row for row in records},
+        records_by_harness,
         await asyncio.to_thread(
             read_provider_groups, preferences_store, user_id or RESERVED_USER_LOCAL
         ),
         controls=controls_doc if apply_model_map else None,
+    )
+    pinned_model = (
+        explicit.get("model_override") is not None and explicit.get("harness_override") != "auto"
     )
     resolution = await asyncio.to_thread(
         resolve_calling,
@@ -358,8 +432,9 @@ async def resolve_create_calling_stores(
         master=master,
         host_id=host_id,
         agent_harness=agent_harness,
-        model_resolver=model_context.resolve,
+        model_resolver=model_context.resolve if not routing_requested or pinned_model else None,
         agent_controls=controls_doc,
+        apply_project_modes=apply_project_modes,
         permission_options=lambda host_id, harness: next(
             (
                 row.get("permission_options", [])
@@ -390,73 +465,41 @@ async def resolve_create_calling_stores(
     if resolution.agent_id is not None and not is_library_agent_id(resolution.agent_id):
         agent = await asyncio.to_thread(get_agent, resolution.agent_id)
     if (
-        resolution.model is None
+        not routing_requested
+        and resolution.model is None
         and resolution.agent_id is not None
         and agent is not None
         and agent_cache is not None
+        and await can_read_agent_defaults(agent, user_id, permission_store, conversation_store)
     ):
-        from omnigent.server.routes._sessions.helpers import _resolve_llm_model
-
-        probe = Conversation(
-            id="",
-            created_at=0,
-            updated_at=0,
-            root_conversation_id="",
-            agent_id=resolution.agent_id,
-        )
-        llm_default = await asyncio.to_thread(
-            _resolve_llm_model, probe, agent_store=agent_store, agent_cache=agent_cache
-        )
-        executor_default = llm_default or await asyncio.to_thread(
-            _resolve_llm_model,
-            probe,
+        agent_default = await asyncio.to_thread(
+            agent_default_model,
+            resolution.agent_id,
             agent_store=agent_store,
             agent_cache=agent_cache,
-            include_executor=True,
         )
-        if executor_default:
-            if llm_default is not None:
-                resolution = model_context.apply_default(resolution, llm_default)
-            elif model_context.controls is not None:
-                from omnigent.agent_controls import effective_controls
-
-                if (
-                    effective_controls(
-                        resolution.harness or "",
-                        model_context.controls,
-                        provider_groups=model_context.groups,
-                    ).map_model(executor_default)
-                    != executor_default
-                ):
-                    resolution = model_context.apply_default(resolution, executor_default)
+        if agent_default:
+            resolution = model_context.apply_default(resolution, agent_default)
     if model_context.notes:
         resolution = replace(
             resolution, notes=tuple(note.payload() for note in model_context.notes)
         )
     if warnings is not None:
         warnings.extend(model_context.warnings())
-    catalog: dict[str, Any] | None = None
-    if host_id is not None and resolution.harness is not None and catalog_store is not None:
-        record = next((row for row in records if row["harness"] == resolution.harness), None)
-        if record is not None:
-            catalog = {
-                "models": record["models"],
-                "error": record["error"],
-                "fetched_at": record["fetched_at"],
-            }
+    catalog = records_by_harness.get(resolution.harness or "")
     problems = check_calling_defaults(
         resolution=resolution,
         host_id=host_id or "",
         host_name=host.name if host is not None and host.name else None,
         configured_harnesses=host.configured_harnesses if host is not None else None,
-        catalog=catalog,
+        catalog=None if routing_requested else catalog,
         agent_name=getattr(agent, "name", None),
         project_name=project.name if project is not None else None,
         path_label=path_label,
     )
     if problems:
         raise OmnigentError(problems[0]["message"], code=ErrorCode.INVALID_INPUT)
-    return resolution
+    return replace(resolution, catalog_default=catalog_default_model(catalog))
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -481,6 +524,7 @@ async def resolve_project_session_create(
     request: Request | None = None,
     apply_calling_defaults: bool = False,
     apply_project_calling_defaults: bool = True,
+    apply_project_modes: bool = True,
     apply_project_placement_defaults: bool | None = None,
     parent_project: Project | None = None,
     calling_project: Project | None = None,
@@ -490,6 +534,9 @@ async def resolve_project_session_create(
     launchable_sandbox_providers: Collection[str] = (),
     apply_model_map: bool = True,
     pre_resolved_project: Project | Any | None = _UNSET,
+    factory: FactoryRuntime | None = None,
+    source_session_id: str | None = None,
+    from_agent: bool = False,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -505,6 +552,13 @@ async def resolve_project_session_create(
     Independent worker filing can skip the project layers of this chain.
     A saved sandbox provider is inherited only when it is in
     ``launchable_sandbox_providers``; an unconfigured one is ignored.
+
+    With *factory* given and Factory on for the project owner, a requested
+    ``project_identity_id`` layers that identity's overrides between the request
+    and the project's defaults. Elsewhere the field is ignored, as before.
+    *source_session_id* (the verified agent session a server route starts an
+    identity's session for) and *from_agent* (whether a runner sent the request)
+    decide which identities it may start.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
@@ -540,13 +594,45 @@ async def resolve_project_session_create(
     updates: dict[str, Any] = {}
     bindings: Any = []
     entries: Any = []
-    if project is not None:
+    identity_id = getattr(body, "project_identity_id", None)
+    identity_updates: dict[str, Any] = {}
+    identity_active: str | None = None
+    # Scope-derived filing must not opt into saved project launch/placement defaults.
+    if project is not None and "project_id" in fields_set:
         config = {} if getattr(body, "sibling_source_id", None) else project.config
         managed_target = (
             placement_defaults
             and getattr(body, "host_type", None) == "managed"
             and getattr(body, "parent_session_id", None) is None
         )
+        if (
+            identity_id is not None
+            and factory is not None
+            and factory.enabled_for(project.user_id)
+        ):
+            if getattr(body, "parent_session_id", None) is not None:
+                raise OmnigentError(
+                    "An identity session cannot have a parent session",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            start = await asyncio.to_thread(
+                factory.identity_session_fields,
+                project,
+                identity_id,
+                explicit=fields_set,
+                source_session_id=source_session_id,
+                from_agent=from_agent,
+                managed=managed_target,
+            )
+            identity_id, identity_updates = start.identity_id, start.fields
+            identity_active = start.active_session_id
+            from omnigent.factory.role_launch import require_role_launch_flags
+
+            require_role_launch_flags(project.config.get("terminal_launch_args"))
+            require_role_launch_flags(getattr(body, "terminal_launch_args", None))
+            updates.update(identity_updates)
+        else:
+            identity_id = None
         repository = _saved_managed_repository(config) if managed_target else None
         if repository is not None and not {"workspace", "workspaces"} & fields_set:
             updates["workspaces"] = [repository]
@@ -554,6 +640,7 @@ async def resolve_project_session_create(
         if (
             managed_target
             and "sandbox_provider" not in fields_set
+            and "sandbox_provider" not in updates
             and isinstance(saved_provider, str)
             and saved_provider in launchable_sandbox_providers
         ):
@@ -563,6 +650,7 @@ async def resolve_project_session_create(
         if (
             repository is None
             and "git" not in fields_set
+            and "git" not in updates
             and "git" in config
             and "git" in body.__class__.model_fields
         ):
@@ -572,7 +660,9 @@ async def resolve_project_session_create(
         if (
             fill_host
             and "host_id" not in fields_set
+            and "host_id" not in updates
             and "workspace" not in fields_set
+            and "workspace" not in updates
             and body.parent_session_id is None
             and "host_type" not in fields_set
         ):
@@ -592,7 +682,7 @@ async def resolve_project_session_create(
                 )
             if chosen.host_id is not None:
                 updates["host_id"] = chosen.host_id
-        if "workspace" not in fields_set:
+        if "workspace" not in fields_set and "workspace" not in updates:
             host_id = updates.get("host_id", body.host_id)
             if host_id is not None:
                 root = root_on_host(project, bindings, host_id, entries=entries)
@@ -609,59 +699,89 @@ async def resolve_project_session_create(
                 and "workspace" in body.__class__.model_fields
             ):
                 updates["workspace"] = config["workspace"]
+    else:
+        identity_id = None
 
     speed = permission = None
+    effort_source = None
     if apply_calling_defaults:
         resolved_calling_project = (
             project
             if project is not None
             else (parent_project if parent_project is not None else calling_project)
         )
-        calling_host_id = updates.get("host_id", getattr(body, "host_id", None)) or parent_host_id
+        named_host_id = updates.get("host_id", getattr(body, "host_id", None))
+        calling_host_id = named_host_id or parent_host_id
         explicit = body.model_dump()
+        explicit.update(identity_updates)
+        calling_explicit_fields = set(explicit_fields) | (set(identity_updates) & _CALLING_FIELDS)
         labels = getattr(body, "labels", None)
         if isinstance(labels, dict) and SPEED_TIER_LABEL_KEY in labels:
             explicit["speed"] = labels[SPEED_TIER_LABEL_KEY]
-            explicit_fields.add("speed")
+            calling_explicit_fields.add("speed")
+        # The router owns the model and effort when it is explicitly enabled.
+        routing_requested = (
+            getattr(body, "cost_control_mode_override", None) == "on"
+            or getattr(body, "harness_override", None) == "auto"
+        )
         resolution = await resolve_create_calling(
             request=request,
             user_id=user_id,
             project=resolved_calling_project if apply_project_calling_defaults else None,
             host_id=calling_host_id,
             explicit=explicit,
-            explicit_fields=explicit_fields,
+            explicit_fields=calling_explicit_fields,
             path_label=calling_path_label,
             parent_session_id=getattr(body, "parent_session_id", None),
             warnings=warnings,
             apply_model_map=apply_model_map,
+            routing_requested=routing_requested,
+            apply_project_modes=apply_project_modes,
+            host_from_parent=named_host_id is None and parent_host_id is not None,
         )
-        if "agent_id" not in fields_set and resolution.agent_id is not None:
+        if (
+            "agent_id" not in fields_set
+            and "agent_id" not in updates
+            and resolution.agent_id is not None
+        ):
             updates["agent_id"] = resolution.agent_id
-        # Routing-on creates own model and effort per turn: a pinned default
-        # would silently disable the router for the whole session (a pinned
-        # model wins over the router). The agent fill above is unaffected.
-        routing_requested = (
-            getattr(body, "cost_control_mode_override", None) == "on"
-            or getattr(body, "harness_override", None) == "auto"
-        )
         if not routing_requested:
             speed, permission = resolution.speed, resolution.permission
-            if resolution.model is not None:
+            if "model_override" not in updates and resolution.model is not None:
                 updates["model_override"] = resolution.model
-            if "reasoning_effort" not in fields_set and resolution.effort is not None:
+            if (
+                "reasoning_effort" not in fields_set
+                and "reasoning_effort" not in updates
+                and resolution.effort is not None
+            ):
                 updates["reasoning_effort"] = resolution.effort
+                source = resolution.sources["effort"]
+                if source in ("project_host", "master", "master_native"):
+                    effort_source = source
             if resolution.notes and "labels" in body.__class__.model_fields:
                 from omnigent.server.model_resolution import resolution_labels
 
                 updates["labels"] = {
                     **(getattr(body, "labels", None) or {}),
+                    **(updates.get("labels") or {}),
                     **resolution_labels(resolution.notes),
                 }
-    elif project is None:
-        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+    elif project_id is None:
+        if (
+            getattr(body, "agent_id", None) is None
+            and "agent_id" not in updates
+            and "agent_id" in body.__class__.model_fields
+        ):
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
         return ProjectCreateResolution(body=body)
-
+    elif "project_id" not in fields_set:
+        if (
+            getattr(body, "agent_id", None) is None
+            and "agent_id" not in updates
+            and "agent_id" in body.__class__.model_fields
+        ):
+            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        return ProjectCreateResolution(body=body, project_id=project_id)
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as
@@ -719,11 +839,14 @@ async def resolve_project_session_create(
         body=resolved,
         speed=speed,
         permission=permission,
+        effort_source=effort_source,
         project_id=project_id,
         entry=entry,
         checkout=checkout,
         worktree_entry=worktree_entry,
         worktree_checkout=worktree_checkout,
+        project_identity_id=identity_id,
+        project_identity_active_session_id=identity_active,
     )
 
 
@@ -834,6 +957,82 @@ def validate_session_permission_mode(permission_mode: str | None) -> str | None:
     return permission_mode
 
 
+async def authorize_role_continuation(
+    request: Any,
+    body: Any,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> Conversation | None:
+    """Resolve a copied native snapshot against its owned, stored predecessor."""
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+    from omnigent.server.session_orchestration import require_owned_session
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    source_id = body.labels.pop(ROLE_CONTINUATION_SOURCE_LABEL_KEY, None)
+    if source_id is None:
+        return None
+    if permission_store is not None and user_id is not None:
+        source = await asyncio.to_thread(
+            require_owned_session, source_id, user_id, conversation_store, permission_store
+        )
+    else:
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    if source is None or not role_requires_approval(source.labels):
+        raise OmnigentError("Role continuation source is unavailable", code=ErrorCode.NOT_FOUND)
+    token = request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+    if ORCHESTRATION_SOURCE_HEADER in request.headers or (
+        token is not None
+        and (not source.runner_id or token_bound_runner_id(token) != source.runner_id)
+    ):
+        raise OmnigentError(
+            "Role continuation requires its bound runner", code=ErrorCode.FORBIDDEN
+        )
+    # The legacy native create has only these fields; placement is transferred later.
+    if body.model_fields_set - {"agent_id", "labels", "title", "project_id", "workspace", "git"}:
+        raise OmnigentError(
+            "Role continuation cannot change launch settings", code=ErrorCode.INVALID_INPUT
+        )
+    if (
+        body.agent_id != source.agent_id
+        or body.project_id not in (None, source.project_id)
+        or body.workspace is not None
+        or body.git is not None
+        or PROJECT_IDENTITY_PENDING_LABEL_KEY in source.labels
+    ):
+        raise OmnigentError(
+            "Role continuation must retain its source", code=ErrorCode.INVALID_INPUT
+        )
+    for key in (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        CREATED_BY_SESSION_LABEL_KEY,
+    ):
+        if key in body.labels:
+            if body.labels[key] != source.labels.get(key):
+                raise OmnigentError(
+                    "Role continuation labels do not match its source",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            del body.labels[key]
+    return source
+
+
 def _saved_managed_repository(config: dict[str, Any]) -> str | None:
     """The project's saved repository as a managed workspace, or ``None``.
 
@@ -928,6 +1127,32 @@ async def validate_session_agent(
             f"Agent not found: {agent_id!r}",
             code=ErrorCode.NOT_FOUND,
         )
+    await _require_agent_launch_access(agent, user_id, permission_store, conversation_store)
+    return agent
+
+
+async def can_read_agent_defaults(
+    agent: Any,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None,
+) -> bool:
+    """Preview a bundle's model only when the caller may launch that agent."""
+    try:
+        await _require_agent_launch_access(agent, user_id, permission_store, conversation_store)
+    except OmnigentError as exc:
+        if exc.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.UNAUTHORIZED}:
+            return False
+        raise
+    return True
+
+
+async def _require_agent_launch_access(
+    agent: Any,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None,
+) -> None:
     require_user_agent_visible(agent, user_id)
 
     # Binding a session-scoped agent into a new session shares its mutable agent
@@ -944,7 +1169,9 @@ async def validate_session_agent(
         if access_user is None and local_single_user_enabled():
             access_user = RESERVED_USER_LOCAL
         if agent.created_by is not None and agent.created_by == access_user:
-            return agent  # Its owner can always use it.
+            return  # Its owner can always use it.
+        if conversation_store is None:
+            raise OmnigentError("Agent not found", code=ErrorCode.NOT_FOUND)
         try:
             await require_access(
                 access_user,
@@ -962,7 +1189,6 @@ async def validate_session_agent(
                 agent, access_user, permission_store, conversation_store
             ):
                 raise
-    return agent
 
 
 # ponytail: checks the first 50 roots using the agent; a caller who can edit only a

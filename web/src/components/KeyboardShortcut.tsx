@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 export { CompactKbd, CompactShortcutKeys } from "@/components/ui/kbd";
 import {
   KEYBOARD_SHORTCUTS_CHANGED_EVENT,
+  currentShortcutPlatform,
   hasCustomShortcutBindings,
   isShortcutActionEnabled,
   resolveShortcutBindings,
@@ -52,8 +53,9 @@ export const ADDRESS_BAR_KEYS = [MOD_KEY, "L"] as const;
 export const REOPEN_TAB_KEYS = [MOD_KEY, SHIFT_KEY, "T"] as const;
 export const PREVIOUS_TAB_KEYS = [MOD_KEY, SHIFT_KEY, "["] as const;
 export const NEXT_TAB_KEYS = [MOD_KEY, SHIFT_KEY, "]"] as const;
-export const BACK_KEYS = registryShortcutKeys("history.back");
-export const FORWARD_KEYS = registryShortcutKeys("history.forward");
+// The same keys whether the page or the desktop Go menu takes them.
+export const BACK_KEYS = registryShortcutKeys("history.back", { goMenu: false });
+export const FORWARD_KEYS = registryShortcutKeys("history.forward", { goMenu: false });
 export const COMMAND_PALETTE_KEYS = registryShortcutKeys("palette.commands");
 // The browser chords; the desktop app's are below.
 export const SIDEBAR_TOGGLE_KEYS = registryShortcutKeys("sidebar.left", { native: false });
@@ -62,7 +64,7 @@ export const SETTINGS_KEYS = registryShortcutKeys("settings.open", { desktopMenu
 
 /** A chord as plain text for native `title` tooltips: "⌘R" on macOS, "Ctrl+R" elsewhere. */
 export function shortcutText(keys: readonly string[]): string {
-  return keys.join(IS_MAC ? "" : "+");
+  return keys.join(currentShortcutPlatform() === "macos" ? "" : "+");
 }
 
 /** Labels for an action's first binding, or `[]` when disabled/unbound. */

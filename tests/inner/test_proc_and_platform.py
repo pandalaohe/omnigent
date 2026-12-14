@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import psutil
@@ -74,14 +75,17 @@ def test_default_interactive_shell_honors_known_shell_on_path(
 def test_default_interactive_shell_falls_back_to_bash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unset / unknown / uninstalled ``$SHELL`` all fall back to bash."""
+    """A missing account shell or an unsupported or unavailable shell falls back."""
+    import pwd
+
     # Resolution is fully hermetic: neither PATH nor the standard shell dirs
     # yield anything, so only $SHELL's own absolute path could rescue a value.
     monkeypatch.setattr("shutil.which", lambda name: None)
     monkeypatch.setattr(_platform, "_resolve_interactive_shell", lambda name: None)
     monkeypatch.setattr(os.path, "isabs", lambda path: False)
-    # Unset $SHELL → bash.
+    # Unset $SHELL and no local account record → bash.
     monkeypatch.delenv("SHELL", raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", Mock(side_effect=KeyError))
     assert _platform.default_interactive_shell() == "bash"
     # An unknown shell name is never honored, even if it resolved.
     monkeypatch.setenv("SHELL", "/opt/weird/nushell")
@@ -124,16 +128,25 @@ def test_default_interactive_shell_trusts_shell_absolute_path_off_path(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("shell_from_env", [True, False], ids=["environment", "account"])
 def test_resolve_interactive_shell_uses_matching_absolute_login_shell(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    shell_from_env: bool,
 ) -> None:
     """A Nix-style login shell remains executable under a stripped PATH."""
+    import pwd
+
     fish = tmp_path / "profiles" / "default" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
     fish.write_text("#!/bin/sh\n")
     fish.chmod(0o755)
-    monkeypatch.setenv("SHELL", str(fish))
+    if shell_from_env:
+        monkeypatch.setenv("SHELL", str(fish))
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_shell="/bin/zsh"))
+    else:
+        monkeypatch.delenv("SHELL", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_shell=str(fish)))
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
 
@@ -186,16 +199,18 @@ def test_installed_interactive_shells_skips_uninstalled(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("shell_from_env", [True, False], ids=["environment", "account"])
 def test_installed_interactive_shells_offers_shells_off_stripped_path(
     monkeypatch: pytest.MonkeyPatch,
+    shell_from_env: bool,
 ) -> None:
     """Shells in a standard dir are offered even when ``PATH`` omits it.
 
-    Regression for the frozen-PATH host daemon: with ``SHELL=/bin/zsh`` but a
-    ``PATH`` missing ``/bin``, ``shutil.which`` finds nothing, yet the standard
-    shell dirs still resolve zsh/bash — so the picker must offer both instead of
-    collapsing to a lone (phantom) ``bash``.
+    The zsh login shell stays first whether it comes from the environment
+    or the account record of a daemon started without ``SHELL``.
     """
+    import pwd
+
     monkeypatch.setattr("shutil.which", lambda name: None)  # nothing on PATH
 
     # Both live in /bin, off the stripped PATH.
@@ -204,7 +219,11 @@ def test_installed_interactive_shells_offers_shells_off_stripped_path(
 
     monkeypatch.setattr("os.path.isfile", in_bin)
     monkeypatch.setattr("os.access", lambda p, mode: True)
-    monkeypatch.setenv("SHELL", "/bin/zsh")
+    if shell_from_env:
+        monkeypatch.setenv("SHELL", "/bin/zsh")
+    else:
+        monkeypatch.delenv("SHELL", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_shell="/bin/zsh"))
     assert _platform.installed_interactive_shells() == ["zsh", "bash"]
 
 
@@ -936,6 +955,14 @@ def test_process_alive_false_for_bogus_pid() -> None:
     assert _proc.process_alive(-1) is False
 
 
+@pytest.mark.parametrize("status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD])
+def test_process_alive_false_for_exited_process(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    monkeypatch.setattr(psutil.Process, "status", lambda self: status)
+    assert _proc.process_alive(os.getpid()) is False
+
+
 @pytest.mark.posix_only
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_pipe_supervisor_preserves_command_io_and_status(tmp_path: Path, exit_code: int) -> None:
@@ -1118,12 +1145,14 @@ def test_kill_tree_reaps_descendant_that_left_process_group(
     )
     _proc.remember_process_group(proc)
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         deadline = time.monotonic() + 5
         while not child_pid_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
 
         if snapshot:
             identities = _proc.snapshot_process_tree(
@@ -1140,8 +1169,9 @@ def test_kill_tree_reaps_descendant_that_left_process_group(
             proc.wait(timeout=5)
 
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
+        assert not child_alive
         assert not _proc.process_alive(child_pid)
         if snapshot:
             assert not _proc.surviving_process_snapshot(identities)
@@ -1149,9 +1179,11 @@ def test_kill_tree_reaps_descendant_that_left_process_group(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -1160,6 +1192,7 @@ def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
     # The direct child forks a long-lived grandchild, then hangs past the timeout.
     script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         # A 2s timeout keeps the grandchild's pid write ahead of the kill even
         # on a loaded machine, so this does not race the process teardown.
@@ -1167,14 +1200,17 @@ def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
             _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -1207,6 +1243,7 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
     monkeypatch.setattr(subprocess.Popen, "communicate", flaky_communicate)
 
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         started = time.monotonic()
         with pytest.raises(RuntimeError, match="boom"):
@@ -1214,14 +1251,17 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
         assert time.monotonic() - started < 10
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -1234,19 +1274,23 @@ def test_run_isolated_timeout_kills_a_same_group_child_after_the_leader_exits(
     child_pid_path = tmp_path / "child.pid"
     script = f"sleep 300 & echo $! > '{child_pid_path}'"
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         with pytest.raises(subprocess.TimeoutExpired):
             _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 # POSIX interrupts a genuinely hung waitpid() with SIGALRM for a clean per-test

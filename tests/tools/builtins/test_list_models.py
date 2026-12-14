@@ -34,7 +34,8 @@ def test_schema_shape() -> None:
     assert schema["type"] == "function"
     func = schema["function"]
     assert func["name"] == "sys_list_models"
-    assert set(func["parameters"]["properties"]) == {"host", "agent_id"}
+    assert set(func["parameters"]["properties"]) == {"host", "agent_id", "refresh"}
+    assert func["parameters"]["properties"]["refresh"]["type"] == "boolean"
     assert func["parameters"]["required"] == []
     assert func["parameters"]["additionalProperties"] is False
 

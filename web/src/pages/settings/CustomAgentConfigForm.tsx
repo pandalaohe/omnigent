@@ -10,6 +10,7 @@ import {
   type AgentDetailTab,
 } from "./agentDetailTabs";
 import { AgentNameTag } from "@/components/AgentNameTag";
+import { CatalogModelField } from "@/components/CatalogModelField";
 import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
 import { ComposerAgentIcon } from "@/shell/NewChatDialog";
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useCustomAgentConfig, usePatchCustomAgent } from "@/hooks/useCustomAgents";
+import { useNewChatHostId } from "@/hooks/useHosts";
 import { useBrainHarnessLabels } from "@/lib/agentLabels";
 import {
   agentConfigDraft,
@@ -34,6 +36,7 @@ import {
 } from "@/lib/agentConfig";
 import type { AgentConfigRevision } from "@/lib/agentsApi";
 import { randomUUID } from "@/lib/randomUUID";
+import { usePendingWork } from "@/hooks/usePendingWork";
 import { ApiError } from "@/lib/sessionsApi";
 import {
   CUSTOM_AGENT_DETAIL_ENTRY,
@@ -76,7 +79,7 @@ export function CustomAgentConfigForm({
   const nameInputId = useId();
   const descriptionInputId = useId();
   const harnessInputId = useId();
-  const modelInputId = useId();
+  const modelHostId = useNewChatHostId();
   const instructionsInputId = useId();
   const query = useCustomAgentConfig(id);
   const save = usePatchCustomAgent(id);
@@ -120,12 +123,7 @@ export function CustomAgentConfigForm({
     }
   }
   const dirty = Boolean(validation || Object.keys(patch).length);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  usePendingWork(dirty ? { kind: "agent", name } : null);
 
   async function reload() {
     setConfirm(null);
@@ -347,16 +345,22 @@ export function CustomAgentConfigForm({
                         ))}
                       </select>
                       <div className="flex min-w-0 items-center gap-2">
-                        <label htmlFor={modelInputId} className="shrink-0 text-ui text-foreground">
-                          Model
-                        </label>
-                        <Input
-                          {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "model")}
-                          id={modelInputId}
-                          value={draft.model}
-                          onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                        <span className="shrink-0 text-ui text-foreground">Model</span>
+                        <div
                           className="min-w-0 flex-1"
-                        />
+                          {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "model")}
+                        >
+                          <SettingsOwner entry={CUSTOM_AGENT_DETAIL_ENTRY} part="refreshModel">
+                            <CatalogModelField
+                              hostId={searchParams.get("host") || modelHostId}
+                              harness={draft.harness}
+                              value={draft.model || null}
+                              label="Model"
+                              defaultLabel="Agent default"
+                              onChange={(model) => setDraft({ ...draft, model: model ?? "" })}
+                            />
+                          </SettingsOwner>
+                        </div>
                       </div>
                     </div>
                   </SettingsFormRow>

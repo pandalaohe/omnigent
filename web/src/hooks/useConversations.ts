@@ -34,6 +34,7 @@ import { archiveDateRangeBounds } from "@/lib/archiveDateRange";
 import type { ArchiveWorktreeMode } from "@/lib/archiveWorktreePreferences";
 import { getOmnigentHostGeneration } from "@/lib/host";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -90,6 +91,8 @@ import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/se
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   getProject as apiGetProject,
   getProjectHostRoots as apiGetProjectHostRoots,
   listProjects as apiListProjects,
@@ -115,6 +118,7 @@ function refreshChildLists(queryClient: QueryClient, id: string, parentId?: stri
 
 export const CONNECTED_STREAM_REFETCH_INTERVAL_MS = 60_000;
 export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
+export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
 
 /**
  * Client-side deadline for a *search* page fetch (`?search_query=`). Content
@@ -367,6 +371,11 @@ export interface Conversation {
    */
   pending_elicitation_key?: string | null;
   /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
+  /**
    * Work outlives the session's ended turn, such as a background shell or a
    * Codex goal. The sidebar shows the session as working; `status` stays as
    * reported.
@@ -513,6 +522,12 @@ export interface Conversation {
    * id OR the label during the dual-read transition.
    */
   project_id?: string | null;
+  storage_tier?: "hot" | "cold";
+  archive_month?: string | null;
+  root_id?: string | null;
+  digest_text?: string | null;
+  snippet?: string | null;
+  cold_url?: string | null;
 }
 
 export interface ConversationsPage {
@@ -522,6 +537,8 @@ export interface ConversationsPage {
   has_more: boolean;
   /** Primary page boundary, before family expansion; absent on older servers. */
   page_boundary?: Pick<Conversation, "id" | "created_at" | "updated_at"> | null;
+  /** Set when /v1/sessions/search returned 501 split-DB and fell back to hot /v1/sessions. */
+  coldSearchUnavailable?: boolean;
 }
 
 // ── Deleting-session tombstones ───────────────────────────────────────
@@ -844,6 +861,9 @@ export async function fetchConversationsPage({
   // Plain list pagination is indexed/fast, so it keeps no timeout.
   const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
   const readMarker = muteReadMarker();
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sinceOrder = currentPendingOrder();
   const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
     signal,
     headers: PERMISSION_TIERS_PROTOCOL_HEADERS,
@@ -851,7 +871,8 @@ export async function fetchConversationsPage({
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
+  const page = keepNewerPendingState((await res.json()) as ConversationsPage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -905,6 +926,38 @@ export async function fetchConversationsPage({
 // none of which are the user "open the list" action. A module-scoped flag times
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
+
+/**
+ * Keep the newer pending state of rows a list read returned.
+ *
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
+ *
+ * @param page - The page a list read just returned.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
+ */
+export function keepNewerPendingState(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,
@@ -1130,6 +1183,113 @@ async function fetchArchivedConversationsPage(
     requestSignal && timeoutSignal
       ? AbortSignal.any([requestSignal, timeoutSignal])
       : (requestSignal ?? timeoutSignal);
+
+  const readMarker = muteReadMarker();
+  const trimmedQuery = filters.searchQuery?.trim() ?? "";
+  let coldSearchUnavailable = false;
+  if (trimmedQuery) {
+    const searchDateField =
+      filters.dateField === "created_at"
+        ? "created_at"
+        : filters.dateField === "archived_at"
+          ? "archived_at"
+          : "updated_at";
+    const searchSortField = filters.sortField;
+    const searchParams = new URLSearchParams({
+      query: trimmedQuery,
+      scope: filters.searchScope === "title" ? "title" : "index",
+      tier: "all",
+      include_archived: "true",
+      archived_only: "true",
+      visibility: "all",
+      date_field: searchDateField,
+      sort: filters.sortField === "title" ? "relevance" : "recent",
+      sort_field: searchSortField,
+      sort_order: filters.order,
+      limit: String(ARCHIVED_PAGE_SIZE),
+    });
+    if (after) searchParams.set("cursor", after);
+    if (filters.project) searchParams.set("project", filters.project);
+    if (filters.hostId) searchParams.set("host_id", filters.hostId);
+    if (filters.agentName) searchParams.set("agent_name", filters.agentName);
+    const bounds = {
+      ...archivedAgeBounds(searchDateField, filters.agePreset, filters.ageReferenceSeconds),
+      ...archivedCalendarBounds(searchDateField, filters.dateRange),
+    };
+    const datePrefix = searchDateField.replace("_at", "");
+    const boundAfter = bounds[`${datePrefix}_after`];
+    const boundBefore = bounds[`${datePrefix}_before`];
+    if (boundAfter) searchParams.set("after", boundAfter);
+    if (boundBefore) searchParams.set("before", boundBefore);
+    const searchRes = await authenticatedFetch(`/v1/sessions/search?${searchParams.toString()}`, {
+      signal,
+      headers: PERMISSION_TIERS_PROTOCOL_HEADERS,
+    });
+    ensureCurrentConnection();
+    if (searchRes.ok) {
+      const searchBody = (await searchRes.json()) as {
+        results: {
+          session_id: string;
+          root_id: string;
+          url?: string | null;
+          title: string;
+          storage_tier: "hot" | "cold";
+          archived: boolean;
+          archive_month?: string | null;
+          project?: string | null;
+          agent_name?: string | null;
+          host_id?: string | null;
+          git_branch?: string | null;
+          created_at: number;
+          updated_at: number;
+          archived_at?: number | null;
+          snippet?: string;
+          digest_text?: string;
+        }[];
+        has_more: boolean;
+        next_cursor?: string | null;
+      };
+      const mapped: Conversation[] = (searchBody.results ?? [])
+        .filter((hit) => hit.archived || hit.storage_tier === "cold")
+        .map((hit) => {
+          const labels: Record<string, string> = hit.project ? { omni_project: hit.project } : {};
+          return {
+            id: hit.session_id,
+            object: "conversation",
+            title: hit.title,
+            created_at: hit.created_at,
+            updated_at: hit.updated_at,
+            archived: hit.archived,
+            archived_at: hit.archived_at ?? null,
+            labels,
+            permission_level: null,
+            host_id: hit.host_id ?? null,
+            agent_name: hit.agent_name ?? null,
+            project_id: null,
+            storage_tier: hit.storage_tier,
+            archive_month: hit.archive_month ?? null,
+            root_id: hit.root_id,
+            digest_text: hit.digest_text ?? null,
+            snippet: hit.snippet ?? null,
+            cold_url: hit.url ?? null,
+          };
+        });
+      const page: ConversationsPage = {
+        data: mapped,
+        first_id: mapped.at(0)?.id ?? null,
+        last_id: searchBody.next_cursor ?? null,
+        has_more: Boolean(searchBody.has_more),
+      };
+      return applySessionTombstones(page, readMarker);
+    }
+    if (searchRes.status !== 404 && searchRes.status !== 501) {
+      throw await apiErrorFromResponse(searchRes);
+    }
+    if (searchRes.status === 501) {
+      coldSearchUnavailable = true;
+    }
+  }
+
   const needsArchivedAtPreflight =
     !archivedAtCapabilityConfirmed && usesArchivedAt && filters.sortField !== "archived_at";
   if (needsArchivedAtPreflight) {
@@ -1147,12 +1307,11 @@ async function fetchArchivedConversationsPage(
     if (probeResponse.status === 422) {
       archivedAtQuerySupported = false;
     } else if (!probeResponse.ok) {
-      throw new Error(`${probeResponse.status} ${probeResponse.statusText}`);
+      throw await apiErrorFromResponse(probeResponse);
     }
     archivedAtCapabilityConfirmed = true;
   }
 
-  const readMarker = muteReadMarker();
   let params = buildParams(archivedAtQuerySupported);
   let res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
     signal,
@@ -1174,11 +1333,12 @@ async function fetchArchivedConversationsPage(
   } else if (res.ok && usesArchiveExtensions) {
     archivedAtCapabilityConfirmed = true;
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const page = applySessionTombstones((await res.json()) as ConversationsPage, readMarker);
   return {
     ...page,
     data: page.data.filter((conversation) => conversation.archived === true),
+    ...(coldSearchUnavailable ? { coldSearchUnavailable: true } : {}),
   };
 }
 
@@ -1196,9 +1356,8 @@ export function useArchivedConversations(filters: ArchivedConversationFilters, a
     queryFn: ({ signal }) => fetchArchivedConversationsPage(filters, after, signal),
     staleTime: 30_000,
     retry: (failureCount, error) =>
-      !isAbortTimeout(error) &&
       !(error instanceof DOMException && error.name === "AbortError") &&
-      failureCount < 3,
+      retryListFetch(failureCount, error),
   });
 }
 
@@ -2875,6 +3034,9 @@ export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
       return (await res.json()) as ProjectSummary[];
     },
     staleTime: 30_000,
+    // A `projects_changed` push reaches only the updates streams on the replica
+    // that handled the write, so this poll picks up projects made elsewhere.
+    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
     enabled,
   });
 }
@@ -3565,7 +3727,8 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number }
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -3589,13 +3752,21 @@ export function useDeleteProject() {
       id,
       name,
       stopRunning = false,
+      deleteTickets = false,
+      onTicketProgress,
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
+      deleteTickets?: boolean;
+      onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
+      }
+      const preview = id !== null ? await deleteProjectTickets(id, true) : null;
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
       const representatives = new Map(
@@ -3640,12 +3811,24 @@ export function useDeleteProject() {
       // All members detached — remove the first-class container if present.
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
+      if (id !== null) {
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
+        await apiDeleteProject(id);
+      }
       return { status: "deleted", succeeded, failed };
     },
-    onSettled: (result) => {
+    onSettled: (result, _error, variables) => {
       // Nothing was written while the caller is still confirming.
-      if (result?.status === "needs_running_confirmation") return;
+      if (
+        result?.status === "needs_running_confirmation" ||
+        result?.status === "needs_ticket_confirmation"
+      )
+        return;
+      if (variables.deleteTickets && variables.id !== null) {
+        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -3793,13 +3976,17 @@ export function useUpdateProjectConfig() {
       id,
       name,
       config,
+      expectedConfig,
     }: {
       id: string | null;
       name: string;
       config: ProjectConfig;
+      expectedConfig?: ProjectConfig;
     }) => {
       const projectId = id ?? (await apiCreateProject(name)).id;
-      return apiUpdateProjectConfig(projectId, config);
+      return expectedConfig === undefined
+        ? apiUpdateProjectConfig(projectId, config)
+        : apiUpdateProjectConfig(projectId, config, expectedConfig);
     },
     onSuccess: (project) => {
       // Seed the fresh config into the cache (not just invalidate) so the

@@ -10,6 +10,7 @@ import { type ComponentProps, createElement } from "react";
 import { createPortal } from "react-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "./components/ui/tooltip";
@@ -282,7 +283,9 @@ describe("palette-aware surface composition", () => {
   const dockedComposerContextRule = indexCssSource.match(
     /\.composer-context-bar\.rounded-t-none \{[^}]*\}/,
   )?.[0];
-  const lightMenuRule = indexCssSource.match(/:root:not\(\.dark\) \.menu-surface \{[^}]*\}/)?.[0];
+  const lightMenuRule = indexCssSource.match(
+    /\.menu-surface,\s*\.dark \.light \.menu-surface \{[^}]*\}/,
+  )?.[0];
   const menuRule = indexCssSource.match(/\.dark \.menu-surface \{[^}]*\}/)?.[0];
   const cardRule = extractBackdropFilterRules().find((rule) => rule.includes(".bg-card"));
 
@@ -824,9 +827,14 @@ describe("index.css native safe-area layout on the rendered WorkspacePanel", () 
       ),
       {
         container: shell,
-        // The panel reads session snapshots for its tab labels.
+        // The panel reads session snapshots for its tab labels, and the URL for
+        // a space filling the screen.
         wrapper: ({ children }) =>
-          createElement(QueryClientProvider, { client: queryClient }, children),
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(QueryClientProvider, { client: queryClient }, children),
+          ),
       },
     );
     const rail = shell.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
@@ -1122,6 +1130,13 @@ describe("index.css floating panes", () => {
     );
   });
 
+  it("paints a split's chat pane on the lone chat card's dark surface", () => {
+    const chatSurface = ruleFor(
+      '.dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface] > [data-chat-pane-body-host]',
+    );
+    expect(chatSurface).toContain("background: var(--floating-card-canvas)");
+  });
+
   it("sets the cards' canvas on the shell, where the sidebar width it is placed by is known", () => {
     // A token declared on :root would read the width there, where it is never set.
     expect(indexCssSource.match(/--floating-card-canvas:/g)).toHaveLength(1);
@@ -1205,7 +1220,7 @@ describe("index.css layout variants", () => {
     );
     expect(css).toContain(String.raw`.max-md\:hidden { ${mobileOnly("display: none;")} }`);
     expect(css).toContain(
-      String.raw`.dark\:max-md\:block { &:is(.dark *) { ${mobileOnly("display: block;")} } }`,
+      String.raw`.dark\:max-md\:block { &:is(.dark, .dark *):not(.dark .light, .dark .light *) { ${mobileOnly("display: block;")} } }`,
     );
     expect(css).toContain(
       String.raw`.hover\:max-md\:grid { &:hover { @media (hover: hover) { ${mobileOnly("display: grid;")} } } }`,
@@ -1577,6 +1592,25 @@ describe("index.css electron-mac window drag region", () => {
     expect(controlsSelector).not.toContain(":has(");
   });
 
+  it("anchors no descendant selector on a root :has() so DOM edits stay cheap", () => {
+    const parenthesized = String.raw`\((?:[^()]|\([^()]*\))*\)`;
+    const compoundTail = String.raw`(?:\[[^\]]*\]|:[\w-]+(?:${parenthesized})?)*`;
+    const rootHasWithDescendant = new RegExp(
+      String.raw`(?<![\w.#-])(?:html|body|:root)${compoundTail}:has${parenthesized}${compoundTail}` +
+        String.raw`(?:\s*[>+~]\s*|\s+)[^\s{,)]`,
+    );
+    for (const selector of [
+      "html[data-electron-mac]:has([data-fullscreen-overlay]) .actions {",
+      "html:has(:not(.x)) .y {",
+      "html:has(.x)[data-a]>.y {",
+    ]) {
+      expect(selector).toMatch(rootHasWithDescendant);
+    }
+    expect("html:has(.x), .y {").not.toMatch(rootHasWithDescendant);
+    const uncommentedCss = cssSource.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(uncommentedCss).not.toMatch(rootHasWithDescendant);
+  });
+
   it("covers the full width and height of the desktop header", () => {
     expect(dragRule).toContain("inset: 0 0 auto 0");
     expect(dragRule).toContain("height: var(--mac-titlebar-height)");
@@ -1835,7 +1869,7 @@ describe("index.css electron-mac sidebar header", () => {
       .filter((block) => /\.electron-sidebar-header-actions \{\s*display: none;/.test(block))
       .map((block) => block.slice(0, block.indexOf("{")).trim());
     expect(clusterHidingSelectors).toEqual([
-      "html[data-electron-mac]:has([data-fullscreen-overlay]) .electron-sidebar-header-actions",
+      "html[data-electron-mac][data-fullscreen-overlay-open] .electron-sidebar-header-actions",
     ]);
   });
 
@@ -1983,5 +2017,34 @@ describe("index.css pane strip window-corner inset", () => {
     expect(
       ruleFor("html[data-electron-mac] [data-pane-strip][data-pane-strip-title-bar-row]"),
     ).toContain("height: var(--pane-window-top-row)");
+  });
+});
+
+describe("space Create session dimming", () => {
+  const rule = topLevelRules(indexCssSource).find((candidate) =>
+    candidate.selector.includes("[data-space-session-scrim]"),
+  );
+
+  it("drops the sidebar under the dimming only while the root is marked", () => {
+    // The sidebar carries z-50 on desktop, above the menu's z-49 scrim; without this it stays
+    // bright while everything else dims. A :has() over the page would restyle it on every
+    // DOM change, so the menu marks the root instead.
+    expect(rule?.selector).not.toContain(":has(");
+    const sidebar = document.createElement("aside");
+    sidebar.className = "conversations-sidebar";
+    sidebar.style.position = "relative";
+    document.body.appendChild(sidebar);
+    const root = document.documentElement;
+    withStyle(
+      `.conversations-sidebar { z-index: 50; }\n${rule?.selector} { ${rule?.body} }`,
+      () => {
+        expect(getComputedStyle(sidebar).zIndex).toBe("50");
+        root.setAttribute("data-space-session-scrim", "");
+        expect(getComputedStyle(sidebar).zIndex).toBe("auto");
+        root.removeAttribute("data-space-session-scrim");
+        expect(getComputedStyle(sidebar).zIndex).toBe("50");
+      },
+    );
+    sidebar.remove();
   });
 });

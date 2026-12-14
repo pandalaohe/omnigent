@@ -147,9 +147,13 @@ async def test_selection_preview_uses_saved_alias_limit(preview_env, collision):
 async def test_candidate_outside_tiers_explains_draft_and_preserves_saved_state(preview_env):
     env = preview_env
     state = state_for(env.app)
-    state.cooldowns[(OWNER, "unrelated")] = time.time() + 60
+    cooldown_until = time.time() + 600
+    state.cooldowns[(OWNER, "unrelated")] = cooldown_until
     state.counters[(OWNER, HOST, "work", 0, 0)] = 7
     before = deepcopy((state.counters, state.cooldowns))
+    before_read = (await env.client.get(URL)).json()
+    assert before_read["revision"] == env.saved["revision"]
+    assert before_read["cooldowns"] == {"unrelated": cooldown_until}
     response = await env.client.post(URL + "/preview", json=env.body)
     assert response.status_code == 200, response.text
     result = response.json()
@@ -166,7 +170,7 @@ async def test_candidate_outside_tiers_explains_draft_and_preserves_saved_state(
     assert "runningSessionIds" not in cap
     assert result["savedRevision"] == env.saved["revision"] and result["draftFingerprint"]
     assert "outcome" not in result
-    assert (await env.client.get(URL)).json() == env.saved
+    assert (await env.client.get(URL)).json() == before_read
     assert (state.counters, state.cooldowns) == before
     default = deepcopy(env.body)
     default["candidate"].pop("model")

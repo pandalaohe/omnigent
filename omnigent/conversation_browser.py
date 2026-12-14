@@ -125,6 +125,43 @@ def conversation_url(base_url: str, conversation_id: str) -> str:
     return f"{base_url.rstrip('/')}{base_path}/c/{encoded_id}"
 
 
+def is_absolute_http_url(base_url: str | None) -> bool:
+    """Return ``True`` when *base_url* is an absolute ``http`` or ``https`` URL."""
+    if not base_url or not base_url.strip():
+        return False
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def cold_archive_url(base_url: str, archive_month: str | None, root_id: str) -> str:
+    """Build the Cold Archive UI URL for a cold-stored session root."""
+    query_items: list[tuple[str, str]] = []
+    if archive_month:
+        query_items.append(("month", archive_month))
+    query_items.append(("root", root_id))
+    query = urllib.parse.urlencode(query_items)
+
+    server = ServerUrl.from_api_base(base_url)
+    if server.is_workspace_hosted:
+        parsed = urllib.parse.urlsplit(server.api_base)
+        if server.org_id:
+            query_items.append(("o", server.org_id))
+        return urllib.parse.urlunsplit(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                f"{WORKSPACE_UI_PATH}/settings/cold-archive",
+                urllib.parse.urlencode(query_items),
+                "",
+            )
+        )
+
+    from omnigent.host.local_server import local_server_base_path
+
+    base_path = local_server_base_path(base_url)
+    return f"{base_url.rstrip('/')}{base_path}/settings/cold-archive?{query}"
+
+
 def open_conversation_url(url: str, *, desktop: bool = False) -> bool:
     """
     Open a conversation URL in the user's default browser.

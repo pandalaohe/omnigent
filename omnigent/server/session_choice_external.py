@@ -6,7 +6,7 @@ import json
 import math
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated
@@ -16,6 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from pydantic.alias_generators import to_camel
 
 from omnigent.models.model_reference import ProviderGroups
+from omnigent.usage.contract import (
+    POOL_ADMISSION_CLOCK_SKEW_SECONDS,
+    POOL_ADMISSION_MAX_AGE_SECONDS,
+    PoolAdmissionObservation,
+)
 
 if TYPE_CHECKING:
     from omnigent.server.session_choice import ChoiceRequest, FloorOff, SessionChoice
@@ -23,6 +28,74 @@ if TYPE_CHECKING:
 
 
 HeaderToken = Annotated[StrictStr, Field(min_length=1, max_length=128, pattern=r"^[\w.-]+$")]
+
+
+class PoolAdmissionState:
+    """Short-lived observations indexed by authenticated owner and routing host."""
+
+    def __init__(
+        self,
+        on_record: (
+            Callable[[str, tuple[PoolAdmissionObservation, ...], float], None] | None
+        ) = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._on_record = on_record
+        self._observations: TTLCache[tuple[str, str], dict[str, PoolAdmissionObservation]] = (
+            TTLCache(
+                maxsize=4096,
+                ttl=POOL_ADMISSION_MAX_AGE_SECONDS + POOL_ADMISSION_CLOCK_SKEW_SECONDS,
+            )
+        )
+
+    def record(
+        self, owner: str, observations: tuple[PoolAdmissionObservation, ...], now: float
+    ) -> None:
+        accepted: list[PoolAdmissionObservation] = []
+        with self._lock:
+            for observation in observations:
+                key = (owner, observation.host)
+                by_pool = self._observations.get(key, {})
+                current = by_pool.get(observation.pool)
+                if observation.observed_at.timestamp() + POOL_ADMISSION_MAX_AGE_SECONDS > now and (
+                    current is None or observation.observed_at > current.observed_at
+                ):
+                    # Keep the latest ready observation until older unavailable reports age out.
+                    self._observations[key] = {**by_pool, observation.pool: observation}
+                    accepted.append(observation)
+        if accepted and self._on_record is not None:
+            self._on_record(owner, tuple(accepted), now)
+
+    def active(
+        self, owner: str, now: float, *, host: str | None = None
+    ) -> list[PoolAdmissionObservation]:
+        with self._lock:
+            if host is None:
+                matches = [
+                    observation
+                    for (report_owner, _), reports in list(self._observations.items())
+                    if report_owner == owner
+                    for observation in reports.values()
+                ]
+            else:
+                matches = list(self._observations.get((owner, host), {}).values())
+        return [
+            observation for observation in matches if observation.valid_until.timestamp() > now
+        ]
+
+    def payload(self, owner: str, now: float, *, host: str | None = None) -> list[dict]:
+        rows: list[dict] = []
+        for observation in sorted(
+            self.active(owner, now, host=host), key=lambda item: (item.host, item.pool)
+        ):
+            # Ready admission supersedes exhaustion; ignore any stale reason.
+            sanitized = (
+                observation.model_copy(update={"reason": None})
+                if observation.admission == "ready" and observation.reason is not None
+                else observation
+            )
+            rows.append(sanitized.model_dump(mode="json", by_alias=True))
+        return rows
 
 
 class ExternalAdmission(BaseModel):

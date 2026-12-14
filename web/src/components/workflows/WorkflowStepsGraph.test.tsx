@@ -161,8 +161,10 @@ describe("WorkflowStepsGraph", () => {
     expect(within(overlay).getAllByTestId("workflow-step-node")).toHaveLength(2);
     // The workflow itself has no run, so its full-screen view has no legend.
     expect(within(overlay).queryByText("Not started")).toBeNull();
+    expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("workflow-graph-overlay")).toBeNull();
+    expect(document.documentElement).not.toHaveAttribute("data-fullscreen-overlay-open");
   });
 
   it("shows a step's full name and goal on hover, wrapped inside its card, with no menu", async () => {
@@ -210,9 +212,18 @@ describe("WorkflowGraphOverlay", () => {
     );
     const nodes = screen.getAllByTestId("workflow-step-node");
     expect(nodes.map((node) => node.dataset.state)).toEqual(["done", "running"]);
-    expect(within(nodes[1]!).getByRole("img", { name: "Running" })).toBeInTheDocument();
+    expect(within(nodes[1]!).getByRole("img", { name: "In progress" })).toBeInTheDocument();
     expect(screen.getByText("Fix the upload test")).toBeInTheDocument();
-    for (const label of ["Not started", "Running", "Waiting for you", "Done", "Failed"]) {
+    for (const label of [
+      "In progress",
+      "Waiting for you",
+      "Ready",
+      "Not started",
+      "Paused",
+      "Completed",
+      "Failed",
+      "Can't start",
+    ]) {
       expect(screen.getByText(label, { selector: "span.flex" })).toBeInTheDocument();
     }
 
@@ -233,6 +244,10 @@ describe("WorkflowGraphOverlay", () => {
       />,
     );
     const fix = screen.getAllByTestId("workflow-step-node")[1]!;
+    expect(within(fix).getByRole("img", { name: "Can't start" })).toHaveAttribute(
+      "title",
+      "Can't start",
+    );
     expect(fix).toHaveTextContent("Can't start · Explore the failures failed");
     expect(fix).not.toHaveTextContent("The suite passes");
     // The goal is still there on hover.
@@ -284,7 +299,7 @@ describe("WorkflowGraphOverlay", () => {
     );
     await userEvent.hover(screen.getAllByTestId("workflow-step-node")[0]!);
     expect(await screen.findByTestId("workflow-step-card")).toHaveTextContent(
-      "Stopped · started 4h ago",
+      "Paused · started 4h ago",
     );
   });
 
@@ -314,5 +329,24 @@ describe("WorkflowGraphOverlay", () => {
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("renders a queued step with amber tint and Start now action", async () => {
+    const onTaskAction = vi.fn();
+    render(
+      <WorkflowGraphOverlay
+        title="Triage flaky tests"
+        steps={STEPS}
+        progress={progress("queued", "waiting")}
+        menuActionFor={(item) => taskMenuAction(item, onTaskAction, undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+    const [explore] = screen.getAllByTestId("workflow-step-node");
+    expect(explore).toHaveAttribute("data-state", "queued");
+    expect(explore).toHaveClass("border-amber-500/60");
+    fireEvent.pointerDown(within(explore!).getByTestId("workflow-step-node-menu"), { button: 0 });
+    fireEvent.click(screen.getByTestId("workflow-step-node-recheck"));
+    expect(onTaskAction).toHaveBeenCalledWith("recheck", "Explore the failures");
   });
 });

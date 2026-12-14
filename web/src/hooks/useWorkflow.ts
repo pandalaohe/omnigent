@@ -204,6 +204,7 @@ interface RawRun {
   progress: {
     total: number;
     started: number;
+    queued?: number;
     done: number;
     needs_input: number;
     failed: number;
@@ -236,6 +237,7 @@ function toWorkflowRun(run: RawRun): WorkflowRun {
     progress: {
       total: run.progress.total,
       started: run.progress.started,
+      queued: run.progress.queued ?? 0,
       done: run.progress.done,
       needsInput: run.progress.needs_input,
       failed: run.progress.failed,

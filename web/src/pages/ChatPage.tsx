@@ -18,21 +18,24 @@ import {
 } from "@/lib/outgoingComposerMessage";
 import { useSessionViewingTarget } from "@/hooks/useSessionViewingTarget";
 import { ComposerViewingChip } from "@/components/composer/ComposerViewingChip";
+import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { SelectionPopup } from "@/components/chat/SelectionPopup";
 import {
   EditSentMessageContext,
   useEditSentMessage,
   type SentMessage,
 } from "@/components/chat/editSentMessage";
-import { useLoadedConversations } from "@/hooks/useSidebarData";
-import { SelectionPopup } from "@/components/chat/SelectionPopup";
+import { useLoadedConversation, useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { useConversationRedirect } from "@/hooks/useConversationRedirect";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useSkills } from "@/hooks/useSkills";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useDismissOnEscape } from "@/hooks/useDismissOnEscape";
 import {
   type ForwardedRef,
   type FormEvent,
+  type ReactNode,
   forwardRef,
   memo,
   useCallback,
@@ -44,6 +47,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
+import { create } from "zustand";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, SquareTerminalIcon, XIcon } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -154,12 +160,14 @@ import {
   isTempConvId,
   retryConversationLoad,
   restoredViewingDismissal,
+  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
   useChatStore,
   chatQueryClient,
 } from "@/store/chatStore";
+import { useUploadProgressStore } from "@/store/uploadProgress";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -170,7 +178,11 @@ import {
 } from "@/store/sessionTasksActions";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useTrueForAtMost } from "@/hooks/useTrueForAtMost";
-import { nativeCodingAgentForHarness, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
+import {
+  isNativeWrapper as isNativeWrapperLabel,
+  nativeCodingAgentForHarness,
+  WRAPPER_LABEL_KEY,
+} from "@/lib/nativeCodingAgents";
 import {
   isSideChatCommand,
   newPendingSideChatId,
@@ -179,6 +191,16 @@ import {
   usesNativeSideChatFork,
 } from "@/lib/sideChat";
 import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
+import { formatLoopInterval, looksLikeCommand, parseLoopCommand } from "@/lib/loopCommand";
+import {
+  cancelSessionTimer,
+  LOOP_TIMER_ORIGIN,
+  runSessionTimerMutation,
+  sendLoopPrompt,
+  sessionTakesSavedTimers,
+  setSessionTimer,
+  stopSessionLoop,
+} from "@/lib/sessionTimersApi";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
@@ -219,6 +241,7 @@ import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
 import { forgetRestoredSend } from "@/lib/unsentSends";
+import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
   appendReplyQuote,
@@ -305,6 +328,12 @@ import {
 import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
 import { useComments } from "@/hooks/useComments";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
+import {
+  SPACE_FULL_SCREEN_PARAM,
+  requestSpaceSessionMenu,
+  spaceCoversConversation,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { insertIntoQuestionCard, quoteForQuestionCard } from "@/lib/questionCardInput";
@@ -329,12 +358,21 @@ import {
   subscribeSessionHostChanges,
 } from "@/lib/sessionHost";
 import { HostBadge } from "@/components/HostBadge";
-import { MobileHeaderControlPortal } from "@/shell/MobileHeaderControlsSlot";
+import {
+  MobileHeaderControlPortal,
+  SessionControlPortal,
+  useSessionControlSlotOffered,
+} from "@/shell/MobileHeaderControlsSlot";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { PhoneBarScroller } from "@/components/composer/PhoneBarScroller";
 import { StandingApprovalChip } from "@/components/StandingApprovalChip";
 import { AutoRotationChip } from "@/components/AutoRotationChip";
 import { ModelResolutionChip } from "@/components/ModelResolutionChip";
+import {
+  closeSpaceComposerDock,
+  thenCloseSpaceComposerDock,
+  useSpaceComposerDockTarget,
+} from "@/lib/spaceComposerDock";
 import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
@@ -363,7 +401,8 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
-import { useComposerGitStatus } from "@/hooks/useComposerGitStatus";
+import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
+import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
 import {
@@ -376,6 +415,8 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
+import { LoneChatPaneDropPreview } from "@/shell/PaneDropPreview";
+import { useFloatingPanesShown } from "@/shell/useFloatingPanes";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -393,6 +434,11 @@ import {
   readOnlyReasonForSessionLabels,
 } from "@/lib/sessionCapabilities";
 import { sdkPermissionOptions } from "@/lib/sdkPermissionModes";
+import {
+  type SpaceComposerQuote,
+  retrySpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
 export {
@@ -566,32 +612,47 @@ export function BtwSidechatAnswer({ answer }: { answer: string }) {
  */
 export function ChatPage() {
   const { conversationId: urlConvId } = useParams<{ conversationId: string }>();
-  // The id for every server-scoped fetch/hook — `undefined` while the URL holds
-  // a client-only temp id, so none of them hit `/v1/sessions/<temp>/*` before
-  // the session exists. `switchTo` still gets the raw `urlConvId`.
-  const sessionConvId = isTempConvId(urlConvId) ? undefined : urlConvId;
+  const activeConversationId = useChatStore((s) => s.conversationId);
+  const rebasePath = useRebasePath();
+  const effectiveConvId = useWarmSwitchConversationId(urlConvId);
+  const warmSwitchPending = effectiveConvId !== urlConvId;
+  const [sessionUi, setSessionUi] = useState({ conversationId: effectiveConvId, key: 0 });
+  if (sessionUi.conversationId !== effectiveConvId) {
+    // Session creation promotes the same draft; every other switch starts fresh local UI.
+    const promoting =
+      isTempConvId(sessionUi.conversationId) &&
+      effectiveConvId !== undefined &&
+      !isTempConvId(effectiveConvId);
+    setSessionUi({ conversationId: effectiveConvId, key: sessionUi.key + (promoting ? 0 : 1) });
+  }
+  // Client-only temp ids must not reach server-scoped hooks before the session exists.
+  const sessionConvId = isTempConvId(effectiveConvId) ? undefined : effectiveConvId;
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
-  const rebasePath = useRebasePath();
   const appName = useAppName();
   const {
     data: agents,
     error: agentsError,
     refetch: refetchAgents,
-  } = useAgents({ enabled: !urlConvId });
-  const { data: conversationsData } = useLoadedConversations();
-  const conversations = useMemo(
-    () => conversationsData?.pages.flatMap((p) => p.data),
-    [conversationsData],
-  );
+  } = useAgents({ enabled: !effectiveConvId });
+  // Only this session's row: reading the whole list re-renders the chat on every
+  // other session's update.
+  const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
+  const sessionRow = useLoadedConversation(sessionConvId);
 
   // Clear the "unseen messages" sidebar dot for the conversation the
   // user is currently viewing. Re-fires when conversations refresh
-  // (every 4 s) so messages arriving while viewing are marked seen.
-  useMarkConversationSeen(
-    sessionConvId,
-    conversations?.find((c) => c.id === sessionConvId)?.updated_at,
+  // (every 4 s) so messages arriving while viewing are marked seen. A space
+  // filling the screen hides the conversation, so its new messages stay new.
+  // That holds from the start: a URL naming the space hides the conversation until the side
+  // panel shows the space or finds it can't (then the conversation shows and is read).
+  const pageServerInfo = useServerInfo();
+  const spacesMaybeOn = pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "spaces");
+  const urlSpace = spacesMaybeOn ? new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM) : null;
+  const spaceCoversChat = useSpaceRailRequest((state) =>
+    spaceCoversConversation(state, sessionConvId, urlSpace),
   );
+  useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
 
   // Sync the store's active conversation to the URL. Single source of
   // truth: URL is what's "current"; store mirrors it. The effect is
@@ -604,6 +665,7 @@ export function ChatPage() {
   // intentionally don't await it here. The store's `loadingConversation` flag
   // drives the loading UI below; `conversationLoadError` drives the error UI.
   useEffect(() => {
+    if (warmSwitchPending) return;
     // A temporary route has no client session after a reload. Return to its
     // board or the landing page so it cannot strand a read-only phantom chat.
     if (isStaleTempConvId(urlConvId)) {
@@ -617,9 +679,9 @@ export function ChatPage() {
       return;
     }
     void useChatStore.getState().switchTo(urlConvId ?? null);
-  }, [urlConvId, navigate, pathname, search, rebasePath]);
+  }, [urlConvId, warmSwitchPending, navigate, pathname, search, rebasePath]);
 
-  useConversationRedirect(urlConvId);
+  useConversationRedirect(effectiveConvId);
 
   // Subscribe to the bits of store state we render. Each is a
   // primitive selector so re-renders fire only when that specific
@@ -652,7 +714,6 @@ export function ChatPage() {
   const sessionStatus = useChatStore((s) => s.sessionStatus);
   const backgroundTaskCount = useChatStore((s) => s.backgroundTaskCount);
   const loadingConversation = useChatStore((s) => s.loadingConversation);
-  const activeConversationId = useChatStore((s) => s.conversationId);
   const conversationLoadError = useChatStore((s) => s.conversationLoadError);
   const boundAgentId = useChatStore((s) => s.boundAgentId);
   const boundAgentName = useChatStore((s) => s.boundAgentName);
@@ -689,15 +750,29 @@ export function ChatPage() {
     }
   }, [boundAgentId, agents, refetchAgents]);
 
-  const sendAgentId = initialPromptAgentId({ urlConvId, boundAgentId, agentId });
-  const dispatchFirstMessage = useCallback((prompt: PendingInitialPrompt, agent: string) => {
-    const { send, sendSlashCommand } = useChatStore.getState();
-    dispatchInitialPrompt(prompt, agent, send, sendSlashCommand);
-  }, []);
+  const sendAgentId = initialPromptAgentId({ urlConvId: effectiveConvId, boundAgentId, agentId });
+  const dispatchFirstMessage = useCallback(
+    (prompt: PendingInitialPrompt, agent: string) => {
+      if (!effectiveConvId) return;
+      if (prompt.pendingTempId !== undefined) {
+        sendHandedOffPrompt(effectiveConvId, prompt, agent);
+        return;
+      }
+      const { send, sendSlashCommand } = useChatStore.getState();
+      dispatchInitialPrompt(
+        prompt,
+        agent,
+        (text, id, files) => send(text, id, files, { pinnedConversationId: effectiveConvId }),
+        (name, args, id) =>
+          sendSlashCommand(name, args, id, { pinnedConversationId: effectiveConvId }),
+      );
+    },
+    [effectiveConvId],
+  );
   useInitialPromptDispatch({
-    conversationId: urlConvId,
+    conversationId: effectiveConvId,
     agentId: sendAgentId,
-    loadingConversation,
+    loadingConversation: loadingConversation || activeConversationId !== effectiveConvId,
     dispatch: dispatchFirstMessage,
   });
 
@@ -733,8 +808,8 @@ export function ChatPage() {
   // effect uses. If the user switched away before the clone started, the
   // prompt stays pinned and waits; it never floats into another session.
   useEffect(() => {
-    if (pendingResumePrompt === null || !agentId || !urlConvId) return;
-    if (pendingResumePrompt.sessionId !== urlConvId) return;
+    if (pendingResumePrompt === null || !agentId || !effectiveConvId) return;
+    if (pendingResumePrompt.sessionId !== effectiveConvId) return;
     if (runnerOnline !== true) return;
     const {
       text,
@@ -746,20 +821,25 @@ export function ChatPage() {
       viewingDismissed,
     } = pendingResumePrompt;
     setPendingResumePrompt(null);
-    const delivery = prepareViewingDelivery({ text, files, composerParts, replyDraft }, urlConvId, {
-      viewingEligible,
-      viewingTagsSessions,
-      suppressed: viewingDismissed,
-    });
+    const delivery = prepareViewingDelivery(
+      { text, files, composerParts, replyDraft },
+      effectiveConvId,
+      {
+        viewingEligible,
+        viewingTagsSessions,
+        suppressed: viewingDismissed,
+      },
+    );
     void useChatStore.getState().send(delivery.text, agentId, files, {
       ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
       replyDraft: delivery.replyDraft,
+      pinnedConversationId: effectiveConvId,
       ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
       ...(viewingEligible !== undefined ? { viewingEligible } : {}),
       ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
       ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
     });
-  }, [pendingResumePrompt, runnerOnline, agentId, urlConvId]);
+  }, [pendingResumePrompt, runnerOnline, agentId, effectiveConvId]);
 
   // A pending blocking card parks the turn, so suppress shimmer. Must sit before the
   // early returns (Rules of Hooks); a boolean selector avoids re-rendering on every
@@ -820,7 +900,7 @@ export function ChatPage() {
   const subAgentLabel = subAgentComposerLabel(activeSession);
 
   // Hoisted above the early-return guards so the title-update effect can read them.
-  const activeConv = sessionConvId ? conversations?.find((c) => c.id === sessionConvId) : null;
+  const activeConv = sessionConvId ? sessionRow : null;
 
   // Keep the parent's Stop action live while its turn waits on an elicitation.
   // Child activity and display suppression belong to `showsWorking` below.
@@ -965,10 +1045,10 @@ export function ChatPage() {
       ? (boundAgentBySession?.name ?? boundAgentName ?? subAgentLabel ?? null)
       : (activeSession?.title ?? null);
   useEffect(() => {
-    const fallback = urlConvId ? UNTITLED_CONVERSATION_LABEL : appName;
+    const fallback = effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName;
     const base = truncateTitle(activeConv?.title || sessionTabTitle || fallback);
     document.title = showsWorking ? `● ${base}` : base;
-  }, [activeConv?.title, sessionTabTitle, showsWorking, urlConvId, appName]);
+  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName]);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
   const sessionLlmModel = useChatStore((s) => s.llmModel);
@@ -1058,18 +1138,18 @@ export function ChatPage() {
     activeSession,
     sessionLoading,
     activeConv,
-    urlConvId,
-    conversationsData !== undefined,
+    effectiveConvId,
+    conversationsLoaded,
   );
   const permissionPending = isPermissionLevelPending(
     activeSession,
     sessionLoading,
     activeConv,
-    urlConvId,
-    conversationsData !== undefined,
+    effectiveConvId,
+    conversationsLoaded,
   );
   const reconnectHostId = activeSession?.hostId ?? activeConv?.host_id ?? null;
-  const reconnectHostOnline = useSessionHostOnline(urlConvId ?? undefined);
+  const reconnectHostOnline = useSessionHostOnline(effectiveConvId ?? undefined);
   const {
     reconnect,
     reconnectsArca,
@@ -1079,7 +1159,7 @@ export function ChatPage() {
     localReconnect,
     arcaReconnect,
   } = useSessionReconnect({
-    sessionId: urlConvId ?? null,
+    sessionId: effectiveConvId ?? null,
     hostId: reconnectHostId,
     hostName: hostRows?.find((row) => row.host_id === reconnectHostId)?.name,
     hostResumable: activeSession?.hostResumable ?? false,
@@ -1101,7 +1181,7 @@ export function ChatPage() {
     ) => {
       if (!agentId) return;
       // No server session yet (still creating) — nothing to POST to.
-      if (isTempConvId(urlConvId)) return;
+      if (isTempConvId(effectiveConvId)) return;
       const submission = claimPendingViewingSubmission();
       const baseText = submission ? submission.base.text : text;
       const baseFiles = submission ? submission.base.sendFiles : files;
@@ -1121,9 +1201,9 @@ export function ChatPage() {
       // the bind. Pin the prompt to THIS session so it replays here, never
       // into a session the user may switch to first; carry any attachments
       // so the replay sends the same payload.
-      if (urlConvId && runnerOnline === false && routesToResumePicker) {
+      if (effectiveConvId && runnerOnline === false && routesToResumePicker) {
         setPendingResumePrompt({
-          sessionId: urlConvId,
+          sessionId: effectiveConvId,
           text: baseText,
           files: baseFiles ?? [],
           ...(baseParts ? { composerParts: baseParts } : {}),
@@ -1134,16 +1214,18 @@ export function ChatPage() {
         return;
       }
       // Recover the unreachable host before dispatching another turn.
-      if (urlConvId && isUnreachable) {
+      if (effectiveConvId && isUnreachable) {
         void reconnect();
         // Posting now could record a failed turn, so the message waits for the host.
         // Preserve the pre-marker 5-arg call shape (no ordered composer parts) so
         // legacy attachment order is unchanged when waiting for host reconnect.
         if (sendReconnectsArca) {
-          useChatStore.getState().enqueueMessage(baseText, baseFiles, baseReplyDraft, urlConvId, {
-            waitingForHost: true,
-            ...viewingMeta,
-          });
+          useChatStore
+            .getState()
+            .enqueueMessage(baseText, baseFiles, baseReplyDraft, effectiveConvId, {
+              waitingForHost: true,
+              ...viewingMeta,
+            });
         }
         return;
       }
@@ -1175,7 +1257,14 @@ export function ChatPage() {
           holdsInitialDraft(chat),
         )
       ) {
-        chat.enqueueMessage(baseText, baseFiles, baseParts, baseReplyDraft, viewingMeta);
+        chat.enqueueMessage(
+          baseText,
+          baseFiles,
+          baseParts,
+          baseReplyDraft,
+          effectiveConvId,
+          viewingMeta,
+        );
         return;
       }
       let sendText = text;
@@ -1203,6 +1292,7 @@ export function ChatPage() {
       void useChatStore.getState().send(sendText, agentId, baseFiles, {
         ...(sendParts ? { composerParts: sendParts } : {}),
         replyDraft: sendReplyDraft,
+        pinnedConversationId: effectiveConvId,
         ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
         ...viewingMeta,
         onConversationCreated: (newId) => {
@@ -1216,7 +1306,7 @@ export function ChatPage() {
     },
     [
       agentId,
-      urlConvId,
+      effectiveConvId,
       runnerOnline,
       routesToResumePicker,
       isUnreachable,
@@ -1231,21 +1321,30 @@ export function ChatPage() {
       if (!agentId) return;
       // Slash commands aren't replayed (an edge), but still route an unbound
       // coding clone to the directory picker so it isn't a dead end.
-      if (urlConvId && runnerOnline === false && routesToResumePicker) {
+      if (effectiveConvId && runnerOnline === false && routesToResumePicker) {
         setResumeDirDialogOpen(true);
         return;
       }
-      if (urlConvId && isUnreachable) {
+      if (effectiveConvId && isUnreachable) {
         void reconnect();
         return;
       }
       void useChatStore.getState().sendSlashCommand(name, args, agentId, {
+        pinnedConversationId: effectiveConvId,
         onConversationCreated: (newId) => {
           navigate(`/c/${newId}`, { replace: true });
         },
       });
     },
-    [agentId, urlConvId, runnerOnline, routesToResumePicker, isUnreachable, reconnect, navigate],
+    [
+      agentId,
+      effectiveConvId,
+      runnerOnline,
+      routesToResumePicker,
+      isUnreachable,
+      reconnect,
+      navigate,
+    ],
   );
 
   const onStop = useCallback(() => {
@@ -1255,7 +1354,7 @@ export function ChatPage() {
   // A client-only conversation has no server session to POST to yet. Keep the
   // composer editable so the user can draft the next message during creation,
   // but gate submission until the temp id is promoted below.
-  const sendDisabledReason = isTempConvId(urlConvId) ? "Starting the session…" : null;
+  const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
   // Opening an asleep sandbox's session presses Reconnect host for the user. The
   // snapshot's launch stage counts too: the chat store may not have loaded it yet.
@@ -1280,8 +1379,8 @@ export function ChatPage() {
     // Keep the seeded native identity through the temp-to-real ID handoff,
     // until the session snapshot can supply its wrapper label and harness.
     if (
-      isTempConvId(urlConvId) ||
-      (composerSessionModelSeeded && activeConversationId === urlConvId)
+      isTempConvId(effectiveConvId) ||
+      (composerSessionModelSeeded && activeConversationId === effectiveConvId)
     ) {
       const nativeAgent = nativeCodingAgentForHarness(composerSessionHarness);
       const seededLabels: Record<string, string | null> = nativeAgent
@@ -1297,7 +1396,7 @@ export function ChatPage() {
   }, [
     activeSession,
     activeConv,
-    urlConvId,
+    effectiveConvId,
     composerSessionHarness,
     composerSessionModelSeeded,
     activeConversationId,
@@ -1368,21 +1467,28 @@ export function ChatPage() {
 
   // Loading + error gates for `/c/:id` hydration. Placed after all hooks so the
   // early return can't change the hook order between renders.
-  if (urlConvId) {
+  if (effectiveConvId) {
     const promotingTempConversation =
-      isTempConvId(urlConvId) &&
+      isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
-    if (loadingConversation || (activeConversationId !== urlConvId && !promotingTempConversation))
+    // A first message held on screen, such as a handed-off launch's, stays up through the load.
+    if (
+      (loadingConversation && !hasPendingInitialMessage) ||
+      (activeConversationId !== effectiveConvId && !promotingTempConversation)
+    )
       return <HydratingPlaceholder />;
     if (conversationLoadError) {
-      return <ConversationLoadError conversationId={urlConvId} error={conversationLoadError} />;
+      return (
+        <ConversationLoadError conversationId={effectiveConvId} error={conversationLoadError} />
+      );
     }
   }
 
   const mainAgent = (
     <MainAgentSurface
-      conversationId={urlConvId ?? null}
+      sessionUiKey={sessionUi.key}
+      conversationId={effectiveConvId ?? null}
       terminalSession={
         !activeSessionError && !sessionMetadataStale && activeSession?.id === sessionConvId
           ? activeSession
@@ -1446,7 +1552,7 @@ export function ChatPage() {
   // first message and silently create a session — but sessions are
   // bound 1:1 to a local runner that only the CLI can launch. Show
   // the CLI instructions instead so users learn the right entry point.
-  if (!urlConvId) return <NewChatLandingScreen />;
+  if (!effectiveConvId) return <NewChatLandingScreen />;
 
   // Pick the reconnect dialog's state from the session's host binding, not
   // from liveness: the dialog opens both from an unreachable send AND from the
@@ -1467,7 +1573,7 @@ export function ChatPage() {
         onOpenChange={setDialogOpen}
         localReconnect={localReconnect}
         arcaReconnect={arcaReconnect}
-        conversationId={urlConvId}
+        conversationId={effectiveConvId}
         serverUrl={getCliServerUrl()}
         wrapper={activeConv?.labels?.["omnigent.wrapper"]}
         harness={activeSession?.harness}
@@ -1486,7 +1592,7 @@ export function ChatPage() {
         <ResumeWithDirectoryDialog
           open={resumeDirDialogOpen}
           onOpenChange={setResumeDirDialogOpen}
-          sessionId={urlConvId}
+          sessionId={effectiveConvId}
           // Fork clone prefills from its source; a host-less session has none
           // and prefills from its own recorded host/worktree/branch instead.
           sourceSessionId={isUnboundFork ? forkSourceId : null}
@@ -1532,6 +1638,7 @@ function SessionLayout({ mainAgent }: SessionLayoutProps) {
 
 interface MainAgentSurfaceProps {
   terminalSession?: Session | null;
+  sessionUiKey: number;
   onNewSession: () => void;
   /**
    * Active conversation id, or null when on the landing page. Forwarded
@@ -1748,6 +1855,7 @@ export function updateWarmTerminalSurfaces(
  * see ViewModeToggle) so the user can flip back to Chat.
  */
 const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+  sessionUiKey,
   conversationId,
   terminalSession,
   status,
@@ -1862,7 +1970,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     setContainerEl(el);
   }, []);
   // Typing in the conversation starts a message in the composer.
-  useTypeToComposer(() => composerRef.current?.focus(), conversationRef, !showTerminal);
+  useTypeToComposer(() => composerRef.current?.focus(), conversationRef, {
+    enabled: !showTerminal,
+  });
   const [terminalSurfaceEl, setTerminalSurfaceEl] = useState<HTMLElement | null>(null);
   // True only while the chat/terminal surface is the frontmost thing on screen.
   // Drives both native overlays so neither floats over an opened drawer.
@@ -1950,7 +2060,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // session (embedded Omnigent REPL terminal) runs an in-process harness
   // with the full server-side slash_command path.
   const isTerminalFirst = terminalFirst?.isTerminalFirst === true;
-  const isNativeWrapper = terminalFirst?.isNativeWrapper === true;
+  // The workspace context can lag a warm switch; commands follow the displayed session.
+  const isNativeWrapper = isNativeWrapperLabel(wrapperLabel);
   const handleSendSlashCommand = useMemo(
     () =>
       onSendSlashCommand && !isNativeWrapper
@@ -2012,6 +2123,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
+  // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
+  const floatingPanesShown = useFloatingPanesShown();
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -2094,6 +2207,30 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
+  // A space filling the screen over this session can show this composer next to its Reply; the
+  // composer then renders there, so the draft, sending and its controls stay this one's.
+  const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
+  useEffect(() => {
+    if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
+  }, [dockTarget, showTerminal, terminalFirst]);
+  // Sending from the popover, or sending a skill from it, closes it.
+  const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
+  const sendSlashCommandFromDock = useMemo(
+    () => handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand),
+    [handleSendSlashCommand],
+  );
+  // A space's Reply and Ask in side chat land here like the transcript's own; the
+  // terminal view switches to chat first.
+  useSpaceComposerQuotes(conversationId ?? null, (quote) =>
+    takeSpaceComposerQuote(quote, {
+      permissionPending: !!permissionPending,
+      composerReadOnly,
+      showTerminal,
+      showChat: () => terminalFirst?.setView("chat"),
+      composer: composerRef.current,
+      sideChat: supportsSideChat(selectionSessionHarness, canStartSideChat),
+    }),
+  );
 
   // Single return so both surfaces keep stable fragment positions across
   // view flips — an early return would change the tree shape and remount
@@ -2103,6 +2240,10 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <>
       {terminalSurfaces}
+      {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
+      {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
+        <LoneChatPaneDropPreview conversationId={conversationId} />
+      )}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -2132,6 +2273,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           {/* Floating reply button — scoped to the conversation container. */}
           {!composerReadOnly && (
             <SelectionPopup
+              key={`selection:${sessionUiKey}`}
               containerRef={conversationRef}
               onReply={(text) => {
                 if (
@@ -2150,13 +2292,14 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           )}
 
           <Composer
+            key={sessionUiKey}
             ref={composerRef}
             disabled={disabled}
             status={status}
             isWorking={isWorking}
-            onSend={handleSend}
+            onSend={dockTarget ? sendFromDock : handleSend}
             onNewSession={onNewSession}
-            onSendSlashCommand={handleSendSlashCommand}
+            onSendSlashCommand={dockTarget ? sendSlashCommandFromDock : handleSendSlashCommand}
             onStop={onStop}
             agents={agents}
             selectedAgentId={selectedAgentId}
@@ -2201,6 +2344,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
             runnerLogLabels={sessionLabels}
             runnerLogFallbackLabels={fallbackSessionLabels}
+            portalTarget={dockTarget}
+            controlsElsewhere={dockTarget !== null}
+            onEscape={dockTarget ? closeSpaceComposerDock : undefined}
           />
 
           {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
@@ -2266,17 +2412,63 @@ export function ConversationLoadError({
   );
 }
 
+/**
+ * Adds a quote a space queued for this session's composer, as Reply and Ask in side chat do
+ * for a transcript selection. False keeps it queued, to be tried on a later render.
+ */
+export function takeSpaceComposerQuote(
+  quote: SpaceComposerQuote,
+  page: {
+    /** The session's permissions are still loading; a loaded session without any isn't. */
+    permissionPending: boolean;
+    composerReadOnly: boolean;
+    showTerminal: boolean;
+    showChat: () => void;
+    composer: Pick<ComposerHandle, "appendReplyQuote" | "canTakeQuote" | "startSideChat"> | null;
+    sideChat: boolean;
+  },
+): boolean {
+  if (page.permissionPending) return false;
+  // A read-only session can't use the quote, so it isn't kept.
+  if (page.composerReadOnly) return true;
+  if (page.showTerminal) {
+    page.showChat();
+    return false;
+  }
+  // The composer restores this session's saved draft first, which would replace the quote.
+  if (!page.composer?.canTakeQuote()) return false;
+  // A composer that can't take it yet (offline, read-only) keeps the quote queued.
+  if (quote.kind === "side_chat" && page.sideChat) return page.composer.startSideChat(quote.text);
+  return page.composer.appendReplyQuote(quote.text);
+}
+
 interface ComposerHandle {
-  appendReplyQuote: (text: string) => void;
+  /** Whether the quote went in; a blocked composer refuses it. */
+  appendReplyQuote: (text: string) => boolean;
+  /** Whether a quote added now stays: this session's saved draft has been restored. */
+  canTakeQuote: () => boolean;
   /** Load a sent message into the composer, confirming before replacing a draft. */
   editSentMessage: (message: SentMessage) => void;
-  startSideChat: (selectedText: string) => void;
+  /** Quote in a side chat; whether the quote was taken (not while offline or read-only). */
+  startSideChat: (selectedText: string) => boolean;
   sendText: (text: string) => boolean;
   /** Take keyboard focus for typing (not on phones, or while a /btw answer holds it). */
   focus: () => void;
 }
 
 interface ComposerProps {
+  /**
+   * Where the composer shows instead of in place: a full screen space's popover. It stays the
+   * same mounted composer, so its draft and state go with it.
+   */
+  portalTarget?: HTMLElement | null;
+  /**
+   * The composer renders over a full screen space, whose Open session menu offers the host,
+   * permission and harness controls; they show only there.
+   */
+  controlsElsewhere?: boolean;
+  /** Escape closes the composer's popover (it doesn't stop the turn there). */
+  onEscape?: () => void;
   onNewSession: () => void;
   status: "idle" | "streaming";
   /** Local stream OR cross-client `session.status: running`. */
@@ -2447,6 +2639,7 @@ export function buildSlashCommandMap(
   showPermissions = false,
   showRewind = false,
   showGoal = false,
+  showLoop = false,
 ): Record<string, string> {
   const m: Record<string, string> = {};
   for (const [name, description] of Object.entries(BUILTIN_SLASH_COMMANDS)) {
@@ -2458,9 +2651,9 @@ export function buildSlashCommandMap(
     if (name === "/permissions" && !showPermissions) continue;
     if (name === "/rewind" && !showRewind) continue;
     if (name === "/goal" && !showGoal) continue;
+    if (name === "/loop" && !showLoop) continue;
     // /btw is a Claude Code CLI built-in — only offer it on claude-native.
     if (name === "/btw" && !showBtw) continue;
-    // /side is a Codex CLI built-in (ephemeral fork) — only offer it on codex-native.
     if (name === "/side" && !showSide) continue;
     m[name] = name === "/model" && supportsModelReset ? `${description} | default` : description;
   }
@@ -2579,6 +2772,27 @@ export function composerOffersRewind(
   return (harness === "claude-native" || harness === "claude-sdk") && info.session_rewind === true;
 }
 
+/** Harnesses whose sessions the composer offers ``/loop`` on. */
+const LOOP_HARNESSES: ReadonlySet<string> = new Set([
+  "claude-native",
+  "claude-sdk",
+  "codex-native",
+  "codex",
+]);
+
+/** Whether the session supports loop management; creation has its own capability gate. */
+export function composerOffersLoop(
+  harness: string | null,
+  info: ServerInfo | "loading",
+  session:
+    { parentSessionId?: string | null; labels?: Record<string, string> | null } | null | undefined,
+): boolean {
+  if (info === "loading") return false;
+  if (info.session_loops !== true) return false;
+  if (harness === null || !LOOP_HARNESSES.has(harness)) return false;
+  return sessionTakesSavedTimers(session);
+}
+
 /**
  * Set of slash commands that should fill the textarea with
  * ``"/cmd "`` on menu selection rather than executing immediately.
@@ -2602,10 +2816,13 @@ export function buildSlashCommandWithArgsSet(
   showSide = false,
   skillPrefix: "/" | "$" = "/",
   agentCommandNames?: ReadonlySet<string>,
+  showLoop = false,
 ): Set<string> {
   const s = new Set<string>();
   if (showEffort) s.add("/effort");
   if (showModel) s.add("/model");
+  // Selecting /loop fills "/loop " so the user types the interval and prompt after it.
+  if (showLoop) s.add("/loop");
   // Selecting /btw fills "/btw " so the user types the side question after it.
   if (showBtw) s.add("/btw");
   // Selecting /side fills "/side " so the user types the side question after it.
@@ -2766,6 +2983,23 @@ function SubagentComposerTray({ label }: { label: string }) {
 
 // Re-exported for existing importers; the definition lives with the picker hook.
 export { isComposerReadOnly };
+
+// Requests outlive a Composer when the user switches to the terminal view.
+const pendingLoopCommands = new Map<string, symbol>();
+interface LoopCommandFeedback {
+  hint: string;
+  restoreDraft?: string;
+}
+const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
+
+function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
+  useLoopCommandFeedback.setState((previous) => {
+    const next = new Map(previous);
+    if (feedback) next.set(sessionId, feedback);
+    else next.delete(sessionId);
+    return next;
+  }, true);
+}
 
 /**
  * Pill above the composer tallying running background tasks (a dev server, a
@@ -3001,18 +3235,26 @@ function ComposerImpl(
     onViewportShrinkPinScroll,
     runnerLogLabels,
     runnerLogFallbackLabels,
+    portalTarget = null,
+    controlsElsewhere = false,
+    onEscape,
   }: ComposerProps,
   ref: ForwardedRef<ComposerHandle>,
 ) {
   // Attachment validation limits from the server probe (undefined on an
   // older server → the built-in ceilings).
   const serverInfo = useServerInfo();
+  const composerEngine = useRequestedComposerEngine();
+  // On the CodeMirror engine the whole draft is one document; ChatComposer says when it switches.
   const {
     draft,
     value,
     setValue,
     fullText,
     storedReplyDraft,
+    replyDocument,
+    setReplyDocument,
+    setSingleDocument,
     activeTextId,
     getDraftRevision,
     focusText,
@@ -3020,7 +3262,7 @@ function ComposerImpl(
     replaceText: replaceDraftText,
     appendQuote,
     removeQuote,
-  } = useReplyDraft();
+  } = useReplyDraft(composerEngine === "codemirror");
   const queuedViewingDismissed = useRef<boolean | undefined>(undefined);
   const replaceText = useCallback(
     (text: string, replyDraft?: StoredReplyDraft) => {
@@ -3056,7 +3298,16 @@ function ComposerImpl(
   // retraction effect below can empty the composer.
   const restoredSendDraft = useChatStore((s) => s.restoredSendDraft);
   const pendingFailedSendRestore = useRef<{ stableId: string; draft: typeof draft } | null>(null);
-  const waitingForInitialDispatch = useChatStore(holdsInitialDraft);
+  const hasInitialDraftHold = useChatStore(holdsInitialDraft);
+  const initialDraftId = useChatStore(
+    (s) => s.pendingUserMessages.find((m) => m.initialDraft !== undefined)?.tempId ?? null,
+  );
+  const initialDraftUploading = useUploadProgressStore(
+    (s) =>
+      initialDraftId !== null &&
+      Object.keys(s.uploads).some((key) => key.startsWith(`${initialDraftId}/`)),
+  );
+  const waitingForInitialDispatch = hasInitialDraftHold && !initialDraftUploading;
   // A settled /btw side-chat overlay is open, so Escape dismisses it here
   // (before the "Esc cancels turn" branch) rather than interrupting a turn.
   const btwSidechat = useChatStore((s) => s.btwSidechat);
@@ -3114,11 +3365,62 @@ function ComposerImpl(
   const pendingCaretRef = useRef<{ fieldId: string | null; caret: number } | null>(null);
   // A never-focused field's selection reads as index 0, not its end.
   const focusedFieldRef = useRef(false);
-  const composerEngine = useRequestedComposerEngine();
   // An engine switch replaces every input; keep the active one current even without focus.
   const rebindActiveInput = useCallback((target: ComposerTextTarget) => {
     textareaRef.current = target;
   }, []);
+  const conversationId = useChatStore((s) => s.conversationId);
+  // A take in the one document: the document before it, the one dictation last left, and
+  // whether anything else edited it since. See onVoiceDiscard.
+  const voiceTakeRef = useRef<{ before: string; last: string; clean: boolean } | null>(null);
+  // Set while dictation writes through the editor, so its own change doesn't count as another edit.
+  const writingDictationRef = useRef(false);
+  // In the one document dictation writes through the editor, so its card rules apply.
+  // Only a final is an undo step, so undo takes back a whole utterance and never shows a partial.
+  const writeDictation = (
+    next: string,
+    change?: { from: number; to: number; insert: string },
+    final = false,
+  ) => {
+    const target = textareaRef.current;
+    if (replyDocument === null) return setValue(next);
+    if (!target || isComposerTextarea(target)) {
+      // No editor to apply the card rules, so the document is settled here.
+      const settled = settleQuoteLines(next);
+      setReplyDocument(settled);
+      return settled;
+    }
+    const take = voiceTakeRef.current;
+    if (take && target.value !== take.last) take.clean = false;
+    const span = change ?? { from: 0, to: target.value.length, insert: next };
+    writingDictationRef.current = true;
+    try {
+      target.insertText(span.insert, span.from, span.to, { history: final });
+    } finally {
+      writingDictationRef.current = false;
+    }
+    if (take) take.last = target.value;
+    return target.value;
+  };
+  const voiceCleanup = useComposerVoiceCleanup(
+    replyDocument ?? value,
+    writeDictation,
+    textareaRef,
+    `${conversationId}:${activeTextId}`,
+    getDraftRevision,
+  );
+  // Declared after textareaRef so dictation can place the caret after the
+  // text it inserts (and insert at the caret rather than the draft's end).
+  const dictation = useDictationInsert(
+    replyDocument ?? value,
+    voiceCleanup.produce,
+    textareaRef,
+    // The editor holds the whole document, and a keystroke there can beat its render.
+    () => {
+      const target = textareaRef.current;
+      return replyDocument !== null && target && !isComposerTextarea(target) ? target.value : null;
+    },
+  );
   const isStreaming = status === "streaming";
 
   // Read-only when either the user lacks a write grant OR the session
@@ -3150,18 +3452,6 @@ function ComposerImpl(
     [replaceText],
   );
 
-  // Preserve unsent text + file attachments per session so switching
-  // tabs and coming back restores the draft. The shared draft store also lets
-  // the sidebar surface which sessions have unfinished composer content.
-  const conversationId = useChatStore((s) => s.conversationId);
-  const voiceCleanup = useComposerVoiceCleanup(
-    value,
-    setValue,
-    textareaRef,
-    `${conversationId}:${activeTextId}`,
-    getDraftRevision,
-  );
-  const dictation = useDictationInsert(value, voiceCleanup.produce, textareaRef);
   const localReviewComments = usePendingLocalReviewContexts(conversationId);
   const queuedMessages = useChatStore((s) => s.queuedMessages);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -3195,6 +3485,32 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  // Over a full screen space the pickers show only in its Open session menu: a shortcut or
+  // command opens that menu first, then the picker once the menu offers its slot.
+  const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
+  const harnessSlotOffered = useSessionControlSlotOffered(composerSessionId, "harness");
+  const permissionSlotOffered = useSessionControlSlotOffered(composerSessionId, "permission");
+  const bumpPicker = useCallback((which: "harness" | "permission") => {
+    if (which === "harness") setPickerOpenNonce((n) => n + 1);
+    else setPermissionPickerOpenNonce((n) => n + 1);
+  }, []);
+  const openPicker = (which: "harness" | "permission") => {
+    const offered = which === "harness" ? harnessSlotOffered : permissionSlotOffered;
+    if (!controlsElsewhere || offered || composerSessionId === null) {
+      bumpPicker(which);
+      return;
+    }
+    setPendingPicker(which);
+    requestSpaceSessionMenu(composerSessionId);
+  };
+  useEffect(() => {
+    if (pendingPicker === null) return;
+    const offered = pendingPicker === "harness" ? harnessSlotOffered : permissionSlotOffered;
+    if (!offered) return;
+    // The picker has just mounted in the menu; a new request opens it.
+    bumpPicker(pendingPicker);
+    setPendingPicker(null);
+  }, [pendingPicker, harnessSlotOffered, permissionSlotOffered, bumpPicker]);
   useStopResponsePaletteCommand({
     conversationId: composerSessionId,
     working: isWorking,
@@ -3441,7 +3757,7 @@ function ComposerImpl(
   // exists and the gear isn't disabled (not read-only, unreachable, or busy).
   const modelPickerHotkeyEnabled =
     showModels && codexModelOptions.length > 0 && !isReadOnly && !unreachable && !configBusy;
-  useModelPickerHotkey(() => setPickerOpenNonce((n) => n + 1), modelPickerHotkeyEnabled);
+  useModelPickerHotkey(() => openPicker("harness"), modelPickerHotkeyEnabled);
   const hydratedComposerContext = useMemo(
     () => composerContextFromLabels(composerSession?.labels),
     [composerSession?.labels],
@@ -3456,13 +3772,13 @@ function ComposerImpl(
   // git reads use the session's effective worktree (its recorded worktree,
   // else this launch directory), and the branch comes from the host's
   // `git worktree list`, never a PR head.
-  const composerGit = useComposerGitStatus({
+  const composerGitArgs = {
     sessionId: composerSessionId,
     hostId: composerSession?.hostId ?? null,
     workspace: composerWorkspace ?? null,
     worktree: composerSession?.worktree ?? null,
     creationBranch: composerSession?.gitBranch ?? composerBranch ?? null,
-  });
+  };
   const composerQueuedMessages = queuedMessages.filter(
     (message) => message.conversationId === conversationId,
   );
@@ -3475,18 +3791,19 @@ function ComposerImpl(
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
   const viewing = useSessionViewingTarget(composerSessionId ?? undefined);
-  const lonePrUrl =
-    composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
   // The tabs sidebar shows a lone PR in its own tab; the classic panel shows it by itself
   // and keeps the section it was on, so it gets the plain open.
-  const openComposerGithubTab = useMemo(() => {
-    if (!openGithubTab) return null;
-    return (prUrl?: string) => {
+  const openComposerGithubTab = useCallback(
+    (composerGit: ComposerGitStatus, prUrl?: string) => {
+      if (!openGithubTab) return;
+      const lonePrUrl =
+        composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
       const url = prUrl ?? (tabsSidebar ? lonePrUrl : null);
       if (url) openGithubTab(url);
       else openGithubTab();
-    };
-  }, [openGithubTab, tabsSidebar, lonePrUrl]);
+    },
+    [openGithubTab, tabsSidebar],
+  );
   // Devin shares this control but not Claude's vocabulary: its rungs are
   // normal / accept-edits / smart / dangerous, cycled in the TUI.
   const devinPermissionControl = modelPickerKind === "devin";
@@ -3741,8 +4058,8 @@ function ComposerImpl(
   // header; a session with no host still reconnects from the banner below.
   const offlinePlaceholder =
     isMobile && composerSession?.hostId
-      ? "Session offline — reconnect from the host menu"
-      : "Session offline — reconnect below to continue";
+      ? "Session offline — draft now, reconnect from the host menu to send"
+      : "Session offline — draft now, reconnect below to send";
 
   // Ctrl+Shift+L focuses the composer input from anywhere in the session view.
   // No-op on mobile, where programmatic focus would pop the software keyboard.
@@ -3752,9 +4069,17 @@ function ComposerImpl(
 
   // Filled in once useMentionBrowser is set up below.
   const attachPastedFilesRef = useRef<
-    (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[]
-  >(() => []);
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
+  // Track files placed directly as `@filename` chips in CodeMirror so `onAccepted`
+  // doesn't also stamp `[image N]` / `[file N]` tokens over them.
+  const pastedChipFilesRef = useRef<Set<File>>(new Set());
   // Attachments — same hook as the landing composer; the live composer's
   // own side effects (dirty tracking, desktop refocus) stay in the
   // callbacks so the hook never learns about sessions or focus.
@@ -3765,7 +4090,6 @@ function ComposerImpl(
     removeFile: removeAttachment,
     replaceFiles,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
     clear: clearAttachments,
@@ -3775,30 +4099,37 @@ function ComposerImpl(
     onAccepted: (accepted) => {
       // Fork mod: the hook calls this before it commits the append, so
       // filesRef still holds the prior list — label the batch against it and
-      // drop one `[image N]` / `[file N]` token per file into the active field.
-      assignLabels(accepted, filesRef.current);
-      commitFieldEdit(
-        activeTextId,
-        insertTokenFiles(activeField(), value, accepted, focusedFieldRef.current),
-      );
+      // drop one `[image N]` / `[file N]` token per non-chip file into the active field.
+      const trayAccepted = accepted.filter((file) => !pastedChipFilesRef.current.delete(file));
+      if (trayAccepted.length > 0 && composerEngine !== "codemirror") {
+        assignLabels(trayAccepted, filesRef.current);
+        commitFieldEdit(
+          activeTextId,
+          insertTokenFiles(activeField(), value, trayAccepted, focusedFieldRef.current),
+        );
+      }
       dirtyRef.current = true;
       // Return focus to the composer so the user can keep typing right
       // after attaching (the file picker / paperclip button steals it).
       if (!isMobileRef.current) textareaRef.current?.focus();
     },
-    onRemoved: () => {
+    onRemoved: (removed) => {
       dirtyRef.current = true;
+      // A file leaving the tray turns its chips back into plain text.
+      for (const file of removed) dechipFileRef.current(file);
     },
     onPasteChips:
       composerEngine === "codemirror"
-        ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
+        ? (pasted, target, trayFiles) => {
+            const result = attachPastedFilesRef.current(pasted, target, trayFiles);
+            for (const file of result.placed) pastedChipFilesRef.current.add(file);
+            return result;
+          }
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
   const filesRef = useRef(files);
   filesRef.current = files;
-  // What a saved draft carries: the tray plus the live chips, which leave the composer as tray files.
-  const draftFilesRef = useRef<File[]>([]);
   // The restore effects below key off conversation state and reach the
   // attachment actions through a ref rather than widening their dependency
   // lists.
@@ -3838,7 +4169,7 @@ function ComposerImpl(
       if (!conversationId || !dirtyRef.current) return;
       setSessionDraft(conversationId, {
         text: valueRef.current,
-        files: draftFilesRef.current,
+        files: filesRef.current,
         replyDraft: replyDraftRef.current,
         mentions: taggedMentionsRef.current,
         queuedViewingDismissed: queuedViewingDismissed.current,
@@ -3860,11 +4191,16 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // An Arca send waits in the queue for the host, so typing reopens; other gates stay.
-  const inputDisabled =
+  // Locked for typing or for sending. An unreachable session only blocks sending, so
+  // its draft stays editable; a host that reconnects on send takes both.
+  const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
+  const inputDisabled =
+    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
+  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const offlineSendReason = "The session is offline. Reconnect it to send.";
   // A disabled textarea can't take focus, so the focus above is lost while the
   // session starts. Focus it once it enables, unless the user focused something else.
   const inputDisabledRef = useRef(inputDisabled);
@@ -3882,7 +4218,7 @@ function ComposerImpl(
     if (!conversationId || settledConversationId !== conversationId || !dirtyRef.current) return;
     setSessionDraft(conversationId, {
       text: fullText,
-      files: draftFilesRef.current,
+      files,
       replyDraft: storedReplyDraft,
       // Tagging always edits the text too, so fullText re-runs this effect.
       mentions: taggedMentionsRef.current,
@@ -3955,15 +4291,41 @@ function ComposerImpl(
   );
   const showClear = composerOffersClear(sessionHarness, composerServerInfo);
   const showRewind = composerOffersRewind(sessionHarness, composerServerInfo);
+  const showLoop =
+    composerSessionId !== null &&
+    composerOffersLoop(sessionHarness, composerServerInfo, composerSession);
+  const loopCreationEnabled =
+    composerServerInfo !== "loading" &&
+    composerServerInfo.session_timers === true &&
+    composerServerInfo.session_loop_creation === true;
+  const handlesLoopCommand = (args: string) =>
+    showLoop && (loopCreationEnabled || parseLoopCommand(args).kind === "stop");
+  const loopFeedback = useLoopCommandFeedback((feedback) =>
+    composerSessionId === null ? undefined : feedback.get(composerSessionId),
+  );
+  // A pending request may finish after another Composer has taken over this session.
+  useEffect(() => {
+    if (!loopFeedback || composerSessionId === null || settledConversationId !== composerSessionId)
+      return;
+    if (useLoopCommandFeedback.getState().get(composerSessionId) !== loopFeedback) return;
+    setLoopCommandFeedback(composerSessionId);
+    setCommandError(loopFeedback.hint);
+    if (
+      loopFeedback.restoreDraft !== undefined &&
+      valueRef.current === "" &&
+      filesRef.current.length === 0
+    ) {
+      dirtyRef.current = true;
+      setValue(loopFeedback.restoreDraft);
+    }
+  }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
   // vendor TUI (see submit) — the forwarder relays its answer to the overlay.
   const showBtw = sessionHarness === "claude-native";
   const skillPrefix = skillInvocationPrefix(sessionHarness);
-  // /side is a Codex Code CLI built-in (ephemeral fork side chat), so offer it
-  // only on codex-native sessions. Selected/typed, it sends as plaintext to the
-  // vendor turn path (see submit); the runner opens the fork as a sub-agent chat.
+  // /side is available across harnesses; Codex forks natively once given a question.
   const canStartSideChat = useCanStartSideChat(composerSessionId, permissionLevel);
   const showSide = supportsSideChat(sessionHarness, canStartSideChat);
   // "Run a workflow" opens a dialog that asks for the goal, or a saved workflow's
@@ -4039,6 +4401,7 @@ function ComposerImpl(
         showCodexApprovalMode,
         showRewind,
         showGoal,
+        showLoop && loopCreationEnabled,
       ),
     [
       showEffort,
@@ -4053,6 +4416,8 @@ function ComposerImpl(
       showCodexApprovalMode,
       showRewind,
       showGoal,
+      showLoop,
+      loopCreationEnabled,
     ],
   );
   const goalBuiltinNames = useMemo(() => new Set(showGoal ? ["/goal"] : []), [showGoal]);
@@ -4098,8 +4463,19 @@ function ComposerImpl(
         showSide,
         skillPrefix,
         agentCommandNames,
+        showLoop && loopCreationEnabled,
       ),
-    [commandSkills, showEffort, showModel, showBtw, showSide, skillPrefix, agentCommandNames],
+    [
+      commandSkills,
+      showEffort,
+      showModel,
+      showBtw,
+      showSide,
+      skillPrefix,
+      agentCommandNames,
+      showLoop,
+      loopCreationEnabled,
+    ],
   );
 
   const nativeShell = permissionPending
@@ -4155,6 +4531,7 @@ function ComposerImpl(
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     tagFiles,
     ownedMentionTokens,
@@ -4177,7 +4554,6 @@ function ComposerImpl(
     },
     textareaRef,
     isMobile,
-    onDemoteChips: appendFiles,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
   });
 
@@ -4197,16 +4573,7 @@ function ComposerImpl(
   const hasMentions = liveMentions.length > 0;
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
-  // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the draft.
-  // Chips are read from the same live scan as liveMentions, so an overlapping longer token counts once.
-  const liveTokens = new Set(liveMentions.map((liveMention) => liveMention.token));
-  const attachedFiles = [
-    ...files,
-    ...mentionedAttachments
-      .filter((attachment) => liveTokens.has(attachment.token))
-      .map((attachment) => attachment.file),
-  ];
-  draftFilesRef.current = attachedFiles;
+  dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
@@ -4224,12 +4591,12 @@ function ComposerImpl(
     value: draft.text,
     commandNames: slashCommandNames,
     // With context the text goes out as typed, so only exact-case commands run.
-    anyCaseCommandNames: carriesMessageContext(draft, attachedFiles, sendContext)
+    anyCaseCommandNames: carriesMessageContext(draft, files, sendContext)
       ? []
       : anyCaseBuiltinNames,
-    enabled: draft.quotes.length === 0 && attachedFiles.length === 0,
+    enabled: draft.quotes.length === 0 && files.length === 0,
     // Files go out as separate blocks, so the message is no longer a lone `!` text.
-    shellEnabled: attachedFiles.length === 0,
+    shellEnabled: files.length === 0,
     nativeShell,
     refusedNativeShell: permissionPending
       ? null
@@ -4242,10 +4609,7 @@ function ComposerImpl(
     sendContext: { ...sendContext, quotes: draft.quotes },
   });
   const hasDraft =
-    fullText.trim().length > 0 ||
-    attachedFiles.length > 0 ||
-    hasMentions ||
-    localReviewComments.length > 0;
+    fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
   useEffect(() => {
     if (settledConversationId === conversationId && !hasDraft)
       queuedViewingDismissed.current = undefined;
@@ -4571,6 +4935,97 @@ function ComposerImpl(
           });
         return true;
       }
+      case "/loop": {
+        if (!handlesLoopCommand(arg) || composerSessionId === null) return false;
+        const loopSessionId = composerSessionId;
+        // Validation feedback also supersedes any older command's reply.
+        pendingLoopCommands.delete(loopSessionId);
+        setLoopCommandFeedback(loopSessionId);
+        const command = parseLoopCommand(arg);
+        if (command.kind === "error") {
+          setCommandError(command.message);
+          return true;
+        }
+        dirtyRef.current = true;
+        setValue("");
+        setCommandError(null);
+        const typed = `${cmd} ${arg}`;
+        const commandToken = Symbol();
+        pendingLoopCommands.set(loopSessionId, commandToken);
+        const isCurrentCommand = () => pendingLoopCommands.get(loopSessionId) === commandToken;
+        // Late replies must not overwrite a newer loop command's result.
+        const report = (hint: string, restoreDraft?: string) => {
+          if (isCurrentCommand()) setLoopCommandFeedback(loopSessionId, { hint, restoreDraft });
+        };
+        void runSessionTimerMutation(loopSessionId, async () => {
+          if (command.kind === "stop") {
+            const stopped = await stopSessionLoop(loopSessionId);
+            report(stopped === null ? "No loop is running in this session." : "Loop stopped.");
+            return null;
+          }
+          // The server shares one slot across tabs and editors.
+          report("Saving loop; waiting for the server to confirm…");
+          return setSessionTimer(loopSessionId, {
+            seconds: command.seconds,
+            repeat: true,
+            note: command.prompt,
+            origin: LOOP_TIMER_ORIGIN,
+          });
+        })
+          .then(async (timer) => {
+            if (timer === null || command.kind !== "start") return;
+            // Prompt delivery must not hold up a later stop or replacement.
+            appendEntry(typed);
+            try {
+              // Like Claude Code's /loop, run the prompt now rather than waiting for the
+              // first tick: the same tagged message every tick sends.
+              await sendLoopPrompt(loopSessionId, command.prompt);
+            } catch (err: unknown) {
+              // Every tick would meet the same refusal, so arm nothing. The server has
+              // already stopped the loop this one replaced, so say so.
+              const reason = (err instanceof Error ? err.message : "The first run failed").replace(
+                /\.$/,
+                "",
+              );
+              const replacedNote =
+                timer.replacedTimerId !== null ? " The loop it replaced is already stopped." : "";
+              let outcome = "The loop was not armed.";
+              try {
+                await cancelSessionTimer(loopSessionId, timer.timerId);
+              } catch {
+                outcome =
+                  "The loop could not be cancelled and may still be running; try /loop stop.";
+              }
+              throw new Error(`${reason}. ${outcome}${replacedNote}`, { cause: err });
+            }
+            const every = formatLoopInterval(timer.intervalSeconds ?? command.seconds);
+            const nextRun = new Date(timer.fireAt);
+            const nextRunLabel = Number.isNaN(nextRun.getTime())
+              ? ""
+              : `, next run at ${nextRun.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+            const replaced = timer.replacedTimerId !== null ? ", replacing the previous loop" : "";
+            const asText = looksLikeCommand(command.prompt)
+              ? " The prompt looks like a command; the loop sends it as a message, so it may not run as one."
+              : "";
+            report(
+              `Loop armed: every ${every}${nextRunLabel}${replaced}. Running the prompt now; ` +
+                `it repeats until /loop stop and survives runner restarts.${asText}`,
+            );
+          })
+          .catch((err: unknown) => {
+            if (!isCurrentCommand()) return;
+            // Keep the draft available even while the session has no mounted composer.
+            const saved = getSessionDraft(loopSessionId);
+            if (!saved?.text && !saved?.files.length) {
+              setSessionDraft(loopSessionId, { text: typed, files: [] });
+            }
+            report(err instanceof Error ? err.message : "Loop failed", typed);
+          })
+          .finally(() => {
+            if (isCurrentCommand()) pendingLoopCommands.delete(loopSessionId);
+          });
+        return true;
+      }
       case "/context": {
         const state = useChatStore.getState();
         const { contextWindow, llmModel, sessionModelOverride, tokensUsed, blocks } = state;
@@ -4618,7 +5073,7 @@ function ComposerImpl(
         dirtyRef.current = true;
         setValue("");
         setCommandError(null);
-        setPermissionPickerOpenNonce((n) => n + 1);
+        openPicker("permission");
         return true;
       }
       case "/help": {
@@ -4658,6 +5113,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
+    } else if (sendBlockedOffline) {
+      completeMenuSelection(cmd);
+      toast.error(offlineSendReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -4813,7 +5271,7 @@ function ComposerImpl(
     mobile: isMobile,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
-    allowOpen: inputFocused && draft.quotes.length === 0 && attachedFiles.length === 0,
+    allowOpen: inputFocused && draft.quotes.length === 0 && files.length === 0,
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -4829,6 +5287,8 @@ function ComposerImpl(
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
+  // Whether an input method is composing in the composer, for its popover's Escape.
+  const formComposingRef = useRef(false);
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -4861,7 +5321,8 @@ function ComposerImpl(
       measureComposerOverlayRef.current = null;
       surface.style.removeProperty("--session-composer-height");
     };
-  }, [isMobile]);
+    // Showing over a full screen space moves the form to a new node; measure that one.
+  }, [isMobile, portalTarget]);
   // The hook measures on every keystroke, but growth only changes at line
   // wraps: skip the spacer re-measure and transcript pin while the box rests
   // at an unchanged height.
@@ -4932,14 +5393,30 @@ function ComposerImpl(
   // Set when an empty composer is stuffed with a block awaiting the same-commit
   // submit() the layout effect below runs.
   const pendingSendTextRef = useRef(false);
+  // A quote a space queued while this composer couldn't take one (its draft still
+  // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
+  const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
+  useEffect(() => {
+    if (canTakeQuoteNow) retrySpaceComposerQuotes();
+  }, [canTakeQuoteNow]);
+  // Shown in a full screen space's popover (by Reply or its draft badge), it takes focus; not on
+  // phones, where that would raise the keyboard.
+  useEffect(() => {
+    if (portalTarget === null || isMobileRef.current) return;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [portalTarget]);
   useImperativeHandle(ref, () => ({
     focus() {
       if (isMobileRef.current || composerLockedByBtw) return;
       textareaRef.current?.focus({ preventScroll: true });
     },
+    canTakeQuote() {
+      // The saved draft must be restored first, or it would replace the quote.
+      return settledConversationId === conversationId && !composerLockedByBtw;
+    },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly || (unreachable && !sendReconnectsArca);
-      if (blocked || composerLockedByBtw || !text.trim()) return;
+      const blocked = disabled || isReadOnly;
+      if (blocked || composerLockedByBtw || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
       dirtyRef.current = true;
@@ -4948,6 +5425,7 @@ function ComposerImpl(
       dismissMention();
       resetCursor();
       recallingRef.current = false;
+      return true;
     },
     editSentMessage(message) {
       editSentMessage(message);
@@ -4957,7 +5435,7 @@ function ComposerImpl(
       // A pending tab creates its fork only when the user sends.
       const sourceId = useChatStore.getState().conversationId;
       if (disabled || isReadOnly || unreachable || sourceId === null || !selectedText.trim()) {
-        return;
+        return false;
       }
       const store = useChatStore.getState();
       const target = store.sideChatSelectionTarget;
@@ -4969,6 +5447,7 @@ function ComposerImpl(
       } else {
         store.openSideChatWithDraft(newPendingSideChatId(), selectedText, sourceId);
       }
+      return true;
     },
     sendText(text) {
       const trimmed = text.trim();
@@ -5005,8 +5484,10 @@ function ComposerImpl(
     replyQuoteInsertedRef.current = false;
     const textarea = tailTextareaRef.current;
     if (!textarea) return;
+    // Under the new card, set before focus, or the editor would take focus at its start.
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     if (!isMobileRef.current) textarea.focus({ preventScroll: true });
-    textarea.setSelectionRange(0, 0);
+    if (!isComposerTextarea(textarea)) textarea.revealCaret();
     const inputArea = composerTargetElement(textarea).closest("[data-composer-input-area]");
     if (inputArea) inputArea.scrollTop = inputArea.scrollHeight;
     onGrowthRef.current?.();
@@ -5070,6 +5551,13 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  const openPendingSideChat = (sourceId: string) => {
+    const store = useChatStore.getState();
+    const pendingId = newPendingSideChatId();
+    store.requestSideChatFocus(pendingId);
+    store.openSideChatWithDraft(pendingId, "", sourceId);
+  };
+
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
@@ -5079,15 +5567,17 @@ function ComposerImpl(
     const trimmed = fullText.trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
-      (!trimmed &&
-        attachedFiles.length === 0 &&
-        !hasMentions &&
-        localReviewComments.length === 0) ||
+      (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
       disabled ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
       return;
+    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
+    if (sendBlockedOffline) {
+      toast.error(offlineSendReason);
+      return;
+    }
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -5103,7 +5593,7 @@ function ComposerImpl(
     const opensGenericSideChat =
       cmd === "/side" &&
       !usesNativeSideChatFork(sessionHarness) &&
-      !carriesMessageContext(draft, attachedFiles, sendContext) &&
+      !carriesMessageContext(draft, files, sendContext) &&
       (skill === null || skill.command === parts[0]);
     if (
       opensGenericSideChat &&
@@ -5128,11 +5618,8 @@ function ComposerImpl(
       else onSend(text, sendFiles);
     };
 
-    // A generic (non-Codex) side chat forks the conversation and runs it on the
-    // SAME host/sandbox as the source (no new sandbox), then opens it as a rail
-    // tab; the typed text seeds the new side chat's composer so it isn't fired
-    // at a still-launching runner. Codex forks in-process instead (its /side
-    // reaches the runner as plaintext).
+    // Generic `/side <question>` forks server-side on the source's host and seeds the child's
+    // composer (not sent) so it isn't fired at a still-launching runner; Codex forks natively.
     const openGenericSideChat = (question: string) => {
       const sourceId = useChatStore.getState().conversationId;
       if (sourceId === null || pendingSideChatSessionsRef.current.has(sourceId)) return;
@@ -5162,7 +5649,7 @@ function ComposerImpl(
     let goalMessage: string | null = null;
     if (
       (skill !== null || isSlashCommandText(trimmed)) &&
-      !carriesMessageContext(draft, attachedFiles, sendContext)
+      !carriesMessageContext(draft, files, sendContext)
     ) {
       const arg = parts[1] ?? "";
       const sendSkill = (match: { command: string; args: string }) => {
@@ -5204,7 +5691,7 @@ function ComposerImpl(
           dirtyRef.current = true;
           setValue("");
           setCommandError(null);
-          setPickerOpenNonce((n) => n + 1);
+          openPicker("harness");
         });
         return;
       }
@@ -5216,19 +5703,34 @@ function ComposerImpl(
         cmd !== "/btw" &&
         cmd !== "/side" &&
         !(cmd === "/goal" && arg) &&
-        cmd in offeredBuiltinCommands
+        (cmd === "/loop"
+          ? handlesLoopCommand(trimmed.slice(parts[0].length).trim())
+          : cmd in offeredBuiltinCommands)
       ) {
         runCommand(() =>
           executeSlashCommand(
             cmd,
-            cmd === "/compact" ? trimmed.slice(parts[0].length).trim() : arg,
+            cmd === "/compact" || cmd === "/loop" ? trimmed.slice(parts[0].length).trim() : arg,
           ),
         );
         return;
       }
-      // /side opens a side chat. Codex forks in-process (falls through to the
-      // plaintext path so its runner forks); every other harness forks
-      // server-side here into an empty side chat, carrying the typed question.
+      // A bare /side opens an empty draft tab; Codex's native fork needs the question first.
+      const isBareSide = usesNativeSideChatFork(sessionHarness)
+        ? trimmed === "/side"
+        : opensGenericSideChat && parts.length === 1;
+      if (isBareSide && showSide) {
+        runCommand(() => {
+          const sourceId = useChatStore.getState().conversationId;
+          if (sourceId === null) return;
+          dirtyRef.current = true;
+          setValue("");
+          setCommandError(null);
+          openPendingSideChat(sourceId);
+        });
+        return;
+      }
+      // Codex questions fall through to its native fork; other harnesses fork server-side.
       if (opensGenericSideChat) {
         runCommand(() => openGenericSideChat(trimmed.slice(cmd.length).trim()));
         return;
@@ -5246,7 +5748,7 @@ function ComposerImpl(
     // Gate `[Viewing: ...]` on the built base payload's routing class (native `!`,
     // `/side`, `/btw`, `/goal`, `/compact`, `/clear`/`/new`, or a known slash
     // command/skill without context) and keep any choice carried by this draft.
-    const hasContext = carriesMessageContext(draft, attachedFiles, sendContext);
+    const hasContext = carriesMessageContext(draft, files, sendContext);
     const tagsSessions = sendContext.mentions.some((m) => m.marker.startsWith("[Session: "));
     const base = buildOutgoingMessage(
       draft,
@@ -5322,7 +5824,6 @@ function ComposerImpl(
     if (goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
-    // Reset first: a chip the reset drops goes to the tray, which the clear then empties.
     resetMentions();
     clearAttachments();
     if (conversationId) clearLocalReviewContexts(conversationId);
@@ -5365,7 +5866,11 @@ function ComposerImpl(
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
   taskActionRef.current = (action, taskName) => {
-    const reason = blockedReasonFor(`${action === "proceed" ? "continue" : action} the task`);
+    const reason = blockedReasonFor(
+      action === "recheck"
+        ? "recheck the task"
+        : `${action === "proceed" ? "continue" : action} the task`,
+    );
     if (reason) toast.error(reason);
     else sendWorkflowMessage(taskActionMessage(action, taskName));
   };
@@ -5440,10 +5945,7 @@ function ComposerImpl(
 
   // An empty composer with no attachments or @-mentions; ↑ recalls from the queue here.
   const composerEmptyForRecall =
-    fullText === "" &&
-    attachedFiles.length === 0 &&
-    !hasMentions &&
-    localReviewComments.length === 0;
+    fullText === "" && files.length === 0 && !hasMentions && localReviewComments.length === 0;
   // The queued row ↑ recalls: the queue tail, only while the composer takes input and
   // is empty and quote-free.
   const arrowUpRecallQueueId =
@@ -5539,6 +6041,12 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
+    // Over a full screen space, Esc closes the composer's popover; the draft stays.
+    if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Esc cancels an in-flight turn. When idle it's a no-op — clearing on
     // Esc destroys typed prompts with no undo (common muscle memory after
     // dismissing autocomplete suggestions).
@@ -5564,7 +6072,9 @@ function ComposerImpl(
     const recallsNext = eventMatchesShortcutAction(e.nativeEvent, "recallNextPrompt");
     if ((draft.quotes.length === 0 || recallingRef.current) && (recallsPrevious || recallsNext)) {
       const ta = e.currentTarget;
-      if (recallsPrevious && ta.selectionStart === 0) {
+      // In the one document the caret's top is under any cards that open it.
+      const top = replyDocument === null ? 0 : quoteTextStart(ta.value);
+      if (recallsPrevious && ta.selectionStart === top) {
         // Empty-composer recall takes the last queued row before browsing history.
         if (composerEmptyForRecall) {
           const target = queuedMessages.findLast((m) => m.conversationId === conversationId);
@@ -5594,11 +6104,14 @@ function ComposerImpl(
   };
 
   const handleTextChange = (id: string | null, e: ComposerInputEvent) => {
-    voiceCleanup.invalidate();
+    if (!writingDictationRef.current) voiceCleanup.invalidate("typing");
     const input = e.currentTarget;
     noteMentionTextChange(e);
     slashCompletion.onSelectionChange(input);
-    editText(id, input.value);
+    // Any edit but dictation's own keeps the take from being discarded, even one undone by hand.
+    if (voiceTakeRef.current && !writingDictationRef.current) voiceTakeRef.current.clean = false;
+    if (replyDocument !== null) setReplyDocument(input.value);
+    else editText(id, input.value);
     dirtyRef.current = true;
     if (commandError !== null) setCommandError(null);
     if (attachmentError !== null) clearError();
@@ -5626,11 +6139,147 @@ function ComposerImpl(
     if (label) focusTokenInComposer(tokenText(label), tailTextareaRef.current, draft.quotes);
   };
 
-  return (
+  // One identity each for the memoized controls below, so a keystroke doesn't re-render them.
+  const handleVoiceStart = useStableCallback(() => {
+    voiceCleanup.begin();
+    dictation.beginTake();
+    const doc =
+      replyDocument !== null && textareaRef.current && !isComposerTextarea(textareaRef.current)
+        ? textareaRef.current.value
+        : replyDocument;
+    voiceTakeRef.current = doc === null ? null : { before: doc, last: doc, clean: true };
+  });
+  const handleVoiceDiscard = useStableCallback(() => {
+    const take = voiceTakeRef.current;
+    voiceTakeRef.current = null;
+    // A take belongs to the engine it began on; after a switch the draft stays.
+    if (replyDocument === null) {
+      voiceCleanup.discard();
+      return;
+    }
+    voiceCleanup.cancel();
+    // Only a take nothing else edited goes back, so a quote or edit made in it stays.
+    const untouched = take?.clean && textareaRef.current?.value === take.last;
+    if (untouched && take.last !== take.before) setReplyDocument(take.before);
+  });
+  const handleListeningChange = useStableCallback((listening: boolean) => {
+    setDictating(listening);
+    // However a take ends, a partial it leaves is the user's text from now on.
+    if (!listening) dictation.release();
+    // A take leaves focus on the mic button, where the editor's undo and redo keys
+    // don't reach; give it back to the editor once the take ends.
+    const active = document.activeElement;
+    const onOwnButton =
+      active instanceof HTMLButtonElement && composerFormRef.current?.contains(active);
+    if (!listening && replyDocument !== null && onOwnButton && !isMobileRef.current) {
+      textareaRef.current?.focus({ preventScroll: true });
+    }
+  });
+  const handleVoiceTranscript = useStableCallback((text: string) => {
+    if (!voiceCleanup.canContinueTake()) return;
+    // In the editor the partial goes first, so the final is inserted as one step.
+    if (replyDocument !== null) dictation.replaceInterim("");
+    dictation.appendFinal(text);
+    dirtyRef.current = true;
+    // Dictation is a user-driven edit — exit prompt-recall mode
+    // so ArrowUp/ArrowDown don't clobber the dictated text.
+    resetCursor();
+    if (commandError !== null) setCommandError(null);
+  });
+  const handleVoiceInterim = useStableCallback((text: string) => {
+    if (!voiceCleanup.canContinueTake()) return;
+    dictation.replaceInterim(text);
+    dirtyRef.current = true;
+    resetCursor();
+  });
+  const handleVoiceReplaceTranscript = useStableCallback(
+    (original: string, next: string, range?: { startIndex: number; endIndex: number }) => {
+      if (!voiceCleanup.canInsert()) return;
+      dictation.replaceTail(original, next, range);
+    },
+  );
+  const openFilePicker = useStableCallback(() => fileInputRef.current?.click());
+  const openGoalDialog = useStableCallback(() => setGoalDialogOpen(true));
+  const togglePlanMode = useStableCallback(() => void toggleCodexPlanMode());
+  const startSideChatIn = useStableCallback((sessionId: string) => {
+    if (useChatStore.getState().conversationId !== sessionId) return;
+    if (usesNativeSideChatFork(sessionHarness)) {
+      // Codex forks in-process from a typed /side; prefill so
+      // the user types the question.
+      setValue(SIDE_CHAT_COMMAND_PREFIX);
+      setCommandError(null);
+      dirtyRef.current = true;
+      tailTextareaRef.current?.focus();
+      return;
+    }
+    const sourceId = useChatStore.getState().conversationId;
+    if (sourceId === null) return;
+    openPendingSideChat(sourceId);
+  });
+  // Bound to the session it was offered for, so a pick that lands after a switch does nothing.
+  const startSideChat = useMemo(
+    () => (composerSessionId ? () => startSideChatIn(composerSessionId) : undefined),
+    [composerSessionId, startSideChatIn],
+  );
+  const runSavedWorkflow = useStableCallback((workflow: SavedWorkflow) =>
+    openWorkflowDialog("", workflow),
+  );
+  const hostBadge = useMemo(
+    () =>
+      composerSessionId && (
+        <HostBadge
+          sessionId={composerSessionId}
+          appearance={isMobile ? "header" : "composer"}
+          readOnly={isReadOnly}
+          onReconnect={onShowReconnectHelp}
+          starting={sandboxStarting}
+        />
+      ),
+    [composerSessionId, isMobile, isReadOnly, onShowReconnectHelp, sandboxStarting],
+  );
+  const renderHarnessIcon = useCallback(
+    (icon: ReactNode) => (
+      <SessionControlPortal
+        sessionId={composerSessionId}
+        slot="icon"
+        inPlace={false}
+        offered={composerSessionId !== null}
+      >
+        {icon}
+      </SessionControlPortal>
+    ),
+    [composerSessionId],
+  );
+
+  const form = (
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
       data-keyboard-open={keyboardOpen ? "true" : undefined}
+      // Over a full screen space, Escape from any of the composer's own controls closes its
+      // popover; the editor and the composer's menus take Escape first.
+      onCompositionStart={() => {
+        formComposingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        formComposingRef.current = false;
+      }}
+      onKeyDown={
+        onEscape
+          ? (event) => {
+              if (event.key !== "Escape" || event.defaultPrevented) return;
+              // An Escape that cancels IME composition stays with the input method.
+              if (isImeCompositionKeyEvent(event, formComposingRef.current)) return;
+              if (
+                !(event.target instanceof Node) ||
+                !composerFormRef.current?.contains(event.target)
+              )
+                return;
+              event.preventDefault();
+              onEscape();
+            }
+          : undefined
+      }
       className={cn(
         "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
         isMobile &&
@@ -5720,104 +6369,113 @@ function ComposerImpl(
             comments={archivedComments ?? []}
           />
         )}
-        {/* Phone: the same bar floats as a glass strip above the compact
-            composer, so session status stays out of the crowded header. */}
-        {(!isMobile || composerSessionId) && (
-          <ComposerWorkspaceBar
-            data-testid="composer-workspace-controls"
-            className={cn(
-              hasQueuedComposerMessages &&
-                !isMobile &&
-                "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
-              isMobile &&
-                "phone-session-bar isolate mx-0! mb-4 h-10! w-full! max-w-none! flex-nowrap! gap-1 rounded-[20px] border-0 px-2! py-0!",
-            )}
-          >
-            {isMobile && <OmniGlassSurface borderRadius={20} className="-z-10" />}
-            <PhoneBarScroller enabled={isMobile}>
-              <ComposerWorkspaceStatus
-                workspacePath={composerWorkspace ?? null}
-                worktreePath={composerGit.worktreePath}
-                isWorktree={composerGit.isWorktree}
-                branch={composerGit.branch}
-                branchState={composerGit.branchState}
-                creationBranch={composerGit.creationBranch}
-                showWorktree={composerGit.isWorktree === true}
-              />
-              <ComposerPrLink
-                state={composerGit.githubState}
-                prCount={composerGit.prCount}
-                prNumber={composerGit.prNumber}
-                prNumberPrefix={composerGit.prNumberPrefix}
-                prs={composerGit.prs}
-                prStatus={composerGit.prStatus}
-                onOpen={openComposerGithubTab}
-                conversationId={composerSessionId ?? undefined}
-              />
-              <div
-                data-testid="composer-status-indicators"
-                className="phone-session-bar-indicators ml-auto flex min-w-0 shrink-0 items-center gap-0"
+        {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
+        <ComposerGitStatusSource {...composerGitArgs}>
+          {(composerGit) =>
+            (!isMobile || composerSessionId) && (
+              <ComposerWorkspaceBar
+                data-testid="composer-workspace-controls"
+                className={cn(
+                  hasQueuedComposerMessages &&
+                    !isMobile &&
+                    "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
+                  isMobile &&
+                    "phone-session-bar isolate mx-0! mb-4 h-10! w-full! max-w-none! flex-nowrap! gap-1 rounded-[20px] border-0 px-2! py-0!",
+                )}
               >
-                <div
-                  data-testid="composer-task-indicators"
-                  className="flex items-center gap-0 empty:hidden"
-                >
-                  {/* Phone shows background tasks in the header pill. */}
-                  {!isMobile && <BackgroundTaskIndicator className="gap-0.5 px-1.5 md:px-1.5" />}
-                  <SubagentTaskIndicator conversationId={conversationId} />
-                  {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
-                  <RunnerLogRunawayIndicator
-                    key={conversationId}
-                    labels={runnerLogLabels}
-                    fallbackLabels={runnerLogFallbackLabels}
+                {isMobile && <OmniGlassSurface borderRadius={20} className="-z-10" />}
+                <PhoneBarScroller enabled={isMobile}>
+                  <ComposerWorkspaceStatus
+                    workspacePath={composerWorkspace ?? null}
+                    worktreePath={composerGit.worktreePath}
+                    isWorktree={composerGit.isWorktree}
+                    branch={composerGit.branch}
+                    branchState={composerGit.branchState}
+                    creationBranch={composerGit.creationBranch}
+                    showWorktree={composerGit.isWorktree === true}
                   />
-                </div>
-                {composerSessionId && <ModelResolutionChip session={composerSession} />}
-                {conversationId && (
-                  <ComposerContextRing
-                    contextWindow={composerContextWindow}
-                    tokensUsed={composerTokensUsed}
-                    autoCompactTokenLimit={composerCompactLimit}
-                    sourceKey={usageContextSourceKey({
-                      hostId: composerSession?.hostId,
-                      agentName: composerBoundAgentName,
-                      harness: sessionHarness,
-                      model: sessionDefaultModel,
-                    })}
+                  <ComposerPrLink
+                    state={composerGit.githubState}
+                    prCount={composerGit.prCount}
+                    prNumber={composerGit.prNumber}
+                    prNumberPrefix={composerGit.prNumberPrefix}
+                    prs={composerGit.prs}
+                    prStatus={composerGit.prStatus}
+                    onOpen={
+                      openGithubTab ? (prUrl) => openComposerGithubTab(composerGit, prUrl) : null
+                    }
+                    conversationId={composerSessionId ?? undefined}
                   />
-                )}
-                {isMobile && composerSessionId && (
-                  <>
-                    <StandingApprovalChip
-                      key={`approval:${composerSessionId}`}
-                      sessionId={composerSessionId}
-                      appearance="bar"
-                      readOnly={
-                        composerSession?.parentSessionId != null ||
-                        composerSession?.archived === true ||
-                        !isEditorLevel(permissionLevel ?? null)
-                      }
-                    />
-                    <AutoRotationChip
-                      key={`auto-rotation:${composerSessionId}`}
-                      sessionId={composerSessionId}
-                      appearance="bar"
-                      readOnly={
-                        composerSession?.archived === true ||
-                        !isEditorLevel(permissionLevel ?? null)
-                      }
-                    />
-                  </>
-                )}
-              </div>
-            </PhoneBarScroller>
-          </ComposerWorkspaceBar>
-        )}
+                  <div
+                    data-testid="composer-status-indicators"
+                    className="phone-session-bar-indicators ml-auto flex min-w-0 shrink-0 items-center gap-0"
+                  >
+                    <div
+                      data-testid="composer-task-indicators"
+                      className="flex items-center gap-0 empty:hidden"
+                    >
+                      {/* Phone shows background tasks in the header pill. */}
+                      {!isMobile && (
+                        <BackgroundTaskIndicator className="gap-0.5 px-1.5 md:px-1.5" />
+                      )}
+                      <SubagentTaskIndicator conversationId={conversationId} />
+                      {goal && (
+                        <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />
+                      )}
+                      <RunnerLogRunawayIndicator
+                        key={conversationId}
+                        labels={runnerLogLabels}
+                        fallbackLabels={runnerLogFallbackLabels}
+                      />
+                    </div>
+                    {composerSessionId && <ModelResolutionChip session={composerSession} />}
+                    {conversationId && (
+                      <ComposerContextRing
+                        contextWindow={composerContextWindow}
+                        tokensUsed={composerTokensUsed}
+                        autoCompactTokenLimit={composerCompactLimit}
+                        sourceKey={usageContextSourceKey({
+                          hostId: composerSession?.hostId,
+                          agentName: composerBoundAgentName,
+                          harness: sessionHarness,
+                          model: sessionDefaultModel,
+                        })}
+                      />
+                    )}
+                    {isMobile && composerSessionId && (
+                      <>
+                        <StandingApprovalChip
+                          key={`approval:${composerSessionId}`}
+                          sessionId={composerSessionId}
+                          appearance="bar"
+                          readOnly={
+                            composerSession?.parentSessionId != null ||
+                            composerSession?.archived === true ||
+                            !isEditorLevel(permissionLevel ?? null)
+                          }
+                        />
+                        <AutoRotationChip
+                          key={`auto-rotation:${composerSessionId}`}
+                          sessionId={composerSessionId}
+                          appearance="bar"
+                          readOnly={
+                            composerSession?.archived === true ||
+                            !isEditorLevel(permissionLevel ?? null)
+                          }
+                        />
+                      </>
+                    )}
+                  </div>
+                </PhoneBarScroller>
+              </ComposerWorkspaceBar>
+            )
+          }
+        </ComposerGitStatusSource>
       </div>
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
         hasContent={
-          attachedFiles.length > 0 ||
+          files.length > 0 ||
           hasMentions ||
           attachmentError !== null ||
           commandError !== null ||
@@ -5837,9 +6495,11 @@ function ComposerImpl(
         draftKey={conversationId ?? null}
         activeInputId={activeTextId ?? COMPOSER_TAIL_INPUT_ID}
         onActiveInputChange={rebindActiveInput}
+        onRenderedEngineChange={(engine) => setSingleDocument(engine === "codemirror")}
         input={{
           ref: bindTailTextarea,
-          value: draft.text,
+          value: replyDocument ?? draft.text,
+          replyQuotes: true,
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           textHighlights: highlight.input.textHighlights,
@@ -5873,7 +6533,7 @@ function ComposerImpl(
               ? readOnlyReason
               : isReadOnly
                 ? "You have read-only access to this session"
-                : unreachable && !sendReconnectsArca && sendDisabledReason === null
+                : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation
                     ? "Respond to the pending request above to continue"
@@ -5889,7 +6549,7 @@ function ComposerImpl(
                             : "Send a message… — @role hands a part to a member"
                           : readyPlaceholder,
           rows: 1,
-          heightMode: draft.quotes.length > 0 ? "unbounded" : "compact",
+          heightMode: draft.quotes.length > 0 && replyDocument === null ? "unbounded" : "compact",
           disabled: inputDisabled,
           "data-slash-command": highlight.input["data-slash-command"],
           "data-shell-command": highlight.input["data-shell-command"],
@@ -5901,17 +6561,12 @@ function ComposerImpl(
         }}
         slots={{
           inputPrefix:
-            draft.quotes.length > 0 ? (
+            draft.quotes.length > 0 && replyDocument === null ? (
               <ReplyDraftBlocks
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={
-                  disabled ||
-                  isReadOnly ||
-                  (unreachable && !sendReconnectsArca) ||
-                  composerLockedByBtw
-                }
+                disabled={disabled || isReadOnly || composerLockedByBtw}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -6068,15 +6723,15 @@ function ComposerImpl(
                 attachDisabled={
                   disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw
                 }
-                onAttach={() => fileInputRef.current?.click()}
+                onAttach={openFilePicker}
                 paletteSource={composerSessionId ? `composer:${composerSessionId}` : undefined}
                 showGoal={showGoalControl || showClaudeGoalControl || showPollyCodexGoalControl}
-                onGoal={() => setGoalDialogOpen(true)}
+                onGoal={openGoalDialog}
                 goalDisabled={!composerSessionId || (!showGoalControl && isReadOnly)}
                 goalActive={goal !== null}
                 goalDescription={goal ? "View or update your goal" : "Set a goal for this session"}
                 showPlan={showCodexPlanMode}
-                onPlan={() => void toggleCodexPlanMode()}
+                onPlan={togglePlanMode}
                 planDisabled={isReadOnly || planModeBusy}
                 planActive={codexPlanMode}
                 planLabel={codexPlanMode ? "Exit Plan mode" : "Enter Plan mode"}
@@ -6084,44 +6739,22 @@ function ComposerImpl(
                   composerSessionId &&
                   !isReadOnly &&
                   supportsSideChat(sessionHarness, canStartSideChat)
-                    ? () => {
-                        if (useChatStore.getState().conversationId !== composerSessionId) return;
-                        if (usesNativeSideChatFork(sessionHarness)) {
-                          // Codex forks in-process from a typed /side; prefill so
-                          // the user types the question.
-                          setValue(SIDE_CHAT_COMMAND_PREFIX);
-                          setCommandError(null);
-                          dirtyRef.current = true;
-                          tailTextareaRef.current?.focus();
-                          return;
-                        }
-                        const sourceId = useChatStore.getState().conversationId;
-                        if (sourceId === null) return;
-                        const store = useChatStore.getState();
-                        const pendingId = newPendingSideChatId();
-                        // Show the draft now; its first send creates the fork.
-                        store.requestSideChatFocus(pendingId);
-                        store.openSideChatWithDraft(pendingId, "", sourceId);
-                      }
+                    ? startSideChat
                     : undefined
                 }
                 onWorkflow={canStartWorkflow ? openWorkflowDialog : undefined}
                 savedWorkflows={savedWorkflows.workflows}
                 workflowPagination={savedWorkflows.pagination}
-                onRunSavedWorkflow={
-                  canStartWorkflow ? (workflow) => openWorkflowDialog("", workflow) : undefined
-                }
+                onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
                 onOpen={savedWorkflows.refresh}
               />
               {!subAgentLabel && composerSessionId && (
-                <MobileHeaderControlPortal sessionId={composerSessionId}>
-                  <HostBadge
-                    sessionId={composerSessionId}
-                    appearance={isMobile ? "header" : "composer"}
-                    readOnly={isReadOnly}
-                    onReconnect={onShowReconnectHelp}
-                    starting={sandboxStarting}
-                  />
+                <MobileHeaderControlPortal
+                  sessionId={composerSessionId}
+                  popoverSlot="host"
+                  inPlace={!controlsElsewhere}
+                >
+                  {hostBadge}
                 </MobileHeaderControlPortal>
               )}
               {isMobile && (
@@ -6131,67 +6764,77 @@ function ComposerImpl(
               )}
               {(hostPermissionControl ||
                 showCodexApprovalMode ||
-                (acpPermissionControl && acpOptions.length > 0) ||
-                false) &&
+                (acpPermissionControl && acpOptions.length > 0)) &&
                 (!nativePermissionControl || nativePermissionReadback) && (
-                  <ComposerPermissionPicker
-                    openNonce={permissionPickerOpenNonce}
-                    onEditTiers={() => navigate("/settings/agents?tab=permission")}
-                    reviewerSummary={
-                      hasOmniAutomaticOption
-                        ? reviewerMenuSummaryText(permissionReviewerQuery.data)
-                        : null
-                    }
-                    onOpenReviewerSettings={
-                      hasOmniAutomaticOption
-                        ? () => navigate("/settings/general#auto-reviewer")
-                        : undefined
-                    }
-                    shortcut={
-                      nextFromSelected === null || inputDisabled
-                        ? undefined
-                        : permissionCycleShortcut.keys
-                    }
-                    label="Permission mode"
-                    value={permissionLabel || "Permission mode"}
-                    harness={sessionHarness}
-                    readback={nativePermissionReadback}
-                    selectedValue={
-                      acpPermissionControl
-                        ? acpMode
-                        : nativePermissionControl
-                          ? nativePermissionReadback?.selectedValue
-                          : hostPermissionControl
-                            ? claudePermissionMode
-                            : codexApprovalMode
-                    }
-                    options={permissionOptions}
-                    disabledOptions={
-                      showCodexApprovalMode && sessionHarness === "codex-native"
-                        ? ["read-only", "configured"]
-                        : []
-                    }
-                    disabled={
-                      isReadOnly ||
-                      unreachable ||
-                      nativePermissionOffline ||
-                      configBusy ||
-                      Boolean(tierPickerDisabledReason) ||
-                      !isOwnerLevel(permissionLevel)
-                    }
-                    disabledReason={
-                      !isOwnerLevel(permissionLevel)
-                        ? "Only the session owner can change the permission mode"
-                        : tierPickerDisabledReason
-                    }
-                    onSelect={(mode) => void changePermission(mode)}
-                  />
+                  <SessionControlPortal
+                    sessionId={composerSessionId}
+                    slot="permission"
+                    inPlace={!controlsElsewhere}
+                    offered={composerSessionId !== null}
+                  >
+                    <ComposerPermissionPicker
+                      openNonce={permissionPickerOpenNonce}
+                      onEditTiers={() => navigate("/settings/agents?tab=permission")}
+                      reviewerSummary={
+                        hasOmniAutomaticOption
+                          ? reviewerMenuSummaryText(permissionReviewerQuery.data)
+                          : null
+                      }
+                      onOpenReviewerSettings={
+                        hasOmniAutomaticOption
+                          ? () => navigate("/settings/general#auto-reviewer")
+                          : undefined
+                      }
+                      shortcut={
+                        nextFromSelected === null || inputDisabled
+                          ? undefined
+                          : permissionCycleShortcut.keys
+                      }
+                      label="Permission mode"
+                      value={permissionLabel || "Permission mode"}
+                      harness={sessionHarness}
+                      readback={nativePermissionReadback}
+                      selectedValue={
+                        acpPermissionControl
+                          ? acpMode
+                          : nativePermissionControl
+                            ? nativePermissionReadback?.selectedValue
+                            : hostPermissionControl
+                              ? claudePermissionMode
+                              : codexApprovalMode
+                      }
+                      options={permissionOptions}
+                      disabledOptions={
+                        showCodexApprovalMode && sessionHarness === "codex-native"
+                          ? ["read-only", "configured"]
+                          : []
+                      }
+                      disabled={
+                        isReadOnly ||
+                        unreachable ||
+                        nativePermissionOffline ||
+                        configBusy ||
+                        Boolean(tierPickerDisabledReason) ||
+                        !isOwnerLevel(permissionLevel)
+                      }
+                      disabledReason={
+                        !isOwnerLevel(permissionLevel)
+                          ? "Only the session owner can change the permission mode"
+                          : tierPickerDisabledReason
+                      }
+                      onSelect={(mode) => void changePermission(mode)}
+                    />
+                  </SessionControlPortal>
                 )}
             </>
           ),
           trailing: (
             <>
-              <MobileHeaderControlPortal sessionId={composerSessionId}>
+              <MobileHeaderControlPortal
+                sessionId={composerSessionId}
+                popoverSlot={composerSessionId === null ? undefined : "harness"}
+                inPlace={!controlsElsewhere}
+              >
                 <div className="flex min-w-0 items-center rounded-lg">
                   <SessionHarnessPicker
                     appearance={isMobile ? "header" : "composer"}
@@ -6200,6 +6843,7 @@ function ComposerImpl(
                     setBusy={setConfigBusy}
                     openNonce={pickerOpenNonce}
                     modelPickerShortcutEnabled={modelPickerHotkeyEnabled}
+                    renderIcon={renderHarnessIcon}
                     paletteSettingsSource={
                       composerSessionId &&
                       isFeatureEnabled(composerServerInfo, "quick_pick_palette")
@@ -6234,32 +6878,13 @@ function ComposerImpl(
                 className="size-8 md:size-7"
                 enableHotkey
                 disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
-                onVoiceStart={() => {
-                  voiceCleanup.begin();
-                  dictation.beginTake();
-                }}
-                onVoiceDiscard={voiceCleanup.discard}
-                onListeningChange={setDictating}
+                onVoiceStart={handleVoiceStart}
+                onVoiceDiscard={handleVoiceDiscard}
+                onListeningChange={handleListeningChange}
                 inputRef={textareaRef}
-                onTranscript={(text) => {
-                  if (!voiceCleanup.canInsert()) return;
-                  dictation.appendFinal(text);
-                  dirtyRef.current = true;
-                  // Dictation is a user-driven edit — exit prompt-recall mode
-                  // so ArrowUp/ArrowDown don't clobber the dictated text.
-                  resetCursor();
-                  if (commandError !== null) setCommandError(null);
-                }}
-                onInterim={(text) => {
-                  if (!voiceCleanup.canInsert()) return;
-                  dictation.replaceInterim(text);
-                  dirtyRef.current = true;
-                  resetCursor();
-                }}
-                onReplaceTranscript={(original, next, range) => {
-                  if (!voiceCleanup.canInsert()) return;
-                  dictation.replaceTail(original, next, range);
-                }}
+                onTranscript={handleVoiceTranscript}
+                onInterim={handleVoiceInterim}
+                onReplaceTranscript={handleVoiceReplaceTranscript}
               />
               <TooltipProvider>
                 <Tooltip>
@@ -6272,10 +6897,16 @@ function ComposerImpl(
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||
+                            sendBlockedOffline ||
                             sendDisabledReason !== null ||
                             hasPendingElicitation
                       }
-                      title={showInterruptButton ? undefined : (sendDisabledReason ?? undefined)}
+                      title={
+                        showInterruptButton
+                          ? undefined
+                          : (sendDisabledReason ??
+                            (sendBlockedOffline ? offlineSendReason : undefined))
+                      }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
                   </TooltipTrigger>
@@ -6355,6 +6986,7 @@ function ComposerImpl(
       <ComposerStatusLine codexRateLimits={codexRateLimits} keyboardOpen={keyboardOpen} />
     </form>
   );
+  return portalTarget ? createPortal(form, portalTarget) : form;
 }
 
 export const Composer = memo(forwardRef(ComposerImpl));
