@@ -72,6 +72,7 @@ _logger = logging.getLogger(__name__)
 _expected_host_owner: ContextVar[AccountAuthority | None] = ContextVar(
     "expected_host_owner", default=None
 )
+_RETRY_SAME_LAUNCH: ContextVar[bool] = ContextVar("_retry_same_launch", default=False)
 
 
 @contextmanager
@@ -1164,6 +1165,15 @@ class HostRegistry:
             reported = self._interactive_shells.get(_canonical_host_id(host_id))
         return list(reported) if reported is not None else None
 
+    @contextmanager
+    def same_launch_retry(self) -> Iterator[None]:
+        """Mark an immediate replacement retry of an already-admitted launch."""
+        token = _RETRY_SAME_LAUNCH.set(True)
+        try:
+            yield
+        finally:
+            _RETRY_SAME_LAUNCH.reset(token)
+
     async def admit_launch(
         self,
         conn: HostConnection,
@@ -1184,7 +1194,9 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
-        if self.route_launch_authorizer is not None and not retry_same_launch:
+        if self.route_launch_authorizer is not None and not (
+            retry_same_launch or _RETRY_SAME_LAUNCH.get()
+        ):
             await self.route_launch_authorizer(conn.host_id, session_id)
 
     def send_text(self, conn: HostConnection, data: str) -> None:

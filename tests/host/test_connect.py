@@ -5790,6 +5790,7 @@ async def test_capability_result_publishes_without_full_refresh(
     monkeypatch.setattr(
         "omnigent.host.connect._unavailable_harness_became_ready", lambda configured: False
     )
+    monkeypatch.setattr("omnigent.host.connect.read_host_routes", lambda configured: {})
     monkeypatch.setattr("omnigent.host.connect.HARNESS_READINESS_REFRESH_INTERVAL_S", 0.01)
     monkeypatch.setattr("omnigent.host.connect.HARNESS_READINESS_FULL_REFRESH_INTERVAL_S", 3600.0)
     request: HostInstallHarnessFrame | HostStoreSecretFrame

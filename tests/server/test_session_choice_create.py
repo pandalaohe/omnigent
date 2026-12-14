@@ -796,6 +796,7 @@ async def test_weighted_winner_and_saved_row_edits_reach_next_create(
 async def test_feedback_ends_drain_before_another_pick(drain_choice_env, monkeypatch, signal):
     from omnigent.server.session_choice import state_for
     from omnigent.server.session_choice_runtime import (
+        choice_record,
         observe_external_admission,
         record_provider_recovery,
         record_quota_exhaustion,
@@ -844,7 +845,10 @@ async def test_feedback_ends_drain_before_another_pick(drain_choice_env, monkeyp
             from_runner=True,
             response_id="rejected",
         )
-        assert state_for(env.app).exhausted[(owner, "pool-1")] > now
+        saved_choice = choice_record(session)
+        assert saved_choice is not None
+        hold = state_for(env.app).route_holds.get(owner, saved_choice["poolRoute"])
+        assert hold is not None and hold.until is not None and hold.until > now
     else:
         attempt = {"from_runner": True, "response_id": "rejected", "input_generation": 1}
         await record_provider_recovery(env.app, session, started=True, **attempt)
