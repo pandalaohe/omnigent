@@ -1031,7 +1031,7 @@ async def test_release_skips_failed_first_input_without_marking_initial_message_
             "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
         },
     )
-    e.store.append(
+    saved = e.store.append(
         row.id,
         [
             NewConversationItem(
@@ -1039,12 +1039,22 @@ async def test_release_skips_failed_first_input_without_marking_initial_message_
                 response_id=PENDING_INPUT_RESPONSE_ID,
                 status="failed",
                 data=MessageData(role="user", content=[{"type": "input_text", "text": "bad"}]),
-            )
+            ),
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "other"}]),
+            ),
         ],
     )
+    e.store.set_labels(row.id, {"omnigent.initial_input_id": saved[0].id})
     monkeypatch.setattr(e.queue, "_start", AsyncMock())
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    e.app.state.host_load_inputs.dispatch = AsyncMock(
+        side_effect=lambda ctx, _sid, _ev: setattr(ctx, "submitted", True) or {}
     )
     await e.queue.release(e.app, row.id, HOST)
     updated = e.store.get_conversation(row.id)
@@ -1056,12 +1066,70 @@ async def test_release_skips_failed_first_input_without_marking_initial_message_
 
 
 @pytest.mark.asyncio
-async def test_patch_queued_initial_message_after_release_drained_records_sent(client, db_uri):
-    """Late PATCH omnigent.initial_message=queued after release already drained writes sent."""
+async def test_release_promotes_initial_message_even_with_unrelated_failed_input(
+    queue_env, monkeypatch
+):
+    """Unrelated failed inputs must not block promotion when create's tracked input succeeds."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
     from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    e = queue_env
+    row = e.store.create_conversation(
+        parent_conversation_id=e.parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{HOST}@p0",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
+        },
+    )
+    saved = e.store.append(
+        row.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "first"}]),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="failed",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "other"}]),
+            ),
+        ],
+    )
+    e.store.set_labels(row.id, {"omnigent.initial_input_id": saved[0].id})
+    monkeypatch.setattr(e.queue, "_start", AsyncMock())
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    e.app.state.host_load_inputs.dispatch = AsyncMock(
+        side_effect=lambda ctx, _sid, _ev: setattr(ctx, "submitted", True) or {}
+    )
+    await e.queue.release(e.app, row.id, HOST)
+    updated = e.store.get_conversation(row.id)
+    assert updated is not None
+    assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome_before_patch", ["released", "cancelled"])
+async def test_finalize_queued_patch_preserves_confirmed_delivery_and_never_marks_cancelled_sent(
+    client, app, db_uri, monkeypatch, outcome_before_patch
+):
+    """Real create finalizer: release->sent survives late queued PATCH; cancel->never sent."""
+    from omnigent.runner import subagent_work, tool_dispatch
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SLOT_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
     store = SqlAlchemyConversationStore(db_uri)
-    agent = await create_test_agent(client, name="late-patch")
+    agent = await create_test_agent(client, name=f"finalizer-{outcome_before_patch}")
     parent = store.create_conversation(
         agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
     )
@@ -1072,17 +1140,89 @@ async def test_patch_queued_initial_message_after_release_drained_records_sent(c
         host_id=HOST,
         workspace="/opt/work/project",
         runner_id=RUNNER,
-        labels={SLOT_LABEL: f"admitted@{HOST}@p0@1"},
+        labels={SLOT_LABEL: f"queued@{HOST}@p0"},
     )
-    patched = await client.patch(
-        f"/v1/sessions/{child_row.id}",
-        json={
-            "labels": {
-                "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"})
-            }
-        },
+    app.state.startup_inputs = None
+    monkeypatch.setattr(app.state.host_load_queue, "conversations", store)
+    monkeypatch.setattr(app.state.host_load_queue, "_start", AsyncMock())
+    monkeypatch.setattr(session_choice_runtime, "release_choice", AsyncMock(return_value=True))
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
     )
-    assert patched.status_code == 200, patched.text
-    updated = store.get_conversation(child_row.id)
-    assert updated is not None
-    assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+
+    patch_queued_entered, patch_queued_proceed = asyncio.Event(), asyncio.Event()
+    real_record = tool_dispatch._record_initial_message_outcome
+    captured_outcomes: list[dict] = []
+
+    async def paused_record(server_client, cid, outcome):
+        captured_outcomes.append(outcome)
+        if outcome.get("status") == "queued":
+            patch_queued_entered.set()
+            await patch_queued_proceed.wait()
+        return await real_record(server_client, cid, outcome)
+
+    monkeypatch.setattr(tool_dispatch, "_record_initial_message_outcome", paused_record)
+
+    tool_data = {
+        "id": child_row.id,
+        "agent_id": agent["id"],
+        "agent_name": agent["name"],
+        "status": "idle",
+        "host_id": HOST,
+        "workspace": "/opt/work/project",
+        "startup": {"status": "queued", "reason": "pool_full"},
+        "startup_hold": {"reason": "pool_full", "host_id": HOST, "since": 1},
+    }
+    finalize_task = asyncio.create_task(
+        tool_dispatch._finalize_created_session(
+            tool_data,
+            server_client=client,
+            conversation_id=parent.id,
+            agent_id=agent["id"],
+            title="finalizer-race",
+            publish_event=None,
+            message="held finalizer msg",
+        )
+    )
+    try:
+        await asyncio.wait_for(patch_queued_entered.wait(), 5)
+        assert len(store.list_pending_inputs(child_row.id)) == 1
+        if outcome_before_patch == "released":
+            await app.state.host_load_queue.release(app, child_row.id, HOST)
+        else:
+            store.update_conversation(child_row.id, archived=True)
+            await app.state.host_load_queue.release(app, child_row.id, HOST)
+        assert not store.list_pending_inputs(child_row.id)
+        assert held_host(store.get_conversation(child_row.id)) is None
+        patch_queued_proceed.set()
+        finalized = json.loads(await asyncio.wait_for(finalize_task, 5))
+        assert finalized["initial_message"] == {"status": "queued", "reason": "pool_full"}
+        assert captured_outcomes == [{"status": "queued", "reason": "pool_full"}]
+        updated = store.get_conversation(child_row.id)
+        assert updated is not None
+        persisted = json.loads(updated.labels["omnigent.initial_message"])
+        if outcome_before_patch == "released":
+            assert persisted == {"status": "sent"}
+            assert [
+                event["content"][0]["text"]
+                for event in forwarded
+                if event.get("type") == "message"
+            ] == ["held finalizer msg"]
+        else:
+            assert persisted.get("status") != "sent"
+            assert forwarded == []
+    finally:
+        patch_queued_proceed.set()
+        if not finalize_task.done():
+            await asyncio.gather(finalize_task, return_exceptions=True)
+        subagent_work.unregister_child_session(child_row.id)
+        subagent_work.unregister_subagent_work(child_row.id)
+        await runner.aclose()

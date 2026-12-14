@@ -1334,35 +1334,14 @@ class ManagedStartupInputs:
                     expected=conv.labels.get(STARTUP_LABEL),
                     value="ready",
                 )
-                current_conv = await asyncio.to_thread(
-                    self.conversations.get_conversation, session_id
+                from omnigent.server.host_load_queue import promote_initial_message_sent
+
+                await asyncio.to_thread(
+                    promote_initial_message_sent,
+                    self.conversations,
+                    session_id,
+                    submitted_input_id=item.id,
                 )
-                initial = (
-                    current_conv.labels.get("omnigent.initial_message") if current_conv else None
-                )
-                if initial:
-                    with contextlib.suppress(ValueError):
-                        outcome = json.loads(initial)
-                        if (
-                            isinstance(outcome, dict)
-                            and outcome.get("status") == "queued"
-                            and outcome.get("reason") in {"host_load", "pool_full"}
-                            and not await asyncio.to_thread(
-                                lambda: any(
-                                    pending.status == "failed"
-                                    for pending in self.conversations.list_pending_inputs(
-                                        session_id
-                                    )
-                                )
-                            )
-                        ):
-                            await asyncio.to_thread(
-                                self.conversations.compare_and_set_label,
-                                session_id,
-                                "omnigent.initial_message",
-                                initial,
-                                json.dumps({"status": "sent"}),
-                            )
             return "submitted" if context.submitted else "not_dispatched"
         except asyncio.CancelledError:
             log_delivery(
@@ -1652,6 +1631,25 @@ class ManagedStartupInputs:
                 session_id, [pending_inputs.make_pending_id(session_id, item_id)]
             )
             self._watch_receipt(session_id, item_id)
+        from omnigent.server.host_load_queue import INITIAL_INPUT_ID_LABEL
+
+        tracked_id = conv.labels.get(INITIAL_INPUT_ID_LABEL) if conv is not None else None
+        raw_initial = conv.labels.get("omnigent.initial_message") if conv is not None else None
+        if (
+            tracked_id is not None
+            and raw_initial is not None
+            and any(item.id == tracked_id for item in items)
+        ):
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(raw_initial)
+                if isinstance(parsed, dict) and parsed.get("status") in {"pending", "queued"}:
+                    await asyncio.to_thread(
+                        self.conversations.compare_and_set_label,
+                        session_id,
+                        "omnigent.initial_message",
+                        raw_initial,
+                        json.dumps({"status": "cancelled"}),
+                    )
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
         return cancelled_before_dispatch and not await asyncio.to_thread(

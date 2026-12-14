@@ -24,6 +24,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.util.session_lifecycle import is_session_closed
 
 LABEL = "omnigent.startup.host_load"
+INITIAL_INPUT_ID_LABEL = "omnigent.initial_input_id"
 # Ids per get_conversations call, the store's usual IN-list batch.
 _ROW_BATCH = 500
 _release_session: ContextVar[str | None] = ContextVar("host_load_release", default=None)
@@ -59,6 +60,85 @@ def held_host(conv: Conversation) -> str | None:
 
 def start_allowed(conv: Conversation) -> bool:
     return held_host(conv) is None or _release_session.get() == conv.id
+
+
+def promote_initial_message_sent(
+    conversations: ConversationStore,
+    session_id: str,
+    *,
+    submitted_input_id: str | None = None,
+    was_initial_pending: bool | None = None,
+) -> None:
+    """Promote ``omnigent.initial_message`` to ``sent`` after confirmed submission."""
+    current = conversations.get_conversation(session_id)
+    if current is None:
+        return
+    tracked_id = current.labels.get(INITIAL_INPUT_ID_LABEL)
+    raw = current.labels.get("omnigent.initial_message")
+    if tracked_id is not None:
+        if submitted_input_id is not None:
+            if submitted_input_id != tracked_id:
+                return
+        else:
+            if was_initial_pending is False:
+                return
+            if any(
+                item.id == tracked_id and item.status in ("in_progress", "failed")
+                for item in conversations.list_pending_inputs(session_id)
+            ):
+                return
+        if raw is None:
+            conversations.insert_label_if_absent(
+                session_id,
+                "omnigent.initial_message",
+                json.dumps({"status": "sent"}),
+            )
+            return
+        try:
+            outcome = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(outcome, dict):
+            return
+        status = outcome.get("status")
+        if status == "queued" and outcome.get("reason") not in {"host_load", "pool_full"}:
+            return
+        if status not in ("pending", "queued"):
+            return
+        conversations.compare_and_set_label(
+            session_id,
+            "omnigent.initial_message",
+            raw,
+            json.dumps({"status": "sent"}),
+        )
+        return
+    if not raw:
+        return
+    with contextlib.suppress(ValueError):
+        outcome = json.loads(raw)
+        if (
+            isinstance(outcome, dict)
+            and outcome.get("status") == "queued"
+            and outcome.get("reason") in {"host_load", "pool_full"}
+            and not any(
+                item.status == "failed" for item in conversations.list_pending_inputs(session_id)
+            )
+        ):
+            conversations.compare_and_set_label(
+                session_id,
+                "omnigent.initial_message",
+                raw,
+                json.dumps({"status": "sent"}),
+            )
+
+
+def _initial_input_is_pending(
+    conversations: ConversationStore, session_id: str, tracked_id: str
+) -> bool:
+    return any(
+        item.id == tracked_id and item.status == "in_progress"
+        for item in conversations.list_pending_inputs(session_id)
+    )
 
 
 def require_start_allowed(conv: Conversation) -> None:
@@ -310,6 +390,14 @@ class HostLoadQueue:
         token = _release_session.set(session_id)
         async with inputs.session_barrier(session_id):
             try:
+                tracked_input_id = current.labels.get(INITIAL_INPUT_ID_LABEL)
+                tracked_was_pending = (
+                    await asyncio.to_thread(
+                        _initial_input_is_pending, self.conversations, session_id, tracked_input_id
+                    )
+                    if tracked_input_id is not None
+                    else None
+                )
                 await self._start(app, conv, host, was_queued)
                 delivered = await inputs.deliver_session(app, session_id)
                 if queue_label != SLOT_LABEL:
@@ -330,26 +418,12 @@ class HostLoadQueue:
                     )
                 delivered += await inputs.deliver_session(app, session_id)
                 if delivered > 0:
-                    current = await asyncio.to_thread(
-                        self.conversations.get_conversation, session_id
+                    await asyncio.to_thread(
+                        promote_initial_message_sent,
+                        self.conversations,
+                        session_id,
+                        was_initial_pending=tracked_was_pending,
                     )
-                    raw = current.labels.get("omnigent.initial_message") if current else None
-                    has_failed = await asyncio.to_thread(
-                        lambda: any(
-                            item.status == "failed"
-                            for item in self.conversations.list_pending_inputs(session_id)
-                        )
-                    )
-                    if raw and not has_failed:
-                        with contextlib.suppress(ValueError):
-                            if json.loads(raw).get("status") == "queued":
-                                await asyncio.to_thread(
-                                    self.conversations.compare_and_set_label,
-                                    session_id,
-                                    "omnigent.initial_message",
-                                    raw,
-                                    json.dumps({"status": "sent"}),
-                                )
             except (TimeoutError, httpx.TimeoutException, httpx.TransportError, ConnectionError):
                 _logger.warning(
                     "Host-load release outcome uncertain for session %s", session_id, exc_info=True

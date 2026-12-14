@@ -411,6 +411,7 @@ _SESSION_START_DEADLINE: ContextVar[float | None] = ContextVar(
     "session_start_deadline", default=None
 )
 _INITIAL_MESSAGE_LABEL = "omnigent.initial_message"
+_INITIAL_INPUT_ID_LABEL = "omnigent.initial_input_id"
 _CREATE_ATTEMPT_LABEL = "omnigent.create_attempt"
 _INITIAL_MESSAGE_LABEL_RETRY_DELAY_S = 0.5
 _SESSION_CREATE_DELIVERIES: set[asyncio.Task[str]] = set()
@@ -7037,7 +7038,7 @@ async def _finalize_created_session(
     inherited_host_id: str | None = None,
     timing_started_ns: int | None = None,
 ) -> str:
-    initial_input_id = uuid.uuid4().hex if timing_started_ns is not None else None
+    initial_input_id = uuid.uuid4().hex
 
     def record_timing(stage: str) -> None:
         log_native_input_timing(
@@ -7059,6 +7060,7 @@ async def _finalize_created_session(
                     str(data["id"]),
                     _INITIAL_MESSAGE_LABEL,
                     json.dumps({"status": "pending"}),
+                    extra_labels={_INITIAL_INPUT_ID_LABEL: initial_input_id},
                 )
                 record_timing("pending_stamp_finished")
             result = await _complete_created_session(
