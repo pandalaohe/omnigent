@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   Dialog,
   DialogContent,
@@ -111,7 +112,11 @@ export function SectionBody({
     <div
       ref={body.bodyRef}
       data-testid="sidebar-section-body"
-      className={cn(body.maxHeight !== null && "overflow-y-auto", className)}
+      className={cn(
+        body.maxHeight !== null &&
+          "overflow-y-auto overflow-x-hidden touch-pan-y overscroll-x-none",
+        className,
+      )}
       style={body.maxHeight !== null ? { maxHeight: body.maxHeight } : undefined}
     >
       {children}
@@ -150,8 +155,9 @@ export function SidebarSection({
     headerDrag: HeaderDrag,
   ) => ReactNode;
 }) {
+  const isMobile = useIsMobileViewport();
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const maxHeight = section.maxRows === null ? null : section.maxRows * 29;
+  const maxHeight = isMobile || section.maxRows === null ? null : section.maxRows * 29;
   const options = <SectionOptionsMenu section={section} />;
   const body: SidebarSectionBody = {
     bodyRef,

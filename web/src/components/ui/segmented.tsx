@@ -55,10 +55,10 @@ export function Segmented<T extends string>({
       data-settings-control={settingsControl}
       data-settings-row-field={settingsRowField}
       className={cn(
-        "inline-flex max-w-full rounded-lg bg-muted p-1",
-        (quiet || compact) && "p-0.5",
+        "inline-flex max-w-full flex-wrap rounded-lg bg-muted p-0.5 md:p-1",
+        (quiet || compact) && "p-0.5 md:p-0.5",
         stretch && "flex w-full",
-        fitHeight && "h-6 p-1",
+        fitHeight && "h-6 p-1 md:p-1",
         className,
       )}
     >
@@ -87,12 +87,14 @@ export function Segmented<T extends string>({
             aria-label={option.ariaLabel}
             data-testid={option.testId}
             className={cn(
-              "inline-flex items-center justify-center gap-1.5 rounded-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-60",
+              "relative inline-flex items-center justify-center gap-1.5 rounded-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-60",
               compact
                 ? "min-h-8 min-w-8 px-1.5 text-xs whitespace-nowrap"
                 : cn(
-                    "min-w-11 px-2 text-ui whitespace-normal wrap-anywhere md:px-3",
-                    fitHeight ? "min-h-0" : "min-h-11 md:min-h-8",
+                    "min-w-8 px-2 text-ui whitespace-nowrap md:min-w-11 md:px-3",
+                    fitHeight
+                      ? "min-h-0"
+                      : "min-h-8 max-md:after:absolute max-md:after:inset-x-0 max-md:after:-inset-y-1.5 max-md:after:content-['']",
                   ),
               stretch && "flex-1",
               value === option.value

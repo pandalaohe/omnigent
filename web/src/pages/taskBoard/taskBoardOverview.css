@@ -1456,3 +1456,18 @@
   background: color-mix(in srgb, var(--tb-plan, #0f766e) 12%, transparent);
   white-space: nowrap;
 }
+
+@container (max-width: 620px) {
+  .tb-ov-kpi {
+    padding: 7px 6px 7px 8px;
+  }
+  .tb-ov-kpi-k {
+    font-size: var(--tb-fs-xs, 11px);
+  }
+  .tb-ov-kpi-v {
+    font-size: calc(var(--text-ui) + 3px);
+  }
+  .tb-ov-kpi-s {
+    font-size: var(--tb-fs-xs, 11px);
+  }
+}

@@ -12,7 +12,6 @@ import {
   HistoryIcon,
   LayoutDashboardIcon,
   ListTreeIcon,
-  MenuIcon,
   RefreshCwIcon,
   RouteIcon,
   SettingsIcon,
@@ -24,8 +23,6 @@ import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { toast } from "sonner";
 import { useLocation } from "@/lib/routing";
-import { isFramePath } from "@/lib/boardFrame";
-import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { getCurrentUserId } from "@/lib/identity";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { Spinner } from "@/components/ui/spinner";
@@ -195,7 +192,6 @@ function TaskBoardContent({
   memory: ReturnType<typeof useBoardTabMemory>["state"];
 }) {
   const location = useLocation();
-  const mobile = useIsMobileViewport();
   const queryClient = useQueryClient();
   const [followToggling, setFollowToggling] = useState(false);
   const [docJump, setDocJump] = useState<DocJumpTarget | null>(null);
@@ -759,17 +755,6 @@ function TaskBoardContent({
     >
       <header ref={pageHeader} className="tb-page-header">
         <div className="tb-board-heading">
-          {mobile && !isFramePath(location.pathname) && (
-            <button
-              type="button"
-              className="tb-board-menu tb-ov-btn"
-              aria-label={t("board.openNavigation")}
-              aria-expanded={sidePanel.top?.kind === "sidebar"}
-              onClick={() => sidePanel.openLayer("sidebar", "app")}
-            >
-              <MenuIcon className="size-4" aria-hidden="true" />
-            </button>
-          )}
           <h1>{t("board.title")}</h1>
         </div>
         <nav className="tb-view-tabs" aria-label={t("board.views")}>
@@ -869,7 +854,9 @@ function TaskBoardContent({
             </span>
           )}
           <BoardClock />
-          <BoardAppearanceControls preferences={preferences} update={updatePreferences} />
+          <span className="tb-header-appearance">
+            <BoardAppearanceControls preferences={preferences} update={updatePreferences} />
+          </span>
           <button
             type="button"
             className="tb-gear"
