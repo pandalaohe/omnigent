@@ -3,11 +3,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Host } from "@/hooks/useHosts";
+import type * as UseHostsModule from "@/hooks/useHosts";
 import { ChoiceLinkEditor } from "./ChoiceLinkEditor";
 import type { ChoiceLink } from "./sessionChoiceData";
 
 const catalog = vi.hoisted(() => ({ data: [] as { id: string }[] }));
-vi.mock("@/hooks/useHosts", () => ({ useHostModelOptions: () => catalog }));
+vi.mock("@/hooks/useHosts", async (original) => ({
+  ...(await original<typeof UseHostsModule>()),
+  useHostModelOptions: () => catalog,
+  refreshHostModelOptions: async () => [],
+}));
 afterEach(cleanup);
 beforeEach(() => {
   catalog.data = [{ id: "provider-a/x" }];
