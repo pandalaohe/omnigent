@@ -2474,7 +2474,7 @@ async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
                     content=raw_bytes,
                 )
             )
-            jstore._set_next_position(db_sess, parent_id, next_pos + 1)
+            session_journal_store._set_next_position(db_sess, parent_id, next_pos + 1)
 
         # Grant BOB read access to parent ONLY (not peer_session or Alice's other sessions).
         # Parent child sessions inherit read from parent, while peer_session does NOT.

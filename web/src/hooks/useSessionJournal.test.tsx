@@ -111,7 +111,8 @@ describe("useSessionJournal", () => {
       { kind: "plan", order: "desc", limit: "1" },
       { kind: "status", step: "a", order: "desc", limit: "1" },
       { kind: "status", step: "b", order: "desc", limit: "1" },
-      { kind: "dispatch", order: "desc", limit: "100" },
+      { kind: "dispatch", step: "a", order: "desc", limit: "100" },
+      { kind: "dispatch", step: "b", order: "desc", limit: "100" },
       { kind: "plan_status", order: "desc", limit: "1" },
       { kind: "plan", order: "asc", after: "e0", limit: "1" },
     ]);
@@ -119,7 +120,7 @@ describe("useSessionJournal", () => {
     respond(journalPage(busy.slice(1, 101), { has_more: true }));
     act(() => result.current.loadOlder());
     await waitFor(() => expect(result.current.entries).toHaveLength(105));
-    expect(requestedQueries()[7].get("after")).toBe("e1004");
+    expect(requestedQueries()[8].get("after")).toBe("e1004");
     expect(result.current.entries).toContainEqual(done);
   });
 
@@ -137,7 +138,7 @@ describe("useSessionJournal", () => {
     byKind = {
       plan: journalPage([plan]),
       "status:inspect": journalPage([busy[0]]),
-      dispatch: {
+      "dispatch:inspect": {
         ...journalPage([dispatch]),
         linked_sessions: {
           conv_child_old: {

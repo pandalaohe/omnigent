@@ -1406,23 +1406,25 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
     conversations: SqlAlchemyConversationStore,
     journal: SessionJournalStore,
 ) -> None:
+    child_early = "e" * 32
+    child_missing = "f" * 32
     # A dispatch entry may be written before a plan exists or while upstream steps are incomplete.
     pre_plan = journal.append(
         SESSION,
         "dispatch",
-        {"session_id": "conv_child_early"},
+        {"session_id": child_early},
         idempotency_key="dispatch:early",
         step="build",
     )
     assert pre_plan.created is True
     assert pre_plan.entry.kind == "dispatch"
     assert pre_plan.entry.step == "build"
-    assert pre_plan.entry.content == {"session_id": "conv_child_early"}
+    assert pre_plan.entry.content == {"session_id": child_early}
     assert (
         journal.append(
             SESSION,
             "dispatch",
-            {"session_id": "conv_child_early"},
+            {"session_id": child_early},
             idempotency_key="dispatch:early",
             step="build",
         ).created
@@ -1432,7 +1434,7 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
         journal.append(
             SESSION,
             "dispatch",
-            {"session_id": "conv_child_missing"},
+            {"session_id": child_missing},
             idempotency_key="dispatch:no-step",
         )
 

@@ -6,7 +6,11 @@ import { useContext, useMemo } from "react";
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useOptionalHosts } from "@/hooks/useHosts";
-import { useSessionJournal, type SessionJournalView } from "@/hooks/useSessionJournal";
+import {
+  useExternalLinkedSummaryPolling,
+  useSessionJournal,
+  type SessionJournalView,
+} from "@/hooks/useSessionJournal";
 import { useSessionWorking } from "@/hooks/useSessionWorking";
 import { useOptionalLoadedConversations } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -67,9 +71,7 @@ export function useSessionTasks(
     workflowsEnabled && serverInfo !== "loading" && serverInfo.session_journal === true;
   const { children } = useChildSessions(conversationId ?? null);
   const childIds = useMemo(() => new Set(children.map((child) => child.id)), [children]);
-  const journal = useSessionJournal(conversationId, enabled && journalSupported, {
-    liveChildIds: childIds,
-  });
+  const journal = useSessionJournal(conversationId, enabled && journalSupported);
   const queryClient = useContext(QueryClientContext);
   const { data: currentSession } = useQuery<Session>(
     {
@@ -100,6 +102,14 @@ export function useSessionTasks(
   );
   const entries = journalSupported ? journal.entries : NO_ENTRIES;
   const journalLinked = journalSupported ? journal.linkedSessions : undefined;
+  useExternalLinkedSummaryPolling(
+    conversationId,
+    enabled && journalSupported && journal.hydrated === true,
+    entries,
+    journalLinked,
+    journal.hasOlder,
+    childIds,
+  );
   const plan = useMemo(() => currentPlan(entries), [entries]);
   const activeStepIds = useMemo(
     () => (plan ? new Set(planSteps(plan).map((step) => step.id)) : null),
@@ -119,7 +129,7 @@ export function useSessionTasks(
       nativeCodingAgentForSubagentWrapper(child.labels?.[WRAPPER_LABEL_KEY]) == null &&
       parentIdFromLabels(child.labels) === null,
   );
-  const parentIdentityKnown = queryClient === null || currentSession !== undefined;
+  const parentIdentityKnown = queryClient == null || currentSession !== undefined;
   const isChildSession = Boolean(currentSession?.parentSessionId);
   const isWorkflowPlan = Boolean(planWorkflowId(entries));
   const motherPlan =

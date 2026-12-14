@@ -5,6 +5,7 @@
 // of the plan shows where it stands.
 
 import {
+  QueryClientContext,
   useInfiniteQuery,
   useQuery,
   useQueryClient,
@@ -13,7 +14,7 @@ import {
   type Query,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   fetchJournalEntryPosition,
   fetchJournalPage,
@@ -444,65 +445,14 @@ export function useSessionJournal(
     refetchOnWindowFocus: false,
   });
 
-  const hasActiveExternalLinks = useMemo(() => {
-    const liveChildren = options?.liveChildIds;
-    const runEntries = currentRunEntries(entries);
-    const stepLinks = resolveStepLinks(runEntries);
-    if (stepLinks.size === 0) return false;
-    const activeStepIds = plan ? new Set(planSteps(plan).map((step) => step.id)) : null;
-    const latestStepStatus = new Map<string, string>();
-    for (const entry of runEntries) {
-      if (entry.kind === "status" && entry.step) {
-        const st = statusOf(entry);
-        if (st) latestStepStatus.set(entry.step, st);
-      }
-    }
-    for (const [stepId, ids] of stepLinks) {
-      if (activeStepIds && !activeStepIds.has(stepId)) continue;
-      const st = latestStepStatus.get(stepId);
-      if (st === "done" || st === "failed") continue;
-      for (const sid of ids) {
-        if (sid.startsWith("redacted:")) continue;
-        if (liveChildren?.has(sid)) continue;
-        if (linkedSessions[sid]?.archived === true) continue;
-        return true;
-      }
-    }
-    return false;
-  }, [entries, plan, linkedSessions, options?.liveChildIds]);
-
-  useEffect(() => {
-    if (!active || !hasActiveExternalLinks || query.status !== "success") return;
-    let inFlight = false;
-    const timer = window.setInterval(() => {
-      if (inFlight || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
-        return;
-      }
-      inFlight = true;
-      void (async () => {
-        try {
-          const page = await fetchJournalPage(conversationId!, {
-            order: "desc",
-            limit: PAGE_SIZE,
-          });
-          const key = sessionJournalKey(conversationId);
-          queryClient.setQueryData<JournalData>(key, (prev) =>
-            prev ? withEntries(prev, page.data, page.linked_sessions) : prev,
-          );
-          if (olderExist) {
-            await queryClient.invalidateQueries({
-              queryKey: [...key, "plan-and-statuses"],
-            });
-          }
-        } catch {
-          // Best-effort linked peer summary refresh; next tick retries.
-        } finally {
-          inFlight = false;
-        }
-      })();
-    }, LINKED_SUMMARY_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [active, hasActiveExternalLinks, query.status, conversationId, queryClient, olderExist]);
+  useExternalLinkedSummaryPolling(
+    rawConversationId,
+    options !== undefined && active && query.status === "success",
+    entries,
+    linkedSessions,
+    olderExist,
+    options?.liveChildIds,
+  );
   const error =
     query.error ??
     (olderExist ? planAndStatuses.error : null) ??
@@ -531,6 +481,85 @@ export function useSessionJournal(
       else void reloadNewestPage(queryClient, conversationId);
     },
   };
+}
+
+/**
+ * Periodically refresh journal linked-session summaries when active external
+ * (non-child, unarchived) linked sessions are referenced on open steps.
+ */
+export function useExternalLinkedSummaryPolling(
+  rawConversationId: string | undefined,
+  enabled: boolean,
+  entries: readonly JournalEntry[],
+  linkedSessions: Record<string, LinkedSessionSummaryWire> | undefined,
+  olderExist: boolean,
+  liveChildIds?: ReadonlySet<string>,
+): void {
+  const queryClient = useContext(QueryClientContext);
+  const conversationId =
+    rawConversationId && !isTempConvId(rawConversationId) ? rawConversationId : undefined;
+  const active = enabled && conversationId !== undefined && queryClient != null;
+  const plan = useMemo(() => currentPlan(entries), [entries]);
+
+  const hasActiveExternalLinks = useMemo(() => {
+    if (!active) return false;
+    const runEntries = currentRunEntries(entries);
+    const stepLinks = resolveStepLinks(runEntries);
+    if (stepLinks.size === 0) return false;
+    const activeStepIds = plan ? new Set(planSteps(plan).map((step) => step.id)) : null;
+    const latestStepStatus = new Map<string, string>();
+    for (const entry of runEntries) {
+      if (entry.kind === "status" && entry.step) {
+        const st = statusOf(entry);
+        if (st) latestStepStatus.set(entry.step, st);
+      }
+    }
+    for (const [stepId, ids] of stepLinks) {
+      if (activeStepIds && !activeStepIds.has(stepId)) continue;
+      const st = latestStepStatus.get(stepId);
+      if (st === "done" || st === "failed") continue;
+      for (const sid of ids) {
+        if (sid.startsWith("redacted:")) continue;
+        if (liveChildIds?.has(sid)) continue;
+        if (linkedSessions?.[sid]?.archived === true) continue;
+        return true;
+      }
+    }
+    return false;
+  }, [active, entries, plan, linkedSessions, liveChildIds]);
+
+  useEffect(() => {
+    if (!active || !hasActiveExternalLinks || !queryClient || !conversationId) return;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
+        return;
+      }
+      inFlight = true;
+      void (async () => {
+        try {
+          const page = await fetchJournalPage(conversationId, {
+            order: "desc",
+            limit: PAGE_SIZE,
+          });
+          const key = sessionJournalKey(conversationId);
+          queryClient.setQueryData<JournalData>(key, (prev) =>
+            prev ? withEntries(prev, page.data, page.linked_sessions) : prev,
+          );
+          if (olderExist) {
+            await queryClient.invalidateQueries({
+              queryKey: [...key, "plan-and-statuses"],
+            });
+          }
+        } catch {
+          // Best-effort linked peer summary refresh; next tick retries.
+        } finally {
+          inFlight = false;
+        }
+      })();
+    }, LINKED_SUMMARY_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [active, hasActiveExternalLinks, conversationId, queryClient, olderExist]);
 }
 
 /**

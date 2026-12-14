@@ -2129,7 +2129,10 @@ describe("TasksPanel", () => {
     act(() => {
       qc.setQueryData(["session", "conv"], { id: "conv", parentSessionId: null });
     });
-    expect(await screen.findByText("Queued")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("tasks-row")).toHaveAttribute("data-state", "queued"),
+    );
+    expect(screen.getByText("Linked session unavailable")).toBeInTheDocument();
     cleanup();
 
     // Busy child alone keeps unlinked mother started step queued, and mother manual_receipt hides "I've handled this".
