@@ -246,6 +246,168 @@ def test_a_step_takes_a_status_only_after_its_dependencies_are_done(
     status("next-run-verify", "verify", "started")
 
 
+def test_a_recheck_records_its_result_only_for_the_current_wait(
+    journal: SessionJournalStore,
+) -> None:
+    plan = journal.append(
+        SESSION, "plan", _plan("deploy"), idempotency_key="plan", scheduled_task_run_id=RUN
+    ).entry
+    wait = journal.append(
+        SESSION,
+        "status",
+        {
+            "status": "needs_input",
+            "text": "Release the deploy in VPS",
+            "user_action": "manual_receipt",
+            "message_id": "msg_123",
+        },
+        idempotency_key="wait",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    ).entry
+    assert wait.content["user_action"] == "manual_receipt"
+    assert wait.content["message_id"] == "msg_123"
+
+    for wrong_id in ("f" * 32, plan.id):
+        with pytest.raises(InvalidJournalEntryError, match="current wait for this step"):
+            journal.append(
+                SESSION,
+                "status",
+                {"status": "done", "text": "Released", "recheck_of": wrong_id},
+                idempotency_key="recheck-missing",
+                step="deploy",
+                scheduled_task_run_id=RUN,
+            )
+
+    result = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait.id},
+        idempotency_key="recheck",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    )
+    assert result.created is True
+    assert result.entry.content["recheck_of"] == wait.id
+    retry = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait.id},
+        idempotency_key="recheck",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    )
+    assert retry.created is False and retry.entry == result.entry
+
+    resumed = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait.id},
+        idempotency_key="new-call",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    )
+    assert not resumed.created and resumed.entry == result.entry
+    # A different outcome cannot overwrite the accepted result.
+    with pytest.raises(InvalidJournalEntryError, match="no longer current"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "started", "recheck_of": wait.id},
+            idempotency_key="recheck-again",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+    with pytest.raises(InvalidJournalEntryError, match="must name a needs_input wait"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "started", "recheck_of": result.entry.id},
+            idempotency_key="recheck-result",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+
+
+def test_a_retry_wait_is_a_checked_transition(journal: SessionJournalStore) -> None:
+    action = {"status": "needs_input", "text": "Check the file", "user_action": "manual_receipt"}
+    with pytest.raises(InvalidJournalEntryError, match="current plan"):
+        journal.append(SESSION, "status", action, idempotency_key="orphan", step="check")
+    journal.append(SESSION, "plan", _plan("check"), idempotency_key="plan")
+    wait = journal.append(SESSION, "status", action, idempotency_key="wait").entry
+    retry = journal.append(
+        SESSION, "status", {**action, "recheck_of": wait.id}, idempotency_key="retry"
+    ).entry
+    assert retry.id != wait.id
+    with pytest.raises(InvalidJournalEntryError, match="no longer current"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "done", "text": "OK", "recheck_of": wait.id},
+            idempotency_key="raced",
+        )
+    assert journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "OK", "recheck_of": retry.id},
+        idempotency_key="settled",
+    ).created
+
+
+def test_a_recheck_stays_in_the_current_plan_run_and_step(
+    journal: SessionJournalStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    session = conversations.create_conversation().id
+    journal.append(
+        session,
+        "plan",
+        _plan("deploy", "verify"),
+        idempotency_key="plan",
+        scheduled_task_run_id=RUN,
+    )
+    waits = {
+        step: journal.append(
+            session,
+            "status",
+            {"status": "needs_input", "text": step, "user_action": "reply_only"},
+            idempotency_key=f"wait-{step}",
+            step=step,
+            scheduled_task_run_id=RUN,
+        ).entry
+        for step in ("deploy", "verify")
+    }
+
+    with pytest.raises(InvalidJournalEntryError, match="current wait for this step"):
+        journal.append(
+            session,
+            "status",
+            {"status": "done", "text": "Done", "recheck_of": waits["verify"].id},
+            idempotency_key="wrong-step",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+    with pytest.raises(InvalidJournalEntryError, match="from another run"):
+        journal.append(
+            session,
+            "status",
+            {"status": "done", "text": "Done", "recheck_of": waits["deploy"].id},
+            idempotency_key="wrong-run",
+            step="deploy",
+            scheduled_task_run_id="b" * 32,
+        )
+
+    journal.append(session, "plan", _plan("verify"), idempotency_key="replan")
+    with pytest.raises(InvalidJournalEntryError, match="isn't in the current plan"):
+        journal.append(
+            session,
+            "status",
+            {"status": "done", "text": "Done", "recheck_of": waits["deploy"].id},
+            idempotency_key="superseded-plan",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+
+
 def test_an_append_to_a_missing_session_writes_nothing(
     db_uri: str, journal: SessionJournalStore
 ) -> None:

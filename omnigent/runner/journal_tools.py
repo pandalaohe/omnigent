@@ -224,7 +224,13 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_note":
         return {"kind": "note", "content": normalize_note(args.get("body")), "step": step}
     if tool_name == "sys_journal_write_status":
-        content = normalize_status(args.get("status"), text=args.get("text"))
+        content = normalize_status(
+            args.get("status"),
+            text=args.get("text"),
+            user_action=args.get("user_action"),
+            message_id=args.get("message_id"),
+            recheck_of=args.get("recheck_of"),
+        )
         return {"kind": "status", "content": content, "step": step}
     clear = args.get("clear")
     if clear is not None:
@@ -421,8 +427,10 @@ async def _request_input(
     url = f"{_journal_url(conversation_id)}/input-requests"
     elicitation_id = workflow_elicitation_id(conversation_id, body["idempotency_key"])
     asked = asyncio.Event()
+    wait_id = ""
 
     async def publish_question() -> None:
+        nonlocal wait_id
         response = await _post_with_retries(server_client, url, body, conversation_id)
         if isinstance(response, str):
             raise _InputRequestFailed(_error(f"{tool_name} failed: {response}"))
@@ -435,6 +443,7 @@ async def _request_input(
         requested = response.json()
         if requested["elicitation_id"] != elicitation_id:
             raise _InputRequestFailed(_error(f"{tool_name}: unexpected question ID from server"))
+        wait_id = requested["entry"]["id"]
         _publish(publish_event, conversation_id, requested["entry"])
         asked.set()
 
@@ -467,6 +476,7 @@ async def _request_input(
             step=step,
             questions=questions,
             elicitation_id=elicitation_id,
+            wait_id=wait_id,
         )
         # No turn waits on it now, so the session's messages flow as usual.
         pending_approvals.detach(elicitation_id, conversation_id)
@@ -500,7 +510,11 @@ async def _request_input(
             }
         )
     return json.dumps(
-        {"answered": True, "answers": answers_from_content(questions, verdict.content)},
+        {
+            "answered": True,
+            "answers": answers_from_content(questions, verdict.content),
+            "recheck_of": wait_id,
+        },
         ensure_ascii=False,
     )
 
@@ -513,6 +527,7 @@ def _deliver_answer_as_message(
     step: str,
     questions: list[dict[str, Any]],
     elicitation_id: str,
+    wait_id: str,
 ) -> None:
     """Once a still-open question is answered or dismissed, tell its session in a message."""
     from omnigent.runner.app import get_current_turn_stamp
@@ -533,7 +548,7 @@ def _deliver_answer_as_message(
                 return
             if verdict.timed_out:
                 return
-            notice = _answer_notice(step, questions, verdict)
+            notice = _answer_notice(step, questions, verdict, wait_id)
             for delay_s in _ANSWER_REDELIVERY_DELAYS_S:
                 generation = pending_approvals.current_server_generation()
                 if await _deliver_subagent_wake_post(
@@ -571,7 +586,7 @@ def _deliver_answer_as_message(
 
 
 def _answer_notice(
-    step: str, questions: list[dict[str, Any]], verdict: pending_approvals.Verdict
+    step: str, questions: list[dict[str, Any]], verdict: pending_approvals.Verdict, wait_id: str
 ) -> str:
     """The message that brings a question's late answer, or its dismissal, to the agent."""
     if not verdict.approved:
@@ -583,8 +598,8 @@ def _answer_notice(
     for item in answers_from_content(questions, verdict.content):
         lines += [f"Q: {item['question']}", f"A: {item['answer'] or '(no answer)'}"]
     lines.append(
-        "Write the task's next status: started to resume it, done for an approval given, "
-        "failed for one refused. Then go on with the plan."
+        f"Check this wait once if still current. Record the result with recheck_of={wait_id} "
+        "before continuing."
     )
     return "\n".join(lines)
 
@@ -650,6 +665,8 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
     if kind == "status":
         status = str(content.get("status"))
         text = f": {content['text']}" if content.get("text") else ""
+        if status == "needs_input":
+            head += f" wait {entry['id']}"
         return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}"
     if kind == "note":
         first, _, rest = str(content.get("body", "")).partition("\n")

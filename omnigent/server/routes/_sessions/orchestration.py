@@ -5247,6 +5247,8 @@ async def _persist_elicitation_answer(
         answers.append({"question": text, "answer": answer})
     actor = (result.meta or {}).get("omnigent_answered_by")
     payload = {"elicitation_id": elicitation_id, "action": result.action, "answers": answers}
+    if params.get("phase") == "workflow_request_input" and params.get("journal_entry_id"):
+        payload["journal_entry_id"] = params["journal_entry_id"]
     if actor is not None:
         payload["answered_by"] = actor
     text = "[System: Question answered]\n" + json.dumps(payload, ensure_ascii=False)
@@ -5282,6 +5284,14 @@ async def _persist_elicitation_answer(
         ),
         stable_id=stable_id,
     )
+    # Only this server-owned path stamps a receipt, after validation has stripped
+    # any client-provided delivery metadata from new messages.
+    if result.action == "accept" and "journal_entry_id" in payload:
+        assert isinstance(item.data, MessageData)
+        item.data.workflow_receipt = {
+            "journal_entry_id": params["journal_entry_id"],
+            "elicitation_id": elicitation_id,
+        }
     persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
     if persisted and not persisted[0].deduplicated:
         _publish_external_conversation_item(session_id, persisted[0])

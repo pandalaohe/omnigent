@@ -474,6 +474,10 @@ class MessageData(BaseModel):
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # The web send proved delivered by this native transcript item.
     web_stable_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Server-authored linkage on a persisted accepted workflow answer.
+    workflow_receipt: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     startup_options: StartupInputOptions | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1080,8 +1084,12 @@ class NewConversationItem(BaseModel):
         _validate_type_matches_data(self.type, self.data)
         self.recovery_prompt_echo = None
         # Only the server can establish this link, after matching pending input.
-        if isinstance(self.data, MessageData) and self.data.web_stable_id is not None:
-            self.data = self.data.model_copy(update={"web_stable_id": None})
+        if isinstance(self.data, MessageData) and (
+            self.data.web_stable_id is not None or self.data.workflow_receipt is not None
+        ):
+            self.data = self.data.model_copy(
+                update={"web_stable_id": None, "workflow_receipt": None}
+            )
         if isinstance(self.data, ErrorData) and (
             self.data.delivery_attempt_id is not None or self.data.input_stable_id is not None
         ):

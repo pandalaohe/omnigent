@@ -1,6 +1,7 @@
 // The Tasks tab: where the session's tasks stand, one row each. Tasks are a
 // plan's steps, or the agent's own task list when the session has no plan.
 
+import { createPortal } from "react-dom";
 import {
   Fragment,
   lazy,
@@ -52,6 +53,9 @@ import { useNow } from "@/hooks/useNow";
 import { useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import { usePlanStopping } from "@/hooks/usePlanStopping";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
+import { TASK_COUNT_COLOR, unfinishedLabel } from "@/hooks/useTaskCount";
+import { useTaskWaits, type TaskWait } from "@/hooks/useTaskWaits";
+import { useMobilePanelHeaderTarget } from "./MobilePanelDrawer";
 import { pendingWorkflowQuestions } from "@/lib/blocks";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { markdownPreviewText } from "@/lib/markdownPreviewText";
@@ -620,6 +624,7 @@ const ROW_ICON_BUTTON =
 
 function StepRow({
   item,
+  wait,
   last,
   entries,
   names,
@@ -631,6 +636,7 @@ function StepRow({
   nativeMarkerIds,
 }: {
   item: StepProgress;
+  wait?: TaskWait;
   last: boolean;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
@@ -648,22 +654,25 @@ function StepRow({
 }) {
   const [open, setOpen] = useState(false);
   const blocked = (failedNames?.length ?? 0) > 0;
-  const detail = stepDetail(item, pending, failedNames);
+  const reviewing = wait?.receipt === "accepted";
+  const detail = reviewing ? "Awaiting verification" : stepDetail(item, pending, failedNames);
   const waiting = item.state === "waiting";
   const emphasized =
     item.state === "running" || item.state === "needs_input" || item.state === "failed";
   // A click goes to the task's marker in the chat; one that hasn't started has none.
-  const target = taskMarkerTarget(item);
+  const target = wait?.target ?? taskMarkerTarget(item);
   const markerId = item.native && target && !nativeMarkerIds.has(target) ? null : target;
   // The agent's own tasks have no history to open.
   const hasHistory = !item.native;
   const tint = flash
     ? "bg-session-active/12"
-    : item.state === "running"
-      ? "bg-session-active/[0.06]"
-      : item.state === "needs_input"
-        ? "bg-brand-accent/[0.06]"
-        : undefined;
+    : reviewing
+      ? undefined
+      : item.state === "running"
+        ? "bg-session-active/[0.06]"
+        : item.state === "needs_input"
+          ? "bg-brand-accent/[0.06]"
+          : undefined;
   const rowClassName = cn(
     "grid min-w-0 flex-1 grid-cols-[18px_minmax(0,1fr)_auto] items-start gap-x-3 rounded-lg px-2 py-1.5 text-left",
     markerId &&
@@ -672,7 +681,11 @@ function StepRow({
   const content = (
     <>
       <span className="pt-[3px]">
-        <StepGlyph state={item.state} blocked={blocked} />
+        {reviewing ? (
+          <ClockIcon aria-hidden className="size-4 text-muted-foreground" />
+        ) : (
+          <StepGlyph state={item.state} blocked={blocked} />
+        )}
       </span>
       <span className="min-w-0">
         <span
@@ -716,7 +729,10 @@ function StepRow({
         {markerId ? (
           <button
             type="button"
-            onClick={() => onShowInChat(markerId)}
+            onClick={() => {
+              wait?.open();
+              onShowInChat(markerId);
+            }}
             className={rowClassName}
             title="Show in the chat"
             data-testid="tasks-row-show-in-chat"
@@ -750,6 +766,36 @@ function StepRow({
           </button>
         )}
       </div>
+      {wait && !reviewing && (
+        <div className="flex flex-wrap items-center gap-2 pl-[38px] text-sm">
+          {wait.report && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={wait.receipt === "sending"}
+              onClick={() => void wait.report?.()}
+            >
+              {wait.receipt === "sending" ? "Sending…" : "I've handled this"}
+            </Button>
+          )}
+          {wait.receipt === "failed" && (
+            <span role="alert" className="text-destructive">
+              Send failed. Try again.
+            </span>
+          )}
+          {wait.missing && (
+            <span role="status">
+              {wait.form ? (
+                <Link to="/inbox" className="text-link underline">
+                  Original message unavailable. Open Inbox
+                </Link>
+              ) : (
+                "Original message unavailable. Reply in chat."
+              )}
+            </span>
+          )}
+        </div>
+      )}
       {open && (
         <div className="pr-2 pl-[38px]">
           <StepHistory step={item.step} entries={entries} names={names} />
@@ -892,6 +938,7 @@ export function ProgressStrip({
   fromPlan,
   onSelect,
   menuActionFor,
+  cardsAbove = false,
 }: {
   progress: readonly StepProgress[];
   /** Whether the tasks are a plan's steps, the only tasks that say what they wait on. */
@@ -899,6 +946,8 @@ export function ProgressStrip({
   onSelect: (stepId: string) => void;
   /** What a task's card offers in its ⋯ menu, as its row's menu does; none when absent. */
   menuActionFor?: (item: StepProgress) => TaskMenuAction | undefined;
+  /** Keep the path from the sticky header to the task rows clear. */
+  cardsAbove?: boolean;
 }) {
   const names = new Map(progress.map((item) => [item.step.id, item.step.name]));
   const done = new Set(
@@ -931,8 +980,11 @@ export function ProgressStrip({
   // is open, which keeps that card up while the pointer is in the menu.
   const [cardStep, setCardStep] = useState<string | null>(null);
   const [menuStep, setMenuStep] = useState<string | null>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const [cardMaxHeight, setCardMaxHeight] = useState<number>();
   return (
     <div
+      ref={strip}
       className={cn(
         "relative flex h-4 items-center",
         // A plan's strip keeps room above it for the hover arcs.
@@ -982,9 +1034,14 @@ export function ProgressStrip({
           <HoverCard
             key={stepId}
             open={cardStep === stepId || menuStep === stepId}
-            onOpenChange={(open) =>
-              setCardStep((current) => (open ? stepId : current === stepId ? null : current))
-            }
+            onOpenChange={(open) => {
+              // Fit even long details above the strip so Radix won't flip onto the first row.
+              if (open && cardsAbove && strip.current) {
+                // Reserve the 8px side offset and 4px of space at the viewport edge.
+                setCardMaxHeight(Math.max(0, strip.current.getBoundingClientRect().top - 12));
+              }
+              setCardStep((current) => (open ? stepId : current === stepId ? null : current));
+            }}
             // Once one card shows, moving along the strip shows the next at once.
             openDelay={cardStep === null ? 100 : 0}
             closeDelay={100}
@@ -1011,10 +1068,14 @@ export function ProgressStrip({
               </button>
             </HoverCardTrigger>
             <HoverCardContent
-              side="bottom"
+              side={cardsAbove ? "top" : "bottom"}
               sideOffset={8}
+              style={{ maxHeight: cardMaxHeight }}
               // break-words would let a long path or command set the text's width past the card.
-              className="flex w-fit max-w-72 flex-col items-start gap-1 wrap-anywhere px-3 py-2 text-sm"
+              className={cn(
+                "flex w-fit max-w-72 flex-col items-start gap-1 wrap-anywhere px-3 py-2 text-sm",
+                cardsAbove && "overflow-y-auto [&>*]:shrink-0",
+              )}
               data-testid="tasks-progress-card"
             >
               <TaskCardDetails
@@ -1169,6 +1230,7 @@ export function TasksLegend() {
  * the rest scrolls, with a hairline under it once something scrolls beneath.
  */
 function TasksHeader({
+  reviewing,
   plan,
   workflowId,
   progress,
@@ -1182,6 +1244,7 @@ function TasksHeader({
   stopping = false,
   onOpenGraph,
 }: {
+  reviewing: number;
   plan: JournalEntry | null;
   /** The saved workflow the plan came from, or null. */
   workflowId: string | null;
@@ -1203,6 +1266,9 @@ function TasksHeader({
   onOpenGraph?: () => void;
 }) {
   const tally = planTally(progress);
+  tally.needs_input -= reviewing;
+  const short = unfinishedLabel({ plan, progress });
+  const mobileTitle = useMobilePanelHeaderTarget()?.title;
   const updatedAt = Math.max(
     plan?.created_at ?? 0,
     ...progress.map((item) => item.status?.created_at ?? 0),
@@ -1340,28 +1406,45 @@ function TasksHeader({
         )}
         {!name && <h3 className="sr-only">Tasks</h3>}
         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-ui leading-6">
-          <span className="font-medium" data-testid="tasks-summary">
-            {allDone
-              ? `All ${progress.length} tasks completed`
-              : `${tally.done} / ${progress.length} completed`}
-          </span>
-          {extras.map((extra) => (
-            <span key={extra.state} className="text-sm text-muted-foreground">
-              ·{" "}
-              <span className={cn("font-medium", extra.className)}>
-                {extra.text(tally[extra.state])}
+          {short &&
+            mobileTitle &&
+            createPortal(
+              <span data-mobile-panel-title className={cn("font-medium text-ui", TASK_COUNT_COLOR)}>
+                {short}
+              </span>,
+              mobileTitle,
+            )}
+          {short ? (
+            <span className={cn("font-medium", TASK_COUNT_COLOR)} data-testid="tasks-summary">
+              {short}
+            </span>
+          ) : (
+            <>
+              <span className="font-medium" data-testid="tasks-summary">
+                {allDone
+                  ? `All ${progress.length} tasks completed`
+                  : `${tally.done} / ${progress.length} completed`}
               </span>
-            </span>
-          ))}
-          {paused && (
-            <span className="text-sm text-muted-foreground" data-testid="tasks-paused">
-              · <span className="font-medium text-foreground">{paused}</span>
-            </span>
+              {extras.map((extra) => (
+                <span key={extra.state} className="text-sm text-muted-foreground">
+                  ·{" "}
+                  <span className={cn("font-medium", extra.className)}>
+                    {extra.text(tally[extra.state])}
+                  </span>
+                </span>
+              ))}
+              {paused && (
+                <span className="text-sm text-muted-foreground" data-testid="tasks-paused">
+                  · <span className="font-medium text-foreground">{paused}</span>
+                </span>
+              )}
+            </>
           )}
           <TasksLegend />
         </div>
       </div>
       <ProgressStrip
+        cardsAbove
         progress={progress}
         fromPlan={plan !== null}
         onSelect={onSelect}
@@ -1373,6 +1456,10 @@ function TasksHeader({
 
 function TaskList({
   progress,
+  waits,
+  fold,
+  expanded,
+  onToggle,
   entries,
   names,
   flashStep,
@@ -1381,6 +1468,10 @@ function TaskList({
   nativeMarkerIds,
 }: {
   progress: readonly StepProgress[];
+  waits: Map<string, TaskWait>;
+  fold: "none" | "inline" | "end";
+  expanded: boolean;
+  onToggle: () => void;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
   flashStep: string | null;
@@ -1393,27 +1484,53 @@ function TaskList({
   const done = new Set(
     progress.filter((item) => item.state === "done").map((item) => item.step.id),
   );
+  const pinned = progress.filter((item) => waits.has(item.step.id));
+  const others = progress.filter(
+    (item) =>
+      !waits.has(item.step.id) &&
+      (item.state !== "done" || fold === "none" || (expanded && fold === "inline")),
+  );
+  const visible = [...pinned, ...others];
+  const rows = (items: readonly StepProgress[]) =>
+    items.map((item, index) => (
+      <StepRow
+        key={item.step.id}
+        item={item}
+        wait={waits.get(item.step.id)}
+        last={index === items.length - 1}
+        entries={entries}
+        names={names}
+        flash={flashStep === item.step.id}
+        onShowInChat={onShowInChat}
+        menuAction={menuActionFor(item)}
+        nativeMarkerIds={nativeMarkerIds}
+        pending={item.step.depends_on
+          .filter((id) => !done.has(id))
+          .map((id) => names.get(id) ?? id)}
+        failedNames={blocked.get(item.step.id)?.map((id) => names.get(id) ?? id)}
+      />
+    ));
   return (
     <section aria-label="Tasks">
-      <ol className="flex flex-col">
-        {progress.map((item, index) => (
-          <StepRow
-            key={item.step.id}
-            item={item}
-            last={index === progress.length - 1}
-            entries={entries}
-            names={names}
-            flash={flashStep === item.step.id}
-            onShowInChat={onShowInChat}
-            menuAction={menuActionFor(item)}
-            nativeMarkerIds={nativeMarkerIds}
-            pending={item.step.depends_on
-              .filter((id) => !done.has(id))
-              .map((id) => names.get(id) ?? id)}
-            failedNames={blocked.get(item.step.id)?.map((id) => names.get(id) ?? id)}
-          />
-        ))}
-      </ol>
+      <ol className="flex flex-col">{rows(visible)}</ol>
+      {fold !== "none" && done.size > 0 && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={onToggle}
+          className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted"
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-4", expanded && "rotate-90")} />
+          {fold === "end"
+            ? `Completed (${done.size})`
+            : expanded
+              ? `Hide completed (${done.size})`
+              : `Show completed (${done.size})`}
+        </button>
+      )}
+      {expanded && fold === "end" && (
+        <ol className="flex flex-col">{rows(progress.filter((item) => item.state === "done"))}</ol>
+      )}
     </section>
   );
 }
@@ -1446,6 +1563,22 @@ export function TasksPanel({
 }) {
   const tasks = useSessionTasks(conversationId, active);
   const { journal, plan, progress } = tasks;
+  const sendReceipt = useSessionTasksActions((state) => state.sendReceipt[conversationId]);
+  const { waits } = useTaskWaits(conversationId, tasks, sendReceipt);
+  const fold = !plan || progress.length <= 8 ? "none" : progress.length > 50 ? "end" : "inline";
+  const boundary = journal.entries.findLast(
+    (entry) => entry.kind === "plan_status" || entry.content.cleared === true,
+  );
+  const group = JSON.stringify([
+    conversationId,
+    boundary?.id,
+    plan?.scheduled_task_run_id,
+    fold,
+    active,
+  ]);
+  const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
+  if (expandedGroup !== null && expandedGroup !== group) setExpandedGroup(null);
+  const expanded = expandedGroup === group;
   const startWorkflow = useSessionTasksActions((state) => state.startWorkflow[conversationId]);
   const saveWorkflow = useSessionTasksActions((state) => state.saveWorkflow[conversationId]);
   const taskAction = useSessionTasksActions((state) => state.taskAction[conversationId]);
@@ -1483,6 +1616,14 @@ export function TasksPanel({
   const taskToShow = useSessionTasksActions((state) => state.taskToShow);
   useEffect(() => {
     if (!active || !showPlan || taskToShow?.conversationId !== conversationId) return;
+    if (
+      fold !== "none" &&
+      !expanded &&
+      progress.some((item) => item.step.id === taskToShow.stepId && item.state === "done")
+    ) {
+      setExpandedGroup(group);
+      return;
+    }
     let frame = 0;
     let attempts = 0;
     const attempt = () => {
@@ -1496,7 +1637,7 @@ export function TasksPanel({
     };
     frame = requestAnimationFrame(attempt);
     return () => cancelAnimationFrame(frame);
-  }, [active, showPlan, taskToShow, conversationId, jumpToStep]);
+  }, [active, showPlan, taskToShow, conversationId, jumpToStep, expanded, group, fold, progress]);
   const [graphOpen, setGraphOpen] = useState(false);
   // The panel stays mounted across sessions, so a switch closes the graph rather than hiding it.
   const [graphConversationId, setGraphConversationId] = useState(conversationId);
@@ -1541,6 +1682,12 @@ export function TasksPanel({
   // The agent can't read a message while it waits on a task's question, so that
   // task's Continue shows the question instead.
   const menuActionFor = (item: StepProgress) => {
+    const wait = waits.get(item.step.id);
+    if (wait) {
+      if (wait.receipt === "accepted" && !tasks.sessionWorking && continuePlan)
+        return { action: "continue" as const, onSelect: () => continuePlan(planName(plan)) };
+      return undefined;
+    }
     const menuAction = taskMenuAction(item, taskAction, stopActiveWork);
     const questionId = item.state === "needs_input" ? questions.get(item.step.id) : undefined;
     return menuAction && questionId
@@ -1608,12 +1755,16 @@ export function TasksPanel({
         ) : (
           <>
             <TasksHeader
+              reviewing={[...waits.values()].filter((wait) => wait.receipt === "accepted").length}
               plan={plan}
               workflowId={workflowId}
               progress={progress}
               paused={tasks.paused}
               stuck={stuck}
-              onSelect={jumpToStep}
+              onSelect={(stepId) => {
+                if (!jumpToStep(stepId))
+                  useSessionTasksActions.setState({ taskToShow: { conversationId, stepId } });
+              }}
               onSaveWorkflow={
                 saveWorkflow && plan ? () => saveWorkflow(planName(plan) ?? "") : undefined
               }
@@ -1625,6 +1776,10 @@ export function TasksPanel({
             />
             <TaskList
               progress={progress}
+              waits={waits}
+              fold={fold}
+              expanded={expanded}
+              onToggle={() => setExpandedGroup(expanded ? null : group)}
               entries={entries}
               names={names}
               flashStep={flashStep}

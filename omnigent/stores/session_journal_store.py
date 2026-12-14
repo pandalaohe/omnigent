@@ -451,6 +451,32 @@ class SessionJournalStore:
             )
         ).scalar_one_or_none()
 
+    def _require_current_recheck_wait(
+        self,
+        session: Session,
+        conversation_id: str,
+        wait_id: str,
+        *,
+        step: str,
+        scheduled_task_run_id: str | None,
+        steps: list[dict[str, Any]],
+        boundary_position: int | None,
+    ) -> None:
+        """Compare inside the append's session-head lock, before recording the result."""
+        if not any(item["id"] == step for item in steps):
+            raise InvalidJournalEntryError(
+                f"recheck_of names a wait for step {step!r}, which isn't in the current plan"
+            )
+        latest = self._newest_status_row(
+            session, conversation_id, step, start_position=boundary_position
+        )
+        if latest is None or latest.id != wait_id:
+            raise InvalidJournalEntryError("recheck_of must name the current wait for this step")
+        if latest.scheduled_task_run_id != scheduled_task_run_id:
+            raise InvalidJournalEntryError("recheck_of names a wait from another run")
+        if self._entries([latest])[0].content.get("status") != "needs_input":
+            raise InvalidJournalEntryError("recheck_of must name a needs_input wait")
+
     def append(
         self,
         conversation_id: str,
@@ -504,6 +530,10 @@ class SessionJournalStore:
             if kind == "plan":
                 raise InvalidJournalEntryError("a plan names no step; its steps are in the graph")
             step = normalize_step_id(step)
+        recheck_of = fields.get("recheck_of") if kind == "status" else None
+        if recheck_of is not None:
+            # A resumed agent may retry the same evidence check with a new tool call ID.
+            idempotency_key = f"recheck:{recheck_of}"
         clearing = kind == "plan" and is_cleared_plan(fields)
         if workflow_id is not None:
             if kind != "plan":
@@ -539,6 +569,19 @@ class SessionJournalStore:
                     raise InvalidJournalEntryError(
                         "idempotency_key was already used for a different kind of entry"
                     )
+                if recheck_of is not None:
+                    saved = self._entries([earlier])[0]
+                    previous_fields = {
+                        k: v for k, v in saved.content.items() if k != "graph_revision"
+                    }
+                    if (
+                        previous_fields != fields
+                        or saved.scheduled_task_run_id != scheduled_task_run_id
+                        or (step is not None and saved.step != step)
+                    ):
+                        raise InvalidJournalEntryError(
+                            "recheck_of names a wait that is no longer current"
+                        )
                 return earlier, False, None, False
             entry_text, entry_content = stored, fields
             run_started_text = None
@@ -647,6 +690,26 @@ class SessionJournalStore:
                 )
                 if entry_step is None:
                     entry_step = self._default_step(steps)
+                if fields.get("user_action") and not any(
+                    item["id"] == entry_step for item in steps or []
+                ):
+                    raise InvalidJournalEntryError(
+                        "user_action requires a step in the current plan"
+                    )
+                if recheck_of is not None:
+                    if steps is None:
+                        raise InvalidJournalEntryError(
+                            "recheck_of requires an active current plan"
+                        )
+                    self._require_current_recheck_wait(
+                        session,
+                        conversation_id,
+                        recheck_of,
+                        step=entry_step,
+                        scheduled_task_run_id=scheduled_task_run_id,
+                        steps=steps,
+                        boundary_position=boundary.position if boundary is not None else None,
+                    )
                 waiting = self._unfinished_dependencies(
                     session,
                     conversation_id,

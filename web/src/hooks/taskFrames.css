@@ -1,0 +1,19 @@
+[data-message-id][data-task-wait] {
+  outline: 2px solid var(--color-red-500, #ef4444);
+  outline-offset: -2px;
+  border-radius: 0.5rem;
+  padding: 0.5rem;
+}
+
+[data-message-id][data-task-wait]::before {
+  content: attr(data-task-wait);
+  display: block;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--color-red-600, #dc2626);
+}
+
+.dark [data-message-id][data-task-wait]::before {
+  color: var(--color-red-400, #f87171);
+}

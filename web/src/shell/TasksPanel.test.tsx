@@ -30,6 +30,7 @@ import {
   registerStartWorkflow,
   registerStopWork,
   registerTaskAction,
+  registerTaskReceipt,
   useSessionTasksActions,
 } from "@/store/sessionTasksActions";
 import { journalEntry, journalPlan } from "@/test/journalFixtures";
@@ -183,6 +184,111 @@ afterEach(() => {
 });
 
 describe("TasksPanel", () => {
+  it("folds only completed plan steps, resets on band changes and keeps large plans unfinished first", () => {
+    const steps = Array.from({ length: 60 }, (_, index): [string] => [`task-${index}`]);
+    const plan = (size: number) =>
+      showJournal([
+        journalPlan(0, ...steps.slice(0, size)),
+        status(1, "task-0", "done"),
+        status(2, "task-1", "failed"),
+      ]);
+    plan(8);
+    const { rerender } = renderPanel();
+    const resize = (size: number) => {
+      plan(size);
+      rerender(<TasksPanel conversationId="conv" active />);
+    };
+    const order = () => screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId);
+    expect(order()).toHaveLength(8);
+    resize(9);
+    expect(order()).toHaveLength(8);
+    fireEvent.click(screen.getByText("Show completed (1)"));
+    expect(order()[0]).toBe("task-0");
+    resize(8);
+    expect(screen.queryByRole("button", { name: /Show completed|Hide completed/ })).toBeNull();
+    resize(50);
+    expect(order()).toHaveLength(49);
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("1 / 50 completed");
+    resize(51);
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("Unfinished 50");
+    resize(60);
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("Unfinished 59");
+    expect(order()[0]).toBe("task-1");
+    fireEvent.click(screen.getByText("Completed (1)"));
+    expect(order().at(-1)).toBe("task-0");
+  });
+
+  it("pins only an exact own workflow question and drops its action on accepted response", () => {
+    showJournal([journalPlan(0, ["first"], ["review"]), status(10, "review", "needs_input")]);
+    const question = {
+      type: "elicitation",
+      phase: "workflow_request_input",
+      elicitationId: "card",
+      status: "pending",
+      journalStep: "review",
+      journalEntryId: "e10",
+    };
+    const bind = (extra: object) =>
+      setSession({
+        blocks: [{ ...question, ...extra }] as unknown as ConversationState["blocks"],
+        loadingConversation: false,
+      });
+    bind({ journalEntryId: "old" });
+    renderPanel();
+    const first = () => screen.getAllByTestId("tasks-row")[0]!;
+    expect(first().dataset.stepId).toBe("first");
+    bind({ targetSessionId: "child" });
+    expect(first().dataset.stepId).toBe("first");
+    bind({});
+    expect(first().dataset.stepId).toBe("review");
+    fireEvent.click(within(first()).getByTestId("tasks-row-show-in-chat"));
+    expect(screen.getByTestId("search").textContent).toContain("message=card");
+    bind({ status: "responded", response: { action: "accept" } });
+    expect(within(first()).getByText("Awaiting verification")).toBeTruthy();
+    expect(screen.queryByText("I've handled this")).toBeNull();
+  });
+
+  it("retries a manual report with one stable ID and keeps reply-only actions out of receipts", async () => {
+    const wait = status(21, "manual", "needs_input");
+    Object.assign(wait.content, { user_action: "manual_receipt", message_id: "original" });
+    const reply = status(22, "reply", "needs_input");
+    Object.assign(reply.content, { user_action: "reply_only" });
+    showJournal([journalPlan(0, ["first"], ["manual"], ["reply"]), wait, reply]);
+    const send = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const view = renderPanel();
+    expect(screen.queryByText("I've handled this")).toBeNull();
+    let withdraw!: () => void;
+    act(() => {
+      withdraw = registerTaskReceipt("conv", send);
+    });
+    onTestFinished(() => act(withdraw));
+    const [manual, replyOnly] = screen.getAllByTestId("tasks-row");
+    expect(manual!.dataset.stepId).toBe("manual");
+    expect(replyOnly!.dataset.stepId).toBe("reply");
+    fireEvent.click(within(manual!).getByTestId("tasks-row-show-in-chat"));
+    expect(screen.getByTestId("search").textContent).toContain("message=original");
+    fireEvent.click(screen.getByText("I've handled this"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Send failed");
+    fireEvent.click(screen.getByText("I've handled this"));
+    expect(await screen.findByText("Awaiting verification")).toBeTruthy();
+    expect(send.mock.calls[0]).toEqual([
+      expect.stringContaining("recheck_of=e21"),
+      expect.stringMatching(/^[0-9a-f]{32}$/),
+    ]);
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    showJournal([
+      journalPlan(0, ["first"], ["manual"], ["reply"]),
+      wait,
+      reply,
+      status(23, "manual", "done"),
+    ]);
+    view.rerender(<TasksPanel conversationId="conv" active />);
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId)).toEqual([
+      "reply",
+      "first",
+      "manual",
+    ]);
+  });
   it("says where tasks come from, and links to starting a workflow when the composer can", async () => {
     showJournal([]);
     renderPanel();
@@ -674,6 +780,24 @@ describe("TasksPanel", () => {
       expect(within(video).getByTestId("tasks-row-history")).toBeTruthy();
     },
   );
+
+  it("reveals a completed task before applying a chat marker focus", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      const steps = Array.from({ length: 9 }, (_, i): [string] => [`row-${i}`]);
+      showJournal([journalPlan(0, ...steps), status(1, "row-2", "done")]);
+      renderPanel();
+      expect(screen.getAllByTestId("tasks-row")).toHaveLength(8);
+      act(() => openTasksTab("conv", "row-2"));
+      await waitFor(() =>
+        expect(screen.getAllByTestId("tasks-row")[2]).toHaveAttribute("data-flash", "true"),
+      );
+      expect(scroll.mock.contexts[0]).toHaveAttribute("data-step-id", "row-2");
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
 
   it("scrolls to and highlights the task a chat marker asks for", async () => {
     const scrollIntoView = vi.fn();

@@ -244,6 +244,7 @@ export interface ElicitationRequest {
   askUserQuestion?: Record<string, unknown> | null;
   /** Producer-supplied extra (workflow questions only): the ID of the plan step the question is about. */
   journalStep?: string;
+  journalEntryId?: string;
   /**
    * Producer-supplied extra (claude-native only): the FULL
    * ``ExitPlanMode`` tool_input, untruncated — present when the

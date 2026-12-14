@@ -6,7 +6,10 @@ import type { TaskAction } from "@/lib/workflow";
 /** Opens the composer's workflow dialog, to describe one from `description` or to run `savedWorkflow`. */
 export type StartWorkflow = (description?: string, savedWorkflow?: SavedWorkflow | null) => void;
 
+export type SendTaskReceipt = (message: string, stableId: string) => Promise<boolean>;
+
 interface SessionTasksActionsState {
+  sendReceipt: Readonly<Partial<Record<string, SendTaskReceipt>>>;
   /** Per session: how its composer starts a workflow, when it offers one. */
   startWorkflow: Readonly<Record<string, StartWorkflow>>;
   /** Per session: how its composer saves the plan as a workflow, given the plan's name. */
@@ -33,6 +36,7 @@ interface SessionTasksActionsState {
  * open the Tasks tab.
  */
 export const useSessionTasksActions = create<SessionTasksActionsState>(() => ({
+  sendReceipt: {},
   startWorkflow: {},
   saveWorkflow: {},
   taskAction: {},
@@ -97,8 +101,12 @@ export function registerStopWork(conversationId: string, stop: () => void): () =
   return registerSessionAction("stopWork", conversationId, stop);
 }
 
+export function registerTaskReceipt(conversationId: string, send: SendTaskReceipt): () => void {
+  return registerSessionAction("sendReceipt", conversationId, send);
+}
+
 type SessionActionKey =
-  "startWorkflow" | "saveWorkflow" | "taskAction" | "continuePlan" | "stopWork";
+  "startWorkflow" | "saveWorkflow" | "taskAction" | "continuePlan" | "stopWork" | "sendReceipt";
 
 function registerSessionAction<Key extends SessionActionKey>(
   key: Key,
