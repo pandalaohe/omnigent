@@ -31,6 +31,7 @@ from omnigent.server.task_board.settings import (
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.util.uuid import parse_uuid
 
 
 class _Body(BaseModel):
@@ -157,9 +158,10 @@ def _project(
     request: Request, owner: str, project_id: str, auth_provider: AuthProvider | None
 ) -> Project:
     store = getattr(request.app.state, "project_store", None)
-    if store is None:
+    normalized = parse_uuid(project_id)
+    if store is None or normalized is None:
         raise ReportError("not_found", "project", "Project not found", status=404)
-    project = store.get(project_id, user_id=owner if auth_provider is not None else None)
+    project = store.get(normalized, user_id=owner if auth_provider is not None else None)
     if project is None:
         raise ReportError("not_found", "project", "Project not found", status=404)
     return project
@@ -231,12 +233,13 @@ def settings_notice(
 def _resolved_item_project(item: dict[str, Any] | None) -> str | None:
     if not item:
         return None
-    project = item.get("omnigent.ai:project")
-    if isinstance(project, str) and project and not project.startswith("src:"):
-        return project
+    # Legacy pre-S3 native items stored the project UUID in omnigent.ai:group.id,
+    # whereas series/external items use non-UUID group ids such as "kit-45032f".
     group = item.get("omnigent.ai:group")
-    if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
-        return group["id"]
+    group_id = group.get("id") if isinstance(group, dict) else None
+    for candidate in (item.get("omnigent.ai:project"), group_id):
+        if isinstance(candidate, str) and (project_id := parse_uuid(candidate)) is not None:
+            return project_id
     return None
 
 
@@ -515,6 +518,8 @@ def add_task_attention_routes(
         owner = owner_of(request)
 
         def resolve(group: str | None) -> dict[str, Any]:
+            if not group or parse_uuid(group) is None:
+                return ProjectAttentionSettings().model_dump()
             try:
                 return project_settings(request, owner, group, auth_provider).model_dump()
             except ReportError:

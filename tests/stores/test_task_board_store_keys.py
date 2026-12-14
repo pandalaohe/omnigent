@@ -1447,3 +1447,111 @@ def test_models_export_new_tables() -> None:
     assert hasattr(SqlTaskBoardItem, "key_text")
     assert ReportError is not None
     assert sa is not None
+
+
+async def test_native_close_and_attention_with_group_only_and_non_uuid_project(
+    api_client: httpx.AsyncClient,
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """Grouped projectless native tasks (and non-UUID project ids) close and read cleanly."""
+    owner = "owner@example.test"
+    # 1. Grouped native task without a project (series-only) closes and reads attention -> 200.
+    grouped = await api_client.post(
+        "/v1/me/tasks/native",
+        json={
+            "title": "Grouped task without project",
+            "project": None,
+            "group": {"id": "kit-45032f", "name": "kit release"},
+        },
+    )
+    assert grouped.status_code == 200
+    grouped_uid = grouped.json()["uid"]
+
+    closed_grouped = await api_client.post(
+        "/v1/me/tasks/native/close",
+        params={"uid": grouped_uid},
+        json={"disposition": "done", "reason": "Finished"},
+    )
+    assert closed_grouped.status_code == 200
+    assert closed_grouped.json()["progress"] == "completed"
+
+    att_item = await api_client.get(
+        "/v1/me/tasks/attention/item", params={"ref": f"native/{grouped_uid}"}
+    )
+    assert att_item.status_code == 200
+    att_list = await api_client.get("/v1/me/tasks/attention")
+    assert att_list.status_code == 200
+
+    # 2. Native item holding a non-UUID omnigent.ai:project value still closes and reads cleanly.
+    seeded = await api_client.post("/v1/me/tasks/native", json={"title": "Non-UUID project"})
+    assert seeded.status_code == 200
+    seeded_uid = seeded.json()["uid"]
+    with store._writes("seed_non_uuid_project") as session:
+        row = session.scalar(
+            sa.select(SqlTaskBoardItem).where(
+                SqlTaskBoardItem.owner_id == owner,
+                SqlTaskBoardItem.source_id == "native",
+                SqlTaskBoardItem.uid == seeded_uid,
+            )
+        )
+        assert row is not None
+        row.project_key = "non-uuid-project"
+        row.body = {**row.body, "omnigent.ai:project": "non-uuid-project"}
+
+    closed_non_uuid = await api_client.post(
+        "/v1/me/tasks/native/close",
+        params={"uid": seeded_uid},
+        json={"disposition": "done"},
+    )
+    assert closed_non_uuid.status_code == 200
+    assert closed_non_uuid.json()["progress"] == "completed"
+    assert (
+        await api_client.get("/v1/me/tasks/attention/item", params={"ref": f"native/{seeded_uid}"})
+    ).status_code == 200
+    assert (await api_client.get("/v1/me/tasks/attention")).status_code == 200
+
+    # 3. Legacy UUID group fallback still resolves real project settings (e.g. close_gate=block).
+    proj = project_store.create(
+        "30303030303030303030303030303030",
+        "Blocked Project",
+        owner,
+        config={"orchestration": {"attention": {"close_gate": "block"}}},
+    )
+    legacy = store.native_create(
+        owner,
+        f"user:{owner}",
+        {"title": "Legacy UUID group", "group": {"id": proj.id, "name": proj.name}},
+    )
+    with store._writes("clear_legacy_project_key") as session:
+        legacy_row = session.scalar(
+            sa.select(SqlTaskBoardItem).where(
+                SqlTaskBoardItem.owner_id == owner,
+                SqlTaskBoardItem.source_id == "native",
+                SqlTaskBoardItem.uid == legacy["uid"],
+            )
+        )
+        assert legacy_row is not None
+        legacy_row.project_key = ""
+    added_check = await api_client.post(
+        "/v1/me/tasks/attention/checklist",
+        params={"ref": f"native/{legacy['uid']}"},
+        json={"text": "Must verify"},
+    )
+    assert added_check.status_code == 200
+    blocked = await api_client.post(
+        "/v1/me/tasks/native/close",
+        params={"uid": legacy["uid"]},
+        json={"disposition": "done", "reason": "Try anyway"},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "checklist_incomplete"
+
+    # 4. Explicit non-UUID project write fails cleanly with ReportError 404 (not InvalidUuidError).
+    bad_proj = await api_client.post(
+        "/v1/me/tasks/native",
+        json={"title": "Invalid project", "project": "not-a-uuid"},
+    )
+    assert bad_proj.status_code == 404
+    assert bad_proj.json()["code"] == "not_found"
+    assert bad_proj.json()["path"] == "project"
