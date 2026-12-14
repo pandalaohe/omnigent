@@ -206,6 +206,7 @@ export function SidebarSection({
 
 function SectionOptionsMenu({ section }: { section: SidebarSectionDef }) {
   const context = useSidebarLayoutContext();
+  const isMobile = useIsMobileViewport();
   const [newSectionOpen, setNewSectionOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
@@ -316,40 +317,42 @@ function SectionOptionsMenu({ section }: { section: SidebarSectionDef }) {
           >
             Move to bottom
           </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger data-testid="section-max-height">
-              Max height
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent>
-              <DropdownMenuRadioGroup
-                value={section.maxRows === null ? "none" : String(section.maxRows)}
-                onValueChange={(value) =>
-                  updateSection((current) => ({
-                    ...current,
-                    maxRows: value === "none" ? null : Number(value),
-                  }))
-                }
-              >
-                <DropdownMenuRadioItem value="none">No limit</DropdownMenuRadioItem>
-                {MAX_ROWS_OPTIONS.map((rows) => (
-                  <DropdownMenuRadioItem key={rows} value={String(rows)}>
-                    {rows} rows
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() => {
-                  setCustomRows(section.maxRows === null ? "" : String(section.maxRows));
-                  setCustomRowsError(false);
-                  setCustomHeightOpen(true);
-                }}
-              >
-                Custom…
-              </DropdownMenuItem>
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
+          {(!isMobile || section.kind === "recent") && <DropdownMenuSeparator />}
+          {!isMobile && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger data-testid="section-max-height">
+                Max height
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent>
+                <DropdownMenuRadioGroup
+                  value={section.maxRows === null ? "none" : String(section.maxRows)}
+                  onValueChange={(value) =>
+                    updateSection((current) => ({
+                      ...current,
+                      maxRows: value === "none" ? null : Number(value),
+                    }))
+                  }
+                >
+                  <DropdownMenuRadioItem value="none">No limit</DropdownMenuRadioItem>
+                  {MAX_ROWS_OPTIONS.map((rows) => (
+                    <DropdownMenuRadioItem key={rows} value={String(rows)}>
+                      {rows} rows
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => {
+                    setCustomRows(section.maxRows === null ? "" : String(section.maxRows));
+                    setCustomRowsError(false);
+                    setCustomHeightOpen(true);
+                  }}
+                >
+                  Custom…
+                </DropdownMenuItem>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          )}
           {section.kind === "recent" && (
             <DropdownMenuSub>
               <DropdownMenuSubTrigger data-testid="section-show">Show</DropdownMenuSubTrigger>

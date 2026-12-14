@@ -386,8 +386,21 @@ def _seed_contract_routes(contract: BrowserContract, *, project_count: int = 12)
             "revision": 1,
             "level": "ok",
             "findings": [],
-            "server": {"state": "online", "since": int(now_s - 3600), "cpu_count": 8},
+            "server": {
+                "state": "online",
+                "since": int(now_s - 3600),
+                "cpu_count": 8,
+                "last_point": None,
+            },
             "hosts": [],
+            "monitor_overhead": {
+                "server": {
+                    "cpu_pct": 0.2,
+                    "mem_estimate_bytes": 12 * 1024 * 1024,
+                    "estimated": True,
+                },
+                "hosts": {},
+            },
         },
     )
     contract.json(
@@ -633,7 +646,26 @@ def _seed_contract_routes(contract: BrowserContract, *, project_count: int = 12)
         },
     )
     contract.json("/v1/usage", {"total_cost_usd": 0, "daily_costs": [], "sessions": []})
-    contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    contract.json(
+        "/v1/scheduled-tasks",
+        {
+            "scheduled_tasks": [
+                {
+                    "id": "sched-1",
+                    "name": "Nightly UI Contract Sweep",
+                    "prompt": "Run layout contract suite",
+                    "rrule": "FREQ=DAILY;BYHOUR=2;BYMINUTE=0",
+                    "timezone": "UTC",
+                    "enabled": True,
+                    "archived": False,
+                    "project_id": "proj-01",
+                    "host_id": "host-a",
+                    "created_at": now_s - 86400,
+                    "updated_at": now_s - 3600,
+                }
+            ]
+        },
+    )
     contract.json(
         "/v1/workflows",
         {"data": [], "has_more": False, "last_id": None, "next_cursor": None},
@@ -733,6 +765,13 @@ def test_mobile_horizontal_lock_across_views_and_sidebar(
     page: Page, appearance_url: str, browser_contract: BrowserContract
 ) -> None:
     _seed_contract_routes(browser_contract)
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on(
+        "console",
+        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+    )
     _open_mobile_drawer(page, appearance_url)
 
     # Touch-drag sideways inside Projects list: nothing in the drawer may pan horizontally.
@@ -792,32 +831,121 @@ def test_mobile_horizontal_lock_across_views_and_sidebar(
 
     # Close drawer before sweeping main routes.
     page.get_by_test_id("sidebar-scrim").click(position={"x": 378, "y": 420})
-    for route_path in [
-        "/system",
-        "/c/sess-pin-1",
-        "/task-board#tab=overview",
-        "/task-board#tab=sessions",
-        "/task-board#tab=routes",
-        "/task-board#tab=tl",
-        "/task-board#tab=documents",
-        "/task-board#tab=history",
-        "/task-board#tab=settings",
-        "/usage/board",
-        "/usage/board/cost",
-        "/usage",
-        "/tasks",
-        "/workflows",
-        "/inbox",
-        "/settings/general",
-        "/settings/appearance",
-        "/settings/archived",
-        "/settings/archived?tab=projects",
-    ]:
+
+    def _wait_hash_tab(expected_hash: str) -> None:
+        page.wait_for_function(
+            "expected => window.location.hash === expected",
+            arg=expected_hash,
+        )
+        expect(page.locator(".tb-page-header h1")).to_be_visible()
+        expect(page.get_by_label("Loading tasks")).to_have_count(0)
+
+    route_waits: list[tuple[str, Any]] = [
+        (
+            "/system",
+            lambda: expect(page.get_by_role("heading", name="System status")).to_be_visible(),
+        ),
+        ("/c/sess-pin-1", lambda: expect(page.locator(".chat-header")).to_be_visible()),
+        ("/task-board#tab=overview", lambda: _wait_hash_tab("#tab=overview")),
+        (
+            "/task-board#tab=sessions",
+            lambda: (
+                expect(page.locator(".tb-s2-list")).to_be_visible(),
+                expect(page.get_by_label("Loading tasks")).to_have_count(0),
+            ),
+        ),
+        ("/task-board#tab=routes", lambda: _wait_hash_tab("#tab=routes")),
+        ("/task-board#tab=tl", lambda: _wait_hash_tab("#tab=tl")),
+        (
+            "/task-board#tab=documents",
+            lambda: (
+                expect(page.locator(".tb-docs-layout")).to_be_visible(),
+                expect(page.get_by_label("Loading tasks")).to_have_count(0),
+            ),
+        ),
+        ("/task-board#tab=history", lambda: _wait_hash_tab("#tab=history")),
+        (
+            "/task-board#tab=settings",
+            lambda: (
+                expect(page.locator(".tb-display-settings")).to_be_visible(),
+                expect(page.get_by_label("Loading tasks")).to_have_count(0),
+            ),
+        ),
+        ("/usage/board", lambda: expect(page.locator(".usage-top h1")).to_be_visible()),
+        ("/usage/board/cost", lambda: expect(page.locator(".usage-top h1")).to_be_visible()),
+        ("/usage", lambda: expect(page.get_by_role("heading", name="Usage")).to_be_visible()),
+        (
+            "/tasks",
+            lambda: expect(page.get_by_role("heading", name="Automations")).to_be_visible(),
+        ),
+        (
+            "/workflows",
+            lambda: expect(page.get_by_role("heading", name="Workflows")).to_be_visible(),
+        ),
+        ("/inbox", lambda: expect(page.get_by_role("heading", name="Inbox")).to_be_visible()),
+        (
+            "/settings/general",
+            lambda: expect(page.get_by_role("heading", name="General")).to_be_visible(),
+        ),
+        (
+            "/settings/appearance",
+            lambda: expect(page.get_by_role("heading", name="Appearance")).to_be_visible(),
+        ),
+        (
+            "/settings/archived",
+            lambda: expect(page.get_by_role("heading", name="Archived sessions")).to_be_visible(),
+        ),
+        (
+            "/settings/archived?tab=projects",
+            lambda: expect(page.get_by_role("heading", name="Archived projects")).to_be_visible(),
+        ),
+    ]
+    for route_path, wait_ready in route_waits:
         page.goto(f"{appearance_url}{route_path}")
-        page.wait_for_timeout(150)
+        try:
+            wait_ready()
+        except Exception as exc:
+            print(
+                f"[horizontal-lock] {route_path} wait failed: "
+                f"page_errors={page_errors} console_errors={console_errors}"
+            )
+            raise AssertionError(
+                f"{route_path}: page_errors={page_errors}, console_errors={console_errors}"
+            ) from exc
+        if route_path == "/tasks":
+            expect(page.get_by_test_id("tasks-list")).to_be_attached()
+            maybe_later = page.get_by_role("button", name="Maybe later", exact=True)
+            if maybe_later.count() > 0 and maybe_later.first.is_visible():
+                maybe_later.first.click()
+                expect(maybe_later).to_have_count(0)
+            radios = page.get_by_role("radiogroup", name="Filter automations").get_by_role("radio")
+            expect(radios.first).to_be_visible()
+            assert radios.count() >= 3, radios.count()
+            segmented_boxes = radios.evaluate_all(
+                """els => els.map(el => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        text: (el.textContent || '').trim(),
+                        left: r.left,
+                        right: r.right,
+                        height: r.height,
+                        scrollWidth: el.scrollWidth,
+                        clientWidth: el.clientWidth,
+                    };
+                })"""
+            )
+            for idx, box in enumerate(segmented_boxes):
+                assert box["height"] <= 36, box
+                assert box["scrollWidth"] <= box["clientWidth"] + 1, box
+                assert box["right"] <= 390.5, box
+                if idx > 0:
+                    prev = segmented_boxes[idx - 1]
+                    assert box["left"] >= prev["right"] - 1, (prev, box)
         audit = page.evaluate(_HORIZONTAL_LOCK_AUDIT_JS)
         assert audit["docScrollWidth"] <= audit["innerWidth"] + 1, (route_path, audit)
         assert audit["scrollers"] == [], (route_path, audit["scrollers"])
+        assert audit["overflows"] == [], (route_path, audit["overflows"])
+    assert page_errors == [], (page_errors, console_errors)
 
 
 @pytest.mark.browser_context_args(

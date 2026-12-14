@@ -2304,6 +2304,7 @@ const restrictToVerticalAxis: Modifier = ({ transform }) => ({
   ...transform,
   x: 0,
 });
+const SIDEBAR_VERTICAL_DRAG_MODIFIERS: Modifier[] = [restrictToVerticalAxis];
 
 /**
  * One project folder. Fetches its own sessions server-side (`?project=`) so it
@@ -5726,7 +5727,7 @@ function ConversationList({
         {pollingArchivePrompt.dialog}
         <DndContext
           sensors={sensors}
-          modifiers={[restrictToVerticalAxis]}
+          modifiers={isMobile ? SIDEBAR_VERTICAL_DRAG_MODIFIERS : undefined}
           collisionDetection={(args) => {
             const activeType = args.active.data.current?.type;
             const isProjectDrag = activeType === "project-order";
@@ -6799,7 +6800,7 @@ function ConversationList({
           {createPortal(
             <DragOverlay
               dropAnimation={null}
-              modifiers={[restrictToVerticalAxis]}
+              modifiers={isMobile ? SIDEBAR_VERTICAL_DRAG_MODIFIERS : undefined}
               className="pointer-events-none"
               style={dragOrigin.current}
             >
@@ -7092,7 +7093,6 @@ function SectionHeader({
             icon ? "[data-header-controls], [data-section-toggle]" : "[data-header-controls]",
           )
         ) {
-          event.stopPropagation();
           headerDrag.listeners?.onTouchStart?.(event);
         }
       }}
@@ -10096,7 +10096,6 @@ function ConversationRowImpl({
           event.currentTarget.contains(event.target as Node) &&
           !(event.target as Element).closest("button")
         ) {
-          event.stopPropagation();
           dragListeners?.onTouchStart?.(event);
         }
       }}

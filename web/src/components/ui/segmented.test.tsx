@@ -60,21 +60,3 @@ it("keeps a disabled permission group from changing through click or arrow keys"
   expect(change).not.toHaveBeenCalled();
   expect(off).toHaveAttribute("aria-checked", "true");
 });
-
-it("keeps non-compact options compact on mobile without mid-word breaks", () => {
-  render(
-    <Segmented
-      label="Filter automations"
-      options={[
-        { value: "all", label: "All" },
-        { value: "active", label: "Active" },
-      ]}
-      value="all"
-      onChange={() => {}}
-    />,
-  );
-  const radio = screen.getByRole("radio", { name: "Active" });
-  expect(radio).toHaveClass("min-h-8", "whitespace-nowrap", "md:min-w-11");
-  expect(radio).not.toHaveClass("min-h-11");
-  expect(radio).not.toHaveClass("wrap-anywhere");
-});

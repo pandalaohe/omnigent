@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 
-import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 
 import type { Conversation } from "@/hooks/useConversations";
 import type * as IdentityModule from "@/lib/identity";
@@ -117,12 +117,7 @@ function stubSectionRects() {
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    statusText: status === 404 ? "Not Found" : "OK",
-    json: async () => body,
-  } as unknown as Response;
+  return Response.json(body, { status });
 }
 
 function headerButton(name: string): HTMLElement {
@@ -294,5 +289,86 @@ describe("Sidebar mobile density, unified scroll, and touch drag", () => {
       "default-favorites",
       "default-other-sessions",
     ]);
+  });
+
+  it("hides Max height menu on mobile while keeping it on desktop", async () => {
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(CAPPED_LAYOUT));
+
+    mocks.isMobile = true;
+    const { unmount } = renderSidebarAt({ route: "/" });
+    const mobileSection = document.querySelector<HTMLElement>(
+      '[data-section-id="default-other-projects"]',
+    )!;
+    fireEvent.pointerDown(within(mobileSection).getByTestId("section-options"), { button: 0 });
+    expect(await screen.findByText("Projects section options")).toBeInTheDocument();
+    expect(screen.queryByTestId("section-max-height")).toBeNull();
+    unmount();
+
+    mocks.isMobile = false;
+    renderSidebarAt({ route: "/" });
+    const desktopSection = document.querySelector<HTMLElement>(
+      '[data-section-id="default-other-projects"]',
+    )!;
+    fireEvent.pointerDown(within(desktopSection).getByTestId("section-options"), { button: 0 });
+    expect(await screen.findByText("Projects section options")).toBeInTheDocument();
+    expect(screen.getByTestId("section-max-height")).toBeInTheDocument();
+  });
+
+  it("bubbles touchstart to document from session rows and section headers", () => {
+    renderSidebarAt({ route: "/" });
+    const spy = vi.fn();
+    document.addEventListener("touchstart", spy);
+    try {
+      const sessionRow = document.querySelector<HTMLElement>("li[data-sidebar-session-id]")!;
+      expect(sessionRow).not.toBeNull();
+      const rowPoint = centerOf(sessionRow);
+      fireEvent.touchStart(sessionRow, touchPayload(rowPoint.clientX, rowPoint.clientY));
+
+      const projectsHeader = headerButton("Projects");
+      const headerPoint = centerOf(projectsHeader);
+      fireEvent.touchStart(projectsHeader, touchPayload(headerPoint.clientX, headerPoint.clientY));
+
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      document.removeEventListener("touchstart", spy);
+    }
+  });
+
+  it("preserves horizontal drag transform on desktop", async () => {
+    mocks.isMobile = false;
+    stubSectionRects();
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(CAPPED_LAYOUT));
+    renderSidebarAt({ route: "/" });
+
+    const projectsHeader = headerButton("Projects");
+    const start = centerOf(projectsHeader);
+    await act(async () => {
+      fireEvent.mouseDown(projectsHeader, {
+        button: 0,
+        clientX: start.clientX,
+        clientY: start.clientY,
+      });
+      fireEvent.mouseMove(document, {
+        clientX: start.clientX,
+        clientY: start.clientY - 10,
+      });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, {
+        clientX: start.clientX + 80,
+        clientY: start.clientY - 40,
+      });
+    });
+
+    const overlayCard = document.body.querySelector<HTMLElement>('[class*="max-w-[16rem]"]');
+    expect(overlayCard).not.toBeNull();
+    const overlayWrapper = overlayCard!.parentElement!;
+    expect(overlayWrapper.style.transform).toMatch(
+      /^translate3d\([1-9]\d*(?:\.\d+)?px,\s*-\d+(?:\.\d+)?px,\s*0(?:px)?\)/,
+    );
+
+    await act(async () => {
+      fireEvent.mouseUp(document);
+    });
   });
 });
