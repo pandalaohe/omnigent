@@ -55,8 +55,25 @@ it("features the first writer by name, keeps health separate and omits unmeasure
   expect(kinds[2]).toHaveTextContent("渲染0· 排 0");
   fireEvent.click(screen.getAllByText("查看详情")[0]);
   expect(screen.getByText("first")).toBeVisible();
-  expect(screen.getByText("Delay 2 秒 Delay 3 秒")).toBeVisible();
   expect(screen.getAllByText(/Check memory/)[0]).toBeVisible();
+});
+
+it("keeps labeled metrics and health duration visible with slots before opening details", () => {
+  const entry = report("worker", 6);
+  entry.since = "2026-12-13T00:00:00Z";
+  entry.reason = "Under pressure";
+  render(<StatusEntries entries={[entry]} nowMs={nowMs} />);
+
+  expect(screen.getAllByText("Delay", { selector: "dt" })).toHaveLength(2);
+  expect(screen.getByText("2 秒", { selector: "dd" })).toBeVisible();
+  expect(screen.getByText("3 秒", { selector: "dd" })).toBeVisible();
+  expect(screen.getByText("已持续 3 小时")).toBeVisible();
+  expect(screen.getByText("更新于 12 秒前")).toBeVisible();
+  expect(screen.getByText("Under pressure")).not.toBeVisible();
+  expect(screen.getByText(/Check memory/)).not.toBeVisible();
+  fireEvent.click(screen.getByText("查看详情"));
+  expect(screen.getByText("Under pressure")).toBeVisible();
+  expect(screen.getByText(/Check memory/)).toBeVisible();
 });
 
 it("stays at normal speed at base and replaces missing data with a placeholder", () => {

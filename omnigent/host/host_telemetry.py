@@ -121,7 +121,11 @@ class _WorkSlots(BaseModel):
     kinds: list[_SlotKind] = Field(max_length=8)
     note: _Localized[_Detail] | None = None
     updated_at: str = Field(
-        max_length=64, pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$"
+        max_length=64,
+        pattern=(
+            r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+        ),
     )
 
     @model_validator(mode="after")

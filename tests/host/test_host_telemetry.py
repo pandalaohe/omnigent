@@ -470,8 +470,16 @@ def test_read_status_hooks_validation_caps_expiry_and_no_dir_creation(tmp_path: 
     assert len(capped) == 16
 
 
-@pytest.mark.parametrize("directory", ["host-status.d", "server-status.d"])
-def test_slots_preserve_missing_queue_and_expire_with_hook(tmp_path: Path, directory: str) -> None:
+@pytest.mark.parametrize(
+    ("directory", "updated_at"),
+    [
+        ("host-status.d", "2026-12-02T19:13:08.123+08:00"),
+        ("server-status.d", "2026-12-02T11:13:08Z"),
+    ],
+)
+def test_slots_preserve_missing_queue_and_expire_with_hook(
+    tmp_path: Path, directory: str, updated_at: str
+) -> None:
     now = 1_796_210_000.0
     hook_dir = tmp_path / "run" / directory
     hook_dir.mkdir(parents=True)
@@ -480,7 +488,7 @@ def test_slots_preserve_missing_queue_and_expire_with_hook(tmp_path: Path, direc
         "base": 4,
         "running": 6,
         "queued": 120,
-        "updated_at": _utc_iso(now - 12),
+        "updated_at": updated_at,
         "kinds": [
             {"id": "test", "running": 3, "queued": 120},
             {"id": "build", "running": 2},
@@ -511,6 +519,9 @@ def test_slots_preserve_missing_queue_and_expire_with_hook(tmp_path: Path, direc
         {"queued": 2**53},
         {"max": 8},
         {"updated_at": "2026-01-01T00:00:00"},
+        {"updated_at": "2026-01-01T00:00:00+01:60"},
+        {"updated_at": "2026-01-01T00:00:00.123-00:99"},
+        {"updated_at": "2026-01-01T00:00:00+24:00"},
         {"note": "bad\ntext"},
         {"kinds": [{"id": "build", "running": 2, "queued": False}]},
         {"kinds": [{"id": "other", "running": 1}]},

@@ -131,13 +131,16 @@ def test_system_work_slots_layout(
             "writer": "worker",
             "label": "Jobs",
             "value": f"{running} running",
-            "since": None,
+            "since": (now - timedelta(hours=3)).isoformat(),
             "reason": None,
             "expires_at": (now + timedelta(minutes=5)).isoformat(),
             "presentation": {
                 "label": "Work slots",
                 "state": state,
-                "metrics": [],
+                "metrics": [
+                    {"label": "Free memory", "value": 19, "unit": "GiB"},
+                    {"label": "Wait", "value": 180, "unit": "s"},
+                ],
                 "slots": {
                     "schema": 1,
                     "base": 4,
@@ -149,7 +152,7 @@ def test_system_work_slots_layout(
                         {"id": "build", "running": 1},
                         {"id": "render", "label": "Render", "running": 0, "queued": 0},
                     ],
-                    "note": "19 GiB free",
+                    "note": "Waiting for capacity" if queued else "Ready",
                 },
             },
         }
@@ -193,6 +196,10 @@ def test_system_work_slots_layout(
     server = page.get_by_test_id("system-status-server-card")
     expect(server.get_by_text("Turbo", exact=False)).to_be_visible()
     expect(server.get_by_text("Warning", exact=True)).to_be_visible()
+    expect(server.get_by_text(re.compile(r"^for 3 h\b"))).to_be_visible()
+    expect(server.get_by_text("Free memory", exact=True)).to_be_visible()
+    expect(server.get_by_text("19 GiB", exact=True)).to_be_visible()
+    expect(server.get_by_text("3 min", exact=True)).to_be_visible()
     expect(page.get_by_test_id("host-card-Builder").get_by_text("Normal")).to_be_visible()
     expect(
         page.get_by_test_id("host-card-Laptop").get_by_text("No current report")

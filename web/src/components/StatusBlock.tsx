@@ -67,12 +67,6 @@ export function StatusBlock({
   children?: ReactNode;
   testId?: string;
 }) {
-  const occurrences = new Map<string, number>();
-  function metricKey(name: string) {
-    const count = (occurrences.get(name) ?? 0) + 1;
-    occurrences.set(name, count);
-    return name + ":" + count;
-  }
   return (
     <div
       className="@container/status flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-3 text-sm wrap-anywhere"
@@ -83,27 +77,34 @@ export function StatusBlock({
         <StatusBadge state={state}>{label}</StatusBadge>
         {age && <span className="ml-auto text-xs text-muted-foreground tabular-nums">{age}</span>}
       </div>
-      {metrics.length > 0 && (
-        <dl
-          className={cn(
-            "grid gap-2",
-            metrics.length === 3
-              ? "grid-cols-3"
-              : metrics.length === 1
-                ? "grid-cols-1"
-                : "grid-cols-2",
-            metrics.length >= 4 && "@[24rem]/status:grid-cols-4",
-          )}
-        >
-          {metrics.map(([name, value]) => (
-            <div key={metricKey(name)} className="min-w-0 border-l-2 pl-2">
-              <dt className="text-xs text-muted-foreground">{name}</dt>
-              <dd className="text-balance font-semibold tabular-nums">{value}</dd>
-            </div>
-          ))}
-        </dl>
-      )}
+      <StatusMetrics metrics={metrics} />
       {children}
     </div>
+  );
+}
+
+export function StatusMetrics({ metrics }: { metrics: StatusMetric[] }) {
+  if (!metrics.length) return null;
+  const occurrences = new Map<string, number>();
+  function metricKey(name: string) {
+    const count = (occurrences.get(name) ?? 0) + 1;
+    occurrences.set(name, count);
+    return name + ":" + count;
+  }
+  return (
+    <dl
+      className={cn(
+        "grid gap-2",
+        metrics.length === 3 ? "grid-cols-3" : metrics.length === 1 ? "grid-cols-1" : "grid-cols-2",
+        metrics.length >= 4 && "@[24rem]/status:grid-cols-4",
+      )}
+    >
+      {metrics.map(([name, value]) => (
+        <div key={metricKey(name)} className="min-w-0 border-l-2 pl-2">
+          <dt className="text-xs text-muted-foreground">{name}</dt>
+          <dd className="text-balance font-semibold tabular-nums">{value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }

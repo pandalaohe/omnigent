@@ -4,6 +4,7 @@ import {
   StatusBadge,
   StatusBlock,
   StatusDetails,
+  StatusMetrics,
   type StatusMetric,
   type StatusTone,
 } from "@/components/StatusBlock";
@@ -143,23 +144,30 @@ function SlotKind({ kind }: { kind: WorkSlots["kinds"][number] }) {
 }
 
 function SlotsBlock({
+  testId,
   slots,
   state,
+  age,
+  metrics,
   nowMs,
   children,
 }: {
+  testId: string;
   slots: WorkSlots;
-  state: StatusPresentation["state"];
+  state: StatusTone;
+  age: React.ReactNode;
+  metrics: StatusMetric[];
   nowMs: number;
   children: React.ReactNode;
 }) {
   const extra = slots.running - slots.base;
   const turbo = extra > 0;
-  const age = statusDuration((nowMs - Date.parse(slots.updated_at)) / 1000);
+  const updated = statusDuration((nowMs - Date.parse(slots.updated_at)) / 1000);
   return (
     <div
+      data-testid={testId}
       className={cn(
-        "flex min-w-0 flex-col gap-2 rounded-lg border p-3 text-sm tabular-nums wrap-anywhere",
+        "@container/status flex min-w-0 flex-col gap-2 rounded-lg border p-3 text-sm tabular-nums wrap-anywhere",
         turbo
           ? "border-blue-500/50 bg-linear-to-br from-blue-500/15 to-card"
           : "border-emerald-500/40 bg-card",
@@ -176,12 +184,13 @@ function SlotsBlock({
           </span>
         )}
         {(!turbo || state !== "ok") && <StatusBadge state={state} />}
+        {age && <span className="text-xs text-muted-foreground">{age}</span>}
         <time
           dateTime={slots.updated_at}
           title={new Date(slots.updated_at).toLocaleString(uiLanguage)}
           className="ml-auto text-xs text-muted-foreground"
         >
-          {text(`Updated ${age} ago`, `更新于 ${age}前`)}
+          {text(`Updated ${updated} ago`, `更新于 ${updated}前`)}
         </time>
       </div>
       <dl className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
@@ -214,6 +223,7 @@ function SlotsBlock({
           ))}
         </ul>
       )}
+      <StatusMetrics metrics={metrics} />
       {slots.note && <p className="text-xs text-muted-foreground">{localized(slots.note)}</p>}
       {children}
     </div>
@@ -235,16 +245,19 @@ export function StatusEntries({
       selected = entry;
     }
   }
-  const display = selected?.presentation;
   return (
     <div
       className="mt-3 flex min-w-0 flex-col gap-1.5 border-t pt-2"
       data-testid={entries.length ? `${testIdPrefix}-entries` : undefined}
     >
-      {selected && display?.slots ? (
-        <SlotsBlock key={selected.writer} slots={display.slots} state={display.state} nowMs={nowMs}>
-          <EntryDetails entry={selected} title={text("Work slots", "工作坑位")} showMetrics />
-        </SlotsBlock>
+      {selected ? (
+        <StatusEntry
+          key={selected.writer}
+          entry={selected}
+          nowMs={nowMs}
+          testId={`${testIdPrefix}-entry-${selected.writer}`}
+          featured
+        />
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/30 p-3 text-sm">
           <span className="font-semibold">{text("Work slots", "工作坑位")}</span>
@@ -272,63 +285,49 @@ export function StatusEntry({
   entry,
   nowMs,
   testId,
+  featured,
 }: {
   entry: SystemHostStatusEntry;
   nowMs: number;
   testId: string;
+  featured?: boolean;
 }) {
   const { title, state, metrics } = useMemo(() => reading(entry), [entry]);
   const since = entry.since ? Date.parse(entry.since) : NaN;
   const duration = Number.isFinite(since) ? statusDuration((nowMs - since) / 1000) : null;
+  const age = duration ? (
+    <span title={new Date(since).toLocaleString(uiLanguage)}>
+      {text("for ", state === "alert" ? "告警持续 " : "已持续 ")}
+      {duration}
+    </span>
+  ) : null;
+  if (featured && entry.presentation?.slots) {
+    return (
+      <SlotsBlock
+        slots={entry.presentation.slots}
+        state={state}
+        age={age}
+        metrics={metrics}
+        nowMs={nowMs}
+        testId={testId}
+      >
+        <EntryDetails entry={entry} title={text("Work slots", "工作坑位")} />
+      </SlotsBlock>
+    );
+  }
   return (
-    <StatusBlock
-      testId={testId}
-      title={title}
-      state={state}
-      metrics={metrics}
-      age={
-        duration ? (
-          <span title={new Date(since).toLocaleString(uiLanguage)}>
-            {text("for ", state === "alert" ? "告警持续 " : "已持续 ")}
-            {duration}
-          </span>
-        ) : null
-      }
-    >
+    <StatusBlock testId={testId} title={title} state={state} metrics={metrics} age={age}>
       <EntryDetails entry={entry} title={title} />
     </StatusBlock>
   );
 }
 
-function EntryDetails({
-  entry,
-  title,
-  showMetrics,
-}: {
-  entry: SystemHostStatusEntry;
-  title: string;
-  showMetrics?: boolean;
-}) {
+function EntryDetails({ entry, title }: { entry: SystemHostStatusEntry; title: string }) {
   const display = entry.presentation;
+  const label = display && localized(display.label);
   return (
     <StatusDetails>
-      {showMetrics && display && (
-        <>
-          {localized(display.label) !== title && <p>{localized(display.label)}</p>}
-          {entry.since && (
-            <p>
-              {text("Since", "开始于")} {new Date(entry.since).toLocaleString(uiLanguage)}
-            </p>
-          )}
-          {display.metrics.length > 0 && (
-            <p>
-              {display.metrics
-                .map((metric) => `${localized(metric.label)} ${formatMetric(metric)}`)
-                .join("\n")}
-            </p>
-          )}
-        </>
-      )}
+      {label && label !== title && label !== entry.label && <p>{label}</p>}
       {display?.detail && <p>{localized(display.detail)}</p>}
       {display?.action && (
         <p>
