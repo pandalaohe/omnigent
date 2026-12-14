@@ -10899,6 +10899,227 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     expect(state.pendingUserMessages.map((p) => p.tempId)).toEqual(["tmp_other"]);
   });
 
+  it("inserts an accepted collaborator send from session.input.sending and promotes it once on mirror", () => {
+    const content = [{ type: "input_text" as const, text: "sent from phone" }];
+    const stableId = "c".repeat(32);
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      status: "idle",
+      sessionStatus: "idle",
+      pendingUserMessages: [],
+      blocks: [],
+    });
+
+    // Observer client has nothing pending; initial live broadcast inserts one pending bubble.
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_remote",
+      sinceMs: null,
+      stableId,
+      content,
+      createdBy: "alice@example.com",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([
+      {
+        tempId: "pending_remote",
+        pendingId: "pending_remote",
+        content,
+        stableId,
+        replayed: true,
+        author: "alice@example.com",
+      },
+    ]);
+
+    // Neither an unnamed TUI echo nor a receipt for another pending id can claim the remote preview.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "msg_tui",
+      itemType: "message",
+      clearedPendingId: null,
+      data: { role: "user", content: [{ type: "input_text", text: "typed in tui" }] },
+    });
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "msg_other",
+      itemType: "message",
+      clearedPendingId: "pending_other",
+      data: { role: "user", content: [{ type: "input_text", text: "another pending prompt" }] },
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      pendingId: "pending_remote",
+    });
+
+    // Later lifecycle confirmation updates that same pending entry without duplicating it.
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_remote",
+      sinceMs: 1_710_000_000_000,
+      received: true,
+      stableId,
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      tempId: "pending_remote",
+      pendingId: "pending_remote",
+      sendingSinceMs: 1_710_000_000_000,
+      received: true,
+    });
+
+    // Native echo drains the pending entry into one committed user block (even when itemId != stableId).
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "msg_store_assigned",
+      itemType: "message",
+      webStableId: stableId,
+      clearedPendingId: "pending_remote",
+      createdBy: "alice@example.com",
+      data: { role: "user", content },
+    });
+    const afterConsume = useChatStore.getState();
+    expect(afterConsume.pendingUserMessages).toEqual([]);
+    expect(
+      afterConsume.blocks
+        .filter((block) => block.type === "user_message")
+        .map((block) => block.ctx.itemId),
+    ).toEqual(["msg_tui", "msg_other", "msg_store_assigned"]);
+
+    // A duplicate/out-of-order replay of session.input.sending never revives the committed message.
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_remote",
+      sinceMs: null,
+      stableId,
+      content,
+      createdBy: "alice@example.com",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("does not duplicate an optimistic local send and dismisses remote preview on rollback", async () => {
+    const content = [{ type: "input_text" as const, text: "optimistic" }];
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      abortController: new AbortController(),
+      status: "idle",
+      sessionStatus: "idle",
+    });
+    let resolvePost: () => void = () => {};
+    let postArrived: () => void = () => {};
+    const postArrivedPromise = new Promise<void>((resolve) => {
+      postArrived = resolve;
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_abc/events")) {
+        postArrived();
+        return new Promise<Response>((resolve) => {
+          resolvePost = () => resolve(mockResponse({ queued: true, pending_id: "pending_local" }));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    const sendPromise = useChatStore.getState().send("optimistic", "agent_xyz");
+    await postArrivedPromise;
+    const [localPending] = useChatStore.getState().pendingUserMessages;
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_local",
+      sinceMs: null,
+      stableId: localPending!.stableId!,
+      content,
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([localPending]);
+    resolvePost();
+    await sendPromise;
+
+    // On a remote observer, session_input_dismissed removes the preview cleanly.
+    useChatStore.setState({ pendingUserMessages: [], blocks: [] });
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_rollback",
+      sinceMs: null,
+      stableId: "d".repeat(32),
+      content,
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    handleSessionEvent({
+      type: "session_input_dismissed",
+      pendingId: "pending_rollback",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("cold hydration preserves pendingId on live previews and deduplicates live webStableId receipts", async () => {
+    const unreadStableId = "e".repeat(32);
+    const liveStableId = "f".repeat(32);
+    const content = [{ type: "input_text" as const, text: "unread preview" }];
+    let gateSessionGet!: () => void;
+    const sessionGetGate = new Promise<void>((resolve) => {
+      gateSessionGet = resolve;
+    });
+    seedSession("conv_hydrate_live", []);
+    seedPendingInputs("conv_hydrate_live", [
+      { pending_id: "pending_unread", stable_id: unreadStableId, content },
+      {
+        pending_id: "pending_settled_live",
+        stable_id: liveStableId,
+        content: [{ type: "input_text", text: "already echoed" }],
+      },
+    ]);
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://test.local");
+      if (url.pathname === "/v1/sessions/conv_hydrate_live" && init?.method !== "POST") {
+        await sessionGetGate;
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    const switchPromise = useChatStore.getState().switchTo("conv_hydrate_live");
+    await tick();
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_unread",
+      sinceMs: null,
+      stableId: unreadStableId,
+      content,
+    });
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "msg_live_alias",
+      itemType: "message",
+      webStableId: liveStableId,
+      clearedPendingId: "pending_settled_live",
+      data: { role: "user", content: [{ type: "input_text", text: "already echoed" }] },
+    });
+    gateSessionGet();
+    await switchPromise;
+    await tick();
+
+    expect(useChatStore.getState().pendingUserMessages).toEqual([
+      {
+        tempId: "pending_unread",
+        pendingId: "pending_unread",
+        stableId: unreadStableId,
+        content,
+        replayed: true,
+      },
+    ]);
+
+    // An unnamed TUI echo after cold hydration still cannot steal the preserved preview.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "msg_tui_after_hydrate",
+      itemType: "message",
+      clearedPendingId: null,
+      data: { role: "user", content: [{ type: "input_text", text: "tui message" }] },
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      pendingId: "pending_unread",
+    });
+  });
+
   describe("session.presence", () => {
     it("replaces the viewer list wholesale for the bound conversation", () => {
       useChatStore.setState({

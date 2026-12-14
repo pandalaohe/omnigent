@@ -383,6 +383,7 @@ class _Entry:
     native_handoff_completed: bool = False
     dismissed: bool = False
     retired: bool = False
+    live_preview_published: bool = False
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -390,6 +391,9 @@ class _Entry:
 # relies on to drain the oldest matching message first. Empty inner
 # dicts are popped eagerly so the index doesn't accrete stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
+_evicted_live_dismissals: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
+    lambda: TTLCache(maxsize=4096, ttl=_TTL_S, timer=_now)
+)
 
 
 # The value lists already-queued successors eligible for legacy source-less
@@ -453,7 +457,26 @@ def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[st
     )
 
 
-def _evict_stale_locked(conversation_id: str, now: float) -> None:
+def _record_evicted_live_preview(
+    conversation_id: str,
+    pending_id: str,
+    entry: _Entry | None,
+    evicted_live_ids: list[str] | None,
+) -> None:
+    if entry is None or not entry.live_preview_published:
+        return
+    if evicted_live_ids is not None:
+        evicted_live_ids.append(pending_id)
+    else:
+        _evicted_live_dismissals[(conversation_id, pending_id)] = True
+
+
+def _evict_stale_locked(
+    conversation_id: str,
+    now: float,
+    *,
+    evicted_live_ids: list[str] | None = None,
+) -> None:
     """
     Drop expired entries, except forwarded shells still awaiting their mirror.
 
@@ -464,6 +487,8 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     :param conversation_id: Conversation/session id to sweep,
         e.g. ``"conv_abc123"``.
     :param now: Current ``time.monotonic()`` value to compare against.
+    :param evicted_live_ids: Optional list collecting evicted entries whose
+        live preview was published.
     """
     entries = _pending.get(conversation_id)
     if entries is None:
@@ -480,8 +505,10 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
         and not _awaits_shell_mirror(entry)
     ]
     for pid in stale:
+        entry = entries[pid]
+        _record_evicted_live_preview(conversation_id, pid, entry, evicted_live_ids)
         # A held entry's persist writes its same-text record (see release).
-        _settle_locked(conversation_id, entries, pid, delivery_confirmed=entries[pid].held)
+        _settle_locked(conversation_id, entries, pid, delivery_confirmed=entry.held)
 
 
 def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
@@ -509,6 +536,7 @@ def record(
     runtime_notice: bool = False,
     notice_item: bool = False,
     origin: str | None = None,
+    evicted_live_ids: list[str] | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -544,7 +572,7 @@ def record(
     with a runner lease settle through their respective owners.
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        _evict_stale_locked(conversation_id, _now(), evicted_live_ids=evicted_live_ids)
         # If a live entry already carries this stable_id, return its pending_id
         # without creating a new entry — the runner already received this message
         # and re-dispatching it would duplicate the turn.
@@ -571,7 +599,7 @@ def record(
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        _evict_beyond_cap(conversation_id, entries)
+        _evict_beyond_cap(conversation_id, entries, evicted_live_ids=evicted_live_ids)
     return pending_id
 
 
@@ -768,7 +796,12 @@ def set_injected_prefix(conversation_id: str, pending_id: str, prefix: str) -> b
         return True
 
 
-def _evict_beyond_cap(conversation_id: str, entries: dict[str, _Entry]) -> None:
+def _evict_beyond_cap(
+    conversation_id: str,
+    entries: dict[str, _Entry],
+    *,
+    evicted_live_ids: list[str] | None = None,
+) -> None:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -781,6 +814,8 @@ def _evict_beyond_cap(conversation_id: str, entries: dict[str, _Entry]) -> None:
 
     :param conversation_id: Session whose queue is capped.
     :param entries: One conversation's ``{pending_id: entry}`` map.
+    :param evicted_live_ids: Optional list collecting evicted entries whose
+        live preview was published.
     """
     unheld = [
         pid
@@ -791,7 +826,16 @@ def _evict_beyond_cap(conversation_id: str, entries: dict[str, _Entry]) -> None:
     if excess <= 0:
         return
     for pending_id in unheld[:excess]:
+        _record_evicted_live_preview(
+            conversation_id, pending_id, entries.get(pending_id), evicted_live_ids
+        )
         _settle_locked(conversation_id, entries, pending_id)
+
+
+def consume_evicted_live_dismissal(conversation_id: str, pending_id: str) -> bool:
+    """Consume an unnotified eviction mark for ``pending_id`` so rollback can dismiss it."""
+    with _lock:
+        return _evicted_live_dismissals.pop((conversation_id, pending_id), False)
 
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
@@ -1760,6 +1804,39 @@ def has_pending(conversation_id: str, *, include_claimed: bool = True) -> bool:
         )
 
 
+def _wire_fields(entry: _Entry) -> dict[str, Any]:
+    """Optional wire attributes shared between snapshot replay and live SSE previews."""
+    return {
+        **({"stable_id": entry.stable_id} if entry.stable_id is not None else {}),
+        **({"received": True} if _agent_received(entry) else {}),
+        **({"can_dismiss": True} if _can_dismiss(entry) else {}),
+        **({"created_by": entry.created_by} if entry.created_by is not None else {}),
+        **({"origin": entry.origin} if entry.origin is not None else {}),
+    }
+
+
+def live_event_payload(conversation_id: str, pending_id: str) -> dict[str, Any] | None:
+    """Return a ``session.input.sending`` preview event for an accepted user send, if showable."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if (
+            entry is None
+            or entry.interrupted
+            or entry.dismissed
+            or entry.runtime_notice
+            or entry.notice_item
+        ):
+            return None
+        entry.live_preview_published = True
+        return {
+            "type": "session.input.sending",
+            "pending_id": entry.pending_id,
+            "since_ms": entry.sending_since_ms,
+            "content": copy.deepcopy(entry.content),
+            **_wire_fields(entry),
+        }
+
+
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     """
     Return un-consumed messages for one session, for snapshot replay.
@@ -1799,16 +1876,12 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
             {
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
-                **({"stable_id": entry.stable_id} if entry.stable_id is not None else {}),
                 **(
                     {"sending_since_ms": entry.sending_since_ms}
                     if entry.sending_since_ms is not None
                     else {}
                 ),
-                **({"received": True} if _agent_received(entry) else {}),
-                **({"can_dismiss": True} if _can_dismiss(entry) else {}),
-                **({"created_by": entry.created_by} if entry.created_by is not None else {}),
-                **({"origin": entry.origin} if entry.origin is not None else {}),
+                **_wire_fields(entry),
             }
             for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted and not entry.dismissed
