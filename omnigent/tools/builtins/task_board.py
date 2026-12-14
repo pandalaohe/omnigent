@@ -412,7 +412,16 @@ class SysTaskTool(Tool):
                                 "reopen",
                             ],
                         },
-                        "ref": {"type": "string", "minLength": 1, "maxLength": 320},
+                        "ref": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 320,
+                            "description": (
+                                "Task reference: 'native/<uid>' (or bare '<uid>') for native "
+                                "tasks on get/update/comment/close/reopen, or '<source_id>/<uid>' "
+                                "for read-only external items on get."
+                            ),
+                        },
                         "title": {"type": "string", "minLength": 1, "maxLength": 500},
                         "description": {"type": ["string", "null"], "maxLength": 20000},
                         "progress": {"type": "string", "enum": ["needs-action", "in-process"]},
@@ -514,7 +523,15 @@ class SysAttentionTool(Tool):
                                 "coordinator_release",
                             ],
                         },
-                        "ref": {"type": "string", "minLength": 1, "maxLength": 320},
+                        "ref": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 320,
+                            "description": (
+                                "Task or session reference: 'native/<uid>', '<source_id>/<uid>', "
+                                "bare '<uid>', or 'session:<id>'."
+                            ),
+                        },
                         "star": {"type": "integer", "enum": [-1, 0, 1]},
                         "reason": {"type": "string", "minLength": 1, "maxLength": 500},
                         "watch": {"type": "boolean"},

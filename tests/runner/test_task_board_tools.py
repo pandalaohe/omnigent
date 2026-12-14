@@ -683,6 +683,7 @@ def test_sys_task_schema_documents_key_and_series_20_column_limit() -> None:
     from omnigent.tools.builtins.task_board import SysTaskTool
 
     props = SysTaskTool().get_schema()["function"]["parameters"]["properties"]
+    assert "native/<uid>" in props["ref"]["description"]
     assert "key" in props
     assert "series" in props
     assert "20" in props["key"]["description"]
