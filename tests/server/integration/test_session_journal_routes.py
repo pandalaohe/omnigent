@@ -2498,7 +2498,7 @@ async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
         assert peer_session not in bob_page["linked_sessions"]
         assert running_child in bob_page["linked_sessions"]
         assert peer_session not in json.dumps(bob_page["data"])
-        peer_entries = [e for e in bob_page["data"] if e["step"] == "peer"]
+        peer_entries = [e for e in bob_page["data"] if e["step"] == "sync"]
         assert any(
             e["kind"] == "dispatch" and e["content"] == {"redacted": True} for e in peer_entries
         )
@@ -2513,7 +2513,10 @@ async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
         assert "redacted_links" not in arch_clear["content"]
 
         # Stream delivery redacts unreadable target IDs without mutating the shared event dict.
-        fake_req = cast(Request, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())))
+        fake_req = cast(
+            Request,
+            SimpleNamespace(headers={}, app=SimpleNamespace(state=SimpleNamespace())),
+        )
         perm_store = SqlAlchemyPermissionStore(db_uri)
         stream_dispatch = {
             "type": "session.journal.appended",

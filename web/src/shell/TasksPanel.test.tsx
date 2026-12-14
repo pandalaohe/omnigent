@@ -2139,6 +2139,17 @@ describe("TasksPanel", () => {
     vi.mocked(useChildSessions).mockReturnValue({
       children: [
         {
+          id: "c-linked",
+          title: "worker:linked",
+          task_summary: null,
+          tool: "worker",
+          session_name: "linked",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+        {
           id: "c-worker",
           title: "worker:bg",
           task_summary: null,
@@ -2151,20 +2162,22 @@ describe("TasksPanel", () => {
         },
       ],
     } as never);
-    const manualWait = status(2, "manual", "needs_input", "Confirm manually");
+    const manualWait = status(3, "manual", "needs_input", "Confirm manually");
     Object.assign(manualWait.content, { user_action: "manual_receipt", message_id: "msg-1" });
     showJournal([
       {
-        ...journalPlan(0, ["unlinked"], ["manual"]),
+        ...journalPlan(0, ["linked"], ["unlinked"], ["manual"]),
         content: {
           name: "Plan",
           steps: [
+            { id: "linked", name: "linked", goal: "Run child", depends_on: [] },
             { id: "unlinked", name: "unlinked", goal: "Wait turn", depends_on: [] },
             { id: "manual", name: "manual", goal: "Manual check", depends_on: [] },
           ],
         },
       },
-      status(1, "unlinked", "started", "Started earlier"),
+      dispatch(1, "linked", "c-linked"),
+      status(2, "unlinked", "started", "Started earlier"),
       manualWait,
     ]);
     const send = vi.fn().mockResolvedValue(true);
@@ -2177,6 +2190,7 @@ describe("TasksPanel", () => {
     renderPanel();
     const rows = screen.getAllByTestId("tasks-row");
     const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+    expect(byStep.linked).toHaveAttribute("data-state", "running");
     expect(byStep.manual).toHaveAttribute("data-state", "needs_input");
     expect(byStep.unlinked).toHaveAttribute("data-state", "queued");
     expect(screen.queryByText("I've handled this")).toBeNull();

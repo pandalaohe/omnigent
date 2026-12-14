@@ -203,6 +203,9 @@ export function useSessionTasks(
     return map;
   }, [journalLinked, children, childIds, loadedPages, hosts, allLinkedIds]);
 
+  // Plans without step links keep upstream's sub-agent activity contract;
+  // linked mother plans isolate unlinked started steps to foreground work.
+  const effectiveSelfWorking = allLinkedIds.size === 0 ? sessionWorking : selfWorking;
   const tasks = sessionTaskList(
     entries,
     journal.error ? [] : nativeTasks,
@@ -210,7 +213,7 @@ export function useSessionTasks(
     awaitingUser,
     {
       motherPlan,
-      selfWorking,
+      selfWorking: effectiveSelfWorking,
       linkedSessions,
     },
   );
