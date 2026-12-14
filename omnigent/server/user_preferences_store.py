@@ -3827,6 +3827,7 @@ class SqlAlchemyUserPreferencesStore:
         *,
         drops: tuple[DrainLock, ...] = (),
         admitted: DrainLock | None = None,
+        replace: DrainLock | None = None,
     ) -> bool:
         def merge(current: SessionChoiceSnapshot) -> Mapping[DrainLockKey, DrainLock]:
             if current.generation != read.generation or current.revision != read.revision:
@@ -3835,8 +3836,16 @@ class SqlAlchemyUserPreferencesStore:
             for lock in drops:
                 if locks.get(lock.key) == lock:
                     del locks[lock.key]
-            if admitted is not None and admitted.key not in locks:
-                locks[admitted.key] = admitted
+            if admitted is not None:
+                if replace is not None:
+                    existing = locks.get(admitted.key)
+                    if existing is not None and (
+                        existing.model_copy(update={"settings_revision": ""})
+                        == replace.model_copy(update={"settings_revision": ""})
+                    ):
+                        locks[admitted.key] = admitted
+                elif admitted.key not in locks:
+                    locks[admitted.key] = admitted
             return locks
 
         return self._merge_drain_locks(user_id, merge)
