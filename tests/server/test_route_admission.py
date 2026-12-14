@@ -255,3 +255,26 @@ async def test_cold_relaunch_and_launched_endpoint_override_enforce_holds(
     with pytest.raises(HTTPException) as endpoint_blocked:
         await admit_launched_endpoint(app, conv_choice, "ep-special5678")
     assert endpoint_blocked.value.status_code == 409
+
+    # Switching the host to ep-b ignores a hold on stale poolRoute ep-a and enforces ep-b.
+    routes["codex"].providers["primary"] = "ep-next9999"
+    assert state.route_holds.record(
+        owner,
+        RouteHold(route=default_route, state="limited", observed_at=now + 2, until=now + 300),
+        store,
+    )
+    await admit_ordinary_route(app, conv_choice, host)
+    await admit_launched_endpoint(app, conv_choice, "ep-next9999")
+    assert state.route_holds.record(
+        owner,
+        RouteHold(
+            route=json.dumps([host, agent, "ep-next9999"]),
+            state="limited",
+            observed_at=now + 2,
+            until=now + 300,
+        ),
+        store,
+    )
+    with pytest.raises(HTTPException) as next_blocked:
+        await admit_ordinary_route(app, conv_choice, host)
+    assert next_blocked.value.status_code == 409

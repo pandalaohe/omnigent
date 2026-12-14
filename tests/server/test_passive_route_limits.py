@@ -705,3 +705,77 @@ async def test_generation_matched_router_refusal_and_replica_billing_recovery(
     _hydrate_route_holds(app_a, state_a, owner, now[0], prune=False)
     assert state_a.refusals == {}
     assert pool_name not in state_a.quota_readings(owner, {}, now[0], {}, routes=(route,))
+
+    # Retention pruning a durable hold must also drop any local refusal projection.
+    await record_provider_recovery(
+        app_a,
+        sess_a,
+        from_runner=True,
+        response_id="turn-bill-2",
+        input_generation=3,
+        started=True,
+    )
+    await record_quota_exhaustion(
+        app_a,
+        sess_a,
+        "402 balance billing is disabled",
+        actor=owner,
+        from_runner=True,
+        response_id="turn-bill-2",
+        input_generation=3,
+    )
+    assert (owner, pool_name, route) in state_a.refusals
+    store_a.delete(owner, state_a.route_holds.get(owner, route).storage_key())
+    _hydrate_route_holds(app_a, state_a, owner, now[0], prune=False)
+    assert state_a.refusals == {}
+    assert pool_name not in state_a.quota_readings(owner, {}, now[0], {}, routes=(route,))
+
+    # A route-only anchored relay reset without a router pool stays a durable RouteHold.
+    clears_relay = datetime.fromtimestamp(now[0] + 900, UTC).isoformat()
+    await record_provider_recovery(
+        app_a, sess_a, from_runner=True, response_id="turn-relay", input_generation=4, started=True
+    )
+    await record_quota_exhaustion(
+        app_a,
+        sess_a,
+        json.dumps(
+            {
+                "error": {
+                    "code": "quota_exhausted",
+                    "message": f"[x-refused:nothing_admits clears_at={clears_relay}]",
+                }
+            }
+        ),
+        actor=owner,
+        from_runner=True,
+        response_id="turn-relay",
+        input_generation=4,
+    )
+    assert (owner, host, pool_name, "exhausted") not in state_a.router_refusals
+    relay_hold = state_a.route_holds.get(owner, route)
+    assert relay_hold is not None
+    assert relay_hold.until == now[0] + 900
+
+
+def test_retention_preserves_hold_when_probe_after_was_reserved(db_uri) -> None:
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    now = 2_300_000.0
+    owner = "owner@example.test"
+    route = '["host-a","codex","ep-probe"]'
+    store = UsageSnapshotStore(db_uri)
+    expired = RouteHold(
+        route=route,
+        state="limited",
+        observed_at=now - 40 * 86400,
+        probe_after=now - 10,
+    )
+    assert store.write(owner, expired.storage_key(), expired.model_dump()) is None
+    holds = RouteHolds()
+    holds.hydrate(owner, store, now, prune=False)
+    # Another replica claims a probe between expiry observation and prune deletion.
+    claimed = expired.model_copy(update={"probe_after": now + 600})
+    store.write(owner, claimed.storage_key(), claimed.model_dump())
+    holds.hydrate(owner, store, now, prune=True, visible=lambda _r: False)
+    assert store.read(owner)[claimed.storage_key()]["probe_after"] == now + 600

@@ -55,12 +55,10 @@ class RouteHold(BaseModel):
 
 
 def _same_expired_hold(payload: dict[str, object], expected: RouteHold) -> bool:
-    return (
-        payload.get("observed_at") == expected.observed_at
-        and payload.get("last_success_at") == expected.last_success_at
-        and payload.get("until") == expected.until
-        and payload.get("state") == expected.state
-    )
+    try:
+        return RouteHold.model_validate(payload) == expected
+    except ValidationError:
+        return False
 
 
 def _route_storage_key(route: str) -> str:
@@ -154,6 +152,10 @@ class RouteHolds:
     def has_routes(self, owner: str) -> bool:
         with self._lock:
             return bool(self._holds.get(owner))
+
+    def owner_hydrated(self, owner: str) -> bool:
+        with self._lock:
+            return owner in self._holds
 
     @staticmethod
     def _merge_hold(

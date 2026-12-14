@@ -1510,7 +1510,17 @@ def candidate_lines(
         else pool_of(settings, link, product, request.provider_groups)
     )
     if isinstance(readings, EffectiveQuotaReadings):
-        default_route = resolved_provider_route(settings, link, request, pool)
+        default_route = provider_route(
+            request.host,
+            link.agent_id,
+            link.model,
+            route_pools=settings.codex_route_pools,
+            product=product,
+            groups=request.provider_groups,
+            host_routes=request.host_routes,
+            harness=request.harnesses.get(link.agent_id),
+            host_capabilities=request.host_capabilities,
+        )
         routes = link._bound_routes or (default_route,)
         readings = readings.for_routes(routes, pool)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
@@ -2909,12 +2919,6 @@ class ChoicePlan:
     replacing_lock: DrainLock | None = None
 
 
-def _drain_lock_route(
-    settings: SessionChoice, link: Link, request: ChoiceRequest, pool: str
-) -> str:
-    return resolved_provider_route(settings, link, request, pool)
-
-
 def plan_choice(
     settings: SessionChoice,
     work_type: str | None,
@@ -3112,11 +3116,34 @@ def plan_choice(
         new_lock = None
         replacing_lock = None
         reason = "First eligible tier, weighted choice" + drop_note
+
+        def drain_route() -> str:
+            product = request.products.get(link.agent_id, link.agent_id)
+            if _host_discovered_provider(
+                link.model,
+                product=product,
+                host_routes=request.host_routes,
+                harness=request.harnesses.get(link.agent_id),
+                host_capabilities=request.host_capabilities,
+            ) is None and pool != pool_of(settings, link, product, request.provider_groups):
+                return json.dumps([request.host, link.agent_id, pool])
+            return provider_route(
+                request.host,
+                link.agent_id,
+                link.model,
+                route_pools=settings.codex_route_pools,
+                product=product,
+                groups=request.provider_groups,
+                host_routes=request.host_routes,
+                harness=request.harnesses.get(link.agent_id),
+                host_capabilities=request.host_capabilities,
+            )
+
         if locked_positions.get(key) == slot:
             reason += f". Continuing to drain {link.model or link.agent_id}"
             existing_lock = locked_locks.get(key)
             if existing_lock is not None:
-                lock_route = _drain_lock_route(settings, link, request, pool)
+                lock_route = drain_route()
                 if existing_lock.pool != pool or existing_lock.route != lock_route:
                     proposed = existing_lock.model_copy(update={"pool": pool, "route": lock_route})
                     new_lock = revalidate_drain_locks(
@@ -3131,7 +3158,7 @@ def plan_choice(
             and saved_link.fallback_mode == "drain"
             and all(closed(earlier) for earlier in row.links[:slot])
         ):
-            lock_route = _drain_lock_route(settings, link, request, pool)
+            lock_route = drain_route()
             proposed = DrainLock(
                 host_id=request.host,
                 work_type=work.id,
@@ -3333,36 +3360,6 @@ def _host_discovered_provider(
     if route_product == "codex" and discovered.official and prefix in {"", "openai"}:
         return "default"
     return None
-
-
-def resolved_provider_route(
-    settings: SessionChoice, link: Link, request: ChoiceRequest, pool: str
-) -> str:
-    """Resolve one route key across candidate checks, drain locks, receipts, and probes."""
-    product = request.products.get(link.agent_id, link.agent_id)
-    discovered = _host_discovered_provider(
-        link.model,
-        product=product,
-        host_routes=request.host_routes,
-        harness=request.harnesses.get(link.agent_id),
-        host_capabilities=request.host_capabilities,
-    )
-    if discovered is not None:
-        return json.dumps([request.host, link.agent_id, discovered])
-    configured_pool = pool_of(settings, link, product, request.provider_groups)
-    if pool != configured_pool:
-        return json.dumps([request.host, link.agent_id, pool])
-    return provider_route(
-        request.host,
-        link.agent_id,
-        link.model,
-        route_pools=settings.codex_route_pools,
-        product=product,
-        groups=request.provider_groups,
-        host_routes=request.host_routes,
-        harness=request.harnesses.get(link.agent_id),
-        host_capabilities=request.host_capabilities,
-    )
 
 
 def provider_route(
@@ -3722,6 +3719,10 @@ class ChoiceState:
             hold = self.route_holds.get(user, route)
             if hold is None and canon_route != route:
                 hold = self.route_holds.get(user, canon_route)
+            if self.route_holds.owner_hydrated(user) and (
+                hold is None or hold.state != "stopped" or not hold.active(now)
+            ):
+                continue
             if hold is not None and (
                 (hold.last_success_at is not None and hold.last_success_at >= refusal.observed_at)
                 or (hold.state != "stopped" and hold.observed_at >= refusal.observed_at)

@@ -4704,9 +4704,8 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
     from omnigent.server.session_choice import (
         ChoiceState,
         EffectiveQuotaReadings,
-        _drain_lock_route,
         candidate_lines,
-        resolved_provider_route,
+        provider_route,
     )
     from omnigent.usage.route_holds import RouteHold
     from omnigent.usage.routes import HarnessRoutes
@@ -4716,13 +4715,21 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
             "defaultWorkType": "debug",
             "workTypes": [{"id": "debug", "label": "Debug", "ifFull": "queue"}],
             "codexRoutePools": {"cxrouter": "krill", "official": "codex-pro"},
+            "limits": {
+                "claude:claude-opus": {"reserve": {"mode": "total", "window": "7d", "pct": 10}},
+            },
             "hosts": {
                 "host-a": {
                     "debug": [
                         [
                             {
                                 "links": [
-                                    {"agent": "codex-native", "model": "cxrouter/gpt-6.2-sol"},
+                                    {"agent": "claude", "model": "claude-opus"},
+                                    {
+                                        "agent": "codex-native",
+                                        "model": "cxrouter/gpt-6.2-sol",
+                                        "fallbackMode": "drain",
+                                    },
                                 ]
                             }
                         ]
@@ -4735,8 +4742,8 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
     req = ChoiceRequest(
         OWNER,
         "host-a",
-        products={"codex-native": "codex"},
-        harnesses={"codex-native": "codex-native"},
+        products={"claude": "claude", "codex-native": "codex"},
+        harnesses={"claude": "claude-code", "codex-native": "codex-native"},
         host_routes={
             "codex": HarnessRoutes(
                 default_provider="cxrouter",
@@ -4745,9 +4752,65 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
         },
         codex_relay_route=LiveRoute("official", ("official", "krill"), NOW),
     )
-    link = settings.hosts["host-a"]["debug"][0][0].links[0]
-    assert resolved_provider_route(settings, link, req, "codex-pro") == endpoint_route
-    assert _drain_lock_route(settings, link, req, "codex-pro") == endpoint_route
+    claude_low = UsageAccountView(
+        id="claude",
+        kind="account",
+        display_name="Claude",
+        freshness="fresh",
+        state="warn",
+        windows=[
+            UsageWindowView(
+                id="7d", kind="weekly", remaining_pct=1.0, resets_at=NOW + 86400, state="warn"
+            )
+        ],
+    )
+    codex_ok = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Official",
+        freshness="fresh",
+        state="ok",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=90.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 4 * 86400,
+                state="ok",
+            )
+        ],
+    )
+    plan = plan_choice(
+        settings,
+        "debug",
+        req,
+        {"claude:claude-opus": claude_low, "codex-pro": codex_ok},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+        drain_locks={},
+        settings_revision="rev-ep",
+    )
+    assert plan.lock is not None
+    assert plan.lock.pool == "codex-pro"
+    assert plan.lock.route == endpoint_route
+
+    link = settings.hosts["host-a"]["debug"][0][0].links[1]
+    assert (
+        provider_route(
+            req.host,
+            link.agent_id,
+            link.model,
+            route_pools=settings.codex_route_pools,
+            product="codex",
+            host_routes=req.host_routes,
+            harness="codex-native",
+        )
+        == endpoint_route
+    )
 
     state = ChoiceState()
     state.route_holds.record(
@@ -4758,3 +4821,22 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
     readings = EffectiveQuotaReadings({}, state, OWNER, NOW, {})
     lines = candidate_lines(settings, link, req, readings, {}, NOW, pool_override="codex-pro")
     assert any(line.state == "stop" for _, line in lines)
+
+    # Legacy hosts without endpoint reports still match their cxrouter hold under policy overrides.
+    legacy_route = '["host-a", "codex-native", "krill"]'
+    legacy_req = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"codex-native": "codex"},
+        harnesses={"codex-native": "codex-native"},
+        codex_relay_route=LiveRoute("official", ("official", "krill"), NOW),
+    )
+    state.route_holds.record(
+        OWNER,
+        RouteHold(route=legacy_route, state="limited", observed_at=NOW, until=NOW + 600),
+        None,
+    )
+    legacy_lines = candidate_lines(
+        settings, link, legacy_req, readings, {}, NOW, pool_override="codex-pro"
+    )
+    assert any(line.state == "stop" for _, line in legacy_lines)

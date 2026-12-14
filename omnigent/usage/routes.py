@@ -113,28 +113,31 @@ def _with_endpoints(
     return HarnessRoutes(default, providers, official=official, hints=hints)
 
 
+def codex_routes_from_config(config: Mapping[str, object]) -> HarnessRoutes:
+    """Extract normalized Codex routing information from one parsed config dict."""
+    from omnigent.onboarding.codex_auth_readiness import effective_codex_model_provider
+
+    default = effective_codex_model_provider(dict(config)) or "openai"
+    if not isinstance(default, str) or not _PROVIDER_NAME.fullmatch(default):
+        return HarnessRoutes()
+    urls = {
+        name: _table(value).get("base_url")
+        for name, value in _table(config.get("model_providers")).items()
+    }
+    urls["openai"] = config.get("openai_base_url")
+    return _with_endpoints(urls, default, official=default == "openai" and urls["openai"] is None)
+
+
 def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
     """Read only routing values from the named harness's config directory."""
     if product == "codex":
-        from omnigent.onboarding.codex_auth_readiness import effective_codex_model_provider
-
         try:
             config = tomllib.loads((config_home / "config.toml").read_text(encoding="utf-8"))
         except FileNotFoundError:
             config = {}
         except (OSError, ValueError):
             return HarnessRoutes()
-        default = effective_codex_model_provider(config) or "openai"
-        if not isinstance(default, str) or not _PROVIDER_NAME.fullmatch(default):
-            return HarnessRoutes()
-        urls = {
-            name: _table(value).get("base_url")
-            for name, value in _table(config.get("model_providers")).items()
-        }
-        urls["openai"] = config.get("openai_base_url")
-        return _with_endpoints(
-            urls, default, official=default == "openai" and urls["openai"] is None
-        )
+        return codex_routes_from_config(config)
     if product == "claude":
         ambient = os.environ.get("ANTHROPIC_BASE_URL")
         settings = _json_config(config_home / "settings.json")

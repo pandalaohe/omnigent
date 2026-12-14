@@ -969,6 +969,7 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
 ):
     from omnigent.server.session_choice import ProviderRefusal, provider_route, state_for
     from omnigent.server.session_choice_runtime import release_choice
+    from omnigent.usage.route_holds import RouteHold
     from tests.server.test_agent_quota import usage_report
 
     env = choice_env
@@ -997,6 +998,7 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
         env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
     )
     if limit == "billing":
+        now = time.time()
         route = provider_route(
             HOST,
             env.agents[0]["id"],
@@ -1004,8 +1006,24 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
             route_pools=env.settings["codexRoutePools"],
             product="codex",
         )
-        state_for(env.app).refusals[(RESERVED_USER_LOCAL, "pool-secondary", route)] = (
-            ProviderRefusal("billing_disabled", time.time(), None, "child", "turn")
+        state = state_for(env.app)
+        state.refusals[(RESERVED_USER_LOCAL, "pool-secondary", route)] = ProviderRefusal(
+            "billing_disabled", now, None, "child", "turn"
+        )
+        assert state.route_holds.record(
+            RESERVED_USER_LOCAL,
+            RouteHold(
+                route=route,
+                state="stopped",
+                until=None,
+                observed_at=now,
+                code="billing_disabled",
+            ),
+            getattr(
+                getattr(env.app.state, "agent_quota_service", None),
+                "snapshot_store",
+                None,
+            ),
         )
     elif limit == "busy":
         first = await create(env)
