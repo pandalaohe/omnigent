@@ -755,7 +755,7 @@ async def test_notification_entry_checks_owner_idle_and_outcome(db_uri: str) -> 
         {
             "type": "response.elicitation_request",
             "elicitation_id": "mother-question",
-            "params": {"async_kind": "question"},
+            "params": {"message": "Approve command?"},
         },
     )
     assert await idle._post_notice(parent.id, "status data", claim) == "deferred"
@@ -918,7 +918,7 @@ async def test_readiness_rechecks_fresh_mother(
                 {
                     "type": "response.elicitation_request",
                     "elicitation_id": "new-question",
-                    "params": {"async_kind": "question"},
+                    "params": {"message": "Approve tool?"},
                 },
             )
         elif change == "archive":
@@ -2078,3 +2078,276 @@ async def test_broken_ancestor_lineage_does_not_abort_healthy_or_followup_parent
     notified_parents = {parent_id for parent_id, _ in harness.calls}
     assert healthy_child.parent_conversation_id in notified_parents
     assert followup_parent.id in notified_parents
+
+
+async def test_parent_async_cards_do_not_hold_checkins_but_blocking_approvals_do(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending_elicitations.reset_for_tests()
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation(title="parent", runner_id="runner-a")
+    store.set_session_live_status(parent.id, "idle")
+    state = SimpleNamespace()
+    app = SimpleNamespace(state=state)
+    posts: list[tuple[str, Any]] = []
+
+    async def post(_request: Any, session_id: str, event: Any, **_kwargs: Any) -> Any:
+        posts.append((session_id, event))
+        return {"forwarded": True}
+
+    register_peer_routes(
+        APIRouter(),
+        conversation_store=store,
+        post_event_impl=post,
+        runner_router=SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-a"),
+        app_state=state,
+    )
+    idle = state.child_idle
+    idle._app = app
+    try:
+        claim = idle._claim_batch(parent.id)
+        assert claim is not None
+
+        pending_elicitations.record_publish(
+            parent.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "mother-async-q",
+                "params": {"async_kind": "question"},
+            },
+        )
+        store.set_pending_elicitation_count(parent.id, 1)
+        count = len(posts)
+        assert await idle._post_notice(parent.id, "status data", claim) == "accepted"
+        assert len(posts) == count + 1
+        pending_elicitations.resolve(parent.id, "mother-async-q")
+        store.set_pending_elicitation_count(parent.id, 0)
+
+        pending_elicitations.record_publish(
+            parent.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "mother-async-q-partial",
+                "params": {"async_kind": "question"},
+            },
+        )
+        store.set_pending_elicitation_count(parent.id, 2)
+        count = len(posts)
+        assert await idle._post_notice(parent.id, "status data", claim) == "deferred"
+        assert len(posts) == count
+        pending_elicitations.resolve(parent.id, "mother-async-q-partial")
+        store.set_pending_elicitation_count(parent.id, 0)
+
+        pending_elicitations.record_publish(
+            parent.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "mother-async-approval",
+                "params": {"async_kind": "approval"},
+            },
+        )
+        store.set_pending_elicitation_count(parent.id, 1)
+        count = len(posts)
+        assert await idle._post_notice(parent.id, "status data", claim) == "accepted"
+        assert len(posts) == count + 1
+        pending_elicitations.resolve(parent.id, "mother-async-approval")
+        store.set_pending_elicitation_count(parent.id, 0)
+
+        pending_elicitations.record_publish(
+            parent.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "mother-blocking-approval",
+                "params": {"message": "Approve command?"},
+            },
+        )
+        store.set_pending_elicitation_count(parent.id, 1)
+        count = len(posts)
+        assert await idle._post_notice(parent.id, "status data", claim) == "deferred"
+        assert len(posts) == count
+        pending_elicitations.resolve(parent.id, "mother-blocking-approval")
+        store.set_pending_elicitation_count(parent.id, 0)
+
+        store.set_pending_elicitation_count(parent.id, 1)
+        count = len(posts)
+        assert await idle._post_notice(parent.id, "status data", claim) == "deferred"
+        assert len(posts) == count
+        store.set_pending_elicitation_count(parent.id, 0)
+
+        def unreadable(_session_id: str) -> list[dict[str, Any]]:
+            raise RuntimeError("index unavailable")
+
+        monkeypatch.setattr(pending_elicitations, "snapshot_for", unreadable)
+        monkeypatch.setattr(child_idle_module, "snapshot_for", unreadable)
+        assert await idle._post_notice(parent.id, "status data", claim) == "deferred"
+        assert len(posts) == count
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+async def test_post_idle_checkin_defers_when_blocking_card_arrives_during_render(
+    db_uri: str,
+) -> None:
+    pending_elicitations.reset_for_tests()
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation(title="parent", runner_id="runner-a")
+    store.set_session_live_status(parent.id, "idle")
+    state = SimpleNamespace()
+    app = SimpleNamespace(state=state)
+    posts: list[tuple[str, Any]] = []
+
+    async def post(_request: Any, session_id: str, event: Any, **_kwargs: Any) -> Any:
+        posts.append((session_id, event))
+        return {"forwarded": True}
+
+    register_peer_routes(
+        APIRouter(),
+        conversation_store=store,
+        post_event_impl=post,
+        runner_router=SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-a"),
+        app_state=state,
+    )
+    idle = state.child_idle
+    idle._app = app
+    try:
+        pending_elicitations.record_publish(
+            parent.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "mother-async-q-before-render",
+                "params": {"async_kind": "question"},
+            },
+        )
+        store.set_pending_elicitation_count(parent.id, 1)
+        claim = idle._claim_batch(parent.id)
+        assert claim is not None
+
+        async def render_text(_owner: str | None) -> str:
+            # A blocking approval lands while the protected summary renders.
+            pending_elicitations.record_publish(
+                parent.id,
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": "mother-blocking-during-render",
+                    "params": {"message": "Approve command?"},
+                },
+            )
+            store.set_pending_elicitation_count(parent.id, 2)
+            return "status data"
+
+        outcome = await idle._post_checkin(parent.id, render_text, claim)
+        assert outcome == "deferred"
+        assert posts == []
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+async def test_due_followup_not_held_back_by_merge_window(harness: _Harness) -> None:
+    harness.settings(minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    child = harness.child(title="slow-worker")
+    parent_id = child.parent_conversation_id
+    assert parent_id is not None
+    await harness.sweeper._tick()
+    harness.now += 3600
+    await harness.sweeper._tick()
+    assert harness.calls == []
+
+    item = add_checkin_followup(
+        harness.store,
+        parent_id,
+        ChildFollowupAdd(text="Check CI gate", after_minutes=15),
+        harness.now - 900,
+    )
+    harness.now += 60
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert harness.calls[0][0] == parent_id
+    assert "slow-worker" in harness.calls[0][1]
+    assert "Check CI gate" in harness.calls[0][1]
+    labels = harness.store.get_conversation(parent_id).labels
+    assert f"{FOLLOWUP_PREFIX}{item.id}" not in labels
+
+
+async def test_post_idle_checkin_defers_when_post_render_recheck_raises(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed post-render reload defers the check-in instead of losing the follow-up.
+
+    ``_post_idle_checkin`` re-reads the parent after rendering to catch a card
+    that landed mid-await. If that read raises, the attempt was never
+    delivered, so the due follow-up must stay retryable rather than being
+    settled as an uncertain delivery.
+    """
+    pending_elicitations.reset_for_tests()
+    store = SqlAlchemyConversationStore(db_uri)
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    prefs.patch_namespace(
+        "local", "child_idle", {"enabled": True, "minGapSeconds": 0, "repeatSeconds": 0}
+    )
+    parent = store.create_conversation(title="mother", runner_id="runner-a")
+    store.set_session_live_status(parent.id, "idle")
+    now = int(time.time())
+    item = add_checkin_followup(
+        store,
+        parent.id,
+        ChildFollowupAdd(text="Retry after reload fault", after_minutes=15),
+        now - 900,
+    )
+    posts: list[tuple[str, Any]] = []
+    fail_next_get = [False]
+    fault_injected = [False]
+
+    def server_status_entries(*, now: int) -> list[Any]:
+        # Fire the one-shot fault during _render_checkin_text, i.e. immediately
+        # before the post-render get_conversation reload in routes_peer.py.
+        if not fault_injected[0]:
+            fault_injected[0] = True
+            fail_next_get[0] = True
+        return []
+
+    async def post(_request: Any, session_id: str, event: Any, **kwargs: Any) -> Any:
+        posts.append((session_id, event))
+        return {"forwarded": True}
+
+    original_get = store.get_conversation
+
+    def get_conversation(conversation_id: str, **kwargs: Any) -> Any:
+        if fail_next_get[0] and conversation_id == parent.id:
+            fail_next_get[0] = False
+            raise RuntimeError("transient read error")
+        return original_get(conversation_id, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversation", get_conversation)
+    state = SimpleNamespace(
+        user_preferences_store=prefs,
+        system_status=SimpleNamespace(server_status_entries=server_status_entries),
+    )
+    app = SimpleNamespace(state=state)
+    register_peer_routes(
+        APIRouter(),
+        conversation_store=store,
+        post_event_impl=post,
+        runner_router=SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-a"),
+        app_state=state,
+    )
+    idle = state.child_idle
+    idle._app = app
+    idle._clock = lambda: now
+    try:
+        await idle._tick()
+        assert posts == []
+        assert fault_injected[0] is True
+        labels = store.get_conversation(parent.id).labels
+        raw = labels[f"{FOLLOWUP_PREFIX}{item.id}"]
+        decoded = decode_followup(raw)
+        assert decoded is not None
+        assert decoded.uncertain is False
+        assert FOLLOWUP_NEXT_KEY in labels
+        assert CHECKIN_LAST_LABEL not in labels
+        now += 60
+        await idle._tick()
+        assert len(posts) == 1
+        assert "Retry after reload fault" in posts[0][1].data["content"][0]["text"]
+        assert f"{FOLLOWUP_PREFIX}{item.id}" not in store.get_conversation(parent.id).labels
+    finally:
+        pending_elicitations.reset_for_tests()
