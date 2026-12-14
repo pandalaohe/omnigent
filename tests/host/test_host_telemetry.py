@@ -470,6 +470,77 @@ def test_read_status_hooks_validation_caps_expiry_and_no_dir_creation(tmp_path: 
     assert len(capped) == 16
 
 
+@pytest.mark.parametrize("directory", ["host-status.d", "server-status.d"])
+def test_slots_preserve_missing_queue_and_expire_with_hook(tmp_path: Path, directory: str) -> None:
+    now = 1_796_210_000.0
+    hook_dir = tmp_path / "run" / directory
+    hook_dir.mkdir(parents=True)
+    slots = {
+        "schema": 1,
+        "base": 4,
+        "running": 6,
+        "queued": 120,
+        "updated_at": _utc_iso(now - 12),
+        "kinds": [
+            {"id": "test", "running": 3, "queued": 120},
+            {"id": "build", "running": 2},
+            {"id": "render", "label": {"en": "Render"}, "running": 0, "queued": 0},
+        ],
+        "note": "19 GiB free",
+    }
+    display = {"label": "Work slots", "state": "warn", "metrics": [], "slots": slots}
+    raw = {
+        "label": "Jobs",
+        "value": "busy",
+        "presentation": display,
+        "expires_at": _utc_iso(now + 60),
+    }
+    (hook_dir / "jobs.json").write_text(json.dumps(raw), encoding="utf-8")
+    [entry] = read_status_hooks(tmp_path, now=now, dir_name=directory)
+    assert entry.presentation == display
+    assert read_status_hooks(tmp_path, now=now + 60, dir_name=directory) == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"schema": True},
+        {"schema": 2},
+        {"base": -1},
+        {"running": "5"},
+        {"queued": 2**53},
+        {"max": 8},
+        {"updated_at": "2026-01-01T00:00:00"},
+        {"note": "bad\ntext"},
+        {"kinds": [{"id": "build", "running": 2, "queued": False}]},
+        {"kinds": [{"id": "other", "running": 1}]},
+        {"kinds": [{"id": "bad/id", "running": 1, "label": "Invalid"}]},
+        {"kinds": [{"id": "test", "running": 1}] * 2},
+        {"kinds": [{"id": str(i), "label": "Other", "running": 0} for i in range(9)]},
+    ],
+)
+def test_invalid_slots_keep_the_ordinary_presentation(bad: dict[str, Any]) -> None:
+    now = 1_796_210_000.0
+    display = {"label": "Jobs", "state": "alert", "metrics": []}
+    slots = {
+        "schema": 1,
+        "base": 0,
+        "running": 1,
+        "queued": 0,
+        "kinds": [],
+        "updated_at": _utc_iso(now),
+        **bad,
+    }
+    raw = {
+        "label": "Jobs",
+        "value": "busy",
+        "expires_at": _utc_iso(now + 60),
+        "presentation": {**display, "slots": slots},
+    }
+    entry = telemetry_mod.validate_status_hook_dict("jobs", raw, now=now)
+    assert entry and entry.presentation == display
+
+
 @pytest.mark.parametrize(
     "bad",
     [

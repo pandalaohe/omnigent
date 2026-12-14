@@ -1,10 +1,73 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { StatusEntry } from "./SystemStatusEntries";
+import { StatusEntries, StatusEntry } from "./SystemStatusEntries";
 import type { SystemHostStatusEntry } from "@/hooks/useSystemStatus";
 
 vi.mock("@/lib/uiLanguage", () => ({ uiLanguage: "zh-CN" }));
 afterEach(cleanup);
+
+const nowMs = Date.parse("2026-12-13T03:00:00Z");
+
+function report(writer: string, running: number): SystemHostStatusEntry {
+  return {
+    writer,
+    label: "jobs",
+    value: "busy",
+    reason: null,
+    since: null,
+    expires_at: "2026-12-13T03:02:00Z",
+    presentation: {
+      label: writer,
+      state: "warn",
+      metrics: [
+        { label: "Delay", value: 2, unit: "s" },
+        { label: "Delay", value: 3, unit: "s" },
+      ],
+      action: "Check memory",
+      slots: {
+        schema: 1,
+        base: 4,
+        running,
+        queued: 120,
+        updated_at: "2026-12-13T02:59:48Z",
+        kinds: [
+          { id: "test", running: 2, queued: 120 },
+          { id: "build", running: 2 },
+          { id: "render", label: { en: "Render", "zh-CN": "渲染" }, running: 0, queued: 0 },
+        ],
+        note: { en: "19 GiB free", "zh-CN": "空闲 19 GiB" },
+      },
+    },
+  };
+}
+
+it("features the first writer by name, keeps health separate and omits unmeasured queues", () => {
+  render(<StatusEntries entries={[report("second", 4), report("first", 6)]} nowMs={nowMs} />);
+  expect(screen.getByText("工作坑位")).toBeVisible();
+  expect(screen.getByText("Turbo · 超基础 +2")).toBeVisible();
+  expect(screen.getAllByText("注意")).toHaveLength(2);
+  expect(screen.getByText("更新于 12 秒前")).toBeVisible();
+  expect(screen.getByText("空闲 19 GiB")).toBeVisible();
+  expect(screen.getByText("second")).toBeVisible();
+  const kinds = screen.getAllByRole("listitem");
+  expect(kinds[0]).toHaveTextContent("测试2· 排 120");
+  expect(kinds[1]).toHaveTextContent(/^构建2$/);
+  expect(kinds[2]).toHaveTextContent("渲染0· 排 0");
+  fireEvent.click(screen.getAllByText("查看详情")[0]);
+  expect(screen.getByText("first")).toBeVisible();
+  expect(screen.getByText("Delay 2 秒 Delay 3 秒")).toBeVisible();
+  expect(screen.getAllByText(/Check memory/)[0]).toBeVisible();
+});
+
+it("stays at normal speed at base and replaces missing data with a placeholder", () => {
+  const view = render(<StatusEntries entries={[report("jobs", 4)]} nowMs={nowMs} />);
+  expect(screen.queryByText(/Turbo/)).toBeNull();
+  expect(screen.getByText("注意")).toBeVisible();
+  view.rerender(<StatusEntries entries={[]} nowMs={nowMs} />);
+  expect(screen.getByText("工作坑位")).toBeVisible();
+  expect(screen.getByText("暂无上报")).toBeVisible();
+  expect(screen.queryByText("排队")).toBeNull();
+});
 
 function show(
   value: string,
