@@ -950,7 +950,9 @@ def cxrouter_pool_candidates(
     if link._bound_pool is not None:
         return ((configured_pool, link._bound_raw_pool or link._bound_pool),)
     saved = link._model_resolution.saved if link._model_resolution else link.model
-    configured_raw = pool_of(settings, link.model_copy(update={"model": saved}), product)
+    configured_raw = link._bound_raw_pool or pool_of(
+        settings, link.model_copy(update={"model": saved}), product
+    )
     configured = (configured_pool, configured_raw)
     route, separator, name = (link.model or "").partition("/")
     if (
@@ -981,7 +983,9 @@ def _pool_limits_for(
     if pool is None:
         pool = pool_of(settings, link, product, groups)
         saved = link._model_resolution.saved if link._model_resolution else link.model
-        raw_pool = pool_of(settings, link.model_copy(update={"model": saved}), product)
+        raw_pool = link._bound_raw_pool or pool_of(
+            settings, link.model_copy(update={"model": saved}), product
+        )
     return canonical_pool_values(settings.limits, groups, preferred=raw_pool).get(
         pool, TileLimits()
     )
