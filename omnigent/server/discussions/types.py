@@ -195,6 +195,7 @@ class ArtifactState(IntEnum):
     WRITING = 1
     COMMITTED = 2
     DELETING = 3
+    RECLAIMING_WRITING = 4
 
 
 class HeldProducerKind(IntEnum):

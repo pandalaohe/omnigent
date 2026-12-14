@@ -1461,5 +1461,440 @@ async def test_s1_runner_route_wake_fence_and_ephemeral_evidence(
     assert posted[0][1]["wake_id"] == wb.wake_id
 
 
+def _seed_three_sessions(
+    conv_store: SqlAlchemyConversationStore,
+    perm_store: SqlAlchemyPermissionStore,
+) -> tuple[str, str, str]:
+    s_a = conv_store.create_conversation(title="starter A").id
+    s_b = conv_store.create_conversation(title="seat B").id
+    s_m = conv_store.create_conversation(title="mod M").id
+    for sid in (s_a, s_b, s_m):
+        _grant_owner(perm_store, "alice", sid)
+        conv_store.set_runner_id(sid, "runner-1")
+    return s_a, s_b, s_m
+
+
+class _Round2HeaderAuth:
+    def get_user_id(self, request: Any) -> str | None:
+        return request.headers.get("X-Test-User")
+
+
+@pytest.mark.asyncio
+async def test_round2_routes_require_wake_id_and_paused_synthesis_counts_once(
+    tmp_path: Path,
+) -> None:
+    """R2-1 & R2-9: contribute/moderate require wake_id; paused synthesis counts once."""
+    from pydantic import ValidationError
+
+    from omnigent.server.discussions.routes import ContributeToolRequest, ModerateToolRequest
+
+    with pytest.raises(ValidationError):
+        ContributeToolRequest.model_validate(
+            {
+                "session_id": "s1",
+                "turn_token": "tok1",
+                "stance": "propose",
+                "text": "Missing wake_id",
+            }
+        )
+    with pytest.raises(ValidationError):
+        ModerateToolRequest.model_validate(
+            {
+                "session_id": "s1",
+                "turn_token": "tok1",
+                "phase": "synthesis",
+            }
+        )
+
+    disc_store, conv_store, perm_store = _setup_stores(tmp_path)
+    s_a, s_b, s_m = _seed_three_sessions(conv_store, perm_store)
+    app = _make_test_app(
+        tmp_path,
+        conv_store=conv_store,
+        perm_store=perm_store,
+        auth_provider=_Round2HeaderAuth(),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "discussions"}),
+    )
+    app.state.discussion_store = disc_store
+    app.state.discussion_coordinator = DiscussionCoordinator(
+        store=disc_store,
+        conversation_store=conv_store,
+        permission_store=perm_store,
+        dispatcher=DiscussionWakeDispatcher(
+            discussion_store=disc_store,
+            conversation_store=conv_store,
+            permission_store=perm_store,
+        ),
+        clock_ms=lambda: 1000,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res_bad = await client.post(
+            f"/v1/discussions/{_uid()}/contribute",
+            headers={"X-Test-User": "alice"},
+            json={"session_id": s_b, "turn_token": "tok1", "stance": "propose", "text": "hi"},
+        )
+        assert res_bad.status_code == 422
+
+    # Paused synthesis updates decision_version & no_change once; resume preserves them.
+    t = 1000
+    coord = DiscussionCoordinator(
+        store=disc_store,
+        conversation_store=conv_store,
+        permission_store=perm_store,
+        dispatcher=DiscussionWakeDispatcher(
+            discussion_store=disc_store,
+            conversation_store=conv_store,
+            permission_store=perm_store,
+            post_event_fn=lambda req, sid, ev, **kw: _async_val({"forwarded": True}),
+        ),
+        clock_ms=lambda: t,
+    )
+    disc, _ = coord.start_discussion(
+        starting_session_id=s_a,
+        owner_id="alice",
+        question="Pause no-double-count",
+        settings=DiscussionSettings(max_rounds=4),
+        seat_specs=[
+            {
+                "letter": "A",
+                "session_id": s_a,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "B",
+                "session_id": s_b,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "MOD",
+                "session_id": s_m,
+                "role": "moderator",
+                "origin": "reused",
+                "state": "ready",
+            },
+        ],
+    )
+    did = disc.id
+    await coord.tick_discussion(did)
+    wa = disc_store.get_live_wake_for_session(s_a)
+    wb = disc_store.get_live_wake_for_session(s_b)
+    assert wa is not None and wb is not None
+    await coord.handle_contribute(
+        discussion_id=did,
+        session_id=s_a,
+        turn_token=wa.turn_token,
+        wake_id=wa.wake_id,
+        caller_runner_id=None,
+        stance="propose",
+        text="A opening",
+    )
+    await coord.handle_contribute(
+        discussion_id=did,
+        session_id=s_b,
+        turn_token=wb.turn_token,
+        wake_id=wb.wake_id,
+        caller_runner_id=None,
+        stance="agree",
+        text="B agrees",
+    )
+    await coord.tick_discussion(did)
+    wm = disc_store.get_live_wake_for_session(s_m)
+    assert wm is not None
+
+    await coord.pause(did)
+    paused = await coord.handle_moderate(
+        discussion_id=did,
+        session_id=s_m,
+        turn_token=wm.turn_token,
+        wake_id=wm.wake_id,
+        caller_runner_id=None,
+        phase="synthesis",
+        ops=[],
+        owes={"A": "turn", "B": "turn"},
+    )
+    assert paused.deferred_transition == DeferredTransition.POST_SYNTHESIS
+    assert paused.decision_version == 1
+    assert paused.consecutive_no_change == 1
+
+    await coord.resume(did)
+    resumed = await coord.tick_discussion(did)
+    assert resumed is not None
+    assert resumed.round == 2
+    assert resumed.deferred_transition == DeferredTransition.NONE
+    assert resumed.decision_version == 1
+    assert resumed.consecutive_no_change == 1
+
+
+@pytest.mark.asyncio
+async def test_round2_runner_wake_id_interrupt_ephemeral_and_relay_response_id(
+    tmp_path: Path,
+) -> None:
+    """R2-1, R2-4, R2-10: real response_id via relay, expected_wake_id guard, ephemeral."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _relay_runner_stream_once,
+        configure_relay_auto_rotation,
+    )
+
+    disc_store, conv_store, perm_store = _setup_stores(tmp_path)
+    s_a, s_b, s_m = _seed_three_sessions(conv_store, perm_store)
+    app = _make_test_app(
+        tmp_path,
+        conv_store=conv_store,
+        perm_store=perm_store,
+        auth_provider=_Round2HeaderAuth(),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "discussions"}),
+    )
+    app.state.discussion_store = disc_store
+    did = _uid()
+    disc_store.create_discussion(
+        discussion_id=did,
+        starting_session_id=s_a,
+        owner_id="alice",
+        question="Relay & ephemeral",
+        settings=DiscussionSettings(),
+        seats=[
+            {
+                "letter": "A",
+                "session_id": s_a,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "B",
+                "session_id": s_b,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "MOD",
+                "session_id": s_m,
+                "role": "moderator",
+                "origin": "reused",
+                "state": "ready",
+            },
+        ],
+        now_ms=100,
+    )
+    gen = disc_store.claim_or_renew_lease(did, owner="coord", ttl_s=60, now_ms=100)
+    assert gen is not None
+    disc_store.apply_coordinator_transition(
+        did,
+        expected_lease_generation=gen,
+        now_ms=101,
+        discussion_updates={"status": DiscussionStatus.RUNNING},
+    )
+    w_intent = disc_store.create_wake_intent(
+        discussion_id=did,
+        starting_session_id=s_a,
+        seat_letter="B",
+        session_id=s_b,
+        round_num=1,
+        turn_phase=WakeTurnPhase.MEMBER,
+        attempt_no=1,
+        input_id=wake_input_id(
+            did,
+            round_num=1,
+            seat_letter="B",
+            turn_phase=WakeTurnPhase.MEMBER,
+            attempt_no=1,
+        ),
+        text_only=False,
+        deadline_at=5000,
+        now_ms=102,
+        expected_lease_generation=gen,
+        capability_generation=1,
+    )
+    assert w_intent is not None
+    w_live = disc_store.bind_wake_live(
+        w_intent.wake_id,
+        runner_id="r1",
+        response_id=None,
+        turn_id="turn_1",
+        now_ms=103,
+        expected_lease_generation=gen,
+    )
+    assert w_live is not None and w_live.response_id is None
+
+    # Relay SSE response.created binds runner's real response_id onto LIVE wake.
+    configure_relay_auto_rotation(conv_store, app.state)
+    sse_payload = (
+        b'data: {"type":"session.heartbeat"}\n\n'
+        b'data: {"type":"response.created","response":{"id":"resp_real_999"}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    class _StreamTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=sse_payload)
+
+    try:
+        async with httpx.AsyncClient(transport=_StreamTransport(), base_url="http://runner") as rc:
+            await _relay_runner_stream_once(s_b, rc, conv_store, auto_rotation_app_state=app.state)
+    finally:
+        configure_relay_auto_rotation(conv_store, None)
+
+    reloaded = disc_store.get_wake(w_live.wake_id)
+    assert reloaded is not None and reloaded.response_id == "resp_real_999"
+
+    # Runner: non-native cached_spec preserves ephemeral_evidence dict & rejects wrong wake_id.
+    harness = _ScriptedHarnessClient(
+        [
+            'data: {"type":"response.created","response":{"id":"resp_wake_1"}}\n\n',
+            'data: {"type":"response.completed","response":{"id":"resp_wake_1"}}\n\n',
+        ]
+    )
+
+    async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(spec_version=1, name="member", instructions="Base system prompt")
+
+    runner_app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=runner_app), base_url="http://runner"
+    ) as rclient:
+        r_create = await rclient.post(
+            "/v1/sessions",
+            json={"session_id": s_b, "agent_id": "member"},
+        )
+        assert r_create.status_code == 201, r_create.text
+        r_evt = await rclient.post(
+            f"/v1/sessions/{s_b}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "wake"}],
+                "harness": "codex",
+                "discussion_capability": {
+                    "discussion_id": did,
+                    "wake_id": w_live.wake_id,
+                    "turn_token": w_live.turn_token,
+                    "generation": 1,
+                    "turn_phase": "member",
+                    "seat_letter": "B",
+                    "ephemeral_evidence": {
+                        "E1": {
+                            "id": "E1",
+                            "title": "Secret log",
+                            "excerpt": "ephemeral snippet 42",
+                        }
+                    },
+                },
+            },
+        )
+        assert r_evt.status_code in (200, 202), r_evt.text
+        for _ in range(50):
+            if harness.posted_bodies:
+                break
+            await asyncio.sleep(0.01)
+        assert harness.posted_bodies
+        sent_instr = str(harness.posted_bodies[-1].get("instructions") or "")
+        assert "Secret log" in sent_instr and "ephemeral snippet 42" in sent_instr
+
+        r_int_bad = await rclient.post(
+            f"/v1/sessions/{s_b}/events",
+            json={"type": "interrupt", "expected_wake_id": "wrong-wake-id"},
+        )
+        assert r_int_bad.status_code == 200
+        assert r_int_bad.json() == {"interrupted": False, "reason": "turn_mismatch"}
+
+
+@pytest.mark.asyncio
+async def test_round2_coordinator_reconciles_unexpired_intent_wake(tmp_path: Path) -> None:
+    """R2-1/R2-10: coordinator re-drives unexpired INTENT wakes instead of hanging."""
+    disc_store, conv_store, perm_store = _setup_stores(tmp_path)
+    s_a, s_b, s_m = _seed_three_sessions(conv_store, perm_store)
+    t = 1000
+    disc, _ = disc_store.create_discussion(
+        discussion_id=_uid(),
+        starting_session_id=s_a,
+        owner_id="alice",
+        question="Intent reconciliation",
+        settings=DiscussionSettings(turn_timeout_s=60),
+        seats=[
+            {
+                "letter": "A",
+                "session_id": s_a,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "B",
+                "session_id": s_b,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "MOD",
+                "session_id": s_m,
+                "role": "moderator",
+                "origin": "reused",
+                "state": "ready",
+            },
+        ],
+        now_ms=t,
+    )
+    gen = disc_store.claim_or_renew_lease(disc.id, owner="crashed-coord", ttl_s=1, now_ms=t)
+    assert gen is not None
+    disc_store.apply_coordinator_transition(
+        disc.id,
+        expected_lease_generation=gen,
+        now_ms=t + 1,
+        discussion_updates={"status": DiscussionStatus.RUNNING, "round": 1},
+    )
+    # Crashed dispatch after INTENT creation for seat A (still < deadline_at).
+    w_intent = disc_store.create_wake_intent(
+        discussion_id=disc.id,
+        starting_session_id=s_a,
+        seat_letter="A",
+        session_id=s_a,
+        round_num=1,
+        turn_phase=WakeTurnPhase.MEMBER,
+        attempt_no=1,
+        input_id=wake_input_id(
+            disc.id,
+            round_num=1,
+            seat_letter="A",
+            turn_phase=WakeTurnPhase.MEMBER,
+            attempt_no=1,
+        ),
+        text_only=False,
+        deadline_at=t + 60_000,
+        now_ms=t + 2,
+        expected_lease_generation=gen,
+        capability_generation=1,
+    )
+    assert w_intent is not None and w_intent.state == WakeState.INTENT
+
+    coord = DiscussionCoordinator(
+        store=disc_store,
+        conversation_store=conv_store,
+        permission_store=perm_store,
+        dispatcher=DiscussionWakeDispatcher(
+            discussion_store=disc_store,
+            conversation_store=conv_store,
+            permission_store=perm_store,
+            post_event_fn=lambda req, sid, ev, **kw: _async_val({"forwarded": True}),
+        ),
+        clock_ms=lambda: t + 5000,
+    )
+    await coord.tick_discussion(disc.id)
+    reconciled = disc_store.get_wake(w_intent.wake_id)
+    assert reconciled is not None and reconciled.state == WakeState.LIVE
+
+
 async def _async_val(val: Any) -> Any:
     return val

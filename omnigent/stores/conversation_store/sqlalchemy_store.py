@@ -14087,6 +14087,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         preserve_host_binding: str | None = None,
         retention_guard: Any | None = None,
+        deleted_blob_keys_out: set[str] | None = None,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -14168,6 +14169,18 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise RetentionGuardError(
                 "split_database",
                 "Guarded retention deletion requires a single shared database.",
+            )
+
+        if retention_guard is None:
+            from omnigent.server.session_archive_tables import preflight_discussion_delete_guards
+
+            def preflight_discussions(meta_sess: Session) -> None:
+                preflight_discussion_delete_guards(meta_sess, current_workspace_id(), expected_ids)
+
+            run_write_transaction(
+                self._session_immediate,
+                "delete_conversation_discussion_preflight",
+                preflight_discussions,
             )
 
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str], bool] | None:
@@ -14540,7 +14553,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     root_conversation_id=conversation_id,
                     preserve_host_binding=preserve_host_binding,
                 )
-                delete_discussion_base_rows(session, current_workspace_id(), batch_ids)
+                delete_discussion_base_rows(
+                    session,
+                    current_workspace_id(),
+                    batch_ids,
+                    deleted_blob_keys=deleted_blob_keys_out,
+                )
 
             for host in hosts:
                 task_id = retained_tasks.get(host.host_id)

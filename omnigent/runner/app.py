@@ -8505,8 +8505,12 @@ def create_runner_app(
             identity["turn_id"] = f"runner_turn_{uuid.uuid4().hex}"
         if source.get("recovered") is True:
             identity["recovered"] = True
-        _turn_identities[conv_id] = identity
         raw_disc_cap = source.get("discussion_capability")
+        if isinstance(raw_disc_cap, dict) and isinstance(raw_disc_cap.get("wake_id"), str):
+            if raw_disc_cap["wake_id"]:
+                identity["wake_id"] = raw_disc_cap["wake_id"]
+        _live_response_id.pop(conv_id, None)
+        _turn_identities[conv_id] = identity
         if isinstance(raw_disc_cap, dict) and int(raw_disc_cap.get("generation", 0)) > 0:
             _session_discussion_capabilities[conv_id] = dict(raw_disc_cap)
         else:
@@ -9351,12 +9355,14 @@ def create_runner_app(
         expected_turn_id: str | None = None,
         expected_input_id: str | None = None,
         expected_response_id: str | None = None,
+        expected_wake_id: str | None = None,
     ) -> Response:
         # Compare-and-interrupt (#2): refuse to interrupt a subsequent turn.
         has_expectation = (
             expected_turn_id is not None
             or expected_input_id is not None
             or expected_response_id is not None
+            or expected_wake_id is not None
         )
 
         def _turn_identity_matches() -> bool:
@@ -9368,6 +9374,8 @@ def create_runner_app(
                 expected_input_id is not None
                 and active_identity.get("input_id") != expected_input_id
             ):
+                return False
+            if expected_wake_id is not None and active_identity.get("wake_id") != expected_wake_id:
                 return False
             if expected_response_id is not None and active_response != expected_response_id:
                 return False
@@ -11988,29 +11996,31 @@ def create_runner_app(
         _raw_disc_cap = msg_body.get("discussion_capability")
         _turn_disc_cap = (
             dict(_raw_disc_cap)
-            if isinstance(_raw_disc_cap, dict) and int(_raw_disc_cap.get("generation", 0)) > 0
+            if isinstance(_raw_disc_cap, dict)
             else _session_discussion_capabilities.get(conv)
         )
         _disc_cap_gen = (
             int(_turn_disc_cap.get("generation", 0)) if isinstance(_turn_disc_cap, dict) else 0
         )
+        _eph_block: str | None = None
         if isinstance(_turn_disc_cap, dict):
             _eph = _turn_disc_cap.get("ephemeral_evidence")
-            if isinstance(_eph, list) and _eph:
-                _eph_lines = [
-                    f"- {ev.get('id', '?')}: {ev.get('title', '')} — {ev.get('excerpt', '')}"
-                    for ev in _eph
-                    if isinstance(ev, dict)
-                ]
-                if _eph_lines:
-                    _base_instr = str(harness_body.get("instructions") or "")
-                    _eph_block = (
-                        "## Ephemeral Discussion Evidence (turn-only context)\n"
-                        + "\n".join(_eph_lines)
-                    )
-                    harness_body["instructions"] = (
-                        f"{_base_instr}\n\n{_eph_block}" if _base_instr else _eph_block
-                    )
+            _eph_entries = (
+                list(_eph.values())
+                if isinstance(_eph, dict)
+                else _eph
+                if isinstance(_eph, list)
+                else []
+            )
+            _eph_lines = [
+                f"- {ev.get('id', '?')}: {ev.get('title', '')} — {ev.get('excerpt', '')}"
+                for ev in _eph_entries
+                if isinstance(ev, dict)
+            ]
+            if _eph_lines:
+                _eph_block = "## Ephemeral Discussion Evidence (turn-only context)\n" + "\n".join(
+                    _eph_lines
+                )
 
         async def _ensure_session_builtin_tool_schemas(
             *,
@@ -12202,6 +12212,19 @@ def create_runner_app(
             else:
                 harness_body.pop("instructions", None)
                 harness_body.pop("instruction_parts", None)
+        if _eph_block:
+            _base_instr = str(harness_body.get("instructions") or "")
+            harness_body["instructions"] = (
+                f"{_base_instr}\n\n{_eph_block}" if _base_instr else _eph_block
+            )
+            if is_acp_harness(harness_name):
+                _parts = harness_body.get("instruction_parts")
+                if isinstance(_parts, list):
+                    _parts.append({"kind": "per_request", "text": _eph_block})
+                else:
+                    harness_body["instruction_parts"] = [
+                        {"kind": "per_request", "text": _eph_block}
+                    ]
         if merged_tools:
             harness_body["tools"] = merged_tools
         _spec_names = {
@@ -15915,6 +15938,11 @@ def create_runner_app(
                 expected_response_id=(
                     body.get("expected_response_id")
                     if isinstance(body, dict) and isinstance(body.get("expected_response_id"), str)
+                    else None
+                ),
+                expected_wake_id=(
+                    body.get("expected_wake_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_wake_id"), str)
                     else None
                 ),
             )

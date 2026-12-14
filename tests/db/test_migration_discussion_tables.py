@@ -496,13 +496,50 @@ def test_discussion_upgrade_and_downgrade(tmp_path: Path) -> None:
                 config.attributes["connection"] = conn
                 command.downgrade(config, _PREVIOUS)
 
-        # Opening focus alone is not enough when populated discussion rows remain (R2-11).
+        # Downgrade must refuse even OPEN (3) obligation rows and held inputs (R2-11).
         with engine.begin() as conn:
             conn.execute(
                 sa.update(SqlDiscussionReleaseObligation)
                 .where(SqlDiscussionReleaseObligation.session_id == "aa" * 16)
                 .values(focus_state=3)
             )
+        with pytest.raises(RuntimeError, match="release obligations"):
+            with engine.begin() as conn:
+                config.attributes["connection"] = conn
+                command.downgrade(config, _PREVIOUS)
+
+        # Clear obligations, but a remaining held_inputs row must also block downgrade.
+        with engine.begin() as conn:
+            conn.execute(sa.delete(SqlDiscussionReleaseObligation))
+            conn.execute(
+                sa.insert(SqlDiscussionHeldInput).values(
+                    workspace_id=0,
+                    session_id="aa" * 16,
+                    seq=1,
+                    input_id="in1",
+                    discussion_id="bb" * 16,
+                    producer_kind=1,
+                    acting_user_id="alice",
+                    event_type="message",
+                    inline_payload=b"{}",
+                    payload_artifact_key=None,
+                    artifact_state=0,
+                    producer_context=b"{}",
+                    cancel_generation=None,
+                    replay_state=3,
+                    replay_attempt_id=None,
+                    created_at=100,
+                    settled_at=100,
+                )
+            )
+        with pytest.raises(RuntimeError, match="held inputs"):
+            with engine.begin() as conn:
+                config.attributes["connection"] = conn
+                command.downgrade(config, _PREVIOUS)
+
+        # Populated discussions rows must also block downgrade when held_inputs are clear.
+        with engine.begin() as conn:
+            conn.execute(sa.delete(SqlDiscussionHeldInput))
             conn.execute(
                 sa.insert(SqlDiscussion).values(
                     workspace_id=0,
@@ -544,7 +581,7 @@ def test_discussion_upgrade_and_downgrade(tmp_path: Path) -> None:
                 config.attributes["connection"] = conn
                 command.downgrade(config, _PREVIOUS)
 
-        # Once discussions rows are purged too, downgrade drops all 11 tables cleanly.
+        # Once obligations, held_inputs, and discussions rows are purged, downgrade succeeds.
         with engine.begin() as conn:
             conn.execute(sa.delete(SqlDiscussion).where(SqlDiscussion.id == "bb" * 16))
             config.attributes["connection"] = conn

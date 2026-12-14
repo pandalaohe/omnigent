@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
@@ -618,3 +619,213 @@ def test_reclaim_stale_writing_artifacts_all_tables(db_uri: str, tmp_path: Path)
     assert reclaimed == 2
     assert not store._artifact_store.exists(k_contrib)
     assert not store._artifact_store.exists(k_held)
+
+
+def test_reclaim_crash_restart_preserves_tombstone_and_guards_committed(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """RECLAIMING_WRITING keeps crashed ev_num tombstones without hurting COMMITTED."""
+    from omnigent.db.discussion_models import SqlDiscussionEvidence
+    from omnigent.db.utils import get_or_create_engine
+
+    store = _make_store(db_uri, tmp_path)
+    did, s_a, _s_b = _create_basic(store)
+    assert store._artifact_store is not None
+
+    ev1 = store.save_evidence(
+        discussion_id=did,
+        starting_session_id=s_a,
+        source_session_id=s_a,
+        kind="snippet",
+        title="Crashed write",
+        excerpt="stub",
+        full_text_bytes=b"stale-writing",
+        redacted=False,
+        source="doc",
+        host="tmb",
+        by_seat="A",
+        round_num=1,
+        source_item_id="i1",
+        source_response_id="r1",
+        now_ms=100,
+    )
+    ev2 = store.save_evidence(
+        discussion_id=did,
+        starting_session_id=s_a,
+        source_session_id=s_a,
+        kind="snippet",
+        title="Committed doc",
+        excerpt="full",
+        full_text_bytes=b"committed-payload",
+        redacted=False,
+        source="doc",
+        host="tmb",
+        by_seat="A",
+        round_num=1,
+        source_item_id="i2",
+        source_response_id="r2",
+        now_ms=100,
+    )
+
+    ev_del = store.save_evidence(
+        discussion_id=did,
+        starting_session_id=s_a,
+        source_session_id=s_a,
+        kind="snippet",
+        title="Delete me",
+        excerpt="old",
+        full_text_bytes=b"deleting-row",
+        redacted=False,
+        source="s",
+        host="h",
+        by_seat="A",
+        round_num=1,
+        source_item_id="i_del",
+        source_response_id="r_del",
+        now_ms=100,
+    )
+    k_del = ev_del.full_artifact_key
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.update(SqlDiscussionEvidence)
+            .where(
+                SqlDiscussionEvidence.discussion_id == did,
+                SqlDiscussionEvidence.ev_num == ev1.ev_num,
+            )
+            .values(artifact_state=int(ArtifactState.RECLAIMING_WRITING))
+        )
+        conn.execute(
+            sa.update(SqlDiscussionEvidence)
+            .where(
+                SqlDiscussionEvidence.discussion_id == did,
+                SqlDiscussionEvidence.ev_num == ev_del.ev_num,
+            )
+            .values(artifact_state=int(ArtifactState.DELETING))
+        )
+
+    assert store.reclaim_stale_writing_artifacts(older_than_ms=200, batch_limit=10) == 2
+    assert not store._artifact_store.exists(ev1.full_artifact_key)
+    assert not store._artifact_store.exists(k_del)
+    # Committed row E2 is completely untouched.
+    assert store._artifact_store.exists(ev2.full_artifact_key)
+    # E1 tombstone stays in DB so subsequent ev_num allocation never reuses E1; ev_del is removed.
+    e1_row = store.get_evidence(did, ev1.ev_num)
+    assert e1_row is not None and e1_row.artifact_state == ArtifactState.NONE
+    assert e1_row.full_byte_len == 0
+    assert store.get_evidence(did, ev_del.ev_num) is None
+
+
+def test_enqueue_held_input_idempotent_across_open_and_purge_index_seek(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """R2-2 & purge O(limit): duplicate enqueue returns existing after OPEN."""
+    store = _make_store(db_uri, tmp_path)
+    did, s_a, s_b = _create_basic(store)
+    gen = store.claim_or_renew_lease(did, owner="coord", ttl_s=60, now_ms=100)
+    assert gen is not None
+    store.apply_coordinator_transition(
+        did,
+        expected_lease_generation=gen,
+        now_ms=101,
+        discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 101},
+        ensure_obligations=True,
+        release_active_guards=True,
+    )
+
+    h1, created1 = store.enqueue_held_input(
+        session_id=s_a,
+        input_id="dup-key-1",
+        discussion_id=did,
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=b'{"text":"hi"}',
+        producer_context={},
+        cancel_generation=None,
+        now_ms=102,
+    )
+    assert created1 is True
+    # Drain, settle, and reopen s_a obligation.
+    draining = store.transition_obligation_draining(s_a, discussion_id=did, now_ms=103)
+    assert draining is not None
+    att = _uid()
+    claimed = store.claim_next_held_input(
+        s_a, attempt_id=att, expected_fence_generation=draining.fence_generation, now_ms=104
+    )
+    assert claimed is not None
+    assert store.settle_held_input(
+        s_a,
+        seq=claimed.seq,
+        attempt_id=att,
+        new_state=HeldReplayState.DELIVERED,
+        advance_cursor=True,
+        now_ms=105,
+    )
+    assert store.atomic_open_obligation_if_empty(
+        s_a, expected_fence_generation=draining.fence_generation, now_ms=106
+    )
+
+    # Retrying the duplicate input_id AFTER OPEN succeeds idempotently instead of CONFLICT.
+    dup, created_dup = store.enqueue_held_input(
+        session_id=s_a,
+        input_id="dup-key-1",
+        discussion_id=did,
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=b'{"text":"hi"}',
+        producer_context={},
+        cancel_generation=None,
+        now_ms=107,
+    )
+    assert created_dup is False and dup.seq == h1.seq
+    with pytest.raises(OmnigentError) as exc_info:
+        store.enqueue_held_input(
+            session_id=s_a,
+            input_id="fresh-key-2",
+            discussion_id=did,
+            producer_kind=HeldProducerKind.COMPOSER,
+            acting_user_id="alice",
+            event_type="message",
+            payload_bytes=b'{"text":"new"}',
+            producer_context={},
+            cancel_generation=None,
+            now_ms=108,
+        )
+    assert exc_info.value.code == ErrorCode.CONFLICT
+
+    # s_b has an older settled row while STILL HOLDING; index seek must skip it and purge s_a.
+    _, _ = store.enqueue_held_input(
+        session_id=s_b,
+        input_id="hold-old",
+        discussion_id=did,
+        producer_kind=HeldProducerKind.PEER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=b'{"text":"hold"}',
+        producer_context={},
+        cancel_generation=None,
+        now_ms=50,
+    )
+    ob_b = store.get_release_obligation(s_b)
+    assert ob_b is not None
+    att_b = _uid()
+    dr_b = store.transition_obligation_draining(s_b, discussion_id=did, now_ms=51)
+    assert dr_b is not None
+    cl_b = store.claim_next_held_input(
+        s_b, attempt_id=att_b, expected_fence_generation=dr_b.fence_generation, now_ms=52
+    )
+    assert cl_b is not None
+    assert store.settle_held_input(
+        s_b,
+        seq=cl_b.seq,
+        attempt_id=att_b,
+        new_state=HeldReplayState.DELIVERED,
+        advance_cursor=False,
+        now_ms=53,
+    )
+    # s_b obligation stays DRAINING (not OPEN), while s_a is OPEN.
+    assert store.purge_settled_held_inputs(settled_before_ms=200, batch_limit=1) == 1
+    assert store.list_held_inputs(s_a).items == ()
+    assert len(store.list_held_inputs(s_b).items) == 1

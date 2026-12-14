@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import inspect
 import itertools
 import json
 import secrets
@@ -7783,10 +7784,19 @@ def register_events_routes(
             owners = await _collect_descendant_conversation_ids_paged(
                 conversation_store, session_id
             )
+            discussion_blob_keys: set[str] = set()
             try:
                 if retention_guard is not None:
                     deleted = await conversation_store.delete_conversation(
                         session_id, retention_guard=retention_guard
+                    )
+                elif (
+                    "deleted_blob_keys_out"
+                    in inspect.signature(conversation_store.delete_conversation).parameters
+                ):
+                    deleted = await conversation_store.delete_conversation(
+                        session_id,
+                        deleted_blob_keys_out=discussion_blob_keys,
                     )
                 else:
                     deleted = await conversation_store.delete_conversation(session_id)
@@ -7840,6 +7850,17 @@ def register_events_routes(
                     await _delete_session_tree_files(
                         file_store, artifact_store, session_id, owners
                     )
+            if artifact_store is not None and discussion_blob_keys:
+                for bkey in sorted(discussion_blob_keys):
+                    try:
+                        await asyncio.to_thread(artifact_store.delete, bkey)
+                    except Exception as exc:
+                        _logger.warning(
+                            "Failed to clean discussion artifact blob %s for %s: %s",
+                            bkey,
+                            session_id,
+                            type(exc).__name__,
+                        )
             # The session is gone, so is its launch-progress state. Failed
             # launches are retained in the cache for reload visibility while
             # the session exists; without this eviction every deleted

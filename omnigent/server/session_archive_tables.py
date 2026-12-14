@@ -928,34 +928,27 @@ def delete_omnigent_base_rows(
             )
 
 
-def delete_discussion_base_rows(
+def preflight_discussion_delete_guards(
     meta_sess: Session,
     workspace_id: int,
     batch_ids: Sequence[str],
     *,
-    deleted_blob_keys: set[str] | None = None,
     expected_owned_counts: Mapping[str, int] | None = None,
-    batch_limit: int = 200,
-) -> None:
-    """Fence, verify release/writer settlement, collect blob keys, and delete discussion rows."""
-    if not batch_ids:
-        return
+) -> tuple[list[str], list[str]]:
+    """Fence discussion writes and check seat/obligation/writer guards before deleting."""
+    norm_sids = [_normalize_id(sid) for sid in batch_ids]
+    if not norm_sids:
+        return [], []
 
     from omnigent.db.discussion_models import (
         SqlDiscussion,
         SqlDiscussionActiveSeat,
-        SqlDiscussionActiveStarter,
-        SqlDiscussionAsk,
         SqlDiscussionContribution,
         SqlDiscussionEvidence,
-        SqlDiscussionLateSubmission,
         SqlDiscussionReleaseObligation,
-        SqlDiscussionSeat,
-        SqlDiscussionWake,
     )
 
     now_ms = int(time.time() * 1000)
-    norm_sids = [_normalize_id(sid) for sid in batch_ids]
     # Collect discussions owned by the deleted session subtree.
     owned_disc_ids = list(
         meta_sess.scalars(
@@ -983,6 +976,22 @@ def delete_discussion_base_rows(
             "Session is an active seat in another starter's discussion; adjourn before deleting",
         )
 
+    # Refuse deletion if any obligation touching these sessions or owned discussions is < OPEN.
+    unresolved_session = meta_sess.scalar(
+        select(SqlDiscussionReleaseObligation.session_id)
+        .where(
+            SqlDiscussionReleaseObligation.workspace_id == workspace_id,
+            SqlDiscussionReleaseObligation.session_id.in_(norm_sids),
+            SqlDiscussionReleaseObligation.focus_state != 3,
+        )
+        .limit(1)
+    )
+    if unresolved_session is not None:
+        raise RetentionGuardError(
+            "content_changed",
+            "Session has unresolved discussion release obligations; drain before deleting",
+        )
+
     if not owned_disc_ids:
         if expected_owned_counts is not None:
             for tbl in (
@@ -1001,7 +1010,7 @@ def delete_discussion_base_rows(
                         "content_changed",
                         f"Phantom write in {tbl} (0 != {expected_owned_counts.get(tbl, 0)})",
                     )
-        return
+        return norm_sids, []
 
     # 1. Fence new writes on owned discussions first.
     meta_sess.execute(
@@ -1016,7 +1025,7 @@ def delete_discussion_base_rows(
         )
     )
 
-    # 2. Refuse deletion while any release obligation is unresolved (< OPEN = 3).
+    # 2. Refuse deletion while any owned discussion has unresolved obligations (< OPEN = 3).
     unresolved = meta_sess.scalar(
         select(SqlDiscussionReleaseObligation.session_id)
         .where(
@@ -1056,6 +1065,42 @@ def delete_discussion_base_rows(
             "content_changed",
             "Discussion artifact upload still in progress; retry deletion after settlement",
         )
+    return norm_sids, owned_disc_ids
+
+
+def delete_discussion_base_rows(
+    meta_sess: Session,
+    workspace_id: int,
+    batch_ids: Sequence[str],
+    *,
+    deleted_blob_keys: set[str] | None = None,
+    expected_owned_counts: Mapping[str, int] | None = None,
+    batch_limit: int = 200,
+) -> None:
+    """Fence, verify release/writer settlement, collect blob keys, and delete discussion rows."""
+    if not batch_ids:
+        return
+
+    from omnigent.db.discussion_models import (
+        SqlDiscussion,
+        SqlDiscussionActiveSeat,
+        SqlDiscussionActiveStarter,
+        SqlDiscussionAsk,
+        SqlDiscussionContribution,
+        SqlDiscussionEvidence,
+        SqlDiscussionLateSubmission,
+        SqlDiscussionSeat,
+        SqlDiscussionWake,
+    )
+
+    _norm_sids, owned_disc_ids = preflight_discussion_delete_guards(
+        meta_sess,
+        workspace_id,
+        batch_ids,
+        expected_owned_counts=expected_owned_counts,
+    )
+    if not owned_disc_ids:
+        return
 
     # 4. Mark evidence + contributions DELETING and collect blob keys in bounded batches.
     actual_counts: dict[str, int] = {}

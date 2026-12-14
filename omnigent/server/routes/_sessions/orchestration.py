@@ -12546,6 +12546,12 @@ async def _forward_event_to_runner(
     runner_body.pop("_queue_own_turn", None)
     runner_body.pop("discussion_capability", None)
     if discussion_wake is not None:
+        raw_eph = discussion_wake.get("ephemeral_evidence")
+        eph_payload: Any = (
+            {str(k): dict(v) for k, v in raw_eph.items() if isinstance(v, dict)}
+            if isinstance(raw_eph, dict)
+            else list(raw_eph or [])
+        )
         runner_body["discussion_capability"] = {
             "discussion_id": discussion_wake.get("discussion_id"),
             "wake_id": discussion_wake.get("wake_id"),
@@ -12553,7 +12559,7 @@ async def _forward_event_to_runner(
             "generation": discussion_wake.get("generation", 0),
             "turn_phase": discussion_wake.get("turn_phase"),
             "seat_letter": discussion_wake.get("seat_letter"),
-            "ephemeral_evidence": list(discussion_wake.get("ephemeral_evidence") or []),
+            "ephemeral_evidence": eph_payload,
         }
         if isinstance(body.data.get("stable_id"), str):
             runner_body.setdefault("input_id", body.data["stable_id"])
@@ -13111,8 +13117,16 @@ async def _forward_event_to_runner(
         if persisted_items is None:
             raise RuntimeError("persisted_items missing after runner acceptance")
         if turn_identity_out is not None:
-            if getattr(persisted_items[0], "response_id", None):
-                turn_identity_out["response_id"] = str(persisted_items[0].response_id)
+            try:
+                _fwd_json = _forward_resp.json()
+            except (ValueError, TypeError):
+                _fwd_json = None
+            if (
+                isinstance(_fwd_json, dict)
+                and isinstance(_fwd_json.get("response_id"), str)
+                and _fwd_json["response_id"]
+            ):
+                turn_identity_out["response_id"] = str(_fwd_json["response_id"])
             if isinstance(runner_body.get("turn_id"), str) and runner_body["turn_id"]:
                 turn_identity_out["turn_id"] = str(runner_body["turn_id"])
             if isinstance(runner_body.get("input_id"), str) and runner_body["input_id"]:
@@ -15379,6 +15393,18 @@ def _resolve_attention_hub(conversation_store: Any, explicit_hub: Any | None = N
     return getattr(_get_relay_auto_rotation_app_state(conversation_store), "attention_hub", None)
 
 
+def _resolve_discussion_store(
+    conversation_store: Any, explicit_app_state: Any | None = None
+) -> Any | None:
+    if explicit_app_state is not None:
+        store = getattr(explicit_app_state, "discussion_store", None)
+        if store is not None:
+            return store
+    return getattr(
+        _get_relay_auto_rotation_app_state(conversation_store), "discussion_store", None
+    )
+
+
 async def _finalize_ride_along_safe(
     hub: Any | None,
     claim_task: asyncio.Task[Any] | None,
@@ -16023,7 +16049,35 @@ async def _relay_runner_stream_once(
                         continue
 
                     # Track the turn's response_id from lifecycle
-                    # events so persisted items share one id.
+                    # events so persisted items share one id and live
+                    # discussion wakes bind the runner's real response_id.
+                    if evt_type in ("response.created", "response.in_progress"):
+                        _wake_rid = (event.get("response") or {}).get("id")
+                        if isinstance(_wake_rid, str) and _wake_rid:
+                            _disc_store = _resolve_discussion_store(
+                                conversation_store, auto_rotation_app_state
+                            )
+                            if _disc_store is not None:
+                                try:
+                                    _live_wake = await asyncio.to_thread(
+                                        _disc_store.get_live_wake_for_session, session_id
+                                    )
+                                    if (
+                                        _live_wake is not None
+                                        and _live_wake.response_id != _wake_rid
+                                    ):
+                                        await asyncio.to_thread(
+                                            _disc_store.update_wake_turn_identity,
+                                            _live_wake.wake_id,
+                                            response_id=_wake_rid,
+                                            now_ms=int(time.time() * 1000),
+                                        )
+                                except Exception:  # noqa: BLE001
+                                    _logger.debug(
+                                        "Discussion wake response_id bind skipped for session=%s",
+                                        session_id,
+                                        exc_info=True,
+                                    )
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
                         resp_obj = event.get("response", {})

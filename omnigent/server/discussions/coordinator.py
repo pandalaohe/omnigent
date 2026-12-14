@@ -1404,6 +1404,19 @@ class DiscussionCoordinator:
             limit=200,
         )
         for w in active_wakes:
+            if w.state == WakeState.INTENT and now_ms < w.deadline_at:
+                seat = next((s for s in seats if s.letter == w.seat_letter), None)
+                if seat is not None and seat.active_wake_id == w.wake_id:
+                    await self._dispatcher.dispatch_wake(
+                        discussion=disc,
+                        seat=seat,
+                        all_seats=seats,
+                        turn_phase=w.turn_phase,
+                        attempt_no=w.attempt_no,
+                        deadline_at=w.deadline_at,
+                        now_ms=now_ms,
+                    )
+                continue
             if w.state not in (WakeState.INTENT, WakeState.LIVE) or now_ms < w.deadline_at:
                 continue
             await self._dispatcher.interrupt_wake(w, now_ms=now_ms)
@@ -1531,6 +1544,7 @@ class DiscussionCoordinator:
                 owes=disc.pending_owes,
                 skipped=False,
                 now_ms=now_ms,
+                already_accounted=True,
             )
         if dt == DeferredTransition.FALLBACK_SYNTHESIS:
             seats = await asyncio.to_thread(self._store.list_seats, disc.id)
@@ -1584,19 +1598,26 @@ class DiscussionCoordinator:
         owes: dict[str, str] | None,
         skipped: bool,
         now_ms: int,
+        already_accounted: bool = False,
     ) -> DiscussionRecord:
         """Single synthesis transition table shared by normal synthesis and failure fallback."""
-        next_dec, changed = _apply_record_ops(
-            disc.decision,
-            ops_to_apply,
-            by_seat="MOD",
-            round_num=disc.round,
-            apply_non_raise=True,
-        )
-        next_ver = disc.decision_version + (1 if ops_to_apply or not skipped else 0)
-        next_dec["version"] = next_ver
-        skipped_count = disc.consecutive_skipped_syntheses + 1 if skipped else 0
-        no_change_count = 0 if changed else (disc.consecutive_no_change + 1)
+        if already_accounted:
+            next_ver = disc.decision_version
+            next_dec = dict(disc.decision)
+            skipped_count = disc.consecutive_skipped_syntheses
+            no_change_count = disc.consecutive_no_change
+        else:
+            next_dec, changed = _apply_record_ops(
+                disc.decision,
+                ops_to_apply,
+                by_seat="MOD",
+                round_num=disc.round,
+                apply_non_raise=True,
+            )
+            next_ver = disc.decision_version + (1 if ops_to_apply or not skipped else 0)
+            next_dec["version"] = next_ver
+            skipped_count = disc.consecutive_skipped_syntheses + 1 if skipped else 0
+            no_change_count = 0 if changed else (disc.consecutive_no_change + 1)
 
         base_updates: dict[str, Any] = {
             "decision_version": next_ver,
@@ -1810,6 +1831,23 @@ class DiscussionCoordinator:
                 await self._dispatcher.interrupt_wake(w, now_ms=now_ms)
                 if w.attempt_no >= 2:
                     return await self._finalize_auto_closing(disc, seats, gen=gen, now_ms=now_ms)
+            elif w.state == WakeState.INTENT and mod.active_wake_id == w.wake_id:
+                await self._dispatcher.dispatch_wake(
+                    discussion=disc,
+                    seat=mod,
+                    all_seats=seats,
+                    turn_phase=WakeTurnPhase.CLOSING,
+                    attempt_no=w.attempt_no,
+                    deadline_at=w.deadline_at,
+                    now_ms=now_ms,
+                )
+        closing_wakes = await asyncio.to_thread(
+            self._store.list_wakes_for_scope,
+            disc.id,
+            turn_phase=WakeTurnPhase.CLOSING,
+            limit=200,
+        )
+        live_closing = [w for w in closing_wakes if w.state in (WakeState.INTENT, WakeState.LIVE)]
         if not live_closing and len(closing_wakes) < 2:
             next_attempt = len(closing_wakes) + 1
             dispatched = await self._dispatcher.dispatch_wake(

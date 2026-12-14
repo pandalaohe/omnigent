@@ -1855,6 +1855,16 @@ class SqlAlchemyDiscussionStore:
         )
 
         def write(session: Session) -> tuple[DiscussionHeldInputRecord, bool]:
+            # Lock the obligation row first (even if already OPEN) so duplicate checks
+            # serialize cleanly across concurrent HOLDING -> DRAINING -> OPEN transitions.
+            session.execute(
+                update(SqlDiscussionReleaseObligation)
+                .where(
+                    SqlDiscussionReleaseObligation.workspace_id == ws,
+                    SqlDiscussionReleaseObligation.session_id == norm_sid,
+                )
+                .values(updated_at=now_ms)
+            )
             existing = session.scalar(
                 select(SqlDiscussionHeldInput).where(
                     SqlDiscussionHeldInput.workspace_id == ws,
@@ -1865,18 +1875,6 @@ class SqlAlchemyDiscussionStore:
             if existing is not None:
                 return _row_to_held_input(existing), False
 
-            # Lock obligation row first so enqueue serializes against atomic_open / claim.
-            lock_res = session.execute(
-                update(SqlDiscussionReleaseObligation)
-                .where(
-                    SqlDiscussionReleaseObligation.workspace_id == ws,
-                    SqlDiscussionReleaseObligation.session_id == norm_sid,
-                    SqlDiscussionReleaseObligation.focus_state != int(FocusState.OPEN),
-                )
-                .values(updated_at=now_ms)
-            )
-            if (getattr(lock_res, "rowcount", 0) or 0) != 1:
-                raise OmnigentError("Session is not under focus fence", code=ErrorCode.CONFLICT)
             ob = session.get(SqlDiscussionReleaseObligation, (ws, norm_sid))
             if ob is None or int(ob.focus_state) == int(FocusState.OPEN):
                 raise OmnigentError("Session is not under focus fence", code=ErrorCode.CONFLICT)
@@ -2369,112 +2367,135 @@ class SqlAlchemyDiscussionStore:
         settled_before_ms: int,
         batch_limit: int = _DEFAULT_BATCH_LIMIT,
     ) -> int:
-        """Delete settled held inputs past TTL per open-obligation batch without subquery scan."""
+        """Delete settled held inputs past TTL via bounded index seeks on purge index."""
         ws = current_workspace_id()
         capped = max(1, min(batch_limit, _DEFAULT_BATCH_LIMIT))
         settled_states = (int(HeldReplayState.DELIVERED), int(HeldReplayState.FAILED))
         total_deleted = 0
-        cursor_sid: str | None = None
 
-        while True:
+        for state_code in settled_states:
+            cursor: tuple[int, str, int] | None = None
+            while True:
 
-            def mark_candidates(
-                session: Session, after_sid: str | None = cursor_sid
-            ) -> tuple[list[tuple[str, int, str | None]], str | None, bool]:
-                ob_stmt = select(SqlDiscussionReleaseObligation.session_id).where(
-                    SqlDiscussionReleaseObligation.workspace_id == ws,
-                    SqlDiscussionReleaseObligation.focus_state == int(FocusState.OPEN),
-                )
-                if after_sid is not None:
-                    ob_stmt = ob_stmt.where(
-                        keyset_after(
-                            self._dialect_name,
-                            (SqlDiscussionReleaseObligation.session_id,),
-                            (_norm_uuid(after_sid),),
-                        )
-                    )
-                open_sids = list(
-                    session.scalars(
-                        ob_stmt.order_by(SqlDiscussionReleaseObligation.session_id.asc()).limit(
-                            capped + 1
-                        )
-                    ).all()
-                )
-                has_more = len(open_sids) > capped
-                batch_sids = open_sids[:capped]
-                if not batch_sids:
-                    return [], None, False
-                next_sid = str(batch_sids[-1])
-                rows = session.execute(
-                    select(
+                def mark_candidates(
+                    session: Session,
+                    st_code: int = state_code,
+                    after: tuple[int, str, int] | None = cursor,
+                ) -> tuple[list[tuple[str, int, str | None]], tuple[int, str, int] | None, bool]:
+                    stmt = select(
+                        SqlDiscussionHeldInput.settled_at,
                         SqlDiscussionHeldInput.session_id,
                         SqlDiscussionHeldInput.seq,
                         SqlDiscussionHeldInput.payload_artifact_key,
-                    )
-                    .where(
+                    ).where(
                         SqlDiscussionHeldInput.workspace_id == ws,
-                        SqlDiscussionHeldInput.session_id.in_(batch_sids),
-                        SqlDiscussionHeldInput.replay_state.in_(settled_states),
+                        SqlDiscussionHeldInput.replay_state == st_code,
                         SqlDiscussionHeldInput.settled_at.is_not(None),
                         SqlDiscussionHeldInput.settled_at <= settled_before_ms,
                     )
-                    .order_by(
-                        SqlDiscussionHeldInput.session_id.asc(),
-                        SqlDiscussionHeldInput.seq.asc(),
-                    )
-                    .limit(capped)
-                ).all()
-                selected = [(str(r[0]), int(r[1]), r[2]) for r in rows]
-                for sid, seq, key in selected:
-                    if key is not None:
+                    if after is not None:
+                        stmt = stmt.where(
+                            keyset_after(
+                                self._dialect_name,
+                                (
+                                    SqlDiscussionHeldInput.settled_at,
+                                    SqlDiscussionHeldInput.session_id,
+                                    SqlDiscussionHeldInput.seq,
+                                ),
+                                (after[0], _norm_uuid(after[1]), after[2]),
+                            )
+                        )
+                    rows = list(
                         session.execute(
-                            update(SqlDiscussionHeldInput)
-                            .where(
-                                SqlDiscussionHeldInput.workspace_id == ws,
-                                SqlDiscussionHeldInput.session_id == sid,
-                                SqlDiscussionHeldInput.seq == seq,
-                            )
-                            .values(artifact_state=int(ArtifactState.DELETING))
+                            stmt.order_by(
+                                SqlDiscussionHeldInput.settled_at.asc(),
+                                SqlDiscussionHeldInput.session_id.asc(),
+                                SqlDiscussionHeldInput.seq.asc(),
+                            ).limit(capped + 1)
+                        ).all()
+                    )
+                    has_more = len(rows) > capped
+                    page = rows[:capped]
+                    if not page:
+                        return [], None, False
+                    last_row = page[-1]
+                    next_cursor = (int(last_row[0]), str(last_row[1]), int(last_row[2]))
+
+                    open_sids: set[str] = set()
+                    for sid in sorted({str(r[1]) for r in page}):
+                        ob = session.get(
+                            SqlDiscussionReleaseObligation,
+                            (ws, sid),
+                            with_for_update=True,
                         )
-                return selected, next_sid, has_more
+                        if ob is None or int(ob.focus_state) == int(FocusState.OPEN):
+                            open_sids.add(sid)
 
-            candidates, next_sid, has_more = run_write_transaction(
-                self._session, "mark_purge_held_inputs", mark_candidates
-            )
-            if candidates:
-                if self._artifact_store is not None:
-                    for _sid, _seq, key in candidates:
-                        if key is not None:
-                            self._artifact_store.delete(key)
-
-                def delete_rows(
-                    session: Session,
-                    rows_to_delete: list[tuple[str, int, str | None]] = candidates,
-                ) -> int:
-                    deleted = 0
-                    for sid, seq, _key in rows_to_delete:
-                        ob = session.get(SqlDiscussionReleaseObligation, (ws, sid))
-                        if ob is None or int(ob.focus_state) != int(FocusState.OPEN):
+                    selected: list[tuple[str, int, str | None]] = []
+                    for _sat, sid, seq, key in page:
+                        sid_s = str(sid)
+                        if sid_s not in open_sids:
                             continue
-                        res = session.execute(
-                            delete(SqlDiscussionHeldInput).where(
-                                SqlDiscussionHeldInput.workspace_id == ws,
-                                SqlDiscussionHeldInput.session_id == sid,
-                                SqlDiscussionHeldInput.seq == seq,
-                                SqlDiscussionHeldInput.replay_state.in_(settled_states),
+                        seq_i = int(seq)
+                        if key is not None:
+                            session.execute(
+                                update(SqlDiscussionHeldInput)
+                                .where(
+                                    SqlDiscussionHeldInput.workspace_id == ws,
+                                    SqlDiscussionHeldInput.session_id == sid_s,
+                                    SqlDiscussionHeldInput.seq == seq_i,
+                                    SqlDiscussionHeldInput.artifact_state
+                                    != int(ArtifactState.WRITING),
+                                )
+                                .values(artifact_state=int(ArtifactState.DELETING))
                             )
-                        )
-                        deleted += getattr(res, "rowcount", 0) or 0
-                    return deleted
+                        selected.append((sid_s, seq_i, key))
+                    return selected, next_cursor, has_more
 
-                total_deleted += run_write_transaction(
-                    self._session, "purge_held_inputs", delete_rows
+                candidates, next_cursor, has_more = run_write_transaction(
+                    self._session, "mark_purge_held_inputs", mark_candidates
                 )
-                if len(candidates) >= capped:
-                    continue
-            if not has_more or next_sid is None:
-                break
-            cursor_sid = next_sid
+                if candidates:
+                    if self._artifact_store is not None:
+                        for _sid, _seq, key in candidates:
+                            if key is not None:
+                                self._artifact_store.delete(key)
+
+                    def delete_rows(
+                        session: Session,
+                        st_code: int = state_code,
+                        rows_to_delete: list[tuple[str, int, str | None]] = candidates,
+                    ) -> int:
+                        open_sids: set[str] = set()
+                        for sid in sorted({r[0] for r in rows_to_delete}):
+                            ob = session.get(
+                                SqlDiscussionReleaseObligation,
+                                (ws, sid),
+                                with_for_update=True,
+                            )
+                            if ob is None or int(ob.focus_state) == int(FocusState.OPEN):
+                                open_sids.add(sid)
+                        deleted = 0
+                        for sid, seq, _key in rows_to_delete:
+                            if sid not in open_sids:
+                                continue
+                            res = session.execute(
+                                delete(SqlDiscussionHeldInput).where(
+                                    SqlDiscussionHeldInput.workspace_id == ws,
+                                    SqlDiscussionHeldInput.session_id == sid,
+                                    SqlDiscussionHeldInput.seq == seq,
+                                    SqlDiscussionHeldInput.replay_state == st_code,
+                                )
+                            )
+                            deleted += getattr(res, "rowcount", 0) or 0
+                        return deleted
+
+                    total_deleted += run_write_transaction(
+                        self._session, "purge_held_inputs", delete_rows
+                    )
+                if not has_more or next_cursor is None:
+                    break
+                cursor = next_cursor
         return total_deleted
 
     def reclaim_stale_writing_artifacts(
@@ -2488,7 +2509,7 @@ class SqlAlchemyDiscussionStore:
         capped = max(1, min(batch_limit, _DEFAULT_BATCH_LIMIT))
         reclaimed = 0
 
-        # 1. Evidence: tombstones keep ev_num non-reused on WRITING crashes; resume DELETING.
+        # 1. Evidence: tombstones keep ev_num non-reused across crashes; resume DELETING.
         def mark_ev(
             session: Session,
         ) -> tuple[list[tuple[str, int, str]], list[tuple[str, int, str]]]:
@@ -2512,8 +2533,9 @@ class SqlAlchemyDiscussionStore:
                     .limit(capped)
                 ).all()
             ]
-            for did, ev_num, _ in writing:
-                session.execute(
+            marked: dict[tuple[str, int], str] = {}
+            for did, ev_num, key in writing:
+                res = session.execute(
                     update(SqlDiscussionEvidence)
                     .where(
                         SqlDiscussionEvidence.workspace_id == ws,
@@ -2521,8 +2543,28 @@ class SqlAlchemyDiscussionStore:
                         SqlDiscussionEvidence.ev_num == ev_num,
                         SqlDiscussionEvidence.artifact_state == int(ArtifactState.WRITING),
                     )
-                    .values(artifact_state=int(ArtifactState.DELETING))
+                    .values(artifact_state=int(ArtifactState.RECLAIMING_WRITING))
                 )
+                if (getattr(res, "rowcount", 0) or 0) == 1:
+                    marked[(did, ev_num)] = key
+            for r in session.execute(
+                select(
+                    SqlDiscussionEvidence.discussion_id,
+                    SqlDiscussionEvidence.ev_num,
+                    SqlDiscussionEvidence.full_artifact_key,
+                )
+                .where(
+                    SqlDiscussionEvidence.workspace_id == ws,
+                    SqlDiscussionEvidence.artifact_state == int(ArtifactState.RECLAIMING_WRITING),
+                )
+                .order_by(
+                    SqlDiscussionEvidence.discussion_id.asc(),
+                    SqlDiscussionEvidence.ev_num.asc(),
+                )
+                .limit(capped)
+            ).all():
+                marked.setdefault((str(r[0]), int(r[1])), str(r[2]))
+            reclaiming = [(did, ev_num, key) for (did, ev_num), key in marked.items()]
             deleting = [
                 (str(r[0]), int(r[1]), str(r[2]))
                 for r in session.execute(
@@ -2542,20 +2584,20 @@ class SqlAlchemyDiscussionStore:
                     .limit(capped)
                 ).all()
             ]
-            return writing, deleting
+            return reclaiming, deleting
 
-        ev_writing, ev_deleting = run_write_transaction(
+        ev_reclaiming, ev_deleting = run_write_transaction(
             self._session, "mark_stale_writing_evidence", mark_ev
         )
         if self._artifact_store is not None:
-            for _did, _ev, key in ev_writing + ev_deleting:
+            for _did, _ev, key in ev_reclaiming + ev_deleting:
                 self._artifact_store.delete(key)
 
-        if ev_writing or ev_deleting:
+        if ev_reclaiming or ev_deleting:
 
             def finish_ev(session: Session) -> int:
                 cnt = 0
-                for did, ev_num, _ in ev_writing:
+                for did, ev_num, _ in ev_reclaiming:
                     # Keep tombstoned row (NONE) so MAX(ev_num) never reuses E<n>.
                     res = session.execute(
                         update(SqlDiscussionEvidence)
@@ -2563,7 +2605,8 @@ class SqlAlchemyDiscussionStore:
                             SqlDiscussionEvidence.workspace_id == ws,
                             SqlDiscussionEvidence.discussion_id == did,
                             SqlDiscussionEvidence.ev_num == ev_num,
-                            SqlDiscussionEvidence.artifact_state == int(ArtifactState.DELETING),
+                            SqlDiscussionEvidence.artifact_state
+                            == int(ArtifactState.RECLAIMING_WRITING),
                         )
                         .values(
                             artifact_state=int(ArtifactState.NONE),
@@ -2608,8 +2651,9 @@ class SqlAlchemyDiscussionStore:
                     .limit(capped)
                 ).all()
             ]
-            for sid, seq, _ in writing:
-                session.execute(
+            marked: dict[tuple[str, int], str | None] = {}
+            for sid, seq, key in writing:
+                res = session.execute(
                     update(SqlDiscussionHeldInput)
                     .where(
                         SqlDiscussionHeldInput.workspace_id == ws,
@@ -2617,8 +2661,24 @@ class SqlAlchemyDiscussionStore:
                         SqlDiscussionHeldInput.seq == seq,
                         SqlDiscussionHeldInput.artifact_state == int(ArtifactState.WRITING),
                     )
-                    .values(artifact_state=int(ArtifactState.DELETING))
+                    .values(artifact_state=int(ArtifactState.RECLAIMING_WRITING))
                 )
+                if (getattr(res, "rowcount", 0) or 0) == 1:
+                    marked[(sid, seq)] = key
+            for r in session.execute(
+                select(
+                    SqlDiscussionHeldInput.session_id,
+                    SqlDiscussionHeldInput.seq,
+                    SqlDiscussionHeldInput.payload_artifact_key,
+                )
+                .where(
+                    SqlDiscussionHeldInput.workspace_id == ws,
+                    SqlDiscussionHeldInput.artifact_state == int(ArtifactState.RECLAIMING_WRITING),
+                )
+                .limit(capped)
+            ).all():
+                marked.setdefault((str(r[0]), int(r[1])), r[2])
+            reclaiming = [(sid, seq, key) for (sid, seq), key in marked.items()]
             deleting = [
                 (str(r[0]), int(r[1]), r[2])
                 for r in session.execute(
@@ -2634,27 +2694,28 @@ class SqlAlchemyDiscussionStore:
                     .limit(capped)
                 ).all()
             ]
-            return writing, deleting
+            return reclaiming, deleting
 
-        h_writing, h_deleting = run_write_transaction(
+        h_reclaiming, h_deleting = run_write_transaction(
             self._session, "mark_stale_held_artifacts", mark_held
         )
         if self._artifact_store is not None:
-            for _sid, _seq, key in h_writing + h_deleting:
+            for _sid, _seq, key in h_reclaiming + h_deleting:
                 if key is not None:
                     self._artifact_store.delete(key)
-        if h_writing or h_deleting:
+        if h_reclaiming or h_deleting:
 
             def finish_held(session: Session) -> int:
                 cnt = 0
-                for sid, seq, _ in h_writing:
+                for sid, seq, _ in h_reclaiming:
                     res = session.execute(
                         update(SqlDiscussionHeldInput)
                         .where(
                             SqlDiscussionHeldInput.workspace_id == ws,
                             SqlDiscussionHeldInput.session_id == sid,
                             SqlDiscussionHeldInput.seq == seq,
-                            SqlDiscussionHeldInput.artifact_state == int(ArtifactState.DELETING),
+                            SqlDiscussionHeldInput.artifact_state
+                            == int(ArtifactState.RECLAIMING_WRITING),
                         )
                         .values(
                             artifact_state=int(ArtifactState.NONE),
@@ -2699,16 +2760,33 @@ class SqlAlchemyDiscussionStore:
                     .limit(capped)
                 ).all()
             ]
-            for cid, _ in writing:
-                session.execute(
+            marked: dict[str, str | None] = {}
+            for cid, key in writing:
+                res = session.execute(
                     update(SqlDiscussionContribution)
                     .where(
                         SqlDiscussionContribution.workspace_id == ws,
                         SqlDiscussionContribution.id == cid,
                         SqlDiscussionContribution.artifact_state == int(ArtifactState.WRITING),
                     )
-                    .values(artifact_state=int(ArtifactState.DELETING))
+                    .values(artifact_state=int(ArtifactState.RECLAIMING_WRITING))
                 )
+                if (getattr(res, "rowcount", 0) or 0) == 1:
+                    marked[cid] = key
+            for r in session.execute(
+                select(
+                    SqlDiscussionContribution.id,
+                    SqlDiscussionContribution.text_artifact_key,
+                )
+                .where(
+                    SqlDiscussionContribution.workspace_id == ws,
+                    SqlDiscussionContribution.artifact_state
+                    == int(ArtifactState.RECLAIMING_WRITING),
+                )
+                .limit(capped)
+            ).all():
+                marked.setdefault(str(r[0]), r[1])
+            reclaiming = list(marked.items())
             deleting = [
                 (str(r[0]), r[1])
                 for r in session.execute(
@@ -2723,27 +2801,27 @@ class SqlAlchemyDiscussionStore:
                     .limit(capped)
                 ).all()
             ]
-            return writing, deleting
+            return reclaiming, deleting
 
-        c_writing, c_deleting = run_write_transaction(
+        c_reclaiming, c_deleting = run_write_transaction(
             self._session, "mark_stale_contrib_artifacts", mark_contrib
         )
         if self._artifact_store is not None:
-            for _cid, key in c_writing + c_deleting:
+            for _cid, key in c_reclaiming + c_deleting:
                 if key is not None:
                     self._artifact_store.delete(key)
-        if c_writing or c_deleting:
+        if c_reclaiming or c_deleting:
 
             def finish_contrib(session: Session) -> int:
                 cnt = 0
-                for cid, _ in c_writing:
+                for cid, _ in c_reclaiming:
                     res = session.execute(
                         update(SqlDiscussionContribution)
                         .where(
                             SqlDiscussionContribution.workspace_id == ws,
                             SqlDiscussionContribution.id == cid,
                             SqlDiscussionContribution.artifact_state
-                            == int(ArtifactState.DELETING),
+                            == int(ArtifactState.RECLAIMING_WRITING),
                         )
                         .values(
                             artifact_state=int(ArtifactState.NONE),

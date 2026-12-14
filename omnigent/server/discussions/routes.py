@@ -66,7 +66,7 @@ class DiscussionActionRequest(BaseModel):
 class ContributeToolRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=128)
     turn_token: str = Field(..., min_length=1, max_length=128)
-    wake_id: str | None = Field(default=None, min_length=1, max_length=128)
+    wake_id: str = Field(..., min_length=1, max_length=128)
     stance: Literal["propose", "agree", "object", "clarify", "interject_reply"]
     text: str = Field(..., min_length=1)
     cites: list[str] = Field(default_factory=list)
@@ -77,7 +77,7 @@ class ContributeToolRequest(BaseModel):
 class ModerateToolRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=128)
     turn_token: str = Field(..., min_length=1, max_length=128)
-    wake_id: str | None = Field(default=None, min_length=1, max_length=128)
+    wake_id: str = Field(..., min_length=1, max_length=128)
     phase: Literal["synthesis", "closing"]
     ops: list[dict[str, Any]] = Field(default_factory=list)
     owes: dict[str, str] | None = None

@@ -691,23 +691,29 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop all 11 discussion tables once zero obligations or discussion rows remain."""
+    """Drop all 11 discussion tables once zero obligations, held inputs, or rows remain."""
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     if inspector.has_table("discussion_release_obligations"):
         obligations = sa.table(
             "discussion_release_obligations",
-            sa.column("focus_state"),
             sa.column("session_id"),
         )
-        pending = bind.execute(
-            sa.select(obligations.c.session_id)
-            .where(obligations.c.focus_state != _FOCUS_STATE_OPEN)
-            .limit(1)
-        ).first()
+        pending = bind.execute(sa.select(obligations.c.session_id).limit(1)).first()
         if pending is not None:
             raise RuntimeError(
-                "Discussion release obligations are pending; drain focus state to open "
+                "Discussion release obligations remain present; clear obligations "
+                "before downgrading discussion tables."
+            )
+    if inspector.has_table("discussion_held_inputs"):
+        held_inputs = sa.table(
+            "discussion_held_inputs",
+            sa.column("session_id"),
+        )
+        held = bind.execute(sa.select(held_inputs.c.session_id).limit(1)).first()
+        if held is not None:
+            raise RuntimeError(
+                "Discussion held inputs remain present; clear held inputs "
                 "before downgrading discussion tables."
             )
     if inspector.has_table("discussions"):
