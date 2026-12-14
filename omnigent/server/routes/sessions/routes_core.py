@@ -10322,7 +10322,48 @@ def register_core_routes(
         for _clear_key in _labels_to_clear:
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
-            await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+            initial_raw = labels_to_set.get("omnigent.initial_message")
+            queued_initial = False
+            if isinstance(initial_raw, str):
+                with contextlib.suppress(ValueError):
+                    parsed_initial = json.loads(initial_raw)
+                    queued_initial = (
+                        isinstance(parsed_initial, dict)
+                        and parsed_initial.get("status") == "queued"
+                    )
+            held_inputs = getattr(request.app.state, "host_load_inputs", None)
+            if queued_initial and held_inputs is not None:
+                from omnigent.server.host_load_queue import held_host
+
+                async with held_inputs.session_barrier(session_id):
+                    latest_for_initial = await asyncio.to_thread(
+                        conversation_store.get_conversation, session_id
+                    )
+                    existing_initial = (
+                        latest_for_initial.labels.get("omnigent.initial_message")
+                        if latest_for_initial is not None
+                        else None
+                    )
+                    already_sent = False
+                    if isinstance(existing_initial, str):
+                        with contextlib.suppress(ValueError):
+                            parsed_existing = json.loads(existing_initial)
+                            already_sent = (
+                                isinstance(parsed_existing, dict)
+                                and parsed_existing.get("status") == "sent"
+                            )
+                    pending_after = (
+                        await asyncio.to_thread(conversation_store.list_pending_inputs, session_id)
+                        if latest_for_initial is not None and held_host(latest_for_initial) is None
+                        else None
+                    )
+                    if already_sent or (pending_after is not None and not pending_after):
+                        labels_to_set["omnigent.initial_message"] = json.dumps({"status": "sent"})
+                    await asyncio.to_thread(
+                        conversation_store.set_labels, session_id, labels_to_set
+                    )
+            else:
+                await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         if runtime_runner_deferred:
             # Only seed a cold runner after validating and saving the selections.
             if effort is not None or clear_effort:

@@ -6481,6 +6481,7 @@ async def _post_created_child_message(
     remote: bool,
     input_id: str | None = None,
     record_timing: Callable[[str], None] | None = None,
+    post_payload: _JsonObject | None = None,
 ) -> str | None:
     """Post a newly created child's first message, waiting out a remote launch.
 
@@ -6515,6 +6516,11 @@ async def _post_created_child_message(
     except httpx.HTTPError as exc:
         return f"{type(exc).__name__}: {exc}"
     if _message_post_accepted(resp):
+        if post_payload is not None:
+            with contextlib.suppress(ValueError):
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    post_payload.update(parsed)
         return None
     if remote and _message_post_needs_runner_wait(resp):
         if await _wait_for_runner_online(server_client, child_session_id):
@@ -6533,6 +6539,11 @@ async def _post_created_child_message(
             except httpx.HTTPError as exc:
                 return f"{type(exc).__name__}: {exc}"
             if _message_post_accepted(resp):
+                if post_payload is not None:
+                    with contextlib.suppress(ValueError):
+                        parsed = resp.json()
+                        if isinstance(parsed, dict):
+                            post_payload.update(parsed)
                 return None
     return f"{resp.status_code} {resp.text}"
 
@@ -7205,6 +7216,7 @@ async def _complete_created_session(
             if record_timing is not None:
                 record_timing("registration_finished")
             delivery_unknown = None
+            post_payload: _JsonObject = {}
             try:
                 post_error = await _post_created_child_message(
                     server_client,
@@ -7213,6 +7225,7 @@ async def _complete_created_session(
                     remote=remote,
                     input_id=initial_input_id,
                     record_timing=record_timing,
+                    post_payload=post_payload,
                 )
             except _ChildMessageDeliveryUnknown as exc:
                 delivery_unknown = exc
@@ -7248,10 +7261,16 @@ async def _complete_created_session(
                 }
             else:
                 startup = _string_object_dict(data.get("startup"))
+                post_held = post_payload.get("startup_held") is True or (
+                    "startup_held" not in post_payload
+                    and "forwarded" not in post_payload
+                    and "delivery_outcome" not in post_payload
+                )
                 held = (
                     startup is not None
                     and startup.get("reason") in {"host_load", "pool_full"}
                     and startup.get("status") == "queued"
+                    and post_held
                 )
                 initial_message = (
                     {"status": "queued", "reason": (startup or {}).get("reason")}

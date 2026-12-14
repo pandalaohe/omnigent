@@ -311,7 +311,7 @@ class HostLoadQueue:
         async with inputs.session_barrier(session_id):
             try:
                 await self._start(app, conv, host, was_queued)
-                await inputs.deliver_session(app, session_id)
+                delivered = await inputs.deliver_session(app, session_id)
                 if queue_label != SLOT_LABEL:
                     await asyncio.to_thread(
                         self.conversations.compare_and_set_label,
@@ -328,19 +328,28 @@ class HostLoadQueue:
                         choice_marker,
                         f"admitted@{host}@{(choice_record(conv) or {}).get('pool')}@{time.time()}",
                     )
-                await inputs.deliver_session(app, session_id)
-                current = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-                raw = current.labels.get("omnigent.initial_message") if current else None
-                if raw:
-                    with contextlib.suppress(ValueError):
-                        if json.loads(raw).get("status") == "queued":
-                            await asyncio.to_thread(
-                                self.conversations.compare_and_set_label,
-                                session_id,
-                                "omnigent.initial_message",
-                                raw,
-                                json.dumps({"status": "sent"}),
-                            )
+                delivered += await inputs.deliver_session(app, session_id)
+                if delivered > 0:
+                    current = await asyncio.to_thread(
+                        self.conversations.get_conversation, session_id
+                    )
+                    raw = current.labels.get("omnigent.initial_message") if current else None
+                    has_failed = await asyncio.to_thread(
+                        lambda: any(
+                            item.status == "failed"
+                            for item in self.conversations.list_pending_inputs(session_id)
+                        )
+                    )
+                    if raw and not has_failed:
+                        with contextlib.suppress(ValueError):
+                            if json.loads(raw).get("status") == "queued":
+                                await asyncio.to_thread(
+                                    self.conversations.compare_and_set_label,
+                                    session_id,
+                                    "omnigent.initial_message",
+                                    raw,
+                                    json.dumps({"status": "sent"}),
+                                )
             except (TimeoutError, httpx.TimeoutException, httpx.TransportError, ConnectionError):
                 _logger.warning(
                     "Host-load release outcome uncertain for session %s", session_id, exc_info=True

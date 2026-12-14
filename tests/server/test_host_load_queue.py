@@ -939,3 +939,150 @@ async def test_held_create_first_message_queued_and_delivered_once_on_release(
         subagent_work.unregister_child_session(child_row.id)
         subagent_work.unregister_subagent_work(child_row.id)
         await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pool_full_event_matching_value_retries_after_admitted_release_race(
+    client, app, db_uri, monkeypatch
+):
+    """If pool_full SLOT_LABEL moves to admitted@ mid-POST, append must retry and dispatch."""
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SLOT_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="pool-race")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
+    )
+    child_row = store.create_conversation(
+        agent_id=agent["id"],
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        runner_id=RUNNER,
+        labels={SLOT_LABEL: f"queued@{HOST}@p0"},
+    )
+    app.state.startup_inputs = None
+    monkeypatch.setattr(app.state.host_load_queue, "conversations", store)
+    monkeypatch.setattr(app.state.host_load_queue, "_start", AsyncMock())
+    monkeypatch.setattr(session_choice_runtime, "release_choice", AsyncMock(return_value=True))
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+
+    inputs = app.state.host_load_inputs
+    real_enqueue = inputs.enqueue
+    enqueue_entered, enqueue_proceed = asyncio.Event(), asyncio.Event()
+
+    async def paused_enqueue(*args, **kwargs):
+        enqueue_entered.set()
+        await enqueue_proceed.wait()
+        return await real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(inputs, "enqueue", paused_enqueue)
+    post_task = None
+    try:
+        post_task = asyncio.create_task(
+            client.post(f"/v1/sessions/{child_row.id}/events", json=MESSAGE)
+        )
+        await asyncio.wait_for(enqueue_entered.wait(), 5)
+        await app.state.host_load_queue.release(app, child_row.id, HOST)
+        enqueue_proceed.set()
+        resp = await asyncio.wait_for(post_task, 5)
+        assert resp.status_code == 202, resp.text
+        assert [
+            event["content"][0]["text"] for event in forwarded if event.get("type") == "message"
+        ] == ["first"]
+        assert not store.list_pending_inputs(child_row.id)
+    finally:
+        enqueue_proceed.set()
+        if post_task is not None and not post_task.done():
+            await asyncio.gather(post_task, return_exceptions=True)
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_release_skips_failed_first_input_without_marking_initial_message_sent(
+    queue_env, monkeypatch
+):
+    """A rejected first pending input stays unsent across hold release."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
+    from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    e = queue_env
+    row = e.store.create_conversation(
+        parent_conversation_id=e.parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{HOST}@p0",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
+        },
+    )
+    e.store.append(
+        row.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="failed",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "bad"}]),
+            )
+        ],
+    )
+    monkeypatch.setattr(e.queue, "_start", AsyncMock())
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    await e.queue.release(e.app, row.id, HOST)
+    updated = e.store.get_conversation(row.id)
+    assert updated is not None
+    assert json.loads(updated.labels["omnigent.initial_message"]) == {
+        "status": "queued",
+        "reason": "pool_full",
+    }
+
+
+@pytest.mark.asyncio
+async def test_patch_queued_initial_message_after_release_drained_records_sent(client, db_uri):
+    """Late PATCH omnigent.initial_message=queued after release already drained writes sent."""
+    from omnigent.server.session_choice import SLOT_LABEL
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="late-patch")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
+    )
+    child_row = store.create_conversation(
+        agent_id=agent["id"],
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        runner_id=RUNNER,
+        labels={SLOT_LABEL: f"admitted@{HOST}@p0@1"},
+    )
+    patched = await client.patch(
+        f"/v1/sessions/{child_row.id}",
+        json={
+            "labels": {
+                "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"})
+            }
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    updated = store.get_conversation(child_row.id)
+    assert updated is not None
+    assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}

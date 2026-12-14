@@ -7150,7 +7150,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         items: list[NewConversationItem],
         *,
-        while_label: str | None = None,
+        while_label: str | tuple[str, str] | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -7255,14 +7255,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             if while_label is not None:
                 from omnigent.stores.conversation_store import ConversationLabelConditionFailed
 
+                label_key, expected_value = (
+                    while_label if isinstance(while_label, tuple) else (while_label, None)
+                )
                 present = session.scalar(
-                    select(SqlConversationLabel.key).where(
+                    select(SqlConversationLabel.value).where(
                         SqlConversationLabel.workspace_id == workspace_id,
                         SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key == while_label,
+                        SqlConversationLabel.key == label_key,
                     )
                 )
-                if present is None:
+                if present is None or (expected_value is not None and present != expected_value):
                     raise ConversationLabelConditionFailed
 
             stable_ids = list(

@@ -411,7 +411,7 @@ class ManagedStartupInputs:
         user_id: str | None,
         headers: Headers,
         first: bool = True,
-        while_label: str | None = None,
+        while_label: str | tuple[str, str] | None = None,
         held_runner_id: str | None = None,
         automatic: str | None = None,
         runtime_notice: bool = False,
@@ -1347,6 +1347,14 @@ class ManagedStartupInputs:
                             isinstance(outcome, dict)
                             and outcome.get("status") == "queued"
                             and outcome.get("reason") in {"host_load", "pool_full"}
+                            and not await asyncio.to_thread(
+                                lambda: any(
+                                    pending.status == "failed"
+                                    for pending in self.conversations.list_pending_inputs(
+                                        session_id
+                                    )
+                                )
+                            )
                         ):
                             await asyncio.to_thread(
                                 self.conversations.compare_and_set_label,

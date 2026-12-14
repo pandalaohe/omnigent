@@ -21172,6 +21172,67 @@ async def test_f2_child_create_lost_and_queued_delivery_preserves_startup_host_l
 
 
 @pytest.mark.asyncio
+async def test_held_create_settled_before_first_post_reports_sent_and_starts_remote_work() -> None:
+    """When hold clears between POST /sessions and POST /events, initial_message is sent."""
+    from omnigent.runner import subagent_work
+    from omnigent.runner.tool_dispatch import _complete_created_session
+
+    patched_labels: list[dict[str, Any]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_raced":
+            return httpx.Response(
+                200,
+                json={"id": "conv_raced", "parent_session_id": "conv_caller", "labels": {}},
+            )
+        if request.method == "PATCH" and path == "/v1/sessions/conv_raced":
+            patched_labels.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and path == "/v1/sessions/conv_raced/events":
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "started"},
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        try:
+            out = json.loads(
+                await _complete_created_session(
+                    {
+                        "id": "conv_raced",
+                        "agent_id": "ag_x",
+                        "agent_name": "worker",
+                        "status": "idle",
+                        "startup": {"status": "queued", "reason": "pool_full", "pool": "p0"},
+                    },
+                    server_client=client,
+                    conversation_id="conv_caller",
+                    agent_id="ag_x",
+                    title="raced",
+                    publish_event=None,
+                    message="go",
+                    placement=SimpleNamespace(
+                        host_id="host_b",
+                        host_name="Host B",
+                        workspace="/opt/work/project",
+                        caller_host_id="host_a",
+                    ),
+                )
+            )
+            assert out["initial_message"] == {"status": "sent"}
+            work = subagent_work.get_subagent_work("conv_raced")
+            assert work is not None
+            assert work.status == "running"
+        finally:
+            subagent_work.unregister_child_session("conv_raced")
+            subagent_work.unregister_subagent_work("conv_raced")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("advertised", [True, False, None])
 async def test_r1_f1_runner_strict_create_gates_on_info_capability(
     advertised: bool | None,

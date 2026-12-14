@@ -3337,6 +3337,7 @@ def register_events_routes(
         if not start_allowed(conv):
             if body.type == "message" and body.data.get("role", "user") == "user":
                 while (hold_label := active_hold_label(conv)) is not None:
+                    hold_value = conv.labels[hold_label]
                     try:
                         saved = await request.app.state.host_load_inputs.enqueue(
                             session_id,
@@ -3344,7 +3345,7 @@ def register_events_routes(
                             user_id=created_by,
                             headers=request.headers,
                             first=False,
-                            while_label=hold_label,
+                            while_label=(hold_label, hold_value),
                             runtime_notice=_server_notice(request),
                             notice_markers=True,
                         )
@@ -3361,6 +3362,7 @@ def register_events_routes(
                         return {
                             "queued": True,
                             "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+                            "startup_held": True,
                         }
             elif archived_user_work or archived_start_work:
                 raise OmnigentError(
