@@ -11736,14 +11736,14 @@ function pendingMatchesConsumedEvent(
   pending: PendingUserMessage,
 ): boolean {
   if (pending.received) return false;
-  // A pending entry that already carries a server id, replayed server snapshot,
-  // or native send timing must settle by its own id/alias — never by FIFO
-  // fallback, whether the receipt omits clearedPendingId or names another.
+  // Replayed previews and native sends must settle by their own id/alias — never
+  // by FIFO fallback. An unlinked terminal echo also cannot claim a bubble with
+  // a server pendingId, while non-native posted bubbles keep legacy id fallback.
   if (
-    pending.pendingId ||
     pending.replayed ||
     pending.sendingSinceMs !== undefined ||
-    pending.nativeSendStartedAtMs !== undefined
+    pending.nativeSendStartedAtMs !== undefined ||
+    (event.clearedPendingId == null && Boolean(pending.pendingId))
   ) {
     return false;
   }
