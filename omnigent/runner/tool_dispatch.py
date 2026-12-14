@@ -3243,6 +3243,7 @@ async def _teardown_failed_child(
     child_session_id: str,
     *,
     created_child: bool,
+    expected_work_id: str | None = None,
 ) -> str | None:
     """Undo a failed named-send spawn so it leaves no phantom behind.
 
@@ -3263,8 +3264,10 @@ async def _teardown_failed_child(
     from omnigent.runner import subagent_work as _subagent_work
 
     entry = _subagent_work.get_subagent_work(child_session_id)
+    if expected_work_id is not None and (entry is None or entry.work_id != expected_work_id):
+        return None
     _subagent_work.unregister_child_session(child_session_id)
-    _subagent_work.unregister_subagent_work(child_session_id)
+    _subagent_work.unregister_subagent_work(child_session_id, work_id=expected_work_id)
     if not created_child:
         if entry is not None:
             await _record_subagent_receipt(server_client, child_session_id, entry.work_id)
@@ -4109,6 +4112,189 @@ def _apply_child_delivery_outcome(
         handle["message"] = unconfirmed_message
 
 
+_SERVER_CONFIRMED_RUNNING_STATUSES = frozenset({"running", "waiting", "in_progress"})
+_SERVER_PENDING_START_STATUSES = frozenset({"launching", "queued"})
+
+
+def _server_snapshot_pending_start(snapshot: Mapping[str, object]) -> bool:
+    """Return whether *snapshot* reports an unstarted launch or queued start."""
+    return (
+        snapshot.get("status") in _SERVER_PENDING_START_STATUSES
+        or snapshot.get("current_task_status") in _SERVER_PENDING_START_STATUSES
+    )
+
+
+def _server_snapshot_in_flight(snapshot: Mapping[str, object]) -> bool:
+    """Return whether *snapshot* indicates a confirmed active turn."""
+    if _server_snapshot_pending_start(snapshot):
+        return False
+    if snapshot.get("busy") is True:
+        return True
+    if snapshot.get("status") in _SERVER_CONFIRMED_RUNNING_STATUSES:
+        return True
+    return snapshot.get("current_task_status") in _SERVER_CONFIRMED_RUNNING_STATUSES
+
+
+def _server_snapshot_confirms_not_in_flight(snapshot: Mapping[str, object]) -> bool:
+    """Return whether *snapshot* affirmatively shows the child is idle or terminal."""
+    from omnigent.runner.subagent_work import _SUBAGENT_TERMINAL_STATUSES
+
+    if _server_snapshot_in_flight(snapshot) or _server_snapshot_pending_start(snapshot):
+        return False
+    terminal_or_idle = _SUBAGENT_TERMINAL_STATUSES | {"idle"}
+    return (
+        snapshot.get("busy") is False
+        or snapshot.get("status") in terminal_or_idle
+        or snapshot.get("current_task_status") in terminal_or_idle
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ContinuedChildDispatch:
+    """Result of checking and reserving a continued child dispatch under its send lock."""
+
+    response: str | None = None
+    use_in_flight: bool = False
+    work_id: str | None = None
+    prior_result_key: str | None = None
+
+
+async def _retire_failed_dispatch_preparation(
+    server_client: httpx.AsyncClient,
+    child_session_id: str,
+    *,
+    attempted_work_id: str,
+    expired_work_id: str | None,
+) -> None:
+    """Retire whichever dispatch ID actually persisted when preparation failed ambiguously."""
+    from omnigent.runner import subagent_work as _subagent_work
+
+    persisted_id: str | None = None
+    try:
+        meta = await _get_session_metadata(server_client, child_session_id, timeout=10.0)
+        if meta.status_code == 200:
+            labels = meta.json().get("labels")
+            if isinstance(labels, Mapping):
+                raw_id = labels.get(_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY)
+                if isinstance(raw_id, str) and raw_id:
+                    persisted_id = raw_id
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        persisted_id = None
+
+    if persisted_id == attempted_work_id:
+        await _record_subagent_receipt(server_client, child_session_id, attempted_work_id)
+    elif expired_work_id is not None:
+        await _record_subagent_receipt(server_client, child_session_id, expired_work_id)
+    if expired_work_id is not None:
+        _subagent_work.retire_expired_unconfirmed_launch(child_session_id, work_id=expired_work_id)
+
+
+async def _reserve_continued_child_dispatch(
+    server_client: httpx.AsyncClient,
+    *,
+    parent_session_id: str | None,
+    child_session_id: str,
+    server_snapshot: Mapping[str, object],
+    delivery: Literal["queue", "steer"] | None,
+    starting_message: str,
+    agent: str,
+    title: str,
+    child_display_title: str,
+    wrapper_label: str | None,
+    created_by: str | None,
+    remote: bool,
+    host_id: str | None,
+    placement_label: str | None,
+) -> _ContinuedChildDispatch:
+    """Guard, expire stale pending launches, and reserve a continued dispatch atomically."""
+    from omnigent.runner import subagent_work as _subagent_work
+
+    server_in_flight = _server_snapshot_in_flight(server_snapshot)
+    server_not_in_flight = _server_snapshot_confirms_not_in_flight(server_snapshot)
+    server_pending_start = _server_snapshot_pending_start(server_snapshot)
+
+    async with _subagent_work.in_flight_send_lock(child_session_id):
+        existing_work, expired_work_id = _subagent_work.resolve_pending_launch_before_send(
+            child_session_id,
+            server_in_flight=server_in_flight,
+            server_not_in_flight=server_not_in_flight,
+        )
+        if (
+            existing_work is not None
+            and existing_work.status in {"launching", "launch_unconfirmed"}
+        ) or server_pending_start:
+            if delivery == "steer":
+                return _ContinuedChildDispatch(
+                    response=_steer_refused_json(
+                        "turn_starting",
+                        f"Cannot steer session {child_session_id!r}: its turn is still starting.",
+                        conversation_id=child_session_id,
+                    )
+                )
+            return _ContinuedChildDispatch(response=starting_message)
+
+        if (
+            existing_work is not None and existing_work.status in ("running", "waiting")
+        ) or server_in_flight:
+            return _ContinuedChildDispatch(use_in_flight=True)
+
+        if delivery == "steer":
+            if expired_work_id is not None:
+                await _record_subagent_receipt(server_client, child_session_id, expired_work_id)
+                _subagent_work.retire_expired_unconfirmed_launch(
+                    child_session_id, work_id=expired_work_id
+                )
+            return _ContinuedChildDispatch(
+                response=_steer_refused_json(
+                    "no_active_turn",
+                    f"Cannot steer session {child_session_id!r}: no active turn is running.",
+                    conversation_id=child_session_id,
+                )
+            )
+
+        work_id = _subagent_work.new_subagent_work_id()
+        prior_result_key, stamp_error = await _prepare_child_dispatch(
+            server_client, child_session_id, work_id
+        )
+        if stamp_error is not None:
+            await _retire_failed_dispatch_preparation(
+                server_client,
+                child_session_id,
+                attempted_work_id=work_id,
+                expired_work_id=expired_work_id,
+            )
+            return _ContinuedChildDispatch(
+                response=f"Error: failed to record sub-agent dispatch: {stamp_error}"
+            )
+        if expired_work_id is not None:
+            _subagent_work.retire_expired_unconfirmed_launch(
+                child_session_id, work_id=expired_work_id
+            )
+        if parent_session_id is not None:
+            _subagent_work.register_child_session(
+                child_session_id,
+                parent_session_id=parent_session_id,
+                title=child_display_title,
+                tool=agent,
+                session_name=title,
+            )
+            _subagent_work.register_subagent_work(
+                parent_session_id=parent_session_id,
+                child_session_id=child_session_id,
+                agent=agent,
+                title=title,
+                wrapper_label=wrapper_label,
+                created_by=created_by,
+                work_id=work_id,
+                remote=remote,
+                host_id=host_id,
+                placement_label=placement_label,
+                registered_by="sys_session_send",
+                prior_result_key=prior_result_key,
+            )
+        return _ContinuedChildDispatch(work_id=work_id, prior_result_key=prior_result_key)
+
+
 def _apply_child_launch_delivery_outcome(
     handle: _JsonObject,
     msg_resp: httpx.Response,
@@ -4669,40 +4855,33 @@ async def _execute_subagent_tool(
                 "fresh session with the requested budget."
             )
         child_wrapper_label = _session_wrapper_label(existing)
-        existing_work = _subagent_work.get_subagent_work(child_session_id)
-        if existing_work is not None and existing_work.status in {
-            "launching",
-            "launch_unconfirmed",
-        }:
-            if delivery == "steer":
-                return _steer_refused_json(
-                    "turn_starting",
-                    f"Cannot steer sub-agent {sub_agent_name!r} title {session_name!r}: "
-                    "its turn is still starting.",
-                    conversation_id=child_session_id,
-                )
-            # The child's turn hasn't started streaming yet, so there is no
-            # active turn to inject into and a send now could race a parallel
-            # start. Ask the caller to retry once it is running (a matter of a
-            # beat) rather than post into that gap.
-            return (
+        assert session_name is not None
+        named_placement = _placement_label(
+            member_host_name, _optional_string(existing.get("workspace"))
+        )
+        reservation = await _reserve_continued_child_dispatch(
+            server_client,
+            parent_session_id=conversation_id,
+            child_session_id=child_session_id,
+            server_snapshot=existing,
+            delivery=delivery,
+            starting_message=(
                 f"Error: sub-agent {sub_agent_name!r} title {session_name!r} "
                 "is still starting its turn; retry the send in a moment, or use "
                 "a distinct task-based title for independent parallel work."
-            )
-        # A running/waiting child, or one the server reports busy, is steered
-        # into its in-flight turn rather than refused — but on the in-flight
-        # path so its single existing work entry is reused (or, if untracked
-        # after a restart, adopted) instead of replaced. Re-stamping/replacing
-        # the entry before the post is accepted is what would orphan the running
-        # turn's completion (misattributed or lost). The fresh-continuation path
-        # below (register launching, stamp, post) is only for a genuinely idle
-        # child, where the post starts a new turn that emits its own running
-        # edge.
-        _named_in_flight = (
-            existing_work is not None and existing_work.status in ("running", "waiting")
-        ) or existing.get("busy") is True
-        if _named_in_flight:
+            ),
+            agent=str(sub_agent_name),
+            title=str(session_name),
+            child_display_title=f"{sub_agent_name}:{session_name}",
+            wrapper_label=child_wrapper_label,
+            created_by=dispatch_created_by,
+            remote=remote_child,
+            host_id=remote_host,
+            placement_label=named_placement,
+        )
+        if reservation.response is not None:
+            return reservation.response
+        if reservation.use_in_flight:
             return await _send_to_in_flight_child(
                 child_session_id,
                 message,
@@ -4715,18 +4894,11 @@ async def _execute_subagent_tool(
                 created_by=dispatch_created_by,
                 remote=remote_child,
                 host_id=remote_host,
-                placement_label=_placement_label(
-                    member_host_name, _optional_string(existing.get("workspace"))
-                ),
+                placement_label=named_placement,
                 delivery=delivery,
             )
-        if delivery == "steer":
-            return _steer_refused_json(
-                "no_active_turn",
-                f"Cannot steer sub-agent {sub_agent_name!r} title {session_name!r}: "
-                "no active turn is running.",
-                conversation_id=child_session_id,
-            )
+        assert reservation.work_id is not None
+        work_id = reservation.work_id
     else:
         if delivery == "steer":
             return _steer_refused_json(
@@ -5178,37 +5350,28 @@ async def _execute_subagent_tool(
     # title/tool/session_name are known here (we set the title above), so
     # even a cold status update carries a display name. Cleaned up when
     # the child session ends.
-    prior_result_key = None
-    if not created_child:
-        # A new child carries this turn's id in its create body; a continued
-        # child keeps its session, so the id is written first. A missing
-        # stamp would let the previous turn's receipt mask this turn's result.
-        prior_result_key, stamp_error = await _prepare_child_dispatch(
-            server_client, child_session_id, work_id
+    if created_child:
+        _subagent_work.register_child_session(
+            child_session_id,
+            parent_session_id=conversation_id,
+            title=f"{sub_agent_name}:{session_name}",
+            tool=sub_agent_name,
+            session_name=session_name,
         )
-        if stamp_error is not None:
-            return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
-        child_session_id,
-        parent_session_id=conversation_id,
-        title=f"{sub_agent_name}:{session_name}",
-        tool=sub_agent_name,
-        session_name=session_name,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=child_session_id,
-        agent=str(sub_agent_name),
-        title=session_name,
-        wrapper_label=child_wrapper_label,
-        created_by=dispatch_created_by,
-        work_id=work_id,
-        remote=remote_child,
-        host_id=remote_host,
-        placement_label=_placement_label(member_host_name, remote_workspace),
-        registered_by="sys_session_send",
-        prior_result_key=prior_result_key,
-    )
+        _subagent_work.register_subagent_work(
+            parent_session_id=conversation_id,
+            child_session_id=child_session_id,
+            agent=str(sub_agent_name),
+            title=session_name,
+            wrapper_label=child_wrapper_label,
+            created_by=dispatch_created_by,
+            work_id=work_id,
+            remote=remote_child,
+            host_id=remote_host,
+            placement_label=_placement_label(member_host_name, remote_workspace),
+            registered_by="sys_session_send",
+            prior_result_key=None,
+        )
     if remote_child_bound:
         # A new remote child's ``running`` edge is emitted on its own host's
         # runner and never reaches this launch entry: the create host binding
@@ -5249,6 +5412,7 @@ async def _execute_subagent_tool(
             server_client,
             child_session_id,
             created_child=created_child,
+            expected_work_id=work_id,
         )
         _note_member_dispatch_failure(
             conversation_id,
@@ -5266,6 +5430,7 @@ async def _execute_subagent_tool(
     # Send the user message as a separate event so the server's
     # post_event forwards it to the runner and starts the child
     # turn.
+    _subagent_work.set_subagent_post_in_flight(child_session_id, work_id, True)
     try:
         msg_resp = await _post_child_message_event(
             server_client,
@@ -5277,10 +5442,12 @@ async def _execute_subagent_tool(
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
     except httpx.HTTPError as exc:
+        _subagent_work.set_subagent_post_in_flight(child_session_id, work_id, False)
         teardown_warning = await _teardown_failed_child(
             server_client,
             child_session_id,
             created_child=created_child,
+            expected_work_id=work_id,
         )
         error = f"Error: failed to send message to child: {type(exc).__name__}: {exc}"
         _note_member_dispatch_failure(
@@ -5289,14 +5456,17 @@ async def _execute_subagent_tool(
         if teardown_warning is not None:
             return f"{error}\n{teardown_warning}"
         return error
-    if msg_resp.status_code >= 400:
+    finally:
+        _subagent_work.set_subagent_post_in_flight(child_session_id, work_id, False)
+    if not _message_post_accepted(msg_resp):
         teardown_warning = await _teardown_failed_child(
             server_client,
             child_session_id,
             created_child=created_child,
+            expected_work_id=work_id,
         )
         error = (
-            f"Error: failed to send message to child: {msg_resp.status_code} {msg_resp.text[:200]}"
+            f"Error: failed to send message to child: {_undelivered_child_message_error(msg_resp)}"
         )
         _note_member_dispatch_failure(
             conversation_id, sub_agent_name, error, force=True, child_session_id=child_session_id
@@ -5927,31 +6097,28 @@ async def _send_to_existing_session(
         host_id=child_host,
         workspace=_optional_string(snap_data.get("workspace")),
     )
-    existing_work = _subagent_work.get_subagent_work(target_session_id)
-    if existing_work is not None and existing_work.status in {"launching", "launch_unconfirmed"}:
-        if delivery == "steer":
-            return _steer_refused_json(
-                "turn_starting",
-                f"Cannot steer session {target_session_id!r}: its turn is still starting.",
-                conversation_id=target_session_id,
-            )
-        # No active turn to inject into yet; a send now could race a parallel
-        # start. Ask the caller to retry once it is running.
-        return (
+    reservation = await _reserve_continued_child_dispatch(
+        server_client,
+        parent_session_id=conversation_id,
+        child_session_id=target_session_id,
+        server_snapshot=snap_data,
+        delivery=delivery,
+        starting_message=(
             f"Error: session {target_session_id!r} is still starting its turn; "
             "retry the send in a moment"
-        )
-    # A running/waiting child — tracked locally or reported by the server's
-    # session status — is steered into its in-flight turn on the in-flight
-    # path, reusing (or adopting) the one work entry instead of replacing it,
-    # so the running turn's single completion is never orphaned. The fresh
-    # continuation below is only for a genuinely idle child, where the post
-    # starts a new turn.
-    _snap_status = snap_data.get("status")
-    _by_id_in_flight = (
-        existing_work is not None and existing_work.status in ("running", "waiting")
-    ) or _snap_status in ("running", "waiting")
-    if _by_id_in_flight:
+        ),
+        agent=agent_label,
+        title=instance_title,
+        child_display_title=display_title or "",
+        wrapper_label=_session_wrapper_label(snap_data),
+        created_by=created_by,
+        remote=remote_child,
+        host_id=child_host if remote_child else None,
+        placement_label=child_placement,
+    )
+    if reservation.response is not None:
+        return reservation.response
+    if reservation.use_in_flight:
         return await _send_to_in_flight_child(
             target_session_id,
             message,
@@ -5967,39 +6134,8 @@ async def _send_to_existing_session(
             placement_label=child_placement,
             delivery=delivery,
         )
-    if delivery == "steer":
-        return _steer_refused_json(
-            "no_active_turn",
-            f"Cannot steer session {target_session_id!r}: no active turn is running.",
-            conversation_id=target_session_id,
-        )
-    work_id = _subagent_work.new_subagent_work_id()
-    prior_result_key, stamp_error = await _prepare_child_dispatch(
-        server_client, target_session_id, work_id
-    )
-    if stamp_error is not None:
-        return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
-        target_session_id,
-        parent_session_id=conversation_id,
-        title=display_title or "",
-        tool=agent_label,
-        session_name=instance_title,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=target_session_id,
-        agent=agent_label,
-        title=instance_title,
-        wrapper_label=_session_wrapper_label(snap_data),
-        created_by=created_by,
-        work_id=work_id,
-        remote=remote_child,
-        host_id=child_host if remote_child else None,
-        placement_label=child_placement,
-        registered_by="sys_session_send",
-        prior_result_key=prior_result_key,
-    )
+    assert reservation.work_id is not None
+    by_id_work_id = reservation.work_id
     _publish_child_launching_update(
         parent_session_id=conversation_id,
         child_session_id=target_session_id,
@@ -6009,6 +6145,7 @@ async def _send_to_existing_session(
         publish_event=publish_event,
     )
 
+    _subagent_work.set_subagent_post_in_flight(target_session_id, by_id_work_id, True)
     try:
         msg_resp = await _post_child_message_recovering(
             server_client,
@@ -6020,10 +6157,23 @@ async def _send_to_existing_session(
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
     except httpx.HTTPError as exc:
-        await _teardown_failed_child(server_client, target_session_id, created_child=False)
+        _subagent_work.set_subagent_post_in_flight(target_session_id, by_id_work_id, False)
+        await _teardown_failed_child(
+            server_client,
+            target_session_id,
+            created_child=False,
+            expected_work_id=by_id_work_id,
+        )
         return f"Error: failed to send message to child: {type(exc).__name__}: {exc}"
+    finally:
+        _subagent_work.set_subagent_post_in_flight(target_session_id, by_id_work_id, False)
     if not _message_post_accepted(msg_resp):
-        await _teardown_failed_child(server_client, target_session_id, created_child=False)
+        await _teardown_failed_child(
+            server_client,
+            target_session_id,
+            created_child=False,
+            expected_work_id=by_id_work_id,
+        )
         return (
             f"Error: failed to send message to child: {_undelivered_child_message_error(msg_resp)}"
         )
