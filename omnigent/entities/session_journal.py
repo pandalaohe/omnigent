@@ -5,7 +5,7 @@ the work goes. Each entry has a kind:
 
 * ``plan``: the workflow graph the session follows. The newest one is the
   session's current plan; its version is its place among the session's plans.
-* ``status``: where one plan step stands, ``started``, ``done``,
+* ``status``: where one plan step stands, ``started``, ``queued``, ``done``,
   ``needs_input`` (waiting for the user) or ``failed``. The newest status for a
   step is its current one.
 * ``note``: Markdown the agent keeps for itself and for people, first line
@@ -36,7 +36,13 @@ JOURNAL_KINDS: tuple[str, ...] = (
 # The kinds an agent writes through its tools; Omnigent writes the rest.
 AGENT_KINDS: frozenset[str] = frozenset({"status", "note", "plan"})
 
-STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed")
+STEP_STATUSES: tuple[str, ...] = ("started", "queued", "done", "needs_input", "failed")
+# How the user takes up a wait: manually report an external action done, or reply in chat.
+USER_ACTIONS: tuple[str, ...] = ("manual_receipt", "reply_only")
+# A readable anchor to the persisted chat instruction a wait names.
+MESSAGE_ID_MAX_CHARS = 128
+# A wait ID is a journal entry ID: the needs_input status that opened the wait.
+_WAIT_ID = re.compile(r"[0-9a-f]{32}")
 # A step ID is short and stable, e.g. "propose"; it is stored in a column.
 STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -143,6 +149,7 @@ class JournalAppend:
 
     entry: JournalEntry
     created: bool
+    cleared_todos: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,12 +230,27 @@ def normalize_step_id(step: object) -> str:
     return value
 
 
-def normalize_status(status: object, *, text: object = None) -> dict[str, Any]:
+def normalize_status(
+    status: object,
+    *,
+    text: object = None,
+    user_action: object = None,
+    message_id: object = None,
+    recheck_of: object = None,
+) -> dict[str, Any]:
     """Check a step status and return its content.
 
     :param status: One of :data:`STEP_STATUSES`.
     :param text: Why, on one line; required except for ``started``.
-    :returns: ``{"status": …, "text": … | None}``.
+    :param user_action: How a ``needs_input`` wait is taken up: one of
+        :data:`USER_ACTIONS`. ``manual_receipt`` for an external action the user
+        confirms done, ``reply_only`` for an ordinary chat reply; ``None`` for a
+        form asked with ``sys_workflow_request_input``.
+    :param message_id: The persisted chat instruction's ID, so a ``manual_receipt``
+        wait can link to it. Requires ``user_action``.
+    :param recheck_of: The wait ID a recheck result resolves: the current
+        ``needs_input`` status entry for this session, run and step.
+    :returns: ``{"status": …, "text": … | None}``, plus any given fields.
     :raises InvalidJournalEntryError: If a field is invalid.
     """
     if status not in STEP_STATUSES:
@@ -239,7 +261,23 @@ def normalize_status(status: object, *, text: object = None) -> dict[str, Any]:
         text = None
     else:
         text = _line("text", text)
-    return {"status": status, "text": text}
+    content: dict[str, Any] = {"status": status, "text": text}
+    if user_action is not None:
+        if status != "needs_input":
+            raise InvalidJournalEntryError("user_action is only allowed on a needs_input status")
+        if user_action not in USER_ACTIONS:
+            raise InvalidJournalEntryError(f"user_action must be one of {', '.join(USER_ACTIONS)}")
+        content["user_action"] = user_action
+    if message_id is not None:
+        if user_action is None:
+            raise InvalidJournalEntryError("message_id requires user_action")
+        content["message_id"] = _line("message_id", message_id, MESSAGE_ID_MAX_CHARS)
+    if recheck_of is not None:
+        wait_id = _text("recheck_of", recheck_of).strip()
+        if not _WAIT_ID.fullmatch(wait_id):
+            raise InvalidJournalEntryError("recheck_of must be a wait entry ID")
+        content["recheck_of"] = wait_id
+    return content
 
 
 def normalize_note(body: object) -> dict[str, Any]:
@@ -307,6 +345,18 @@ def _check_acyclic(steps: list[dict[str, Any]]) -> None:
         )
 
 
+def is_cleared_plan(content: Mapping[str, Any] | None) -> bool:
+    """Whether *content* is an explicit clear revision that leaves no active plan."""
+    return isinstance(content, Mapping) and content.get("cleared") is True
+
+
+def normalize_cleared_plan(*, source: str = "agent") -> dict[str, Any]:
+    """Build the stored content for an explicit session-plan clear."""
+    if source != "agent":
+        raise InvalidJournalEntryError("only an agent plan can be cleared")
+    return {"name": "", "source": "agent", "steps": [], "cleared": True}
+
+
 def normalize_plan(
     steps: object, *, name: object, source: str = "agent", description: object = None
 ) -> dict[str, Any]:
@@ -368,16 +418,33 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
         or a field is invalid.
     """
     if kind == "status":
-        unknown = set(content) - {"status", "text"}
+        unknown = set(content) - {"status", "text", "user_action", "message_id", "recheck_of"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown status fields: {', '.join(sorted(unknown))}")
-        return normalize_status(content.get("status"), text=content.get("text"))
+        return normalize_status(
+            content.get("status"),
+            text=content.get("text"),
+            user_action=content.get("user_action"),
+            message_id=content.get("message_id"),
+            recheck_of=content.get("recheck_of"),
+        )
     if kind == "note":
         if set(content) != {"body"}:
             raise InvalidJournalEntryError("a note has exactly one field, body")
         return normalize_note(content["body"])
     if kind == "plan":
-        unknown = set(content) - {"name", "source", "steps", "description"}
+        if "clear" in content or "cleared" in content:
+            if "cleared" in content:
+                raise InvalidJournalEntryError("use clear=true to clear the current plan")
+            clear = content.get("clear")
+            if not isinstance(clear, bool):
+                raise InvalidJournalEntryError("clear must be a boolean")
+            if clear:
+                unknown = set(content) - {"clear", "source"}
+                if unknown:
+                    raise InvalidJournalEntryError("clearing a plan takes only clear=true")
+                return normalize_cleared_plan(source=content.get("source", "agent"))
+        unknown = set(content) - {"name", "source", "steps", "description", "clear"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown plan fields: {', '.join(sorted(unknown))}")
         return normalize_plan(

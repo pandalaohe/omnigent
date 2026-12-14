@@ -149,6 +149,12 @@ class _JobHandle:
     def __init__(self, handle: int) -> None:
         self._handle: int | None = handle
 
+    @property
+    def handle(self) -> int:
+        if self._handle is None:
+            raise RuntimeError("Job Object is closed")
+        return self._handle
+
     def close(self) -> None:
         if self._handle is None:
             return
@@ -263,19 +269,16 @@ def job_has_exited(name: str) -> bool:
     return False
 
 
-def create_kill_on_close_job(pid: int, *, name: str | None = None) -> _JobHandle | None:
-    """Assign a process to a fresh, non-inheritable kill-on-close job."""
+def create_kill_on_close_job(
+    pid: int | None = None, *, name: str | None = None
+) -> _JobHandle | None:
+    """Create a non-inheritable kill-on-close job and attach pid if supplied."""
 
     kernel32 = _kernel32()
 
     job = kernel32.CreateJobObjectW(None, name)
     if not job:
-        _LOGGER.warning(
-            "windows_jobobject: CreateJobObject failed (err=%d); helper pid "
-            "%d runs without Job Object containment.",
-            _get_last_error(),
-            pid,
-        )
+        _LOGGER.warning("windows_jobobject: CreateJobObject failed (err=%d)", _get_last_error())
         return None
 
     if name is not None and _get_last_error() == 183:  # ERROR_ALREADY_EXISTS
@@ -292,12 +295,14 @@ def create_kill_on_close_job(pid: int, *, name: str | None = None) -> _JobHandle
         ctypes.sizeof(info),
     ):
         _LOGGER.warning(
-            "windows_jobobject: SetInformationJobObject failed (err=%d); "
-            "closing job and continuing uncontained.",
+            "windows_jobobject: SetInformationJobObject failed (err=%d)",
             _get_last_error(),
         )
         kernel32.CloseHandle(wintypes.HANDLE(job))
         return None
+
+    if pid is None:
+        return _JobHandle(job)
 
     proc_handle = kernel32.OpenProcess(
         _PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, wintypes.DWORD(pid)

@@ -96,10 +96,11 @@ export function effortLevelsFor(
     }
     case "pi": {
       const selected = findPiModelRow(rows, model);
+      if (!selected) return [];
       return (
-        selected?.efforts ??
-        selected?.supportedReasoningEfforts?.map((option) => option.reasoningEffort) ??
-        []
+        selected.efforts ??
+        selected.supportedReasoningEfforts?.map((option) => option.reasoningEffort) ??
+        PI_NATIVE_EFFORT_LEVELS
       );
     }
     default:

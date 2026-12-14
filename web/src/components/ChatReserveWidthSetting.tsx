@@ -6,10 +6,14 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { getInlinePanelEditableBounds } from "@/hooks/useResizableInlinePanel";
 import { PANEL_KIND_LABELS, PANEL_KINDS, type PanelKind } from "@/lib/panelKind";
-import { REMEMBERED_PANEL_WIDTHS_ENTRY } from "@/pages/settings/search/catalog/appearance";
+import {
+  CHAT_MINIMUM_WIDTH_ENTRY,
+  REMEMBERED_PANEL_WIDTHS_ENTRY,
+} from "@/pages/settings/search/catalog/appearance";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import {
   SettingsDataRegion,
+  SettingsOwner,
   settingsOverlayProps,
 } from "@/pages/settings/search/settingsOwnership";
 import {
@@ -45,26 +49,26 @@ export function ChatReserveWidthSetting() {
     () => CHAT_RESERVE_DEFAULT_PX,
   );
   return (
-    <SettingRow
-      label="Chat minimum width"
-      hint="Minimum width kept for chat when the right panel widens automatically on this device. Manual drags can still narrow chat down to 480 px."
-    >
-      <NumericField
-        value={value}
-        min={CHAT_RESERVE_MIN_PX}
-        max={CHAT_RESERVE_MAX_PX}
-        ariaLabel="Chat minimum width"
-        disabled={false}
-        onCommit={(width) => writePanelSizePreference("inlinePanelChatReserveWidthPx", width)}
-      />
+    <SettingRow label={CHAT_MINIMUM_WIDTH_ENTRY.label} hint={CHAT_MINIMUM_WIDTH_ENTRY.description}>
+      <SettingsOwner entry={CHAT_MINIMUM_WIDTH_ENTRY} part="width">
+        <NumericField
+          value={value}
+          min={CHAT_RESERVE_MIN_PX}
+          max={CHAT_RESERVE_MAX_PX}
+          ariaLabel={CHAT_MINIMUM_WIDTH_ENTRY.parts.width}
+          disabled={false}
+          onCommit={(width) => writePanelSizePreference("inlinePanelChatReserveWidthPx", width)}
+        />
+      </SettingsOwner>
       <span className="text-xs text-muted-foreground">px</span>
       <Button
+        {...settingsControlProps(CHAT_MINIMUM_WIDTH_ENTRY, "reset")}
         variant="ghost"
         size="sm"
         disabled={value === CHAT_RESERVE_DEFAULT_PX}
         onClick={() => writePanelSizePreference("inlinePanelChatReserveWidthPx", null)}
       >
-        Reset
+        {CHAT_MINIMUM_WIDTH_ENTRY.parts.reset}
       </Button>
     </SettingRow>
   );

@@ -32,6 +32,12 @@ import type {
 } from "@/hooks/useConversations";
 import { archiveDateRangeBounds } from "@/lib/archiveDateRange";
 import { cn } from "@/lib/utils";
+import { ARCHIVED_SESSIONS_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 
 export interface ArchiveLibraryViewState {
   searchQuery: string;
@@ -60,7 +66,14 @@ interface ArchiveLibraryToolbarProps {
   agentOptions: ArchiveFilterOption[];
   onChange: (patch: Partial<ArchiveLibraryViewState>) => void;
   className?: string;
+  inSettings?: boolean;
 }
+
+const FILTER_PARTS = {
+  Project: { opener: "projectFilter", search: "projectQuery" },
+  Host: { opener: "hostFilter", search: "hostQuery" },
+  Agent: { opener: "agentFilter", search: "agentQuery" },
+} as const;
 
 export function parseArchiveDateRange(value: string): { after: number; before: number } | null {
   return archiveDateRangeBounds(value);
@@ -94,15 +107,18 @@ function FilterCombobox({
   value,
   options,
   onChange,
+  inSettings,
 }: {
-  label: string;
+  label: keyof typeof FILTER_PARTS;
   allLabel: string;
   value?: string;
   options: ArchiveFilterOption[];
   onChange: (value: string | undefined) => void;
+  inSettings: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const current = options.find((option) => option.value === value);
+  const { opener, search } = FILTER_PARTS[label];
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <Tooltip>
@@ -114,6 +130,7 @@ function FilterCombobox({
                 variant="outline"
                 role="combobox"
                 aria-label={`Filter archived sessions by ${label.toLowerCase()}`}
+                {...(inSettings ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, opener) : {})}
                 aria-expanded={open}
                 className={cn(
                   "h-8 w-full min-w-0 justify-between gap-1 px-2 text-xs font-normal",
@@ -131,9 +148,16 @@ function FilterCombobox({
           Enter to confirm.
         </TooltipContent>
       </Tooltip>
-      <PopoverContent align="start" className="w-(--radix-popover-trigger-width) min-w-48 p-0">
-        <Command>
-          <CommandInput placeholder={`Search ${label.toLowerCase()}…`} />
+      <PopoverContent
+        {...(inSettings ? settingsOverlayProps(ARCHIVED_SESSIONS_ENTRY, opener) : {})}
+        align="start"
+        className="w-(--radix-popover-trigger-width) min-w-48 p-0"
+      >
+        <Command label={inSettings ? ARCHIVED_SESSIONS_ENTRY.parts[search] : undefined}>
+          <CommandInput
+            {...(inSettings ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, search) : {})}
+            placeholder={`Search ${label.toLowerCase()}…`}
+          />
           <CommandList>
             <CommandEmpty>No matching option.</CommandEmpty>
             <CommandItem
@@ -151,6 +175,7 @@ function FilterCombobox({
             {options.map((option) => (
               <CommandItem
                 key={option.value}
+                {...(inSettings ? settingsRuntimeChoiceProps(ARCHIVED_SESSIONS_ENTRY, opener) : {})}
                 value={`${option.label} ${option.keywords ?? ""}`}
                 onSelect={() => {
                   onChange(option.value);
@@ -183,6 +208,7 @@ export function ArchiveLibraryToolbar({
   agentOptions,
   onChange,
   className,
+  inSettings = false,
 }: ArchiveLibraryToolbarProps) {
   const hasFilters = Boolean(
     value.searchQuery ||
@@ -207,6 +233,11 @@ export function ArchiveLibraryToolbar({
                 ? "Search archived session titles"
                 : "Search archived conversation content"
             }
+            {...(inSettings
+              ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "search", {
+                  alternative: value.searchScope,
+                })
+              : {})}
             placeholder={
               value.searchScope === "title" ? "Search session titles…" : "Search messages…"
             }
@@ -214,6 +245,7 @@ export function ArchiveLibraryToolbar({
           />
         </div>
         <Segmented
+          {...(inSettings ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "scope") : {})}
           label="Archive search scope"
           value={value.searchScope}
           options={(["title", "content"] as const).map((scope) => ({
@@ -237,6 +269,11 @@ export function ArchiveLibraryToolbar({
                     size="sm"
                     className="h-8 gap-1 px-2 text-ui font-normal"
                     aria-label={`Archive sort: ${sortLabel(value)}`}
+                    {...(inSettings
+                      ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "sort", {
+                          runtime: sortLabel(value),
+                        })
+                      : {})}
                   >
                     {sortLabel(value)} <ChevronDownIcon className="size-3" />
                   </Button>
@@ -293,6 +330,7 @@ export function ArchiveLibraryToolbar({
 
       <div className="flex min-w-0 items-center gap-1.5">
         <FilterCombobox
+          inSettings={inSettings}
           label="Project"
           allLabel="All projects"
           value={value.project}
@@ -300,6 +338,7 @@ export function ArchiveLibraryToolbar({
           onChange={(project) => onChange({ project })}
         />
         <FilterCombobox
+          inSettings={inSettings}
           label="Host"
           allLabel="All hosts"
           value={value.hostId}
@@ -307,6 +346,7 @@ export function ArchiveLibraryToolbar({
           onChange={(hostId) => onChange({ hostId })}
         />
         <FilterCombobox
+          inSettings={inSettings}
           label="Agent"
           allLabel="All agents"
           value={value.agentName}
@@ -328,6 +368,9 @@ export function ArchiveLibraryToolbar({
                         "border-primary/40 bg-primary/5",
                     )}
                     aria-label="Filter archive by date"
+                    {...(inSettings
+                      ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "dateFilter")
+                      : {})}
                   >
                     <CalendarRangeIcon className="size-3.5" />
                   </Button>
@@ -373,6 +416,9 @@ export function ArchiveLibraryToolbar({
                 size="icon-sm"
                 className="size-8 shrink-0 text-destructive"
                 aria-label="Clear all archive filters"
+                {...(inSettings
+                  ? settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "clearFilters")
+                  : {})}
                 onClick={() =>
                   onChange({
                     searchQuery: "",

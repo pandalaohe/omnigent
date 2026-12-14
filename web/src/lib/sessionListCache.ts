@@ -360,6 +360,7 @@ export function mergeItemsIntoPages(
   data: ConversationsInfiniteData | undefined,
   itemsById: Map<string, SessionListWireItem>,
   filters: ConversationListFilters,
+  options: { settleUpdatedAt?: boolean } = {},
 ): {
   data: ConversationsInfiniteData | undefined;
   found: Set<string>;
@@ -394,7 +395,13 @@ export function mergeItemsIntoPages(
         continue;
       }
       if (changed.has("updated_at")) orderStale = true;
-      const nextConv = { ...conv, ...wire, updated_at: conv.updated_at };
+      const nextConv = {
+        ...conv,
+        ...wire,
+        updated_at: options.settleUpdatedAt
+          ? (wire.updated_at ?? conv.updated_at)
+          : conv.updated_at,
+      };
       const fields = changedMembershipFields(conv, nextConv, changed);
       if (fields.size > 0) changes.set(conv.id, { row: nextConv, fields });
       if (violatesKnownMembership(nextConv, filters)) {
@@ -411,7 +418,7 @@ export function mergeItemsIntoPages(
       ) {
         needsRefetch = true;
       }
-      if (changed.size === 1 && changed.has("updated_at")) {
+      if (!options.settleUpdatedAt && changed.size === 1 && changed.has("updated_at")) {
         nextData.push(conv);
         continue;
       }
@@ -760,7 +767,9 @@ export function settleUpdatedAtIntoCaches(
       queryKey: [root],
     })) {
       if (!isOlder(data)) continue;
-      const { data: next } = mergeItemsIntoPages(data, itemsById, filtersFromKey(key));
+      const { data: next } = mergeItemsIntoPages(data, itemsById, filtersFromKey(key), {
+        settleUpdatedAt: true,
+      });
       if (next !== data) queryClient.setQueryData(key, next);
     }
   }

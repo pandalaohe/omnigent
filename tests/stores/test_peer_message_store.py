@@ -13,7 +13,11 @@ from threading import Barrier, Lock
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlConversation, SqlSessionPeerMessage, current_workspace_id
+from omnigent.db.db_models import (
+    SqlConversationMetadata,
+    SqlSessionPeerMessage,
+    current_workspace_id,
+)
 from omnigent.entities import SessionPeerMessage
 from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
 
@@ -48,15 +52,8 @@ class _TestPeerStore(SqlAlchemyPeerMessageStore):
         if self._engine.dialect.name != "sqlite":
             with self._seed_lock, self._session_immediate("seed_test_receiver") as session:
                 key = (current_workspace_id(), record.receiver_session_id)
-                if session.get(SqlConversation, key) is None:
-                    session.add(
-                        SqlConversation(
-                            id=record.receiver_session_id,
-                            root_conversation_id=record.receiver_session_id,
-                            created_at=0,
-                            updated_at=0,
-                        )
-                    )
+                if session.get(SqlConversationMetadata, key) is None:
+                    session.add(SqlConversationMetadata(id=record.receiver_session_id))
         return super().create(record)
 
 

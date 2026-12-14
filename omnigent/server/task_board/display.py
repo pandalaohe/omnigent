@@ -159,6 +159,7 @@ class FileDisplay(Closed):
     archived: bool | None = None
     versionLabel: Label | None = None
     host: Label | None = None
+    modified: UTCDateTime | None = None
 
 
 class DetailRow(Closed):
@@ -533,15 +534,14 @@ def validate_displays(tasks: list[dict[str, Any]], group: dict[str, Any] | None)
         state = task[key].get("state")
         progress = task_progress(task)
         waiting = task.get("omnigent.ai:waiting")
-        expected = {
-            "completed": "done",
-            "cancelled": "done",
-            "failed": "failed",
-            "in-process": "running",
+        # An in-process task is either worked on now or in progress with nobody working.
+        allowed = {
+            "completed": {"done"},
+            "cancelled": {"done"},
+            "failed": {"failed"},
+            "in-process": {"running", "held"},
         }.get(progress)
-        if expected is None and waiting:
-            expected = "user" if waiting["on"] == "user" else "blocked"
-        if state is not None and (
-            state != expected if expected else state not in {"ready", "held", "queued"}
-        ):
+        if allowed is None and waiting:
+            allowed = {"user" if waiting["on"] == "user" else "blocked"}
+        if state is not None and state not in (allowed or {"ready", "held", "queued"}):
             raise ReportError("bad_value", prefix + ".state", "State conflicts with task progress")

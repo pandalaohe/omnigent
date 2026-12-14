@@ -15,24 +15,41 @@ import {
 import { refreshHostModelOptions, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { copyText } from "@/lib/clipboard";
 import modelGuide from "../../../../omnigent/resources/connect_models.md?raw";
+import type { SettingsEntry } from "./search/catalog/types";
 
-export function AgentModelList({ host, harness }: { host: Host; harness: string }) {
-  return <ModelListCard key={`${host.host_id}:${harness}`} host={host} harness={harness} />;
+export function AgentModelList({
+  host,
+  harness,
+  owner,
+}: {
+  host: Host;
+  harness: string;
+  owner?: SettingsEntry;
+}) {
+  return (
+    <ModelListCard key={`${host.host_id}:${harness}`} host={host} harness={harness} owner={owner} />
+  );
 }
 
-function ModelListCard({ host, harness }: { host: Host; harness: string }) {
+function ModelListCard({
+  host,
+  harness,
+  owner,
+}: {
+  host: Host;
+  harness: string;
+  owner?: SettingsEntry;
+}) {
   const client = useQueryClient();
   const online = host.status === "online";
   const catalog = useHostModelOptions(host.host_id, harness, online, {
     poll: false,
-    timeoutMs: 35_000,
     includePreview: true,
   });
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [copyNotice, setCopyNotice] = useState("");
   const refresh = useMutation({
-    mutationFn: () =>
-      refreshHostModelOptions(client, host.host_id, harness, "force", { timeoutMs: 35_000 }),
+    mutationFn: () => refreshHostModelOptions(client, host.host_id, harness),
     onSuccess: () => setNotice({ text: "Refreshed just now." }),
     onError: () =>
       setNotice({
@@ -90,6 +107,7 @@ function ModelListCard({ host, harness }: { host: Host; harness: string }) {
               />
             )}
             <Button
+              data-settings-control={owner ? `${owner.id}:refreshModels` : undefined}
               size="sm"
               variant="outline"
               loading={refresh.isPending}
@@ -102,7 +120,11 @@ function ModelListCard({ host, harness }: { host: Host; harness: string }) {
               Refresh
             </Button>
             <DialogTrigger asChild>
-              <Button size="sm" variant="outline">
+              <Button
+                size="sm"
+                variant="outline"
+                data-settings-control={owner ? `${owner.id}:connectModels` : undefined}
+              >
                 Connect your own
               </Button>
             </DialogTrigger>
@@ -122,13 +144,21 @@ function ModelListCard({ host, harness }: { host: Host; harness: string }) {
             Couldn't read the model list. Refresh to try again.
           </p>
         ) : null}
-        <DialogContent className="max-w-2xl">
+        <DialogContent
+          className="max-w-2xl"
+          data-settings-overlay-owner={owner ? `${owner.id}:connectModels` : undefined}
+        >
           <DialogHeader>
             <DialogTitle>Connect your own models</DialogTitle>
             <DialogDescription>Give these rules to the agent doing your setup.</DialogDescription>
           </DialogHeader>
-          <div>
-            <Button size="sm" variant="outline" onClick={() => void copyRules()}>
+          <div data-settings-region={owner ? `${owner.id}:modelGuide` : undefined}>
+            <Button
+              size="sm"
+              variant="outline"
+              data-settings-row-action={owner ? "copy" : undefined}
+              onClick={() => void copyRules()}
+            >
               Copy rules
             </Button>
             {copyNotice && (

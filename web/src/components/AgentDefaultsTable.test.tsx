@@ -86,6 +86,55 @@ afterEach(() => {
 });
 
 describe("agent layered defaults", () => {
+  it("keeps a saved model when the catalog is unavailable and refreshes only on request", async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const onChange = vi.fn();
+    render(
+      <AgentDefaultsTable
+        hosts={[hosts[0]]}
+        master={{ desktop: { "codex-native": { model: "saved-model", speed: "fast" } } }}
+        field="model"
+        catalogs={[]}
+        onChange={onChange}
+        onRefreshCatalog={refresh}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("layered-cell-codex-native-desktop"));
+    expect(screen.getByText("Model catalog unavailable")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent("saved-model");
+    expect(screen.queryByRole("textbox", { name: "Model" })).toBeNull();
+    expect(refresh).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    expect(refresh).toHaveBeenCalledWith("desktop", "codex-native");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Refresh models" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(onChange.mock.calls[0][0].desktop["codex-native"]).toEqual({
+      model: "saved-model",
+      speed: "fast",
+    });
+  }, 15_000);
+
+  it("cannot promote a newly selected model after refresh removes it", async () => {
+    const before = {
+      host_id: "desktop",
+      harness: "codex-native",
+      models: [{ id: "replacement" }],
+      fetched_at: 123,
+      stale: false,
+      error: null,
+    };
+    const { rerender } = render(<Table field="model" catalogs={[before]} />);
+    fireEvent.click(screen.getByTestId("layered-cell-codex-native-desktop"));
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    fireEvent.click(await screen.findByRole("option", { name: "replacement" }));
+    expect(screen.getByRole("button", { name: "Use on all hosts" })).toBeEnabled();
+    rerender(<Table field="model" catalogs={[{ ...before, models: [] }]} />);
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Use on all hosts" })).toBeNull();
+  }, 15_000);
+
   it.each(
     validityCases.flatMap((testCase) =>
       Object.entries(testCase.expected).map(([field, value]) => ({ ...testCase, field, value })),
@@ -191,9 +240,44 @@ describe("agent layered defaults", () => {
     fireEvent.click(screen.getByRole("button", { name: /Edit Permission on/ }));
     await choose("Plan");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(change).toHaveBeenCalledWith({
-      desktop: { "claude-native": { permission: "plan" }, codex: { permission: "acceptEdits" } },
-    });
+    expect(change).toHaveBeenCalledWith(
+      {
+        desktop: { "claude-native": { permission: "plan" }, codex: { permission: "acceptEdits" } },
+      },
+      props.master,
+    );
+  });
+
+  it("keeps the opened baseline and waits for the save acknowledgement", async () => {
+    const original = { desktop: { "claude-native": { permission: "default" } } };
+    let fail!: (error: Error) => void;
+    const change = vi.fn(
+      (_next: CallingDefaultsTable, _before: CallingDefaultsTable) =>
+        new Promise<void>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const props = {
+      hosts,
+      catalogs: [],
+      harnesses: ["claude-native"],
+      field: "permission" as const,
+      onChange: change,
+    };
+    const view = render(<AgentDefaultsTable {...props} master={original} />);
+    fireEvent.click(screen.getByTestId("layered-cell-claude-native-desktop"));
+    await choose("Plan");
+    view.rerender(
+      <AgentDefaultsTable
+        {...props}
+        master={{ desktop: { "claude-native": { permission: "acceptEdits" } } }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(change.mock.calls[0][1]).toEqual(original);
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    fail(new Error("Calling defaults changed"));
+    expect(await screen.findByText("Calling defaults changed")).toBeInTheDocument();
   });
 
   it("keeps a saved speed override visible when a cached catalog omits its tier", () => {

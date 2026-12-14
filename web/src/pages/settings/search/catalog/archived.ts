@@ -36,10 +36,23 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     "cleanup",
     "project",
     "select",
+    "search",
+    "find",
   ],
   parts: {
+    search: "Search archived sessions",
+    scope: "Archive search scope",
     retention: "Mark archived sessions as expired after",
     projectFilter: "Filter archived sessions by project",
+    hostFilter: "Filter archived sessions by host",
+    agentFilter: "Filter archived sessions by agent",
+    projectQuery: "Search projects",
+    hostQuery: "Search hosts",
+    agentQuery: "Search agents",
+    sort: "Archive sort order",
+    dateFilter: "Filter archive by date",
+    clearFilters: "Clear all archive filters",
+    expiry: "Expiry & deletion",
     select: "Select",
     selectAll: "Select visible",
     exitSelection: "Exit selection mode",
@@ -48,12 +61,20 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     bulkConfirm: "Confirm",
     deleteExpired: "Delete expired",
     expiredConfirm: "Delete expired sessions",
-    loadMore: "Load more",
+    loadMore: "Next",
+    previousPage: "Previous",
+    retry: "Retry",
   },
-  partChoices: { retention: ARCHIVED_RETENTION_OPTIONS.map((option) => option.label) },
+  partChoices: {
+    retention: ARCHIVED_RETENTION_OPTIONS.map((option) => option.label),
+    scope: ["Title", "Content"],
+  },
   // The selection bar replaces Select while choosing; the rest show only when they apply.
   presence: {
-    projectFilter: { states: ["has projects"] },
+    projectQuery: { overlay: "projectFilter" },
+    hostQuery: { overlay: "hostFilter" },
+    agentQuery: { overlay: "agentFilter" },
+    clearFilters: { states: ["has filters"] },
     select: { states: ["browsing"] },
     selectAll: { states: ["selecting"] },
     exitSelection: { states: ["selecting"] },
@@ -63,8 +84,14 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     deleteExpired: { states: ["expired sessions"] },
     expiredConfirm: { overlay: "deleteExpired" },
     loadMore: { states: ["more pages"] },
+    previousPage: { states: ["more pages"] },
+    retry: { states: ["load failed"] },
   },
   nameAlternatives: {
+    search: {
+      title: "Search archived session titles",
+      content: "Search archived conversation content",
+    },
     loadMore: { loading: "Loading…" },
   },
   // Counts of the sessions each acts on; only the static names are searchable.
@@ -72,22 +99,86 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     bulkUnarchive: { before: "Unarchive " },
     bulkDelete: { before: "Delete " },
     expiredConfirm: DELETE_SESSIONS,
+    sort: { before: "Archive sort: " },
   },
   overlays: {
     retention: {},
     // The projects that have archived sessions, after All projects.
     projectFilter: { runtimeChoices: { fixed: ["All projects"] } },
+    hostFilter: { runtimeChoices: { fixed: ["All hosts"] } },
+    agentFilter: { runtimeChoices: { fixed: ["All agents"] } },
     bulkDelete: { dialogActions: ["Cancel"], captured: true },
     deleteExpired: { dialogActions: ["Cancel"], captured: true },
   },
   // Each archived session's own Delete and Unarchive, and the confirmation Delete opens.
   regions: {
     sessions: {
-      rowActions: { delete: "Delete session", unarchive: "Unarchive session" },
+      rowActions: {
+        open: { dataName: true },
+        lock: "Lock session",
+        unlock: "Unlock session",
+        delete: "Delete session",
+        unarchive: "Unarchive session",
+      },
       rowOverlays: { delete: { rowActions: { cancel: "Cancel", delete: "Delete" } } },
     },
   },
   focus: "retention",
 });
 
-export const ARCHIVED_SETTINGS = [ARCHIVED_SESSIONS_ENTRY] as const;
+export const ARCHIVED_ITEMS_ENTRY = settingsEntry({
+  id: "archived-items",
+  section: "archived",
+  label: "Archived",
+  description: "Browse archived sessions or projects.",
+  parts: { sessions: "Sessions", projects: "Projects" },
+});
+
+export const ARCHIVE_LIST_DIVIDER_ENTRY = settingsEntry({
+  id: "archive-list-divider",
+  section: "archived",
+  label: "Resize archive session list",
+  description: "Change the width of the archived session list.",
+  revealedBy: "archived-sessions",
+  parts: { resize: "Resize archive session list" },
+});
+
+export const ARCHIVE_TRANSCRIPT_ENTRY = settingsEntry({
+  id: "archive-transcript",
+  section: "archived",
+  label: "Archived conversation",
+  description: "Read the selected archived session and search inside it.",
+  revealedBy: "archived-sessions",
+  parts: { search: "Search this archived session" },
+  focus: "search",
+  regions: {
+    transcript: {
+      rowActions: {
+        back: "Back to archive list",
+        copyId: "Copy session ID",
+        copyLink: "Copy session link",
+        openFull: "Open full session",
+        previousMatch: "Previous session search match",
+        nextMatch: "Next session search match",
+        citation: "Copy citation",
+        previousTurn: "Previous turn",
+        nextTurn: "Next turn",
+        fullConversation: "View full conversation",
+        loadEarlier: "Load earlier conversation",
+        loadingEarlier: "Loading…",
+        end: "Jump to end of session",
+        transcript: "Archived conversation",
+        match: { dataName: true },
+        messageCitation: "Copy message citation",
+        messageLink: "Copy message link",
+      },
+    },
+  },
+});
+
+export const ARCHIVED_SETTINGS = [
+  ARCHIVED_ITEMS_ENTRY,
+  ARCHIVED_SESSIONS_ENTRY,
+  ARCHIVE_LIST_DIVIDER_ENTRY,
+  ARCHIVE_TRANSCRIPT_ENTRY,
+] as const;

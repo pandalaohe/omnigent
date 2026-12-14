@@ -1,4 +1,4 @@
-"""Owned static model tables for routing, background titles and Pi compatibility.
+"""Owned static model tables for routing, background titles and harness capabilities.
 
 Pre-launch picker listings carry no static stand-ins anymore — the live
 harness probes (see ``omnigent.host.connect``) are their source of truth.
@@ -20,6 +20,42 @@ class StaticModelFallback:
     owner: str
     provenance: str
     discovery_gap: str
+
+
+# These defaults annotate discovered rows. The table never adds a picker row.
+_CLAUDE_EFFORT_FALLBACKS = {
+    "medium": StaticModelFallback(
+        model_ids=("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
+        owner="Claude Code reasoning effort catalog (omnigent.harnesses.claude_native)",
+        provenance="https://code.claude.com/docs/en/model-config#adjust-effort-level",
+        discovery_gap="Claude Code model picker rows omit the model's default effort",
+    ),
+    "xhigh": StaticModelFallback(
+        model_ids=("claude-opus-4-7",),
+        owner="Claude Code reasoning effort catalog (omnigent.harnesses.claude_native)",
+        provenance="https://code.claude.com/docs/en/model-config#adjust-effort-level",
+        discovery_gap="Claude Code model picker rows omit the model's default effort",
+    ),
+    "high": StaticModelFallback(
+        model_ids=(
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+        ),
+        owner="Claude Code reasoning effort catalog (omnigent.harnesses.claude_native)",
+        provenance="https://code.claude.com/docs/en/model-config#adjust-effort-level",
+        discovery_gap="Claude Code model picker rows omit the model's default effort",
+    ),
+}
+CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL = {
+    model_id: effort
+    for effort, fallback in _CLAUDE_EFFORT_FALLBACKS.items()
+    for model_id in fallback.model_ids
+}
 
 
 # The gateway catalog does not yet describe whether thinking can be disabled.

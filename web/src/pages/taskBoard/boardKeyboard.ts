@@ -21,7 +21,7 @@ export function ignoreBoardKey(event: KeyboardEvent): boolean {
     event.altKey ||
     event.ctrlKey ||
     event.metaKey ||
-    editing ||
+    (editing && event.key !== "Escape") ||
     Array.from(document.querySelectorAll("dialog[open],[role=dialog],[role=alertdialog]")).some(
       visibleLayer,
     ) ||

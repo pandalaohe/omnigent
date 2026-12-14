@@ -453,7 +453,7 @@ describe("SystemStatusPage", () => {
     const runnerRow = within(tree).getByText("runner").closest("tr");
     expect(runnerRow).not.toBeNull();
     expect(within(runnerRow as HTMLElement).getByText("16.0%")).toBeInTheDocument();
-    expect(within(runnerRow as HTMLElement).getByText("310 MB")).toBeInTheDocument();
+    expect(within(runnerRow as HTMLElement).getByText("310 MiB")).toBeInTheDocument();
 
     const harnessRow = within(tree).getByText("harness").closest("tr");
     expect(harnessRow).toHaveAttribute("data-depth", "1");
@@ -639,7 +639,8 @@ describe("SystemStatusPage", () => {
     renderPage();
 
     const serverCard = screen.getByTestId("system-status-server-card");
-    expect(within(serverCard).getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
+    expect(within(serverCard).getByText("1.1 / 32 cores")).toBeInTheDocument();
+    expect(within(serverCard).getByText("Near one core's limit")).toBeVisible();
     expect(within(serverCard).queryByTestId("system-status-server-verdict")).toBeNull();
     expect(within(serverCard).queryByText("Event-loop delay")).toBeNull();
   });
@@ -754,7 +755,8 @@ describe("SystemStatusPage host load", () => {
       },
     });
     const busiest = within(row).getByTestId("host-load-busiest");
-    expect(busiest).toHaveTextContent("Busiest process node 99% of one core · at its limit");
+    expect(busiest).toHaveTextContent("Busiest process node 99% of one core");
+    expect(busiest).toHaveTextContent("Near one core's limit");
     expect(busiest).toHaveAttribute("data-saturated", "true");
   });
 
@@ -1209,7 +1211,7 @@ describe("SystemStatusPage chart and panel entry", () => {
 
     const card = within(screen.getByTestId("system-status-server-card"));
     expect(card.getByText("3.4%")).toBeInTheDocument();
-    expect(card.getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
+    expect(card.getByText("1.1 / 32 cores")).toBeInTheDocument();
     expect(card.getByText("32 cores")).toBeInTheDocument();
     // A stored 110% point is about 4% of the distance from zero to the 85% line.
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
@@ -1286,10 +1288,10 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(within(card).getByText("94.2%")).toBeInTheDocument();
     expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
     expect(within(card).getByText("65.6%")).toBeInTheDocument();
-    expect(within(card).getByText("21 MB / 32 MB")).toBeInTheDocument();
+    expect(within(card).getByText("21 MiB / 32 MiB")).toBeInTheDocument();
     expect(within(card).getByText("GPU")).toBeInTheDocument();
     expect(within(card).getByText("22%")).toBeInTheDocument();
-    expect(within(card).getByText("VRAM 4.5 / 24.0 GB")).toBeInTheDocument();
+    expect(within(card).getByText("VRAM 4.5 / 24.0 GiB")).toBeInTheDocument();
     expect(within(card).getByText("User idle")).toBeInTheDocument();
     expect(within(card).getByText("3 min")).toBeInTheDocument();
 
@@ -1375,6 +1377,39 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
       { cpu_load_lines: { hosts: { host_1: null } } },
       expect.anything(),
     );
+  });
+
+  it("prefers typed measurements and keeps advisory text and the original in a disclosure", () => {
+    const view = viewWithLoad({
+      status_entries: [
+        {
+          writer: "probe",
+          label: "check_state",
+          value: "ok",
+          reason: "raw=1",
+          since: null,
+          expires_at: new Date(Date.now() + 60000).toISOString(),
+          presentation: {
+            label: { en: "Heartbeat", "zh-CN": "心跳" },
+            state: "alert",
+            metrics: [
+              { label: "Delay", value: 211, unit: "s" },
+              { label: "Free", value: 5368709120, unit: "B" },
+            ],
+            action: "Check <script>worker</script>",
+          },
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+    const block = within(screen.getByTestId("host-status-entry-probe"));
+    for (const value of ["Heartbeat", "Alert", "3 min 31 s", "5.0 GiB"])
+      expect(block.getByText(value)).toBeVisible();
+    expect(block.getByText("raw=1")).not.toBeVisible();
+    fireEvent.click(block.getByText("View details"));
+    expect(block.getByText("raw=1")).toBeVisible();
+    expect(block.getByText(/Check <script>/)).toBeVisible();
   });
 
   it("renders status hook text literally without HTML interpretation", () => {
@@ -1650,5 +1685,116 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     const badge = within(row).getByTestId("host-load-level");
     expect(badge).toHaveTextContent("Heavy work waiting (CPU)");
     expect(badge).not.toHaveTextContent("Above heavy-work line");
+  });
+});
+
+describe("SystemStatusPage server machine view and status entries", () => {
+  it("renders machine CPU, available memory, swap, memory pressure, load per core, secondary process detail, and machine CPU sparkline", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
+    const nowMs = Date.now();
+    const GB = 1024 * MB;
+    const view = makeView({ server: true, cpuCount: 32 });
+    if (view.server === null) throw new Error("the server card is expected");
+    view.server.last_point = {
+      t: nowMs / 1000 - 30,
+      cpu: 120,
+      rss: 410 * MB,
+      in_flight: 3,
+      websockets: 14,
+      req: 1000,
+      err: 1,
+      load1: 16.0,
+      disk_pct: 40,
+    };
+    Object.assign(view.server, {
+      machine: {
+        cpu_pct: 64.2,
+        mem_available: 10 * GB,
+        mem_total: 32 * GB,
+        mem_pct: 68.75,
+        swap_used: 3 * GB,
+        swap_total: 4 * GB,
+        swap_used_pct: 75,
+        swapout_per_s: 2048,
+        memory_pressure: {
+          grade: "warn",
+          source: "linux_psi",
+          psi_some_avg60: 14.5,
+          psi_full_avg60: 1.2,
+        },
+        load1: 16.0,
+        load_per_core: 0.5,
+        sampled_at: new Date(nowMs - 4_000).toISOString(),
+      },
+    });
+    mocks.settings.current = { data: { cpu_pct: 85 } };
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    mocks.history.set("server", [{ t: nowMs / 1000 - 120, cpu: 120, machine_cpu_pct: 42.5 }]);
+    renderPage();
+
+    const card = within(screen.getByTestId("system-status-server-card"));
+    expect(card.getByTestId("freshness")).toHaveTextContent("Updated 4 s ago");
+    expect(card.getByText("64.2%")).toBeInTheDocument();
+    for (const label of [
+      "1.2 / 32 cores",
+      "Near one core's limit",
+      "10 GiB",
+      "32 GiB",
+      "Process RSS",
+      "410 MiB",
+      "3.0 GiB",
+      "4.0 GiB",
+      "2.0 KiB/s",
+      "Warn",
+      "Some stalled",
+      "14.5%",
+      "All stalled",
+      "1.2%",
+      "Last 60 seconds",
+      "0.50 / core",
+      "Total load",
+      "16.0",
+    ]) {
+      expect(card.getByText(label)).toBeVisible();
+    }
+
+    const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
+    expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,50.00");
+  });
+
+  it("renders server-status.d entries literally, shows them before first metrics tick, and expires them on the 1 s clock", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
+    const view = makeView({ server: true, cpuCount: 32 });
+    if (view.server === null) throw new Error("the server card is expected");
+    view.server.last_point = null as unknown as NonNullable<typeof view.server.last_point>;
+    Object.assign(view.server, {
+      status_entries: [
+        {
+          writer: "door",
+          label: "queue",
+          value: "3/4 run",
+          reason: "<b>headroom</b>",
+          since: "2026-12-11T00:02:00+00:00",
+          expires_at: "2026-12-11T00:05:05+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const card = within(screen.getByTestId("system-status-server-card"));
+    expect(card.getByText("Waiting for the first metrics tick.")).toBeInTheDocument();
+    const section = card.getByTestId("server-status-entries");
+    const entry = within(section).getByTestId("server-status-entry-door");
+    expect(entry).toHaveTextContent("queue");
+    expect(entry).toHaveTextContent("3/4 run");
+    expect(entry).toHaveTextContent("<b>headroom</b>");
+    expect(entry).toHaveTextContent("for 3 min");
+    expect(entry.querySelector("b")).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(screen.queryByTestId("server-status-entries")).toBeNull();
   });
 });

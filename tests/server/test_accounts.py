@@ -29,6 +29,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -277,6 +278,8 @@ class _FakeReq:
         self.cookies = cookies or {}
         self.headers = headers or {}
         self.scope: dict[str, object] = {}
+        # Auth writes per-request grant/scope bookkeeping onto ``request.state``.
+        self.state = SimpleNamespace()
 
 
 def test_accounts_source_reads_valid_cookie() -> None:

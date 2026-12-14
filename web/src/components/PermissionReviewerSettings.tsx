@@ -28,6 +28,9 @@ import {
 } from "@/lib/permissionReviewerApi";
 import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { AUTO_REVIEWER_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { SettingsOwner } from "@/pages/settings/search/settingsOwnership";
 
 const SUBGRID_ROW_CLASS =
   "flex min-w-0 flex-col gap-1.5 text-ui sm:col-span-2 sm:grid sm:grid-cols-subgrid sm:items-center sm:gap-y-1.5";
@@ -313,6 +316,7 @@ export function PermissionReviewerSettings() {
       className="flex min-w-0 flex-col gap-3"
     >
       <button
+        {...settingsControlProps(AUTO_REVIEWER_ENTRY, "open")}
         type="button"
         aria-expanded={open}
         aria-controls={panelId}
@@ -361,7 +365,7 @@ export function PermissionReviewerSettings() {
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
               <Switch
                 id={enableId}
-                aria-label={interfaceText("reviewerEnableLabel")}
+                {...settingsControlProps(AUTO_REVIEWER_ENTRY, "enabled")}
                 checked={draft.enabled}
                 disabled={disabled}
                 onCheckedChange={(checked) => {
@@ -375,81 +379,94 @@ export function PermissionReviewerSettings() {
             </div>
           </div>
 
-          <SettingsSelect
-            label={interfaceText("reviewerProviderLabel")}
-            name={interfaceText("reviewerProviderLabel")}
-            value={draft.connection}
-            disabled={disabled}
-            rowClassName={SUBGRID_ROW_CLASS}
-            options={[
-              { value: "", label: interfaceText("reviewerProviderSelect") },
-              ...providers.map((provider) => ({
-                value: provider.name,
-                label: provider.display_name,
-              })),
-            ]}
-            onChange={(connection) => {
-              setTestResult("");
-              setNotice("");
-              setDraft((current) => ({
-                ...current,
-                connection,
-                row: "",
-                model: "",
-                fallback_row: "",
-                fallback_model: "",
-              }));
-            }}
-          />
+          <SettingsOwner entry={AUTO_REVIEWER_ENTRY} part="provider">
+            <SettingsSelect
+              ownership={{ entry: AUTO_REVIEWER_ENTRY, part: "provider" }}
+              label={interfaceText("reviewerProviderLabel")}
+              name={interfaceText("reviewerProviderLabel")}
+              value={draft.connection}
+              disabled={disabled}
+              rowClassName={SUBGRID_ROW_CLASS}
+              options={[
+                { value: "", label: interfaceText("reviewerProviderSelect") },
+                ...providers.map((provider) => ({
+                  value: provider.name,
+                  label: provider.display_name,
+                })),
+              ]}
+              onChange={(connection) => {
+                setTestResult("");
+                setNotice("");
+                setDraft((current) => ({
+                  ...current,
+                  connection,
+                  row: "",
+                  model: "",
+                  fallback_row: "",
+                  fallback_model: "",
+                }));
+              }}
+            />
+          </SettingsOwner>
 
           {providers.length === 0 && ready && (
             <p className="text-sm text-muted-foreground sm:col-start-2">
               {interfaceText("reviewerNoProvidersHint")}{" "}
-              <Link to="/settings/model-providers" className="underline underline-offset-2">
+              <Link
+                {...settingsControlProps(AUTO_REVIEWER_ENTRY, "manageProviders")}
+                to="/settings/model-providers"
+                className="underline underline-offset-2"
+              >
                 {interfaceText("reviewerManageProviders")}
               </Link>
             </p>
           )}
 
-          <ModelPicker
-            key={`reviewer-primary-${draft.connection}`}
-            label={interfaceText("reviewerModelLabel")}
-            name={interfaceText("reviewerModelLabel")}
-            value={draft.model}
-            rowKey={draft.row}
-            previous={selectedProvider?.model_previous_ids}
-            models={selectedProvider?.models ?? []}
-            emptyLabel={interfaceText("reviewerModelSelect")}
-            rowClassName={SUBGRID_ROW_CLASS}
-            wrapperClassName={SUBGRID_WRAPPER_CLASS}
-            warningClassName={SUBGRID_WARNING_CLASS}
-            disabled={disabled || !draft.connection}
-            onChange={(model, row) => {
-              setTestResult("");
-              setNotice("");
-              setDraft((current) => ({ ...current, model, row }));
-            }}
-          />
+          <SettingsOwner entry={AUTO_REVIEWER_ENTRY} part="model">
+            <ModelPicker
+              ownership={{ entry: AUTO_REVIEWER_ENTRY, part: "model" }}
+              key={`reviewer-primary-${draft.connection}`}
+              label={interfaceText("reviewerModelLabel")}
+              name={interfaceText("reviewerModelLabel")}
+              value={draft.model}
+              rowKey={draft.row}
+              previous={selectedProvider?.model_previous_ids}
+              models={selectedProvider?.models ?? []}
+              emptyLabel={interfaceText("reviewerModelSelect")}
+              rowClassName={SUBGRID_ROW_CLASS}
+              wrapperClassName={SUBGRID_WRAPPER_CLASS}
+              warningClassName={SUBGRID_WARNING_CLASS}
+              disabled={disabled || !draft.connection}
+              onChange={(model, row) => {
+                setTestResult("");
+                setNotice("");
+                setDraft((current) => ({ ...current, model, row }));
+              }}
+            />
+          </SettingsOwner>
 
-          <ModelPicker
-            key={`reviewer-fallback-${draft.connection}`}
-            label={interfaceText("reviewerFallbackLabel")}
-            name={interfaceText("reviewerFallbackLabel")}
-            value={draft.fallback_model}
-            rowKey={draft.fallback_row}
-            previous={selectedProvider?.model_previous_ids}
-            models={selectedProvider?.models ?? []}
-            emptyLabel={interfaceText("reviewerFallbackNone")}
-            rowClassName={SUBGRID_ROW_CLASS}
-            wrapperClassName={SUBGRID_WRAPPER_CLASS}
-            warningClassName={SUBGRID_WARNING_CLASS}
-            disabled={disabled || !draft.connection}
-            onChange={(fallback_model, fallback_row) => {
-              setTestResult("");
-              setNotice("");
-              setDraft((current) => ({ ...current, fallback_model, fallback_row }));
-            }}
-          />
+          <SettingsOwner entry={AUTO_REVIEWER_ENTRY} part="fallback">
+            <ModelPicker
+              ownership={{ entry: AUTO_REVIEWER_ENTRY, part: "fallback" }}
+              key={`reviewer-fallback-${draft.connection}`}
+              label={interfaceText("reviewerFallbackLabel")}
+              name={interfaceText("reviewerFallbackLabel")}
+              value={draft.fallback_model}
+              rowKey={draft.fallback_row}
+              previous={selectedProvider?.model_previous_ids}
+              models={selectedProvider?.models ?? []}
+              emptyLabel={interfaceText("reviewerFallbackNone")}
+              rowClassName={SUBGRID_ROW_CLASS}
+              wrapperClassName={SUBGRID_WRAPPER_CLASS}
+              warningClassName={SUBGRID_WARNING_CLASS}
+              disabled={disabled || !draft.connection}
+              onChange={(fallback_model, fallback_row) => {
+                setTestResult("");
+                setNotice("");
+                setDraft((current) => ({ ...current, fallback_model, fallback_row }));
+              }}
+            />
+          </SettingsOwner>
           <p className="-mt-1.5 text-sm text-muted-foreground sm:col-start-2">
             {interfaceText("reviewerFallbackHint")}
           </p>
@@ -458,6 +475,7 @@ export function PermissionReviewerSettings() {
             <span className="min-w-0">{interfaceText("reviewerEffortLabel")}</span>
             <div className="flex min-w-0 flex-col gap-1">
               <Segmented
+                {...settingsControlProps(AUTO_REVIEWER_ENTRY, "effort")}
                 label={interfaceText("reviewerEffortLabel")}
                 value={draft.effort}
                 disabled={disabled}
@@ -483,6 +501,7 @@ export function PermissionReviewerSettings() {
                 {interfaceText("reviewerRulesLabel")}
               </label>
               <Button
+                {...settingsControlProps(AUTO_REVIEWER_ENTRY, "restore")}
                 type="button"
                 variant="outline"
                 size="sm"
@@ -498,7 +517,7 @@ export function PermissionReviewerSettings() {
             </div>
             <Textarea
               id={rulesId}
-              aria-label={interfaceText("reviewerRulesLabel")}
+              {...settingsControlProps(AUTO_REVIEWER_ENTRY, "rules")}
               rows={5}
               maxLength={4000}
               value={displayedPolicy}
@@ -518,6 +537,11 @@ export function PermissionReviewerSettings() {
             <span className="min-w-0">{interfaceText("reviewerTestLabel")}</span>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
               <Button
+                {...settingsControlProps(
+                  AUTO_REVIEWER_ENTRY,
+                  "test",
+                  testing ? { alternative: "busy" } : undefined,
+                )}
                 type="button"
                 variant="outline"
                 size="sm"
@@ -547,6 +571,11 @@ export function PermissionReviewerSettings() {
 
       <div className="flex flex-wrap items-center gap-3">
         <Button
+          {...settingsControlProps(
+            AUTO_REVIEWER_ENTRY,
+            "save",
+            saving ? { alternative: "busy" } : undefined,
+          )}
           type="button"
           size="sm"
           onClick={() => void handleSave()}

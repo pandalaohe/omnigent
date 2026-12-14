@@ -19,8 +19,18 @@ comments, and schema on "scheduled task"; only presentation strings say
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
+
+# The most automatic retries of a failed startup a task can have, and how many a
+# create that leaves them out gets on a server that supports retries.
+MAX_SCHEDULED_TASK_RETRIES = 5
+DEFAULT_SCHEDULED_TASK_RETRIES = 2
+
+# What a due occurrence can do while the task's previous run is still going.
+ScheduledTaskOverlapMode = Literal["allow", "skip", "queue"]
+SCHEDULED_TASK_OVERLAP_MODES: tuple[str, ...] = get_args(ScheduledTaskOverlapMode)
 
 
 class ScheduledRunLogContext(BaseModel):
@@ -80,6 +90,16 @@ class ScheduledTask:
         blocks all models once cumulative spend reaches this limit. ``None``
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
+    :param notifications: Whether the sessions its runs start, and the sessions
+        those runs launch, notify ``user_id``. ``False`` starts them muted;
+        sessions already started keep their own mute.
+    :param max_retries: How many times a run whose startup failed before its
+        prompt reached the agent is started again, e.g. ``3``. ``0`` (the
+        default) never retries.
+    :param overlap_mode: What a due occurrence does while the task's previous
+        run is still going: ``"allow"`` (default) starts it anyway, ``"skip"``
+        records it as a skipped run, and ``"queue"`` starts it once the previous
+        run finishes, keeping at most one queued.
     :param session_mode: ``"new"`` (default) starts a new session per firing;
         ``"continue"`` sends each firing's prompt into ``session_id``.
     :param session_id: The session a ``"continue"`` task sends its prompt to.
@@ -114,6 +134,8 @@ class ScheduledTask:
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
         timer is scheduled and fired differently.
+    :param run_placement: ``"separate"`` opens independent sessions.
+        ``"under_lead"`` and ``None`` (the default) use the project's lead when eligible.
     """
 
     id: str
@@ -133,8 +155,12 @@ class ScheduledTask:
     permission_mode: str | None = None
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
+    notifications: bool = True
+    max_retries: int = 0
+    overlap_mode: str = "allow"
     session_mode: str = "new"
     kind: str = "automation"
+    run_placement: str | None = None
     session_id: str | None = None
     source_session_id: str | None = None
     workflow_id: str | None = None
@@ -155,6 +181,47 @@ class ScheduledTask:
     def continues_session(self) -> bool:
         """Whether the next firing sends its prompt into an existing session."""
         return self.session_mode == "continue" and self.session_id is not None
+
+    @property
+    def prefers_project_lead(self) -> bool:
+        """Whether the task's current settings allow using the project's lead."""
+        return self.run_placement in (None, "under_lead") and self.lead_placement_conflict is None
+
+    @property
+    def lead_placement_conflict(self) -> str | None:
+        return run_placement_ineligible_field(
+            project_id=self.project_id,
+            session_mode=self.session_mode,
+            execution_target=self.execution_target,
+            kind=self.kind,
+            source_session_id=self.source_session_id,
+            agent_id=self.agent_id,
+        )
+
+
+def run_placement_ineligible_field(
+    *,
+    project_id: str | None,
+    session_mode: str,
+    execution_target: str,
+    kind: str,
+    source_session_id: str | None,
+    agent_id: str,
+) -> str | None:
+    """Return the first field blocking ``run_placement='under_lead'``, or ``None``."""
+    if project_id is None:
+        return "project_id"
+    if session_mode != "new":
+        return "session_mode"
+    if execution_target != "connected_host":
+        return "execution_target"
+    if kind != "automation":
+        return "kind"
+    if source_session_id is not None:
+        return "source_session_id"
+    if agent_id.startswith("ca_"):
+        return "agent_id"
+    return None
 
 
 @dataclass
@@ -180,6 +247,10 @@ class ScheduledTaskRun:
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retry logic; ``None`` unless
         ``status == "failed"``.
+    :param prompt_dispatch: ``"not_started"`` from the claim until the run's
+        prompt is about to leave its executor, then ``"started"``. ``None`` on a
+        run that was never claimed, or was claimed by a release that doesn't
+        record it.
     """
 
     id: str
@@ -195,3 +266,4 @@ class ScheduledTaskRun:
     trigger_key: str | None = None
     host_id: str | None = None
     lease_expires_at: int | None = None
+    prompt_dispatch: str | None = None

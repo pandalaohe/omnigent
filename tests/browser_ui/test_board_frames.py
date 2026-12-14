@@ -137,6 +137,53 @@ def test_signed_in_boards_and_ancestor_boundaries(browser: Browser, frame_origin
         contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
         contract.json("/v1/me/tasks/sources", {"sources": []})
         contract.json("/v1/me/tasks", {"entries": []})
+        contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+        contract.json(
+            "/v1/me/tasks/tree",
+            {
+                "asOf": "2026-12-09T00:00:00Z",
+                "openProject": None,
+                "openGroup": None,
+                "projects": [],
+                "seriesDone": None,
+            },
+        )
+        contract.json(
+            "/v1/me/tasks/overview",
+            {
+                "asOf": "2026-12-09T00:00:00Z",
+                "project": None,
+                "tiles": {
+                    "done24": 0,
+                    "done24Projects": 0,
+                    "now": 0,
+                    "otherOpen": 0,
+                    "shelved": 0,
+                    "stalled": 0,
+                    "waitingTasks": 0,
+                    "runningTasks": 0,
+                },
+                "waiting": {"decide": [], "stalled": []},
+                "now": {"total": 0, "items": []},
+                "timeline": {
+                    "pastFrom": "2026-12-08T00:00:00Z",
+                    "now": "2026-12-09T00:00:00Z",
+                    "futureTo": "2026-12-09T12:00:00Z",
+                    "done24Total": 0,
+                    "started24Total": 0,
+                    "done6h": [],
+                    "done2h": [],
+                    "started6h": [],
+                    "started3h": [],
+                    "earlier": {"count": 0, "items": []},
+                    "future12h": {"count": 0, "items": []},
+                    "later": {"count": 0, "items": []},
+                    "unplannedTodo": {"count": 0, "items": []},
+                    "sourcesWithoutPlanned": [],
+                },
+                "projects": [],
+            },
+        )
         contract.json("/v1/system/status", {"hosts": []})
         context.add_cookies(
             [
@@ -159,7 +206,7 @@ def test_signed_in_boards_and_ancestor_boundaries(browser: Browser, frame_origin
             expect(frame.get_by_role(role, name=name, exact=True)).to_be_visible()
             expect(frame.get_by_role("link", name="Sign in to Omnigent")).to_have_count(0)
             if path == "/frame/task-board":
-                frame.get_by_role("radio", name="Routes", exact=True).click()
+                frame.get_by_role("radio", name="Tasks", exact=True).click()
                 expect(
                     frame.get_by_role("heading", name="No tasks yet", exact=True)
                 ).to_be_visible()

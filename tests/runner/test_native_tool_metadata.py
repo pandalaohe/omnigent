@@ -104,6 +104,7 @@ def test_metadata_survives_deleted_cwd(
         assert set(schema_names).isdisjoint(tool_dispatch._OS_ENV_TOOLS)
         for tool_name in ("sys_call_async", "sys_session_create", "sys_terminal_launch"):
             assert (tool_name in schema_names) is enabled
+        # Session wake-up timers are registered whatever ``timers`` says.
         assert {"sys_timer_set", "sys_timer_cancel"} <= set(schema_names)
 
         for harness in (

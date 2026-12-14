@@ -239,12 +239,12 @@ export function ProjectOrchestrationView({
               )}
               {normalized.session_choice === "off" && (
                 <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                  Session choice: Off
+                  Session routing: Off
                 </span>
               )}
               {pinLabel !== null && (
                 <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                  Session choice: {pinLabel}
+                  Session routing: {pinLabel}
                 </span>
               )}
               {removedKinds.length > 0 && (

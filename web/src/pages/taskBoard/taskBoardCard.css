@@ -1,0 +1,266 @@
+/* Task card blocks and the shared fold. Class names stay under tb-card-* / tb-fold-block. */
+.tb-fold-block > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+}
+.tb-fold-block > summary::-webkit-details-marker {
+  display: none;
+}
+.tb-fold-block > summary::before {
+  content: "▸";
+  width: 1em;
+}
+.tb-fold-block[open] > summary::before {
+  content: "▾";
+}
+.tb-fold-block > summary:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.tb-fold-block > summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.tb-fold-body {
+  padding: 2px 0 4px;
+}
+
+.tb-card-block {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--tb-dc-line, var(--border));
+  min-width: 0;
+}
+.tb-dc-side .tb-card-block {
+  padding: 0;
+  border-bottom: 0;
+}
+.tb-card-block > h5 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tb-card-block > h5 > small,
+.tb-card-muted,
+.tb-card-block small {
+  color: var(--muted-foreground);
+  font-weight: 400;
+  font-size: 12px;
+}
+.tb-card-muted {
+  margin: 0;
+}
+.tb-card-block h6 {
+  margin: 6px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.tb-card-steps {
+  margin: 4px 0 0;
+  padding-left: 1.4em;
+  list-style: decimal;
+}
+.tb-card-steps li + li {
+  margin-top: 2px;
+}
+.tb-card-steps-intro {
+  display: block;
+}
+
+.tb-card-state dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+.tb-card-state dt {
+  color: var(--muted-foreground);
+}
+.tb-card-state dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tb-card-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.tb-card-sessions ul,
+.tb-card-checklist ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tb-card-sessions li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 3px 0;
+  font-size: 13px;
+}
+.tb-card-session-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tb-card-sessions li.live .tb-card-session-title {
+  font-weight: 600;
+}
+.tb-card-session-title a {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.tb-card-also {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.tb-card-also button {
+  margin-left: 4px;
+  font-family: var(--font-mono, monospace);
+  color: var(--link);
+}
+
+.tb-card-rel-sides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.tb-card-rel-side {
+  min-width: 0;
+}
+.tb-card-rel-kind {
+  margin: 6px 0 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+.tb-card-rel {
+  display: grid;
+  grid-template-columns: 16px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 12.5px;
+}
+.tb-card-rel > b {
+  max-width: 21ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+}
+.tb-card-rel > b:empty {
+  display: none;
+}
+.tb-card-rel > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tb-card-rel > small {
+  white-space: nowrap;
+}
+button.tb-card-rel:hover {
+  background: var(--muted);
+}
+button.tb-card-rel:focus-visible,
+.tb-card-more:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.tb-card-rel-icon.group-closed {
+  color: var(--color-emerald-600, #059669);
+}
+.tb-card-rel-icon.group-gone {
+  color: var(--muted-foreground);
+}
+.tb-card-more {
+  min-height: 34px;
+  padding: 4px 6px;
+  color: var(--link);
+  font-size: 12.5px;
+}
+.tb-card-rel-list {
+  display: grid;
+}
+.tb-card-pages {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.tb-card-pages button {
+  min-height: 30px;
+  padding: 0 8px;
+}
+.tb-card-pages button:disabled {
+  opacity: 0.45;
+}
+
+.tb-card-checklist-bar {
+  height: 5px;
+  margin-bottom: 8px;
+  border-radius: 999px;
+  background: var(--muted);
+  overflow: hidden;
+}
+.tb-card-checklist-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-emerald-600, #059669);
+}
+.tb-card-checklist li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 13px;
+}
+.tb-card-checklist li input {
+  margin-top: 3px;
+}
+.tb-card-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tb-card-check-ev {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--secondary);
+  font-size: 11px;
+  color: var(--foreground);
+}
+.tb-card-checklist li.check-dropped .tb-card-check-body > span {
+  text-decoration: line-through;
+  color: var(--muted-foreground);
+}

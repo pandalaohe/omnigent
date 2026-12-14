@@ -9,7 +9,8 @@ import httpx
 import pytest
 
 from omnigent.runner import background_work_reports
-from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.background_work_reports import BackgroundWorkReporter, PendingWorkReporter
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from tests._helpers.polling import poll_until_async
 
 _URL = "/v1/sessions/conv_1/events"
@@ -41,6 +42,64 @@ class _Server:
 
 def _response(status: int, text: str = "") -> httpx.Response:
     return httpx.Response(status, text=text, request=httpx.Request("POST", _URL))
+
+
+async def test_pending_work_retries_at_the_current_handoff_and_reasserts_on_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(background_work_reports, "_RETRY_INITIAL_S", 0.0)
+    binding = "example-binding"
+    requests: list[tuple[int, int]] = []
+
+    async def post(path, *, json, headers):
+        assert path == _URL
+        assert headers[RUNNER_TUNNEL_TOKEN_HEADER] == binding
+        assert json["type"] == "pending_work"
+        data = json["data"]
+        assert data["runner_id"] == token_bound_runner_id(binding)
+        requests.append((data["handoffs"], data["async_calls"]))
+        if len(requests) == 1:
+            return httpx.Response(503, headers={"X-Omnigent-Session-Handoffs": "3"})
+        return _response(202)
+
+    reporter = PendingWorkReporter(post, binding)
+    reporter.observe("conv_1", 2)
+    await _settle()
+    reporter.observe("conv_1", 2)
+    await _settle()
+    assert requests == [(0, 2), (3, 2)]
+    reporter.resume()
+    await _settle()
+    reporter.forget("conv_1")
+    await _settle()
+    assert requests == [(0, 2), (3, 2), (0, 2), (0, 0)]
+
+
+@pytest.mark.parametrize("reconnected", [False, True])
+async def test_pending_work_rejection_does_not_drop_a_newer_observation(reconnected) -> None:
+    requests: list[int] = []
+    first_request = asyncio.Event()
+    allow_rejection = asyncio.Event()
+
+    async def post(_path, *, json, headers):
+        assert RUNNER_TUNNEL_TOKEN_HEADER in headers
+        requests.append(json["data"]["async_calls"])
+        if len(requests) == 1:
+            first_request.set()
+            await allow_rejection.wait()
+            return _response(403)
+        return _response(202)
+
+    reporter = PendingWorkReporter(post, "example-binding")
+    reporter.observe("conv_1", 1)
+    await first_request.wait()
+    if reconnected:
+        reporter.resume()
+    else:
+        reporter.observe("conv_1", 2)
+    allow_rejection.set()
+    await _settle()
+    assert requests == [1, 1 if reconnected else 2]
 
 
 async def _settle() -> None:

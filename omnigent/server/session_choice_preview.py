@@ -18,17 +18,17 @@ from omnigent.server.session_choice import (
     SessionChoice,
     WorkType,
     _candidate_link,
-    _filter_link,
+    _pool_limits_for,
     active_on,
     candidate_lines,
     evaluate_binding_caps,
+    evaluate_candidate_link,
     floor_off_active,
     needs_route_model,
     ordered_links,
     parse_session_choice,
     paused_summary,
     peek_state_for,
-    pool_limits,
     pool_of,
     resolve_binding_caps,
     resolve_work_type,
@@ -37,9 +37,11 @@ from omnigent.server.session_choice import (
 )
 from omnigent.server.session_choice_runtime import (
     authorize_agents,
+    codex_relay_route,
     context_request,
     inputs,
     limit_receipt,
+    relay_pool_label,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
 
@@ -354,15 +356,23 @@ async def candidate_preview(
     from omnigent.server.session_choice import state_for
     from omnigent.stores.host_store import host_is_live
 
-    cooldowns = {
-        pool: until for (user, pool), until in state_for(app).cooldowns.items() if user == owner
-    }
-    failure = _filter_link(
+    cooldowns = state_for(app).cooldowns_for(owner, now, host=host, groups=context.provider_groups)
+    failure, judged_pool, judged_raw_pool, lines = evaluate_candidate_link(
         settings, work, link, context, readings, running, floors, cooldowns, now
     )
     host_row = await asyncio.to_thread(app.state.host_store.get_host, host)
     offline = host_row is None or not host_is_live(host_row)
-    lines = candidate_lines(settings, link, context, readings, floors, now)
+    if not lines:
+        lines = candidate_lines(
+            settings,
+            link,
+            context,
+            readings,
+            floors,
+            now,
+            pool_override=judged_pool,
+            raw_pool_override=judged_raw_pool,
+        )
     unknown = any(line.state == "unknown" for _, line in lines) or (
         link._model_resolution is not None
         and link._model_resolution.outcome in {"missing", "unverified"}
@@ -417,11 +427,14 @@ async def candidate_preview(
             now=now,
         ),
         "legacyChecks": {
-            "pool": pool_of(
-                settings, link, context.products.get(agent_id), context.provider_groups
-            ),
-            "limits": pool_limits(
-                settings, link, context.products.get(agent_id), context.provider_groups
+            "pool": judged_pool,
+            "limits": _pool_limits_for(
+                settings,
+                link,
+                context.products.get(agent_id),
+                context.provider_groups,
+                pool=judged_pool,
+                raw_pool=judged_raw_pool,
             ),
             "linkMaxRunning": link.max_running,
         },
@@ -441,6 +454,20 @@ async def candidate_preview(
             else "reading_unknown"
             if unknown
             else None,
+            **(
+                {
+                    **({"pool": failure.display_pool} if failure.display_pool is not None else {}),
+                    **({"clearsAt": failure.clears_at} if failure.clears_at is not None else {}),
+                    **(
+                        {"recoveryAccount": failure.recovery_account}
+                        if failure.recovery_account is not None
+                        else {}
+                    ),
+                    **({"message": failure.message} if failure.message is not None else {}),
+                }
+                if failure is not None
+                else {}
+            ),
         },
         "admission": False,
     }
@@ -665,6 +692,7 @@ async def scoped_choice_diagnostics(
             "policyActive": False,
             "available": False,
             "reason": "target_host_required",
+            "poolAdmission": [],
             "targetHost": None,
             "project": (
                 {
@@ -772,6 +800,12 @@ async def scoped_choice_diagnostics(
         )
         choice = plan.choice
         selection = dict(choice.payload())
+        # Display only: the relay's live route, never the selector's pool.
+        pool_label = relay_pool_label(
+            settings, choice, choice_request, codex_relay_route(app, owner, host_id)
+        )
+        if pool_label is not None:
+            selection["poolLabel"] = pool_label
         if choice.link is not None:
             selected_receipt = await asyncio.to_thread(
                 limit_receipt,
@@ -782,6 +816,8 @@ async def scoped_choice_diagnostics(
                 choice_request,
                 running,
                 now,
+                pool_override=choice.pool,
+                raw_pool_override=choice.raw_pool,
             )
             selection.update(selected_receipt)
             resolved_row = {
@@ -811,11 +847,23 @@ async def scoped_choice_diagnostics(
                     choice_request,
                     running,
                     now,
+                    pool_override=item.pool,
+                    raw_pool_override=item.raw_pool,
                 ),
                 "lines": [
                     asdict(line)
-                    for _, line in candidate_lines(
-                        settings, item.link, choice_request, readings, floors, now
+                    for _, line in (
+                        item.lines
+                        or candidate_lines(
+                            settings,
+                            item.link,
+                            choice_request,
+                            readings,
+                            floors,
+                            now,
+                            pool_override=item.pool,
+                            raw_pool_override=item.raw_pool,
+                        )
                     )
                 ],
             }
@@ -866,6 +914,7 @@ async def scoped_choice_diagnostics(
         "pausedAgents": paused_agents,
         "exclusions": exclusions,
         "cooldowns": cooldowns,
+        "poolAdmission": state.pool_admission.payload(owner, now, host=host_id) if state else [],
         "floors": floors_view,
         "runtime": stored.get("runtime"),
         "capabilities": capabilities,

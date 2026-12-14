@@ -53,6 +53,26 @@ describe("ChatTasksPreview", () => {
     expect(useSessionTasksActions.getState().tasksTabToOpen).toBe("c");
   });
 
+  it("shows only the unfinished count for long plans, including failed steps", () => {
+    const steps = Array.from({ length: 60 }, (_, i): [string] => [`check-${i}`]);
+    const plan = journalPlan(0, ...steps);
+    const statuses = steps.map(([step], index) =>
+      journalEntry(index + 1, {
+        kind: "status",
+        step,
+        content: { status: index === 0 ? "failed" : "done" },
+      }),
+    );
+    const tasks = () =>
+      view([], { plan, native: false, progress: stepProgress(planSteps(plan), statuses, false) });
+    const { rerender } = render(<ChatTasksPreview conversationId="c" tasks={tasks()} />);
+    expect(screen.getByTestId("tasks-preview")).toHaveTextContent("TasksUnfinished 1");
+    expect(screen.getByTestId("tasks-preview")).not.toHaveTextContent("60");
+    statuses[0]!.content.status = "done";
+    rerender(<ChatTasksPreview conversationId="c" tasks={tasks()} />);
+    expect(screen.getByTestId("tasks-preview")).toHaveAccessibleName("Unfinished 0");
+  });
+
   it("counts a failed task as finished, and says one failed", () => {
     const plan = journalPlan(0, ["measure"], ["pool"]);
     const statuses = [
@@ -108,5 +128,55 @@ describe("ChatTasksPreview", () => {
     // in the iOS and Android shells; without the hook the header covers it.
     const { container } = render(<ChatTasksPreview conversationId="c" tasks={view(TODOS)} />);
     expect(container.firstElementChild).toHaveClass("chat-tasks-preview");
+  });
+
+  it("shows the lead state's semantic glyph and Paused label when idle", () => {
+    const plan = journalPlan(0, ["deploy"]);
+    const statuses = [
+      journalEntry(1, { kind: "status", step: "deploy", content: { status: "started", text: "" } }),
+    ];
+    const progress = stepProgress(planSteps(plan), statuses, false);
+    render(
+      <ChatTasksPreview
+        conversationId="c"
+        tasks={view([], {
+          plan,
+          progress,
+          native: false,
+          sessionWorking: false,
+          paused: "Paused",
+        })}
+      />,
+    );
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview.textContent).toBe("Tasks0/1·Paused: deploy");
+    expect(preview.querySelector("svg.lucide-circle-pause")).not.toBeNull();
+  });
+
+  it("shows Queued with Clock glyph when a queued step leads", () => {
+    const plan = journalPlan(0, ["hold"]);
+    const statuses = [
+      journalEntry(1, {
+        kind: "status",
+        step: "hold",
+        content: { status: "queued", text: "Wait for child slot" },
+      }),
+    ];
+    const progress = stepProgress(planSteps(plan), statuses, false);
+    render(
+      <ChatTasksPreview
+        conversationId="c"
+        tasks={view([], {
+          plan,
+          progress,
+          native: false,
+          sessionWorking: false,
+          paused: null,
+        })}
+      />,
+    );
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview.textContent).toBe("Tasks0/1·Queued: hold");
+    expect(preview.querySelector("svg.lucide-clock")).not.toBeNull();
   });
 });

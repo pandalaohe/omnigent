@@ -246,6 +246,168 @@ def test_a_step_takes_a_status_only_after_its_dependencies_are_done(
     status("next-run-verify", "verify", "started")
 
 
+def test_a_recheck_records_its_result_only_for_the_current_wait(
+    journal: SessionJournalStore,
+) -> None:
+    plan = journal.append(
+        SESSION, "plan", _plan("deploy"), idempotency_key="plan", scheduled_task_run_id=RUN
+    ).entry
+    wait = journal.append(
+        SESSION,
+        "status",
+        {
+            "status": "needs_input",
+            "text": "Release the deploy in VPS",
+            "user_action": "manual_receipt",
+            "message_id": "msg_123",
+        },
+        idempotency_key="wait",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    ).entry
+    assert wait.content["user_action"] == "manual_receipt"
+    assert wait.content["message_id"] == "msg_123"
+
+    for wrong_id in ("f" * 32, plan.id):
+        with pytest.raises(InvalidJournalEntryError, match="current wait for this step"):
+            journal.append(
+                SESSION,
+                "status",
+                {"status": "done", "text": "Released", "recheck_of": wrong_id},
+                idempotency_key="recheck-missing",
+                step="deploy",
+                scheduled_task_run_id=RUN,
+            )
+
+    result = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait.id},
+        idempotency_key="recheck",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    )
+    assert result.created is True
+    assert result.entry.content["recheck_of"] == wait.id
+    retry = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait.id},
+        idempotency_key="recheck",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    )
+    assert retry.created is False and retry.entry == result.entry
+
+    resumed = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait.id},
+        idempotency_key="new-call",
+        step="deploy",
+        scheduled_task_run_id=RUN,
+    )
+    assert not resumed.created and resumed.entry == result.entry
+    # A different outcome cannot overwrite the accepted result.
+    with pytest.raises(InvalidJournalEntryError, match="no longer current"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "started", "recheck_of": wait.id},
+            idempotency_key="recheck-again",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+    with pytest.raises(InvalidJournalEntryError, match="must name a needs_input wait"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "started", "recheck_of": result.entry.id},
+            idempotency_key="recheck-result",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+
+
+def test_a_retry_wait_is_a_checked_transition(journal: SessionJournalStore) -> None:
+    action = {"status": "needs_input", "text": "Check the file", "user_action": "manual_receipt"}
+    with pytest.raises(InvalidJournalEntryError, match="current plan"):
+        journal.append(SESSION, "status", action, idempotency_key="orphan", step="check")
+    journal.append(SESSION, "plan", _plan("check"), idempotency_key="plan")
+    wait = journal.append(SESSION, "status", action, idempotency_key="wait").entry
+    retry = journal.append(
+        SESSION, "status", {**action, "recheck_of": wait.id}, idempotency_key="retry"
+    ).entry
+    assert retry.id != wait.id
+    with pytest.raises(InvalidJournalEntryError, match="no longer current"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "done", "text": "OK", "recheck_of": wait.id},
+            idempotency_key="raced",
+        )
+    assert journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "OK", "recheck_of": retry.id},
+        idempotency_key="settled",
+    ).created
+
+
+def test_a_recheck_stays_in_the_current_plan_run_and_step(
+    journal: SessionJournalStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    session = conversations.create_conversation().id
+    journal.append(
+        session,
+        "plan",
+        _plan("deploy", "verify"),
+        idempotency_key="plan",
+        scheduled_task_run_id=RUN,
+    )
+    waits = {
+        step: journal.append(
+            session,
+            "status",
+            {"status": "needs_input", "text": step, "user_action": "reply_only"},
+            idempotency_key=f"wait-{step}",
+            step=step,
+            scheduled_task_run_id=RUN,
+        ).entry
+        for step in ("deploy", "verify")
+    }
+
+    with pytest.raises(InvalidJournalEntryError, match="current wait for this step"):
+        journal.append(
+            session,
+            "status",
+            {"status": "done", "text": "Done", "recheck_of": waits["verify"].id},
+            idempotency_key="wrong-step",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+    with pytest.raises(InvalidJournalEntryError, match="from another run"):
+        journal.append(
+            session,
+            "status",
+            {"status": "done", "text": "Done", "recheck_of": waits["deploy"].id},
+            idempotency_key="wrong-run",
+            step="deploy",
+            scheduled_task_run_id="b" * 32,
+        )
+
+    journal.append(session, "plan", _plan("verify"), idempotency_key="replan")
+    with pytest.raises(InvalidJournalEntryError, match="isn't in the current plan"):
+        journal.append(
+            session,
+            "status",
+            {"status": "done", "text": "Done", "recheck_of": waits["deploy"].id},
+            idempotency_key="superseded-plan",
+            step="deploy",
+            scheduled_task_run_id=RUN,
+        )
+
+
 def test_an_append_to_a_missing_session_writes_nothing(
     db_uri: str, journal: SessionJournalStore
 ) -> None:
@@ -913,7 +1075,7 @@ def test_an_automation_runs_start_plan_is_its_first(
     if encrypted:
         journal = _SealedJournal(journal.storage_location)
     other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
-    journal.append(SESSION, "plan", _plan("old"), idempotency_key="k0")
+    # The run began this session's plan, so each run below starts fresh progress.
     content = {
         "name": "The plan",
         "steps": [
@@ -1023,6 +1185,173 @@ def test_an_automation_runs_start_plan_is_its_first(
     assert len(journal.list_entries(SESSION, kind="plan_status").entries) == 2
 
 
+def test_each_run_of_a_saved_workflow_starts_fresh_progress(
+    journal: SessionJournalStore,
+) -> None:
+    workflow_id = "a" * 32
+    other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+    content = {"name": "Triage", "steps": [{"id": "read", "name": "Read"}]}
+    first = journal.append(
+        SESSION,
+        "plan",
+        content,
+        idempotency_key="k0",
+        workflow_id=workflow_id,
+        scheduled_task_run_id=RUN,
+    ).entry
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "read the queue"},
+        idempotency_key="read-done",
+        step="read",
+        scheduled_task_run_id=RUN,
+    )
+    # The next run brings the workflow's plan again, so it starts from nothing done.
+    second = journal.append(
+        SESSION,
+        "plan",
+        content,
+        idempotency_key="k1",
+        workflow_id=workflow_id,
+        scheduled_task_run_id=other_run,
+    ).entry
+    assert [
+        entry.content["status"]
+        for entry in journal.list_entries(SESSION, kind="plan_status").entries
+    ] == ["started", "started"]
+    assert journal.plan_step_statuses([first])[0]["read"].content["status"] == "done"
+    assert journal.plan_step_statuses([second]) == [{}]
+    assert journal.is_current_run(SESSION, second.id, other_run)
+    assert not journal.is_current_run(SESSION, first.id, RUN)
+
+
+def test_a_sessions_own_plan_keeps_its_progress_while_a_run_serves_it(
+    journal: SessionJournalStore,
+) -> None:
+    # The session's owner planned and finished a step before any run served it.
+    journal.append(SESSION, "plan", _plan("baseline", "goal"), idempotency_key="k0")
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "p95 430 ms"},
+        idempotency_key="baseline-done",
+        step="baseline",
+    )
+    # A scheduled run serves the session, which restates its plan inside the run.
+    journal.append(
+        SESSION,
+        "plan",
+        _plan("baseline", "goal"),
+        idempotency_key="k1",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "PR merged"},
+        idempotency_key="goal-done",
+        step="goal",
+        scheduled_task_run_id=RUN,
+    )
+    # The run is over; the session replans, keeping both steps and adding one.
+    replanned = journal.append(
+        SESSION, "plan", _plan("baseline", "goal", "opt"), idempotency_key="k2"
+    ).entry
+    assert journal.list_entries(SESSION, kind="plan_status").entries == []
+    statuses = journal.plan_step_statuses([replanned])[0]
+    assert {step: entry.content["status"] for step, entry in statuses.items()} == {
+        "baseline": "done",
+        "goal": "done",
+    }
+
+
+def test_a_runs_history_ends_where_the_next_occurrence_starts(
+    journal: SessionJournalStore,
+) -> None:
+    other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+    # The session's own plan, then two occurrences that each restate and replan it.
+    journal.append(SESSION, "plan", _plan("baseline"), idempotency_key="k0")
+    first = journal.append(
+        SESSION,
+        "plan",
+        _plan("baseline", "goal"),
+        idempotency_key="k1",
+        scheduled_task_run_id=RUN,
+    ).entry
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "PR merged"},
+        idempotency_key="goal-done",
+        step="goal",
+        scheduled_task_run_id=RUN,
+    )
+    replanned = journal.append(
+        SESSION,
+        "plan",
+        _plan("baseline", "goal", "opt"),
+        idempotency_key="k2",
+        scheduled_task_run_id=RUN,
+    ).entry
+    later = journal.append(
+        SESSION,
+        "plan",
+        _plan("baseline", "goal", "opt", "ship"),
+        idempotency_key="k3",
+        scheduled_task_run_id=other_run,
+    ).entry
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "started", "text": "shipped"},
+        idempotency_key="goal-restarted",
+        step="goal",
+        scheduled_task_run_id=other_run,
+    )
+    assert journal.run_latest_plans([first]) == [replanned]
+    previous = journal.plan_step_statuses([replanned])[0]["goal"]
+    assert (previous.content["status"], previous.content["text"]) == ("done", "PR merged")
+    assert journal.run_latest_plans([later]) == [later]
+    assert journal.plan_step_statuses([later])[0]["goal"].content["status"] == "started"
+
+
+def test_a_run_that_another_run_served_stops_being_current(
+    journal: SessionJournalStore,
+) -> None:
+    # The session keeps its own plan and starts a saved workflow interactively.
+    journal.append(SESSION, "plan", _plan("baseline"), idempotency_key="k0")
+    started = journal.append(
+        SESSION,
+        "plan",
+        {"name": "Triage", "steps": [{"id": "read", "name": "Read"}]},
+        idempotency_key="k1",
+        workflow_id="a" * 32,
+    ).entry
+    assert journal.current_workflow_run(SESSION).id == started.id
+    assert journal.is_current_run(SESSION, started.id, None)
+    # An occurrence serves the session, then the session works on its own again.
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "started", "text": "read"},
+        idempotency_key="read-started",
+        step="read",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "read"},
+        idempotency_key="read-done",
+        step="read",
+    )
+    assert not journal.is_current_run(SESSION, started.id, None)
+    assert journal.current_workflow_run(SESSION) is None
+    assert journal.current_run_plan_ids([started]) == set()
+    assert journal.next_run_starts([started]) != [None]
+
+
 class _SealedJournal(SessionJournalStore):
     """A deployment that encrypts journal content with a key service, one call per batch."""
 
@@ -1101,30 +1430,228 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     assert _note(journal, "k1").created is False
     assert [entry.position for entry in journal.list_entries(SESSION).entries] == [0, 1, 2]
     # A continued occurrence needs room for its boundary, copied plan and status.
+    other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
     monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 5)
+    journal.append(OTHER, "plan", _plan("a"), idempotency_key="k0", scheduled_task_run_id=RUN)
+    journal.append(
+        OTHER, "note", {"body": "note k1"}, idempotency_key="k1", scheduled_task_run_id=RUN
+    )
     with pytest.raises(JournalFullError):
         journal.append(
-            SESSION,
+            OTHER,
             "status",
             {"status": "started"},
             idempotency_key="next-run",
-            scheduled_task_run_id=RUN,
+            scheduled_task_run_id=other_run,
         )
-    assert [entry.position for entry in journal.list_entries(SESSION).entries] == [0, 1, 2]
+    assert [entry.position for entry in journal.list_entries(OTHER).entries] == [0, 1, 2]
     monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 6)
     next_run = journal.append(
-        SESSION,
+        OTHER,
         "status",
         {"status": "started"},
         idempotency_key="next-run",
-        scheduled_task_run_id=RUN,
+        scheduled_task_run_id=other_run,
     )
     retry = journal.append(
-        SESSION,
+        OTHER,
         "status",
         {"status": "started"},
         idempotency_key="next-run",
-        scheduled_task_run_id=RUN,
+        scheduled_task_run_id=other_run,
     )
     assert next_run.entry.position == 5
     assert retry.entry == next_run.entry and not retry.created
+
+
+def test_explicit_plan_clear_preserves_history_and_resets_reused_step_ids(
+    journal: SessionJournalStore,
+) -> None:
+    dependent_plan = {
+        "name": "The plan",
+        "steps": [
+            {"id": "a", "name": "A"},
+            {"id": "b", "name": "B", "depends_on": ["a"]},
+        ],
+    }
+    first = journal.append(
+        SESSION,
+        "plan",
+        dependent_plan,
+        idempotency_key="p1",
+    ).entry
+    journal.append(
+        SESSION, "status", {"status": "done", "text": "Finished a"}, idempotency_key="s1", step="a"
+    )
+    with pytest.raises(InvalidJournalEntryError, match="cannot name a workflow"):
+        journal.append(
+            SESSION, "plan", {"clear": True}, idempotency_key="bad-clear", workflow_id=WORKFLOW
+        )
+
+    cleared = journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-1")
+    assert cleared.created is True
+    assert cleared.entry.content["cleared"] is True
+    assert cleared.entry.content["steps"] == []
+    assert cleared.entry.content["version"] == 2
+    assert (
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-1").created
+        is False
+    )
+
+    # Earlier revision stays intact in history, while the current run ends.
+    assert journal.current_plan(SESSION) == cleared.entry
+    assert journal.is_current_run(SESSION, first.id, None) is False
+    assert {
+        step: entry.content["status"]
+        for step, entry in journal.plan_step_statuses([first])[0].items()
+    } == {"a": "done"}
+    with pytest.raises(InvalidJournalEntryError, match="the session has no plan"):
+        journal.append(SESSION, "status", {"status": "started"}, idempotency_key="s-no-step")
+    with pytest.raises(InvalidJournalEntryError, match="the session has no plan"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "needs_input", "text": "Proceed?"},
+            idempotency_key="s-stale-wait",
+            step="a",
+            require_plan_id=first.id,
+        )
+
+    # A later plan reusing step ID "a" does not inherit the pre-clear "done" status.
+    reused = journal.append(SESSION, "plan", dependent_plan, idempotency_key="p2").entry
+    assert reused.content["version"] == 3
+    assert journal.plan_step_statuses([reused]) == [{}]
+    with pytest.raises(StepNotReadyError) as exc:
+        journal.append(SESSION, "status", {"status": "started"}, idempotency_key="s2", step="b")
+    assert exc.value.waiting == ["a"]
+
+
+def test_explicit_plan_clear_rejects_active_saved_workflow_run(
+    journal: SessionJournalStore,
+) -> None:
+    journal.append(
+        SESSION,
+        "plan",
+        _plan("a", "b"),
+        idempotency_key="wf-p1",
+        workflow_id=WORKFLOW,
+    )
+    with pytest.raises(InvalidJournalEntryError, match="cannot clear a saved workflow run"):
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="wf-clear-1")
+    # Even after an agent replan that omits workflow_id, the run is still a saved workflow run.
+    journal.append(SESSION, "plan", _plan("a", "b", "c"), idempotency_key="wf-replan")
+    with pytest.raises(InvalidJournalEntryError, match="cannot clear a saved workflow run"):
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="wf-clear-2")
+    assert journal.current_workflow_run(SESSION) is not None
+
+
+def test_explicit_plan_clear_atomically_resets_persisted_native_todos(
+    journal: SessionJournalStore, db_uri: str
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_session_todos(
+        SESSION,
+        [{"content": "Old native todo", "status": "in_progress", "activeForm": "Working"}],
+    )
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="p-todos")
+    cleared = journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-todos")
+    assert cleared.created is True
+    assert cleared.cleared_todos is True
+    assert conversations.get_conversation(SESSION).session_todos == []
+
+    # Fresh native todos written afterwards survive an idempotent clear replay.
+    conversations.set_session_todos(
+        SESSION,
+        [{"content": "Fresh native todo", "status": "pending", "activeForm": "Starting"}],
+    )
+    replay = journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-todos")
+    assert replay.created is False
+    assert replay.cleared_todos is False
+    assert [t["content"] for t in conversations.get_conversation(SESSION).session_todos] == [
+        "Fresh native todo"
+    ]
+
+
+def test_leading_clear_does_not_claim_plan_ownership_for_scheduled_runs(
+    journal: SessionJournalStore,
+) -> None:
+    # An interactive clear before any real plan must not suppress fresh boundaries
+    # for later scheduled occurrences.
+    journal.append(SESSION, "plan", {"clear": True}, idempotency_key="initial-clear")
+    steps = [{"id": "a", "name": "A"}, {"id": "b", "name": "B", "depends_on": ["a"]}]
+    journal.append(
+        SESSION,
+        "plan",
+        {"name": "Scheduled", "steps": steps},
+        idempotency_key="run-a-plan",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "a done"},
+        idempotency_key="run-a-done-a",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    # A second scheduled occurrence must start fresh and reject queueing `b`
+    # before completing `a` in its own run.
+    other_run = "9" * 32
+    with pytest.raises(StepNotReadyError) as exc_info:
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "queued", "text": "queue b"},
+            idempotency_key="run-b-queue-b",
+            step="b",
+            scheduled_task_run_id=other_run,
+        )
+    assert exc_info.value.waiting == ["a"]
+
+
+def test_ended_saved_workflow_does_not_block_clearing_replacement_plan(
+    journal: SessionJournalStore,
+) -> None:
+    # Session owns its plan, runs a saved workflow interactively, and still cannot
+    # clear while that workflow run (including an interactive replan) is active.
+    journal.append(SESSION, "plan", _plan("baseline"), idempotency_key="own-0")
+    journal.append(
+        SESSION,
+        "plan",
+        {"name": "Workflow", "steps": [{"id": "w1", "name": "W1"}]},
+        idempotency_key="wf-start",
+        workflow_id=WORKFLOW,
+    )
+    journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Workflow replan",
+            "steps": [{"id": "w1", "name": "W1"}, {"id": "w2", "name": "W2"}],
+        },
+        idempotency_key="wf-replan",
+    )
+    with pytest.raises(InvalidJournalEntryError, match="cannot clear a saved workflow run"):
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-during-wf")
+
+    # Once a scheduled occurrence replaces the graph with an unrelated plan, the
+    # saved workflow run has ended and clearing the replacement plan succeeds.
+    journal.append(
+        SESSION,
+        "plan",
+        {"name": "Replacement", "steps": [{"id": "r1", "name": "R1"}]},
+        idempotency_key="run-replace",
+        scheduled_task_run_id=RUN,
+    )
+    assert journal.current_workflow_run(SESSION) is None
+    cleared = journal.append(
+        SESSION,
+        "plan",
+        {"clear": True},
+        idempotency_key="clear-replacement",
+    )
+    assert cleared.created is True
+    assert cleared.entry.content["cleared"] is True
+    assert cleared.entry.content["steps"] == []

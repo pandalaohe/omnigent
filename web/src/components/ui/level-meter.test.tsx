@@ -45,10 +45,10 @@ describe("LevelMeter", () => {
     expect(screen.queryByRole("button", { name: "Reset Thinking" })).not.toBeInTheDocument();
   });
 
-  it("shows a known inherited level faintly, keeps Default, and returns focus there on reset", () => {
+  it("names the known inherited level, dims its blocks, and returns focus there on reset", () => {
     render(<Meter inherited="High" />);
     const radios = screen.getAllByRole("radio");
-    expect(screen.getByText("Default")).toBeVisible();
+    expect(screen.getByText("Default (High)")).toBeVisible();
     expect(radios[2]).toHaveAttribute("aria-checked", "false");
     expect(radios[2].firstElementChild).toHaveClass("bg-companion/45");
     expect(radios[3].firstElementChild).toHaveClass("bg-muted-foreground/20");

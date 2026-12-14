@@ -176,6 +176,10 @@ def test_builtin_names_size_matches_registry() -> None:
                 "sys_instruction_layer_update",
                 "sys_project_settings_read",
                 "sys_project_settings_update",
+                "sys_calling_defaults_read",
+                "sys_calling_defaults_update",
+                "sys_model_overrides_read",
+                "sys_model_overrides_clear",
                 "sys_keep_warm_read",
                 "sys_keep_warm_update",
                 "sys_schedule",
@@ -188,6 +192,11 @@ def test_builtin_names_size_matches_registry() -> None:
                 "sys_task",
                 "sys_attention",
                 "sys_digest",
+                "sys_mcp_service_list",
+                "sys_mcp_service_get",
+                "sys_mcp_service_test",
+                "sys_mcp_service_upsert",
+                "sys_mcp_service_delete",
             }
             | ADVANCED_BROWSER_TOOL_NAMES
         )

@@ -32,6 +32,7 @@ import { CONTEXT_INDICATOR_STORAGE_KEY } from "@/lib/contextIndicatorPreferences
 import { FILE_BROWSER_STORAGE_KEY, readViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { interfaceText } from "@/lib/interfaceText";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
+import { HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY } from "@/lib/backgroundWorkNotifications";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
 import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
 import { fetchGithubStatus } from "@/lib/githubIntegration";
@@ -121,6 +122,8 @@ const mocks = vi.hoisted(() => ({
   usageBoardEnabled: true,
   taskBoardEnabled: false,
   sessionCollabEnabled: false,
+  archiveFails: false,
+  archiveGate: null as Promise<void> | null,
 }));
 
 vi.mock("next-themes", () => ({
@@ -251,12 +254,14 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
     useDeleteProject: actual.useDeleteProject,
     invalidateProjectArchiveQueries: actual.invalidateProjectArchiveQueries,
     useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
-    // Mirrors react-query's mutate: per-call `onSuccess` runs once the
-    // mutation settles, which is what drives the post-unarchive navigation.
+    // Only mutateAsync: per-call mutate callbacks never run in the app, because the
+    // unarchived row unmounts before the request settles.
     useArchiveConversation: () => ({
-      mutate: (vars: { id: string; archived: boolean }, opts?: { onSuccess?: () => void }) => {
-        mocks.archiveMutate(vars, opts);
-        opts?.onSuccess?.();
+      mutateAsync: async (vars: { id: string; archived: boolean }) => {
+        mocks.archiveMutate(vars);
+        await mocks.archiveGate;
+        if (mocks.archiveFails) throw new Error("PATCH failed");
+        return { id: vars.id, archived: vars.archived, updated_at: 1 };
       },
       isPending: false,
     }),
@@ -433,7 +438,7 @@ function FullLocationProbe() {
   );
 }
 
-function renderPage(path = "/settings", navigation?: ReactNode) {
+function renderPage(path = "/settings", navigation?: ReactNode, extra?: ReactNode) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const Embed = mocks.isEmbedded ? EmbeddedProvider : Fragment;
   const view = render(
@@ -445,6 +450,7 @@ function renderPage(path = "/settings", navigation?: ReactNode) {
             <LocationProbe />
             {navigation}
             <AdminViewSearchProbe />
+            {extra}
           </MemoryRouter>
         </Embed>
       </TooltipProvider>
@@ -528,6 +534,8 @@ beforeEach(() => {
   mocks.agentNames = [];
   mocks.hosts = [];
   mocks.archivedFilters = undefined;
+  mocks.archiveFails = false;
+  mocks.archiveGate = null;
   mocks.authenticatedFetch.mockReset();
   // Default: `/v1/me` reports no worktree location preference, so sections
   // that don't opt into a fixture still mount the control in its ready state.
@@ -591,11 +599,11 @@ it.each(["#child-sessions", "#child-idle"])(
     const group = screen.getByTestId("settings-group-sessions");
     expect(
       within(group)
-        .getAllByText(/^(Session choice|Session collaboration|Child sessions|Keep-warm)$/, {
+        .getAllByText(/^(Session routing|Session collaboration|Child sessions|Keep-warm)$/, {
           selector: "summary",
         })
         .map((node) => node.textContent),
-    ).toEqual(["Session choice", "Session collaboration", "Child sessions", "Keep-warm"]);
+    ).toEqual(["Session routing", "Session collaboration", "Child sessions", "Keep-warm"]);
     const opening = within(group).getByRole("region", { name: "Opening" });
     const checkins = within(group).getByRole("region", { name: "Check-ins" });
     const offline = within(group).getByRole("region", { name: "Offline hosts" });
@@ -819,6 +827,7 @@ describe("SettingsPage", () => {
   beforeEach(() => {
     localStorage.removeItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY);
     localStorage.removeItem(OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY);
+    localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
   });
 
   it("groups General settings into titled outlined cards without a restating subtitle", () => {
@@ -830,6 +839,7 @@ describe("SettingsPage", () => {
     for (const testId of [
       "settings-group-composer",
       "settings-group-sessions",
+      "settings-group-notifications",
       "settings-group-terminal",
     ]) {
       const group = screen.getByTestId(testId);
@@ -1103,6 +1113,36 @@ describe("SettingsPage", () => {
     const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies for every finished turn by default and persists waiting for background work", () => {
+    const firstVisit = renderPage("/settings/general");
+    const toggleOf = () => screen.getByTestId("hold-notifications-for-background-work-toggle");
+    expect(screen.getByTestId("settings-group-notifications")).toContainElement(toggleOf());
+    expect(toggleOf()).toHaveAccessibleName("Wait for background work before notifying");
+    expect(screen.getByText(/Approvals and questions still notify/)).toBeInTheDocument();
+    expect(toggleOf()).not.toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("true");
+
+    // A later visit reads the saved choice.
+    firstVisit.unmount();
+    renderPage("/settings/general");
+    expect(toggleOf()).toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBeNull();
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
     expect(toastError).toHaveBeenCalledTimes(1);
   });
 
@@ -2952,6 +2992,7 @@ describe("SettingsPage", () => {
       "always-steer",
       "background-session-titles",
       "open-subagents-in-panel",
+      "hold-notifications-for-background-work",
     ]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
     }
@@ -3008,11 +3049,9 @@ describe("SettingsPage", () => {
     ).toContain("Databricks status is unavailable.");
   });
 
-  it("lists archived sessions and unarchives on click", () => {
-    mocks.conversations = [
-      conv("conv_active"),
-      conv("conv_archived", { archived: true, title: "Old chat" }),
-    ];
+  it("stays on Archived when unarchiving fails", async () => {
+    mocks.archiveFails = true;
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
     renderPage("/settings/archived");
 
     const rows = screen.getAllByTestId("archived-row");
@@ -3027,8 +3066,8 @@ describe("SettingsPage", () => {
       id: "conv_archived",
       archived: false,
     });
-    // Unarchiving opens the restored session (the mock mutate runs onSuccess).
-    expect(screen.getByTestId("location").textContent).toBe("/c/conv_archived");
+    await act(async () => {});
+    expect(screen.getByTestId("location").textContent).toBe("/settings/archived");
   });
 
   it("moves keyboard focus into the transcript when Return opens a row", async () => {
@@ -3355,6 +3394,9 @@ describe("SettingsPage", () => {
           projects = projects.filter(({ id }) => id !== last.id);
           return new Response(null, { status: 204 });
         }
+        if (pathname === `/v1/projects/${last.id}/tickets:delete-all`) {
+          return Response.json({ deleted: 0, removed_rows: 0, remaining: 0 });
+        }
         if (pathname !== "/v1/projects") return Response.json({});
         requests.push(url);
         const after = searchParams.get("after");
@@ -3607,6 +3649,33 @@ describe("SettingsPage", () => {
     renderPage("/settings/archived");
 
     expect(mocks.archivedFilters).toMatchObject({ agePreset: "lt30d", dateRange: "" });
+  });
+
+  it.each(["project", "hostId", "agentName"] as const)(
+    "discards an old object-shaped %s filter instead of breaking the archived page",
+    (field) => {
+      localStorage.setItem(
+        "omnigent:archived-sessions-view-v1",
+        JSON.stringify({ [field]: { value: "legacy", label: "Legacy" } }),
+      );
+
+      renderPage("/settings/archived");
+
+      expect(screen.getByRole("heading", { name: "Archived sessions" })).toBeInTheDocument();
+      expect(mocks.archivedFilters?.[field]).toBeUndefined();
+    },
+  );
+
+  it("discards an old object-shaped search query instead of using it as a filter", () => {
+    localStorage.setItem(
+      "omnigent:archived-sessions-view-v1",
+      JSON.stringify({ searchQuery: { text: "legacy" } }),
+    );
+
+    renderPage("/settings/archived");
+
+    expect(screen.getByRole("heading", { name: "Archived sessions" })).toBeInTheDocument();
+    expect(mocks.archivedFilters?.searchQuery).toBe("");
   });
 
   it("preserves an explicitly cleared rolling date preset on reload", () => {

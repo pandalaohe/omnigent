@@ -24,7 +24,10 @@ import {
   TaskRowAttentionMarks,
 } from "./TaskAttentionGlyphs";
 import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
+import { TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
+import type { MergedOverview } from "./taskBoardOverviewData";
 import { TaskNativeCreate } from "./TaskNativeCreate";
+import { TaskBoardSeriesRename } from "./TaskBoardSeriesRename";
 import { TaskScheduleList } from "./TaskScheduleList";
 import {
   PersonalAttentionSettingsSection,
@@ -708,6 +711,149 @@ describe("TaskAttentionBlocks", () => {
       ),
     );
   });
+
+  it("mounts suggested acceptance items into the native checklist with one click", async () => {
+    const detail: AttentionItemDetail = {
+      ref: "feed/rep-9",
+      star: 0,
+      star_actor: null,
+      star_at: null,
+      watch: false,
+      watch_reason: null,
+      expected_by: null,
+      effective_expected_by: null,
+      snooze_until: null,
+      snooze_on_activity: false,
+      pinned_note: null,
+      pinned_actor: null,
+      checklist: [
+        {
+          id: "ck-existing",
+          text: "Already mounted",
+          done: false,
+          actor: "user:local",
+          at: 1700000000,
+          evidence: null,
+        },
+      ],
+      updated_at: 1700000000,
+      events: [],
+    };
+    let nextId = 1;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (
+        url.startsWith("/v1/me/tasks/attention/item") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return Response.json(detail);
+      }
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 3,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "23:00", end: "07:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          target: "all",
+          reminders: [],
+          deliveries: [],
+          items: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/me/tasks/attention/checklist") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { text: string; done?: boolean };
+        detail.checklist = [
+          ...detail.checklist,
+          {
+            id: `ck-new-${nextId++}`,
+            text: body.text,
+            done: Boolean(body.done),
+            actor: "user:local",
+            at: 1700000100,
+            evidence: null,
+          },
+        ];
+        return Response.json(detail);
+      }
+      if (url.startsWith("/v1/me/tasks/attention/checklist") && init?.method === "PATCH") {
+        const parsed = new URL(url, "http://test");
+        const lineId = parsed.searchParams.get("line");
+        const body = JSON.parse(String(init.body)) as { done: boolean };
+        detail.checklist = detail.checklist.map((line) =>
+          line.id === lineId ? { ...line, done: body.done } : line,
+        );
+        return Response.json(detail);
+      }
+      return Response.json({});
+    });
+
+    const reportedTask: BoardTask = {
+      uid: "rep-9",
+      title: "Reported task with feed and acceptance items",
+      progress: "in-process",
+      "omnigent.ai:source": "feed",
+      "omnigent.ai:checklist": [
+        { state: "open", text: "Already mounted" },
+        { state: "done", text: "Source done item" },
+        { state: "dropped", text: "Dropped source item" },
+      ],
+      description: "## Acceptance\n- [ ] Verify close snapshot\n- [ ] Check mobile width",
+    };
+
+    renderWithQuery(<TaskAttentionBlocks task={reportedTask} sessions={sessions} />);
+    const foldSummary = await screen.findByText(/Suggested items/);
+    fireEvent.click(foldSummary);
+
+    expect(screen.queryByText("Dropped source item")).toBeNull();
+    expect(screen.getByText("Verify close snapshot")).toBeTruthy();
+
+    // One-click mount of a done source item sends one atomic POST with done=true (no PATCH).
+    fireEvent.click(screen.getByRole("button", { name: "Add Source done item to checklist" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/tasks/attention/checklist?ref=feed%2Frep-9",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ text: "Source done item", done: true }),
+        }),
+      ),
+    );
+    expect(mocks.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining("/v1/me/tasks/attention/checklist"),
+      expect.objectContaining({ method: "PATCH" }),
+    );
+
+    // One-click Add all mounts the remaining acceptance items.
+    fireEvent.click(screen.getByRole("button", { name: /Add all/ }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/tasks/attention/checklist?ref=feed%2Frep-9",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ text: "Check mobile width" }),
+        }),
+      ),
+    );
+  });
 });
 
 describe("TaskScheduleList and TaskNativeCreate", () => {
@@ -1257,7 +1403,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       boardAttention([task, waitingTask], [waitingSession], new Set(), now, false, [watchedRecord])
         .waiting,
     );
-    expect(expectedCount).toBe(2);
+    expect(expectedCount).toBe(1);
 
     mocks.fetch.mockImplementation(async (url: string) => {
       if (url.startsWith("/v1/me/tasks/attention")) {
@@ -1330,7 +1476,9 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       updated: "2026-12-07T01:00:00Z",
       "omnigent.ai:source": "native",
       "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
-      "omnigent.ai:workedBy": [{ session: "s-other-proj", from: "2026-12-07T00:00:00Z" }],
+      "omnigent.ai:workedBy": [
+        { session: "s-other-proj", from: "2026-12-07T00:00:00Z", to: "2026-12-07T00:30:00Z" },
+      ],
     };
     const tNorm: BoardTask = {
       uid: "norm",
@@ -1342,12 +1490,12 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     };
     const otherProjTask: BoardTask = {
       uid: "p2-wait",
-      title: "Other project waiting",
+      title: "Other project running",
       progress: "in-process",
       updated: "2026-12-07T08:00:00Z",
       "omnigent.ai:source": "native",
       "omnigent.ai:group": { id: "proj-2", name: "Other" },
-      "omnigent.ai:waiting": { on: "user", note: "Waiting on user" },
+      "omnigent.ai:workedBy": [{ session: "s-wait", from: "2026-12-07T08:00:00Z" }],
     };
     const sessionsById = new Map<string, BoardSession>([
       [
@@ -1358,10 +1506,10 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
         "s-wait",
         {
           id: "s-wait",
-          title: "Waiting worker",
-          status: "idle",
+          title: "Running worker",
+          status: "running",
+          liveness: "running",
           project_id: "proj-2",
-          pending_approval_ids: ["a-1"],
         },
       ],
     ]);
@@ -1399,53 +1547,884 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     expect(lanes[0].id).toBe(JSON.stringify(["project", "proj-2"]));
   });
 
-  it("creates a native task with real project group after clicking a project lane + button", async () => {
-    mocks.fetch.mockResolvedValue(
-      Response.json({
-        uid: "n-proj-1",
-        title: "Grouped from lane",
-        progress: "needs-action",
-        "omnigent.ai:source": "native",
-        "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
-      }),
-    );
+  it("creates a native task scoped to the selected project in the task tree", async () => {
+    const projectId = "proj-1";
     const seedTask: BoardTask = {
       uid: "seed",
       title: "Existing project task",
       progress: "in-process",
       updated: "2026-12-07T08:00:00Z",
       "omnigent.ai:source": "native",
-      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+      "omnigent.ai:project": projectId,
+      "omnigent.ai:group": { id: "CORE", name: "Omnigent Core" },
     };
+    mocks.fetch.mockImplementation(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/tree") {
+        return Response.json({
+          asOf: "2026-12-07T09:00:00Z",
+          openProject: projectId,
+          openGroup: null,
+          projects: [
+            {
+              key: projectId,
+              name: "Omnigent Core",
+              open: 1,
+              activeOpen: 1,
+              shelved: 0,
+              now: 1,
+              wait: 0,
+              run: 0,
+              nowComputed: true,
+              series: [
+                {
+                  id: "CORE",
+                  name: "Omnigent Core",
+                  open: 1,
+                  activeOpen: 1,
+                  shelved: 0,
+                  now: 1,
+                  wait: 0,
+                  run: 0,
+                },
+              ],
+            },
+          ],
+          seriesDone: null,
+        });
+      }
+      if (url.pathname === "/v1/me/tasks") {
+        return Response.json({ entries: [seedTask], updated: "2026-12-07T09:00:00Z" });
+      }
+      if (url.pathname === "/v1/me/tasks/native" && init?.method === "POST") {
+        return Response.json({
+          uid: "n-proj-1",
+          title: "Grouped from tree",
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:project": projectId,
+          "omnigent.ai:group": { id: projectId, name: "Omnigent Core" },
+        });
+      }
+      return Response.json({});
+    });
     renderWithQuery(
       <MemoryRouter>
-        <TaskBoardRoutes
-          tasks={[seedTask]}
-          sources={[{ id: "native", name: "Omnigent", source: null }]}
-          sessions={[]}
-          aliases={{}}
-          mode="project"
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
+        <TaskBoardRoutes sessions={[]} onSelect={() => {}} scheduled={[]} />
       </MemoryRouter>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "New task in Omnigent Core" }));
-    fireEvent.change(screen.getByLabelText("Quick add task"), {
-      target: { value: "Grouped from lane" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByText("Existing project task")).toBeTruthy();
+    const input = screen.getByLabelText("Quick add task");
+    fireEvent.change(input, { target: { value: "Grouped from tree" } });
+    fireEvent.submit(input.closest("form")!);
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
         "/v1/me/tasks/native",
         expect.objectContaining({
           method: "POST",
-          body: expect.stringContaining('"group":{"id":"proj-1","name":"Omnigent Core"}'),
+          body: expect.stringContaining('"project":"proj-1"'),
         }),
       ),
     );
+  });
+
+  it("shows live 20-column counters in TaskNativeCreate, blocks over-limit save, and submits key + new series", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-key-1",
+          title: String(postBody.title),
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:key": postBody.key,
+          "omnigent.ai:group": { id: "ser-1", name: postBody.series },
+        });
+      }
+      return Response.json({});
+    });
+
+    const onCreated = vi.fn();
+    renderWithQuery(<TaskNativeCreate sessions={[]} onCreated={onCreated} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "Keyed native task" },
+    });
+
+    const keyInput = screen.getByLabelText(/Key \(optional\)/);
+    fireEvent.change(keyInput, { target: { value: "网站首页改版第二阶段-导航" } });
+    expect(screen.getByTestId("native-create-key-counter")).toHaveTextContent("25 / 20 cols");
+    expect(screen.getByTestId("native-create-key-counter")).toHaveClass("is-over");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+
+    // Fix key to valid 6 cols and enter over-limit new series -> still blocked
+    fireEvent.change(keyInput, { target: { value: "WEB-12" } });
+    expect(screen.getByTestId("native-create-key-counter")).toHaveTextContent("6 / 20 cols");
+
+    fireEvent.change(screen.getByLabelText("Series (optional)"), {
+      target: { value: "__new" },
+    });
+    const seriesInput = screen.getByLabelText(/New series name/);
+    fireEvent.change(seriesInput, { target: { value: "任务看板重设计第四步骤" } });
+    expect(screen.getByTestId("native-create-series-counter")).toHaveTextContent("22 / 20 cols");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+
+    // Fix series to valid 8 cols -> submit succeeds with key + series
+    fireEvent.change(seriesInput, { target: { value: "网站改版" } });
+    expect(screen.getByTestId("native-create-series-counter")).toHaveTextContent("8 / 20 cols");
+    const submitBtn = screen.getByRole("button", { name: "Create task" });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(postBody).toMatchObject({
+      title: "Keyed native task",
+      key: "WEB-12",
+      series: "网站改版",
+    });
+  });
+
+  it("renames a native series inline with a 20-column counter", async () => {
+    let patchBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          project: "proj-1",
+          series_id: "ser-wide",
+          name: patchBody.name,
+          updated: 1,
+        });
+      }
+      return Response.json({});
+    });
+    renderWithQuery(
+      <TaskBoardSeriesRename
+        projectId="proj-1"
+        seriesId="ser-wide"
+        name="任务看板重设计第四步骤扩展"
+      />,
+    );
+    // The draft starts from the full name; over the limit, Save stays disabled.
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    const renameInput = screen.getByLabelText("Series name") as HTMLInputElement;
+    expect(renameInput.value).toBe("任务看板重设计第四步骤扩展");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(renameInput, { target: { value: "首页改版" } });
+    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(patchBody).toEqual({ project: "proj-1", series_id: "ser-wide", name: "首页改版" }),
+    );
+  });
+
+  it("keeps colons in the rename draft and targets the series' own project", async () => {
+    const patches: Record<string, unknown>[] = [];
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patches.push(body);
+        return Response.json({ ...body, updated: 1 });
+      }
+      return Response.json({});
+    });
+    renderWithQuery(<TaskBoardSeriesRename projectId="proj-a" seriesId="design" name="Web: API" />);
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    const renameInput = screen.getByLabelText("Series name") as HTMLInputElement;
+    expect(renameInput.value).toBe("Web: API");
+    fireEvent.change(renameInput, { target: { value: "Web: v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(patches).toEqual([{ project: "proj-a", series_id: "design", name: "Web: v2" }]),
+    );
+  });
+
+  it("submits existing native series by id only so stale form labels cannot undo a rename", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-existing-1",
+          title: postBody.title,
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:project": "proj-a",
+          "omnigent.ai:group": { id: "design", name: "Research" },
+        });
+      }
+      return Response.json({});
+    });
+    const existingTask: BoardTask = {
+      uid: "n-old",
+      title: "Existing",
+      progress: "needs-action",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-a",
+      "omnigent.ai:group": { id: "design", name: "Design" },
+    };
+    const onCreated = vi.fn();
+    renderWithQuery(
+      <TaskNativeCreate
+        sessions={[]}
+        tasks={[existingTask]}
+        defaultProjectId="proj-a"
+        onCreated={onCreated}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), { target: { value: "New task" } });
+    fireEvent.change(screen.getByLabelText(/Series/), { target: { value: "design" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    const submitted = postBody as Record<string, unknown> | null;
+    expect(submitted).toMatchObject({
+      title: "New task",
+      project: "proj-a",
+      group: { id: "design" },
+    });
+    expect((submitted?.group as Record<string, unknown> | undefined)?.name).toBeUndefined();
+  });
+
+  it("blocks keys exceeding 64 code points even within 20 display columns and sends project:null for no-project series", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-noproj-1",
+          title: postBody.title,
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:group": { id: "s-1", name: "无项目" },
+        });
+      }
+      return Response.json({});
+    });
+    const onCreated = vi.fn();
+    renderWithQuery(<TaskNativeCreate sessions={[]} tasks={[]} onCreated={onCreated} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "No project task" },
+    });
+    const keyInput = screen.getByLabelText(/Key \(optional\)/);
+    fireEvent.change(keyInput, { target: { value: `A${"\u0301".repeat(64)}` } });
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+    fireEvent.change(keyInput, { target: { value: "OK-1" } });
+    fireEvent.change(screen.getByLabelText(/Series/), { target: { value: "__new" } });
+    fireEvent.change(screen.getByLabelText(/New series name/), { target: { value: "无项目" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(postBody).toMatchObject({
+      title: "No project task",
+      project: null,
+      key: "OK-1",
+      series: "无项目",
+    });
+  });
+
+  it("ignores a late rename response after switching to another series' draft", async () => {
+    let resolveFirst!: (resp: Response) => void;
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({}));
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <TaskBoardSeriesRename projectId="proj-a" seriesId="design" name="Alpha Series" />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    fireEvent.change(screen.getByLabelText("Series name"), { target: { value: "Renamed A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // Switch to series B while A's PATCH is still in flight.
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <TaskBoardSeriesRename projectId="proj-b" seriesId="design" name="Beta Series" />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    fireEvent.change(screen.getByLabelText("Series name"), { target: { value: "Draft B" } });
+    resolveFirst(
+      Response.json({ project: "proj-a", series_id: "design", name: "Renamed A", updated: 1 }),
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText("Series name") as HTMLInputElement).value).toBe("Draft B"),
+    );
+  });
+});
+
+describe("D4 reminders: who/what/when/how and receipts", () => {
+  it("submits 4-part reminder (who, what, when, how, confirm window) and sends receipts", async () => {
+    const task = {
+      uid: "n-rem-1",
+      title: "Ship reminder receipts",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:owner": "session:sess-holder",
+      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+    } as BoardTask;
+    const sessions = [
+      {
+        id: "sess-holder",
+        title: "Holder session",
+        status: "idle" as const,
+        archived: false,
+        parent_session_id: "sess-parent",
+        project_id: "proj-1",
+      },
+      {
+        id: "sess-parent",
+        title: "Parent session",
+        status: "idle" as const,
+        archived: false,
+        project_id: "proj-1",
+      },
+    ];
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/v1/me/tasks/attention/item")) {
+        return Response.json({
+          ref: "native/n-rem-1",
+          star: 0,
+          star_actor: null,
+          star_at: null,
+          watch: false,
+          watch_reason: null,
+          expected_by: null,
+          snooze_until: null,
+          snooze_on_activity: false,
+          pinned_note: null,
+          pinned_actor: null,
+          checklist: [],
+          updated_at: null,
+          events: [],
+          effective_expected_by: null,
+        });
+      }
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: "sess-parent",
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url === "/v1/me/schedule/reminders" && init?.method === "POST") {
+        return Response.json({
+          reminder: {
+            id: "rem-new",
+            target: "coordinator:proj-1",
+            ref: "native/n-rem-1",
+            text: "Review results and close",
+            when: { every_minutes: 60 },
+            action: "review_close",
+            channel: "daily_digest",
+            confirm_after_minutes: 120,
+            condition_kind: null,
+            condition_ref: null,
+            next_due_at: 1800000000,
+            active: true,
+            created_actor: "user:local",
+            created_at: 1799990000,
+          },
+          merge_suggestions: [],
+        });
+      }
+      if (url === "/v1/me/schedule/reminders/receipt" && init?.method === "POST") {
+        return Response.json({
+          receipt: {
+            event_id: "rcpt-1",
+            reminder_id: "rem-existing",
+            delivery_id: "del-1",
+            ref: "native/n-rem-1",
+            status: "done",
+            actor: "user:local",
+            sender: "user:local",
+            time: 1800000100,
+            note: null,
+            snooze_until: null,
+            sender_notified: false,
+            snooze_delivery_id: null,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          target: null,
+          reminders: [
+            {
+              id: "rem-existing",
+              target: "session:sess-parent",
+              ref: "native/n-rem-1",
+              text: "Check build and close",
+              when: { every_minutes: 60 },
+              action: "review_close",
+              channel: "session_queue",
+              confirm_after_minutes: 120,
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: 1800000000,
+              active: true,
+              created_actor: "user:local",
+              created_at: 1799990000,
+              last_receipt: {
+                event_id: "rcpt-0",
+                delivery_id: "del-1",
+                status: "seen",
+                actor: "session:sess-parent",
+                time: 1799999000,
+                note: "Looking now",
+              },
+            },
+          ],
+          deliveries: [
+            {
+              id: "del-1",
+              target: "session:sess-parent",
+              kind: "reminder",
+              reminder_id: "rem-existing",
+              ref: "native/n-rem-1",
+              text: "[Review & close] Check build and close",
+              due_at: 1799998000,
+              window_at: 1799998000,
+              urgency: "normal",
+              mode: "wake",
+              state: "delivered",
+              attempts: 1,
+              delivered_at: 1799998100,
+              batch_id: "b1",
+              created_actor: "user:local",
+              created_at: 1799998000,
+            },
+          ],
+          items: [],
+          unconfirmed_deliveries: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<TaskAttentionBlocks task={task} sessions={sessions} />);
+
+    // Existing reminder displays recipient, action, channel, and receipt status.
+    const remRow = (await screen.findByText(/Check build and close/)).closest(".tb-attn-rem-item")!;
+    expect(remRow.textContent).toContain("Parent session");
+    expect(remRow.textContent).toContain("Review & close");
+    expect(remRow.textContent).toContain("Seen");
+
+    // Clicking Done receipt button posts receipt to /v1/me/schedule/reminders/receipt.
+    fireEvent.click(screen.getByRole("button", { name: "Mark reminder done" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/schedule/reminders/receipt",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            reminder_id: "rem-existing",
+            delivery_id: "del-1",
+            status: "done",
+          }),
+        }),
+      ),
+    );
+
+    // Fill 4-part reminder form: who = project coordinator, what = review_close, when = every 60, how = daily_digest, confirm = 120.
+    fireEvent.change(screen.getByLabelText("Remind who"), {
+      target: { value: "coordinator:proj-1" },
+    });
+    fireEvent.change(screen.getByLabelText("Reminder action"), {
+      target: { value: "review_close" },
+    });
+    fireEvent.change(screen.getByLabelText("Reminder schedule type"), {
+      target: { value: "every" },
+    });
+    fireEvent.change(screen.getByLabelText("Delivery channel"), {
+      target: { value: "daily_digest" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirmation deadline"), {
+      target: { value: "120" },
+    });
+    fireEvent.change(screen.getByLabelText("Reminder message"), {
+      target: { value: "Review results and close" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/schedule/reminders",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            target: "coordinator:proj-1",
+            text: "Review results and close",
+            when: { every_minutes: 60 },
+            ref: "native/n-rem-1",
+            action: "review_close",
+            channel: "daily_digest",
+            confirm_after_minutes: 120,
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("shows receipt badges and quick receipt actions in TaskScheduleList and surfaces unconfirmed reminders in boardAttention", async () => {
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/v1/me/schedule/reminders/receipt") && init?.method === "POST") {
+        return Response.json({
+          receipt: {
+            event_id: "rcpt-sched-1",
+            reminder_id: "rem-s1",
+            delivery_id: "del-s1",
+            status: "seen",
+            time: 1800000200,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          target: "session:sess-1",
+          reminders: [],
+          deliveries: [],
+          items: [
+            {
+              id: "del-s1",
+              origin: "attention_delivery",
+              kind: "reminder",
+              reminder_id: "rem-s1",
+              target: "session:sess-1",
+              ref: "native/n-1",
+              text: "Check rollout health",
+              action: "review_close",
+              channel: "session_queue",
+              receipt: {
+                event_id: "rcpt-miss-1",
+                delivery_id: "del-s1",
+                status: "unconfirmed",
+                time: 1800000100,
+              },
+              next_fire_at: 1800000000,
+              state: "pending",
+              can_merge: false,
+            },
+          ],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<TaskScheduleList sessionId="sess-1" />);
+    expect(await screen.findByText("Check rollout health")).toBeTruthy();
+    expect(screen.getByText("Review & close")).toBeTruthy();
+    expect(screen.getByText("Unconfirmed")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark reminder seen" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/schedule/reminders/receipt",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            delivery_id: "del-s1",
+            reminder_id: "rem-s1",
+            status: "seen",
+          }),
+        }),
+      ),
+    );
+
+    const task: BoardTask = {
+      uid: "n-1",
+      title: "Rollout task",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+    };
+    const attn = boardAttention([task], [], new Set(), Date.now(), false, []);
+    expect(attn.waiting).toEqual([]);
+  });
+
+  it("hides reminder receipt actions when only pending deliveries exist", async () => {
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/tasks/attention/item")) {
+        return Response.json({
+          ref: "native/n-pend",
+          star: 0,
+          star_actor: null,
+          star_at: null,
+          watch: false,
+          watch_reason: null,
+          expected_by: null,
+          snooze_until: null,
+          snooze_on_activity: false,
+          pinned_note: null,
+          pinned_actor: null,
+          checklist: [],
+          updated_at: null,
+          events: [],
+          effective_expected_by: null,
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          reminders: [
+            {
+              id: "rem-pending",
+              target: "user",
+              ref: "native/n-pend",
+              text: "Still queued",
+              when: { at: 1900000000 },
+              action: "review_close",
+              channel: "inbox",
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: 1900000000,
+              active: true,
+              created_actor: "user:local",
+              created_at: 1800000000,
+            },
+          ],
+          deliveries: [
+            {
+              id: "del-pending",
+              target: "user",
+              kind: "reminder",
+              reminder_id: "rem-pending",
+              ref: "native/n-pend",
+              text: "Still queued",
+              due_at: 1900000000,
+              window_at: 1900000000,
+              urgency: "normal",
+              mode: "wake",
+              state: "pending",
+              attempts: 0,
+              delivered_at: null,
+            },
+          ],
+          items: [],
+          unconfirmed_deliveries: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      return Response.json({});
+    });
+    const task: BoardTask = {
+      uid: "n-pend",
+      title: "Pending reminder task",
+      progress: "in-process",
+      "omnigent.ai:source": "native",
+    };
+    renderWithQuery(<TaskAttentionBlocks task={task} sessions={[]} />);
+    expect(await screen.findByText(/Still queued/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Mark reminder seen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Mark reminder done" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Snooze reminder 1 hour" })).toBeNull();
+  });
+
+  it("provides Resume, Shelve, and Close actions with Undo for native and reported stalled tasks", async () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return Response.json({});
+    });
+    const merged = {
+      waitKinds: [
+        {
+          id: "stall",
+          soft: true,
+          items: [
+            {
+              id: "stall:native:nat-1",
+              kind: "stall",
+              text: "Native stalled work",
+              task: {
+                source: "native",
+                uid: "nat-1",
+                key: "N-1",
+                title: "Native stalled work",
+                projectKey: "",
+                groupId: "",
+                progress: "in-process",
+                state: "stalled",
+                scheduled: false,
+                plannedAt: null,
+                liveSessions: [],
+                workedSessions: [],
+              },
+            },
+            {
+              id: "stall:tracker-a:rep-1",
+              kind: "stall",
+              text: "Reported stalled work",
+              task: {
+                source: "tracker-a",
+                uid: "rep-1",
+                key: "R-1",
+                title: "Reported stalled work",
+                projectKey: "",
+                groupId: "",
+                progress: "in-process",
+                state: "stalled",
+                scheduled: false,
+                plannedAt: null,
+                liveSessions: [],
+                workedSessions: [],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as MergedOverview;
+
+    const toasts: unknown[] = [];
+    const onToast = (event: Event) => {
+      toasts.push((event as CustomEvent<{ content: unknown }>).detail?.content);
+    };
+    window.addEventListener("omnigent:toast", onToast);
+    const onSelectTask = vi.fn();
+    try {
+      renderWithQuery(
+        <TaskBoardOverviewWaitDrawer
+          merged={merged}
+          filterKind="stall"
+          onClose={vi.fn()}
+          onSelectTask={onSelectTask}
+          onSelectSession={vi.fn()}
+        />,
+      );
+
+      const resumeButtons = screen.getAllByRole("button", { name: "Resume" });
+      fireEvent.click(resumeButtons[0]);
+      expect(onSelectTask).toHaveBeenCalledWith({ source: "native", uid: "nat-1" });
+
+      // Native task -> Shelve writes atomic shelved=true without clobbering existing keywords.
+      const shelveButtons = screen.getAllByRole("button", { name: "Shelve" });
+      fireEvent.click(shelveButtons[0]);
+      await waitFor(() =>
+        expect(calls).toContainEqual({
+          url: "/v1/me/tasks/native?uid=nat-1",
+          method: "PATCH",
+          body: { shelved: true },
+        }),
+      );
+
+      // Native shelve undo sends shelved=false.
+      await waitFor(() => expect(toasts.length).toBeGreaterThanOrEqual(1));
+      const { unmount } = render(toasts[toasts.length - 1] as React.ReactElement);
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      unmount();
+      await waitFor(() =>
+        expect(calls).toContainEqual({
+          url: "/v1/me/tasks/native?uid=nat-1",
+          method: "PATCH",
+          body: { shelved: false },
+        }),
+      );
+
+      // Reported task -> Close sets board_mark="closed" via attention endpoint without client hiding.
+      // closeButtons[0] is the drawer header Close button, [1] is nat-1, [2] is rep-1.
+      const closeButtons = screen.getAllByRole("button", { name: "Close" });
+      fireEvent.click(closeButtons[2]);
+      await waitFor(() =>
+        expect(calls).toContainEqual({
+          url: "/v1/me/tasks/attention/item?ref=tracker-a%2Frep-1",
+          method: "PATCH",
+          body: { board_mark: "closed" },
+        }),
+      );
+      expect(screen.getByText("Reported stalled work")).toBeInTheDocument();
+
+      // Shelve / Close stay hidden when native attention capability is disabled.
+      cleanup();
+      renderWithQuery(
+        <TaskBoardOverviewWaitDrawer
+          merged={merged}
+          filterKind="stall"
+          nativeAttentionOn={false}
+          onClose={vi.fn()}
+          onSelectTask={onSelectTask}
+          onSelectSession={vi.fn()}
+        />,
+      );
+      expect(screen.getAllByRole("button", { name: "Resume" })).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: "Shelve" })).toBeNull();
+      // Only the drawer header Close button remains (no stalled-item Close buttons).
+      expect(screen.getAllByRole("button", { name: "Close" })).toHaveLength(1);
+    } finally {
+      window.removeEventListener("omnigent:toast", onToast);
+    }
   });
 });

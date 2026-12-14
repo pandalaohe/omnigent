@@ -1,3 +1,5 @@
+import { StatusBlock, StatusDetails } from "@/components/StatusBlock";
+import { statusText as text } from "@/lib/statusFormat";
 import { useEffect } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
 
@@ -75,9 +77,16 @@ export function UsageBoardRoute({
     return (
       <div className="mx-auto w-full max-w-[720px] px-4 py-10 text-sm">
         <h1 className="mb-2 text-lg font-semibold">{t("serverOffTitle")}</h1>
-        <p className="text-muted-foreground">
-          {t("serverOffHint", { flag: "usage.enabled: false" })}
-        </p>
+        <StatusBlock
+          state="info"
+          title={t("boardTitle")}
+          metrics={[
+            [text("Service", "服务状态"), text("Disabled", "未启用")],
+            [text("Managed in", "设置位置"), text("Server settings", "服务器配置")],
+          ]}
+        >
+          <StatusDetails>{"usage.enabled: false"}</StatusDetails>
+        </StatusBlock>
       </div>
     );
   }

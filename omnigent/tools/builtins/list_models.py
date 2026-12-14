@@ -28,9 +28,9 @@ def requests_host_catalog(args: Mapping[str, object]) -> bool:
     Whether a call asks for a host's launch catalog instead of worker listings.
 
     :param args: Parsed tool arguments, e.g. ``{"host": "h1", "agent_id": "ag_1"}``.
-    :returns: ``True`` when ``host`` or ``agent_id`` is present and non-null.
+    :returns: ``True`` when a host-catalog argument is present and non-null.
     """
-    return args.get("host") is not None or args.get("agent_id") is not None
+    return any(args.get(key) is not None for key in ("host", "agent_id", "refresh"))
 
 
 class SysListModelsTool(Tool):
@@ -82,11 +82,13 @@ class SysListModelsTool(Tool):
             "harness, source, fetched_at, stale, error, models: [{id, "
             "provider, displayName, isDefault, hidden}]}: filter the rows "
             "by provider and name, then pass a row's 'id' verbatim as the "
-            "model for a session of that agent on that host. A native "
-            "Antigravity catalog starts a background refresh after expiry. "
-            "A slow refresh returns the last known rows. 'stale' "
-            "indicates a failed sync, an offline host, or an expired native "
-            "Antigravity catalog. 'fetched_at' is in Unix seconds."
+            "model for a session of that agent on that host. An expired "
+            "catalog on a connected host can refresh in the background. "
+            "Call again for the new rows, or pass 'refresh': true with "
+            "'host' and 'agent_id' to request a refresh and wait for its result. "
+            "'stale' indicates an expired catalog, a failed sync, or an offline host. "
+            "Failed refreshes keep the last known rows. After a refresh request times out, "
+            "list the catalog again to check for a newer result. 'fetched_at' is in Unix seconds."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -117,6 +119,13 @@ class SysListModelsTool(Tool):
                                 "Agent whose harness selects the catalog, "
                                 "e.g. an id from sys_agent_list. Pass "
                                 "together with host."
+                            ),
+                        },
+                        "refresh": {
+                            "type": "boolean",
+                            "description": (
+                                "Request a refresh for the specified host and agent's "
+                                "harness before returning its catalog."
                             ),
                         },
                     },

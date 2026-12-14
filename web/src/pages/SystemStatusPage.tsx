@@ -54,7 +54,15 @@ import {
 } from "@/hooks/useSystemStatus";
 import { Link, useSearchParams } from "@/lib/routing";
 import { relativeTime } from "@/lib/relativeTime";
-import { formatBytes } from "@/shell/fileStatusUtils";
+import {
+  StatusBadge,
+  StatusBlock,
+  StatusDetails,
+  type StatusMetric,
+} from "@/components/StatusBlock";
+import { StatusEntry } from "./SystemStatusEntries";
+import { statusText, statusBytes, statusDuration } from "@/lib/statusFormat";
+import { uiLanguage } from "@/lib/uiLanguage";
 import { cn } from "@/lib/utils";
 
 function formatPct(value: number, digits = 1): string {
@@ -68,17 +76,18 @@ function formatLoad(load1: number | null): string {
   return load1 === null ? "No reading" : load1.toFixed(1);
 }
 
-/** Format GPU VRAM in GB when >= 1 GiB total, else MB. */
+/** Use one binary unit for both VRAM readings. */
 function formatVram(usedMb: number, totalMb: number): string {
   if (totalMb >= 1024) {
-    return `${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GB`;
+    return `${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GiB`;
   }
-  return `${Math.round(usedMb)} / ${Math.round(totalMb)} MB`;
+  return `${Math.round(usedMb)} / ${Math.round(totalMb)} MiB`;
 }
 
 function formatUptime(startedAt: number | null | undefined, nowS: number): string {
   if (startedAt === null || startedAt === undefined) return "—";
   const seconds = nowS - startedAt;
+  if (uiLanguage === "zh-CN") return seconds < 60 ? "不足 1 分钟" : statusDuration(seconds);
   if (seconds >= 86_400) {
     return `${Math.floor(seconds / 86_400)}d ${Math.floor((seconds % 86_400) / 3_600)}h`;
   }
@@ -97,6 +106,7 @@ function isStale(sampledAtMs: number, staleAfterS: number, nowMs: number): boole
 /** Coarse sample-age label: seconds under a minute, then minutes, then hours. */
 function formatAge(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
+  if (uiLanguage === "zh-CN" || total >= 86400) return statusDuration(total);
   if (total < 60) return `${total} s`;
   if (total < 3600) return `${Math.floor(total / 60)} min`;
   return `${Math.floor(total / 3600)} h`;
@@ -104,6 +114,7 @@ function formatAge(seconds: number): string {
 
 /** Coarse elapsed-span label for sparkline axes; never reads "0 min". */
 function formatSpan(seconds: number): string {
+  if (uiLanguage === "zh-CN") return statusDuration(Math.max(60, Math.floor(seconds / 60) * 60));
   if (seconds >= 3600) return `${Math.floor(seconds / 3600)} h`;
   return `${Math.max(1, Math.floor(seconds / 60))} min`;
 }
@@ -121,15 +132,29 @@ function useSecondTick(): number {
 // The OS process name is "python" for most rows; show the role instead so the
 // daemon, zygote, runner, harness and tmux rows stay distinguishable.
 const PROCESS_ROLE_LABELS: Record<string, string> = {
-  daemon: "host daemon",
-  zygote: "runner zygote",
-  runner: "runner",
-  harness: "harness",
+  daemon: statusText("host daemon", "主机守护进程"),
+  zygote: statusText("runner zygote", "运行器父进程"),
+  runner: statusText("runner", "运行器"),
+  harness: statusText("harness", "执行环境"),
   tmux: "tmux",
 };
 
 function processLabel(row: SystemProcessRow): string {
-  return PROCESS_ROLE_LABELS[row.role] ?? row.name;
+  return (
+    PROCESS_ROLE_LABELS[row.role] ??
+    (uiLanguage === "zh-CN"
+      ? row.name.replace(/^(\d+) other processes$/, "其他 $1 个进程")
+      : row.name)
+  );
+}
+
+function ReadingPair({ name, children }: { name: string; children: ReactNode }) {
+  return (
+    <span className="flex flex-wrap justify-between gap-x-1 py-0.5">
+      <span>{name}</span>
+      <span className="font-medium text-foreground tabular-nums">{children}</span>
+    </span>
+  );
 }
 
 function Metric({
@@ -139,19 +164,19 @@ function Metric({
   alert,
 }: {
   label: string;
-  value: string;
-  detail?: string;
+  value: ReactNode;
+  detail?: ReactNode;
   /** The alert line that governs this metric, when it has one. */
   alert?: ReactNode;
 }) {
   return (
-    <div className="min-w-0">
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/40 p-2.5 wrap-anywhere">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="text-ui font-semibold tabular-nums">{value}</dd>
+      <dd className="text-base font-semibold tabular-nums">{value}</dd>
       {detail !== undefined && (
         <dd className="text-xs break-words text-muted-foreground">{detail}</dd>
       )}
-      {alert}
+      {alert && <dd className="mt-auto border-t pt-1">{alert}</dd>}
     </div>
   );
 }
@@ -348,25 +373,17 @@ function MetricAlert({
   );
 }
 
-const STATE_STYLES: Record<SystemHostState, string> = {
-  online: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
-  offline: "bg-muted text-muted-foreground",
-  needs_update: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-};
-
-const STATE_LABELS: Record<SystemHostState, string> = {
-  online: "Online",
-  offline: "Offline",
-  needs_update: "Needs update",
-};
-
 function StatePill({ state }: { state: SystemHostState }) {
+  const labels = {
+    online: statusText("Online", "在线"),
+    offline: statusText("Offline", "离线"),
+    needs_update: statusText("Needs update", "待更新"),
+  };
   return (
-    <span
-      className={cn("rounded-full px-2 py-0.5 text-xs font-medium", STATE_STYLES[state])}
-      data-testid={`host-state-${state}`}
-    >
-      {STATE_LABELS[state]}
+    <span data-testid={`host-state-${state}`}>
+      <StatusBadge state={state === "online" ? "ok" : state === "offline" ? "unknown" : "warn"}>
+        {labels[state]}
+      </StatusBadge>
     </span>
   );
 }
@@ -399,7 +416,12 @@ function Freshness({
         stale ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground",
       )}
     >
-      {stale ? `Stale — last sample ${formatAge(age)} ago` : `Updated ${formatAge(age)} ago`}
+      {stale
+        ? statusText(
+            `Stale — last sample ${formatAge(age)} ago`,
+            `读数过期 · ${formatAge(age)}前采样`,
+          )
+        : statusText(`Updated ${formatAge(age)} ago`, `${formatAge(age)}前更新`)}
     </span>
   );
 }
@@ -414,8 +436,11 @@ function SparklineAxis({ firstT, nowMs }: { firstT: number; nowMs: number }) {
       className="mt-1 flex justify-between text-[10px] text-muted-foreground"
       data-testid="sparkline-axis"
     >
-      <span>{formatSpan(nowMs / 1000 - firstT)} ago</span>
-      <span>now</span>
+      <span>
+        {formatSpan(nowMs / 1000 - firstT)}
+        {statusText(" ago", "前")}
+      </span>
+      <span>{statusText("now", "现在")}</span>
     </div>
   );
 }
@@ -423,6 +448,38 @@ function SparklineAxis({ firstT, nowMs }: { firstT: number; nowMs: number }) {
 /** Session title when the sidebar has loaded the row, else the raw id. */
 function sessionLabel(sessionId: string, sessionTitles: Map<string, string>): string {
   return sessionTitles.get(sessionId) || sessionId;
+}
+
+function findingMetrics(finding: SystemStatusFinding): StatusMetric[] {
+  const above = finding.detail.match(
+    /^(?:cpu|memory|disk) above ([\d.]+)%(?: for (\d+) minutes)?$/i,
+  );
+  if (above) {
+    const metrics: StatusMetric[] = [[statusText("Threshold", "告警线"), above[1] + "%"]];
+    if (above[2])
+      metrics.push([statusText("Duration", "持续"), statusDuration(Number(above[2]) * 60)]);
+    return metrics;
+  }
+  const compare = finding.detail.match(/^CPU ([\d.]+)% > ([\d.]+)% for (\d+) min$/);
+  if (compare)
+    return [
+      [statusText("Current", "当前"), compare[1] + "%"],
+      [statusText("Threshold", "告警线"), compare[2] + "%"],
+      [statusText("Duration", "持续"), statusDuration(Number(compare[3]) * 60)],
+    ];
+  const offline = finding.detail.match(/^offline for (\d+)s with (\d+) runner\(s\)$/);
+  if (offline)
+    return [
+      [statusText("Offline", "离线时长"), statusDuration(Number(offline[1]))],
+      [statusText("Runners", "运行器"), offline[2]],
+    ];
+  const failed = finding.detail.match(/^([\d.]+)% of (\d+) requests failed$/);
+  return failed
+    ? [
+        [statusText("Failure rate", "失败率"), failed[1] + "%"],
+        [statusText("Requests", "请求总数"), failed[2]],
+      ]
+    : [];
 }
 
 function FindingsBanner({
@@ -434,54 +491,40 @@ function FindingsBanner({
   hostNames: Map<string, string>;
   sessionTitles: Map<string, string>;
 }) {
-  if (findings.length === 0) {
-    return (
-      <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-ui text-emerald-700 dark:text-emerald-400">
-        <span className="size-2 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
-        All systems normal.
-      </div>
-    );
-  }
+  if (!findings.length)
+    return <StatusBadge state="ok">{statusText("No monitor alerts", "监控项无告警")}</StatusBadge>;
+  const names: Record<string, string> = {
+    cpu: "CPU",
+    mem: statusText("Memory", "内存"),
+    disk: statusText("Disk", "磁盘"),
+    "5xx": statusText("Request failures", "请求失败"),
+    offline: statusText("Offline", "离线"),
+  };
   return (
-    <div className="flex flex-col gap-2">
-      <ul className="flex flex-col gap-2" data-testid="system-status-findings">
-        {findings.map((finding) => (
-          <li
-            key={finding.id}
-            className={cn(
-              "flex items-start gap-2 rounded-lg border px-3 py-2 text-ui",
-              finding.level === "red"
-                ? "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400"
-                : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
-            )}
+    <ul className="flex flex-col gap-2" data-testid="system-status-findings">
+      {findings.map((finding) => (
+        <li key={finding.id}>
+          <StatusBlock
+            title={
+              (finding.target === "server"
+                ? statusText("Server", "服务器")
+                : (hostNames.get(finding.target) ?? finding.target)) +
+              " · " +
+              (names[finding.kind] ?? statusText("Monitor", "监控"))
+            }
+            state={finding.level === "red" ? "alert" : "warn"}
+            metrics={findingMetrics(finding)}
           >
-            <span
-              className={cn(
-                "mt-1 size-2 shrink-0 rounded-full",
-                finding.level === "red" ? "bg-red-500" : "bg-amber-500",
-              )}
-              aria-hidden="true"
-            />
-            <span className="min-w-0">
-              <span className="font-medium">
-                {finding.target === "server"
-                  ? "Server"
-                  : (hostNames.get(finding.target) ?? finding.target)}
-              </span>{" "}
-              {finding.detail}
-              {finding.top_session !== null && (
-                <>
-                  {" · "}
-                  <Link to={`/c/${finding.top_session}`} className="underline">
-                    {sessionLabel(finding.top_session, sessionTitles)}
-                  </Link>
-                </>
-              )}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
+            {finding.top_session !== null && (
+              <Link to={`/c/${finding.top_session}`} className="underline">
+                {sessionLabel(finding.top_session, sessionTitles)}
+              </Link>
+            )}
+            <StatusDetails>{finding.detail}</StatusDetails>
+          </StatusBlock>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -521,6 +564,23 @@ function HealthCheckNoticeBox({ notice }: { notice: HealthCheckNotice }) {
   );
 }
 
+const PRESSURE_LABELS = {
+  none: statusText("None", "无"),
+  warn: statusText("Warn", "注意"),
+  critical: statusText("Critical", "严重"),
+  unknown: statusText("Unknown", "未知"),
+};
+
+function filterActiveStatusEntries(
+  entries: SystemHostStatusEntry[] | undefined,
+  nowMs: number,
+): SystemHostStatusEntry[] {
+  return (entries ?? []).filter((entry) => {
+    const expiresMs = Date.parse(entry.expires_at);
+    return Number.isFinite(expiresMs) && expiresMs > nowMs;
+  });
+}
+
 function ServerCard({
   server,
   threshold,
@@ -535,89 +595,247 @@ function ServerCard({
 }) {
   const history = useSystemHistory("server");
   const point = server.last_point;
+  const machine = server.machine ?? null;
   const entries = history.data ?? [];
   const cpuCount = server.cpu_count && server.cpu_count > 0 ? server.cpu_count : null;
   const coreLabel =
-    cpuCount === null ? undefined : `${cpuCount} ${cpuCount === 1 ? "core" : "cores"}`;
+    cpuCount === null
+      ? undefined
+      : statusText(`${cpuCount} ${cpuCount === 1 ? "core" : "cores"}`, `${cpuCount} 核`);
   const chartThreshold = cpuCount === null ? null : threshold;
   const cpuScale = cpuCount ?? 1;
-  const points = entries.map((entry) => ("cpu" in entry ? entry.cpu / cpuScale : entry.cpu_avg));
+  const points = entries.map((entry) => {
+    if ("machine_cpu_pct" in entry && typeof entry.machine_cpu_pct === "number") {
+      return entry.machine_cpu_pct;
+    }
+    return "cpu" in entry ? entry.cpu / cpuScale : entry.cpu_avg;
+  });
   const firstEntry = entries[0];
   const failureRate = point !== null && point.req > 0 ? (point.err / point.req) * 100 : null;
-  const stale = point !== null && isStale(point.t * 1000, SERVER_STALE_AFTER_S, nowMs);
+  const machineSampledAtMs =
+    machine?.sampled_at !== null && machine?.sampled_at !== undefined
+      ? Date.parse(machine.sampled_at)
+      : Number.NaN;
+  const sampledAtMs = Number.isFinite(machineSampledAtMs)
+    ? machineSampledAtMs
+    : point !== null
+      ? point.t * 1000
+      : Number.NaN;
+  const stale = Number.isFinite(sampledAtMs) && isStale(sampledAtMs, SERVER_STALE_AFTER_S, nowMs);
+  const activeStatusEntries = filterActiveStatusEntries(server.status_entries, nowMs);
+  const machineCpuPct = machine?.cpu_pct ?? null;
+  const memAvail = machine?.mem_available ?? null;
+  const memTotal = machine?.mem_total ?? null;
+  const swapUsed = machine?.swap_used ?? null;
+  const swapTotal = machine?.swap_total ?? null;
+  const swapoutPerS = machine?.swapout_per_s ?? null;
+  const pressure = machine?.memory_pressure ?? null;
+  const load1 = machine?.load1 ?? point?.load1 ?? null;
+  const loadPerCore =
+    machine?.load_per_core ?? (load1 !== null && cpuCount !== null ? load1 / cpuCount : null);
+  const processCpuDetail =
+    point === null ? undefined : (
+      <>
+        {cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT && (
+          <StatusBadge state="warn">
+            {statusText("Near one core's limit", "接近单核上限")}
+          </StatusBadge>
+        )}
+        {cpuCount === null && machineCpuPct === null ? (
+          statusText("of one core", "按单核计算")
+        ) : (
+          <ReadingPair name={statusText("Process", "进程占用")}>
+            {(point.cpu / 100).toFixed(1)}
+            {cpuCount === null
+              ? statusText(" cores", " 核")
+              : " / " + cpuCount + statusText(" cores", " 核")}
+          </ReadingPair>
+        )}
+      </>
+    );
+  const pressureDetail =
+    pressure &&
+    typeof pressure.psi_some_avg60 === "number" &&
+    typeof pressure.psi_full_avg60 === "number" ? (
+      <>
+        <ReadingPair name={statusText("Some stalled", "部分阻塞")}>
+          {formatPct(pressure.psi_some_avg60)}
+        </ReadingPair>
+        <ReadingPair name={statusText("All stalled", "全部阻塞")}>
+          {formatPct(pressure.psi_full_avg60)}
+        </ReadingPair>
+        <span className="mt-1 block border-t pt-1">
+          {statusText("Last 60 seconds", "过去 60 秒")}
+        </span>
+      </>
+    ) : undefined;
   return (
     <section className="rounded-lg border bg-card p-4" data-testid="system-status-server-card">
-      <div className="mb-3 flex items-center gap-2">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
         <h2 className="text-ui font-semibold">Server</h2>
-        <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-          Online
-        </span>
-        {point !== null && (
-          <Freshness
-            sampledAtMs={point.t * 1000}
-            staleAfterS={SERVER_STALE_AFTER_S}
-            nowMs={nowMs}
-          />
+        <StatePill state="online" />
+        {Number.isFinite(sampledAtMs) && (
+          <Freshness sampledAtMs={sampledAtMs} staleAfterS={SERVER_STALE_AFTER_S} nowMs={nowMs} />
         )}
       </div>
-      {point === null ? (
+      {point === null && machine === null ? (
         <p className="text-sm text-muted-foreground">Waiting for the first metrics tick.</p>
       ) : (
         <>
-          <dl className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3 lg:grid-cols-4">
-            <Metric
-              label="CPU"
-              value={formatPct(point.cpu / cpuScale)}
-              detail={
-                (coreLabel === undefined
-                  ? "of one core"
-                  : `${(point.cpu / 100).toFixed(1)} of ${coreLabel}`) +
-                (cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT ? " · one core's limit" : "")
-              }
-              alert={
-                settings !== null ? (
-                  <MetricAlert
-                    field="cpu_pct"
-                    threshold={settings.cpu_pct}
-                    sustainMinutes={settings.cpu_sustain_min}
-                  />
-                ) : undefined
-              }
-            />
-            <Metric
-              label="Memory"
-              value={formatBytes(point.rss)}
-              alert={
-                settings !== null ? (
-                  <MetricAlert field="mem_pct" threshold={settings.mem_pct} />
-                ) : undefined
-              }
-            />
-            <Metric
-              label="Disk"
-              value={formatPct(point.disk_pct)}
-              alert={
-                settings !== null ? (
-                  <MetricAlert field="disk_pct" threshold={settings.disk_pct} />
-                ) : undefined
-              }
-            />
-            <Metric
-              label="5xx failure rate"
-              value={failureRate === null ? "No requests" : formatPct(failureRate)}
-              alert={
-                settings !== null ? (
-                  <MetricAlert field="server_5xx_pct" threshold={settings.server_5xx_pct} />
-                ) : undefined
-              }
-            />
+          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {(machineCpuPct !== null || point !== null) && (
+              <Metric
+                label={
+                  machineCpuPct !== null
+                    ? statusText("Machine CPU", "整机 CPU")
+                    : statusText("Process CPU", "进程 CPU")
+                }
+                value={
+                  machineCpuPct !== null
+                    ? formatPct(machineCpuPct)
+                    : formatPct((point?.cpu ?? 0) / cpuScale)
+                }
+                detail={processCpuDetail}
+                alert={
+                  settings !== null ? (
+                    <MetricAlert
+                      field="cpu_pct"
+                      threshold={settings.cpu_pct}
+                      sustainMinutes={settings.cpu_sustain_min}
+                    />
+                  ) : undefined
+                }
+              />
+            )}
+            {(memAvail !== null && memTotal !== null && memTotal > 0) || point !== null ? (
+              <Metric
+                label={
+                  memAvail !== null && memTotal !== null && memTotal > 0
+                    ? statusText("Free memory", "可用内存")
+                    : statusText("Process RSS", "进程常驻内存")
+                }
+                value={
+                  memAvail !== null && memTotal !== null && memTotal > 0
+                    ? statusBytes(memAvail)
+                    : statusBytes(point?.rss ?? 0)
+                }
+                detail={
+                  memAvail !== null && memTotal !== null && memTotal > 0 ? (
+                    <>
+                      <ReadingPair name={statusText("Total", "总量")}>
+                        {statusBytes(memTotal)}
+                      </ReadingPair>
+                      {point !== null && (
+                        <ReadingPair name={statusText("Process RSS", "进程常驻")}>
+                          {statusBytes(point.rss)}
+                        </ReadingPair>
+                      )}
+                    </>
+                  ) : undefined
+                }
+                alert={
+                  settings !== null ? (
+                    <MetricAlert field="mem_pct" threshold={settings.mem_pct} />
+                  ) : undefined
+                }
+              />
+            ) : null}
+            {machine !== null && (swapTotal !== null || swapUsed !== null) && (
+              <Metric
+                label={statusText("Swap used", "已用交换空间")}
+                value={
+                  swapTotal === 0
+                    ? statusText("None", "无")
+                    : swapUsed === null
+                      ? "—"
+                      : statusBytes(swapUsed)
+                }
+                detail={
+                  <>
+                    {swapTotal !== null && swapTotal > 0 && (
+                      <ReadingPair name={statusText("Total", "总量")}>
+                        {statusBytes(swapTotal)}
+                      </ReadingPair>
+                    )}
+                    {swapoutPerS !== null && (
+                      <ReadingPair name={statusText("Swap out", "换出")}>
+                        {statusBytes(Math.round(swapoutPerS))}
+                        {statusText("/s", "/秒")}
+                      </ReadingPair>
+                    )}
+                  </>
+                }
+              />
+            )}
+            {pressure !== null && (
+              <Metric
+                label="Memory pressure"
+                value={
+                  <StatusBadge
+                    state={
+                      pressure.grade === "none"
+                        ? "ok"
+                        : pressure.grade === "critical"
+                          ? "alert"
+                          : pressure.grade
+                    }
+                  >
+                    {PRESSURE_LABELS[pressure.grade]}
+                  </StatusBadge>
+                }
+                detail={pressureDetail}
+              />
+            )}
+            {point !== null && (
+              <Metric
+                label="Disk"
+                value={formatPct(point.disk_pct)}
+                alert={
+                  settings !== null ? (
+                    <MetricAlert field="disk_pct" threshold={settings.disk_pct} />
+                  ) : undefined
+                }
+              />
+            )}
+            {point !== null && (
+              <Metric
+                label="5xx failure rate"
+                value={failureRate === null ? "No requests" : formatPct(failureRate)}
+                alert={
+                  settings !== null ? (
+                    <MetricAlert field="server_5xx_pct" threshold={settings.server_5xx_pct} />
+                  ) : undefined
+                }
+              />
+            )}
             <Metric
               label="Load"
-              value={formatLoad(point.load1)}
-              detail={point.load1 !== null ? coreLabel : undefined}
+              value={
+                machine !== null && loadPerCore !== null && load1 !== null
+                  ? loadPerCore.toFixed(2) + statusText(" / core", " / 核")
+                  : formatLoad(load1)
+              }
+              detail={
+                machine !== null && loadPerCore !== null && load1 !== null ? (
+                  <ReadingPair name={statusText("Total load", "总负载")}>
+                    {load1.toFixed(1)}
+                  </ReadingPair>
+                ) : load1 !== null ? (
+                  coreLabel
+                ) : undefined
+              }
             />
-            <Metric label="In-flight requests" value={String(point.in_flight)} />
-            <Metric label="Open connections" value={String(point.websockets)} />
+            {point !== null && (
+              <Metric
+                label="In-flight requests"
+                value={String(point.in_flight)}
+                detail={
+                  <ReadingPair name={statusText("Open connections", "打开的连接")}>
+                    {point.websockets}
+                  </ReadingPair>
+                }
+              />
+            )}
           </dl>
           {points.length > 0 && firstEntry !== undefined && (
             <>
@@ -635,6 +853,13 @@ function ServerCard({
             </>
           )}
         </>
+      )}
+      {activeStatusEntries.length > 0 && (
+        <HostStatusEntries
+          entries={activeStatusEntries}
+          nowMs={nowMs}
+          testIdPrefix="server-status"
+        />
       )}
     </section>
   );
@@ -698,7 +923,7 @@ function ProcessRows({
       {nodes.map((node) => (
         <Fragment key={node.key}>
           <tr data-depth={depth}>
-            <td className="py-1 pr-3" style={{ paddingLeft: `${depth * 16 + 4}px` }}>
+            <td className="py-1 pr-3" style={{ paddingLeft: `min(35%, ${depth * 16 + 4}px)` }}>
               <span
                 className="block truncate font-mono text-xs"
                 title={
@@ -724,12 +949,19 @@ function ProcessRows({
               )}
             </td>
             <td className="py-1 pr-3 text-right whitespace-nowrap tabular-nums">
+              <span className="block text-muted-foreground @[28rem]:hidden">CPU</span>
               {formatPct(node.cpu)}
             </td>
             <td className="py-1 pr-3 text-right whitespace-nowrap tabular-nums">
-              {formatBytes(node.rss)}
+              <span className="block text-muted-foreground @[28rem]:hidden">
+                {statusText("Memory", "内存")}
+              </span>
+              {statusBytes(node.rss)}
             </td>
-            <td className="py-1 text-right whitespace-nowrap tabular-nums">
+            <td className="py-1 text-right tabular-nums">
+              <span className="block text-muted-foreground @[28rem]:hidden">
+                {statusText("Uptime", "运行时间")}
+              </span>
               {formatUptime(node.row.started_at, nowS)}
             </td>
           </tr>
@@ -759,14 +991,17 @@ const ProcessTree = memo(function ProcessTree({
 }) {
   const roots = buildProcessTree(processes);
   return (
-    <div className="max-h-80 overflow-auto" data-testid="process-tree-scroll">
-      <table className="w-full table-fixed" data-testid="process-tree">
+    <div className="@container max-h-80 overflow-auto" data-testid="process-tree-scroll">
+      <table
+        className="w-full table-fixed @max-[28rem]:block @max-[28rem]:[&_colgroup]:hidden @max-[28rem]:[&_thead]:sr-only @max-[28rem]:[&_tbody]:block @max-[28rem]:[&_tr]:grid @max-[28rem]:[&_tr]:grid-cols-6 @max-[28rem]:[&_td]:col-span-2 @max-[28rem]:[&_td]:min-w-0 @max-[28rem]:[&_td:nth-child(-n+2)]:col-span-3 @max-[28rem]:[&_td]:pr-1 @max-[28rem]:[&_td]:whitespace-normal @max-[28rem]:[&_td]:text-xs"
+        data-testid="process-tree"
+      >
         <colgroup>
           <col />
           <col />
           <col className="w-14" />
-          <col className="w-16" />
-          <col className="w-14" />
+          <col className="w-20" />
+          <col className="w-24" />
         </colgroup>
         <thead>
           <tr className="text-xs text-muted-foreground">
@@ -801,13 +1036,13 @@ const LOAD_LEVEL_LABELS: Record<SystemHostLoadLevel, string> = {
   unknown: "Incomplete data",
 };
 
-const LOAD_LEVEL_STYLES: Record<SystemHostLoadLevel, { dot: string; text: string }> = {
-  spare: { dot: "bg-emerald-500", text: "text-emerald-700 dark:text-emerald-400" },
-  normal: { dot: "bg-muted-foreground", text: "text-foreground" },
-  heavy_hold: { dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" },
-  new_session_hold: { dot: "bg-red-500", text: "text-red-700 dark:text-red-400" },
-  unknown: { dot: "bg-muted-foreground/40", text: "text-muted-foreground" },
-};
+const LOAD_LEVEL_STATES = {
+  spare: "ok",
+  normal: "ok",
+  heavy_hold: "warn",
+  new_session_hold: "alert",
+  unknown: "unknown",
+} as const;
 
 const ESTIMATE_TITLE =
   "Estimated: this system has no native load average, so the load counts waiting threads plus the busy share of the cores.";
@@ -1273,10 +1508,10 @@ function HostLoad({
   nowMs: number;
   fresh: boolean;
 }) {
-  const level = host.level ?? "unknown";
+  const level = fresh ? (host.level ?? "unknown") : "unknown";
   const basis: SystemHostLoadBasis = host.level_basis === "cpu" ? "cpu" : "load";
   const isCpu = basis === "cpu";
-  const style = LOAD_LEVEL_STYLES[host.state === "needs_update" ? "unknown" : level];
+  const tone = host.state === "needs_update" ? "warn" : LOAD_LEVEL_STATES[level];
   const perCore = host.load_per_core ?? null;
   const loadEquiv = host.load_equiv ?? null;
   const cpu60s = host.cpu_pct?.["60s"] ?? host.last_snapshot?.machine.cpu_pct_60s ?? null;
@@ -1294,7 +1529,10 @@ function HostLoad({
     Number.isFinite(levelSinceMs) && host.state !== "needs_update" && !readingExpired;
   const busiest = fresh ? (host.busiest_process ?? null) : null;
   return (
-    <div className="mt-3" data-testid={`host-load-${host.host_id}`}>
+    <div
+      className="mt-3 rounded-lg border p-2.5 wrap-anywhere"
+      data-testid={`host-load-${host.host_id}`}
+    >
       <div className="text-xs text-muted-foreground">Load</div>
       <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-ui">
         {isCpu ? (
@@ -1302,11 +1540,13 @@ function HostLoad({
             {cpu60s === null ? (
               <span className="text-muted-foreground">No CPU reading</span>
             ) : (
-              <span className="font-semibold tabular-nums">CPU 60s {formatPct(cpu60s)}</span>
+              <span className="font-semibold tabular-nums">
+                {statusText("CPU 60s", "CPU · 1 分钟")} {formatPct(cpu60s)}
+              </span>
             )}
             {cores !== null && (
               <span className="text-muted-foreground tabular-nums" data-testid="host-load-cores">
-                ({cores} {cores === 1 ? "core" : "cores"})
+                ({cores} {statusText(cores === 1 ? "core" : "cores", "核")})
               </span>
             )}
           </>
@@ -1315,7 +1555,10 @@ function HostLoad({
             {perCore === null ? (
               <span className="text-muted-foreground">No reading per core</span>
             ) : (
-              <span className="font-semibold tabular-nums">{perCore.toFixed(2)} per core</span>
+              <span className="font-semibold tabular-nums">
+                {perCore.toFixed(2)}
+                {statusText(" per core", " / 核")}
+              </span>
             )}
             {loadEquiv !== null && cores !== null && (
               <span
@@ -1323,19 +1566,19 @@ function HostLoad({
                 title={host.estimate ? ESTIMATE_TITLE : undefined}
                 data-testid="host-load-equiv"
               >
-                ({host.estimate ? "est. " : ""}
-                {loadEquiv.toFixed(1)} / {cores} cores)
+                ({host.estimate ? statusText("est. ", "估算 ") : ""}
+                {loadEquiv.toFixed(1)} / {cores}
+                {statusText(" cores", " 核")})
               </span>
             )}
           </>
         )}
         <span
-          className={cn("inline-flex items-center gap-1.5 font-medium", style.text)}
+          className="min-w-0"
           data-testid="host-load-level"
           data-level={host.state === "needs_update" ? "needs_update" : level}
         >
-          <span className={cn("size-2 shrink-0 rounded-full", style.dot)} aria-hidden="true" />
-          {hostLoadLevelLabel(host, level)}
+          <StatusBadge state={tone}>{hostLoadLevelLabel(host, level)}</StatusBadge>
         </span>
         {showSince && (
           <span
@@ -1343,7 +1586,8 @@ function HostLoad({
             data-testid="host-load-since"
             title={new Date(levelSinceMs).toLocaleString()}
           >
-            · for {formatAge((nowMs - levelSinceMs) / 1000)}
+            {statusText("for ", "已持续 ")}
+            {formatAge((nowMs - levelSinceMs) / 1000)}
           </span>
         )}
       </div>
@@ -1357,8 +1601,18 @@ function HostLoad({
           data-saturated={busiest.saturated ? "true" : "false"}
           title="CPU of the busiest Omnigent process, where 100% is one full core. A whole-machine average hides one process at its core's limit."
         >
-          Busiest process {busiest.name} {formatPct(busiest.cpu_pct, 0)} of one core
-          {busiest.saturated ? " · at its limit" : ""}
+          <span className="mr-1">
+            {statusText("Busiest process", "最忙进程")} {busiest.name}
+          </span>{" "}
+          <span className="mr-1">
+            {formatPct(busiest.cpu_pct, 0)}
+            {statusText(" of one core", " / 单核")}
+          </span>
+          {busiest.saturated && (
+            <StatusBadge state="warn">
+              {statusText("Near one core's limit", "接近单核上限")}
+            </StatusBadge>
+          )}
         </p>
       )}
       {lines !== undefined && (
@@ -1373,11 +1627,16 @@ function HostLoad({
           />
           {queued > 0 && (
             <p
-              className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+              className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
               data-testid="host-load-queued"
             >
-              {queued === 1 ? "1 child session queued" : `${queued} child sessions queued`} until
-              this host drops below No new session
+              <StatusBadge state="warn">
+                {statusText(
+                  queued === 1 ? "1 child session queued" : `${queued} child sessions queued`,
+                  `${queued} 个子会话排队`,
+                )}
+              </StatusBadge>{" "}
+              {statusText("until this host drops below No new session", "负载低于新会话阈值后启动")}
             </p>
           )}
         </>
@@ -1386,47 +1645,29 @@ function HostLoad({
   );
 }
 
-/** Generic host-status hook rows relayed verbatim as plain text. */
+/** The original writer text remains available in each disclosure. */
 function HostStatusEntries({
   entries,
   nowMs,
+  testIdPrefix = "host-status",
 }: {
   entries: SystemHostStatusEntry[];
   nowMs: number;
+  testIdPrefix?: "host-status" | "server-status";
 }) {
   return (
-    <div className="mt-3 flex flex-col gap-1.5 border-t pt-2" data-testid="host-status-entries">
-      {entries.map((entry) => {
-        const sinceMs = entry.since !== null ? Date.parse(entry.since) : Number.NaN;
-        const showSince = Number.isFinite(sinceMs);
-        return (
-          <div
-            key={entry.writer}
-            data-testid={`host-status-entry-${entry.writer}`}
-            className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs"
-          >
-            <span className="min-w-0 max-w-full font-medium break-words text-muted-foreground">
-              {entry.label}
-            </span>
-            <span className="min-w-0 max-w-full font-semibold break-words text-foreground">
-              {entry.value}
-            </span>
-            {entry.reason !== null && entry.reason !== "" && (
-              <span className="min-w-0 max-w-full break-words text-muted-foreground">
-                {entry.reason}
-              </span>
-            )}
-            {showSince && (
-              <span
-                className="text-muted-foreground tabular-nums"
-                title={new Date(sinceMs).toLocaleString()}
-              >
-                for {formatAge((nowMs - sinceMs) / 1000)}
-              </span>
-            )}
-          </div>
-        );
-      })}
+    <div
+      className="mt-3 flex flex-col gap-1.5 border-t pt-2"
+      data-testid={`${testIdPrefix}-entries`}
+    >
+      {entries.map((entry) => (
+        <StatusEntry
+          key={entry.writer}
+          entry={entry}
+          nowMs={nowMs}
+          testId={`${testIdPrefix}-entry-${entry.writer}`}
+        />
+      ))}
     </div>
   );
 }
@@ -1496,15 +1737,15 @@ export function HostCard({
   const userIdleS =
     host.user_idle_s !== undefined ? host.user_idle_s : (machine?.user_idle_s ?? null);
   // Drop hook entries as soon as the 1 s clock passes expires_at, even between polls.
-  const activeStatusEntries = (host.status_entries ?? []).filter((entry) => {
-    const expiresMs = Date.parse(entry.expires_at);
-    return Number.isFinite(expiresMs) && expiresMs > nowMs;
-  });
+  const activeStatusEntries = filterActiveStatusEntries(host.status_entries, nowMs);
   const loadFresh = host.state === "online" && !stale;
   return (
-    <section className="rounded-lg border bg-card p-4" data-testid={`host-card-${host.host_id}`}>
+    <section
+      className="min-w-0 rounded-lg border bg-card p-4"
+      data-testid={`host-card-${host.host_id}`}
+    >
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 className="text-ui font-semibold">{name}</h2>
+        <h2 className="min-w-0 text-ui font-semibold wrap-anywhere">{name}</h2>
         <StatePill state={host.state} />
         {showFreshness && (
           <Freshness sampledAtMs={sampledAtMs} staleAfterS={staleAfterS} nowMs={nowMs} />
@@ -1525,25 +1766,32 @@ export function HostCard({
         <p className="mb-3 text-sm text-muted-foreground">
           {host.since === null
             ? "Never connected."
-            : `Last seen ${relativeTime(host.since * 1000)} ago.`}
+            : statusText(
+                `Last seen ${relativeTime(host.since * 1000)} ago.`,
+                `上次在线 ${statusDuration(nowMs / 1000 - host.since)}前`,
+              )}
         </p>
       )}
       {host.state === "needs_update" && machine === null && (
         <p className="mb-3 text-sm text-muted-foreground">Update host to see resources.</p>
       )}
       {machine !== null && (
-        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3">
           <Metric
             label="CPU"
             value={cpu10s !== null ? formatPct(cpu10s) : "—"}
-            detail={cpu60s !== null ? `60s avg ${formatPct(cpu60s)}` : undefined}
+            detail={
+              cpu60s !== null
+                ? statusText("60s avg ", "1 分钟平均 ") + formatPct(cpu60s)
+                : undefined
+            }
           />
           <Metric
             label="Memory"
             value={memPct !== null ? formatPct(memPct) : "—"}
             detail={
               machine.mem_total > 0
-                ? `${formatBytes(machine.mem_used)} / ${formatBytes(machine.mem_total)}`
+                ? `${statusBytes(machine.mem_used)} / ${statusBytes(machine.mem_total)}`
                 : undefined
             }
           />
@@ -1559,7 +1807,9 @@ export function HostCard({
             <Metric
               label="GPU"
               value={formatPct(gpu.util_pct, 0)}
-              detail={`VRAM ${formatVram(gpu.vram_used_mb, gpu.vram_total_mb)}`}
+              detail={
+                statusText("VRAM ", "显存 ") + formatVram(gpu.vram_used_mb, gpu.vram_total_mb)
+              }
             />
           )}
           {userIdleS !== null && <Metric label="User idle" value={formatAge(userIdleS)} />}

@@ -72,15 +72,20 @@ _FIXTURE_PATH = "annotate_fixture.html"
 #: ``anchor_content`` marker for element annotations (server + parent codec).
 _ELEMENT_PREFIX = "__element__"
 
-#: Default binding of ``toggleAnnotationMode``. Playwright's ``ControlOrMeta``
-#: resolves to Cmd on macOS and Ctrl elsewhere, matching the app's "primary".
-_DEFAULT_CHORD = "ControlOrMeta+Shift+Period"
-
 #: The chord the rebinding test records for the same action. Primary+Shift+Y
 #: collides with no default binding and no Chromium shortcut.
 _NEW_CHORD = "ControlOrMeta+Shift+KeyY"
 
 _SHORTCUTS_STORAGE_KEY = "omnigent:keyboard-shortcut-preferences"
+
+
+def _annotation_modifier(page: Page) -> str:
+    return page.evaluate(
+        """() => /Mac|iPhone|iPad|iPod/i.test(
+          navigator.userAgentData?.platform ?? navigator.platform
+        ) ? "Meta" : "Alt" """
+    )
+
 
 _HEADING = "Annotation fixture report"
 _PARAGRAPH = "The quarterly summary covers retention, revenue, and support volume."
@@ -254,15 +259,14 @@ def _pick_and_note(
     :param preview: The preview frame locator (only the pick is in the frame).
     :param selector: CSS selector of the element to pick in the fixture page.
     :param note: Note text to type into the composer.
-    :param send: When ``True`` press Enter (send); else ``ControlOrMeta+Enter``
-        (stack).
+    :param send: When ``True`` press Enter (send); otherwise use the platform's stack chord.
     :returns: None.
     """
     _click_in_frame(page, preview, selector)
     textarea = page.get_by_test_id("annotation-composer").locator("textarea")
     expect(textarea).to_be_focused(timeout=10_000)
     textarea.fill(note)
-    textarea.press("Enter" if send else "ControlOrMeta+Enter")
+    textarea.press("Enter" if send else f"{_annotation_modifier(page)}+Enter")
 
 
 def _record_message_posts(page: Page, session_id: str) -> list[dict]:
@@ -473,7 +477,7 @@ def test_open_dropdown_annotated_with_screenshot(
     expect(preview.locator("#fixture-menu")).to_be_visible()
     expect(preview.locator("#fixture-menu-toggle")).to_be_focused()
 
-    page.keyboard.press(_DEFAULT_CHORD)
+    page.keyboard.press(f"{_annotation_modifier(page)}+Shift+Period")
     expect(toggle).to_have_attribute("aria-pressed", "true", timeout=15_000)
 
     _pick_and_note(page, preview, "#fixture-option-2", "Annotate the second option.", send=False)
@@ -533,7 +537,7 @@ def test_hover_menu_annotated_while_composer_owns_focus(
     expect(hover_menu).to_be_visible()
     expect(trigger).to_be_focused()
 
-    page.keyboard.press(_DEFAULT_CHORD)
+    page.keyboard.press(f"{_annotation_modifier(page)}+Shift+Period")
     expect(toggle).to_have_attribute("aria-pressed", "true", timeout=15_000)
 
     _click_in_frame(page, preview, "#fixture-hover-rename")
@@ -543,7 +547,7 @@ def test_hover_menu_annotated_while_composer_owns_focus(
     expect(hover_menu).to_be_visible()
 
     textarea.fill("Rename this action.")
-    textarea.press("ControlOrMeta+Enter")
+    textarea.press(f"{_annotation_modifier(page)}+Enter")
 
     comments = _wait_for_comments(base_url, session_id, file_path, 1)
     assert len(comments) == 1, comments
@@ -727,7 +731,7 @@ def test_rebinding_takes_effect_without_reload(
 
     page.keyboard.press(_NEW_CHORD)
     expect(toggle).to_have_attribute("aria-pressed", "true", timeout=15_000)
-    page.keyboard.press(_DEFAULT_CHORD)
+    page.keyboard.press(f"{_annotation_modifier(page)}+Shift+Period")
     page.keyboard.press(_NEW_CHORD)
     expect(toggle).to_have_attribute("aria-pressed", "false", timeout=15_000)
 

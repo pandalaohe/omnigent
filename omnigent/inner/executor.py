@@ -224,6 +224,15 @@ class ToolCallRequest(ExecutorEvent):
 
 
 @dataclass(frozen=True)
+class ExecutorRuntimeConnection:
+    """A connected client lifetime, separate from provider attestation and admission."""
+
+    id: str
+    harness: str
+    session_key: str
+
+
+@dataclass(frozen=True)
 class NativeTurnAcceptance:
     """Native RPC acceptance, scoped to the real session and thread.
 
@@ -267,6 +276,7 @@ class TurnComplete(ExecutorEvent):
     # evidence of its submit; it may still queue it behind a running turn.
     input_received: bool = False
     native_acceptance: NativeTurnAcceptance | None = None
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 class ToolCallStatus(str, enum.Enum):
@@ -407,6 +417,7 @@ class TurnCancelled(ExecutorEvent):
     reason: str = "user_cancelled"
     phase: str = "model"
     usage: ExecutorUsage | None = None
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 @dataclass
@@ -453,6 +464,7 @@ class ExecutorError(ExecutorEvent):
     title: str | None = None
     remediation: str | None = None
     undelivered: bool = False
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 def _close_stream_quietly(stream: Iterator[ProviderStreamItem]) -> None:

@@ -380,7 +380,7 @@ class _FakeProcess:
 async def context_v2_pi(monkeypatch):
     from omnigent.inner import pi_executor as module
 
-    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda _: None)
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda *_, **__: None)
     executor = PiExecutor(pi_path="/opt/work/bin/pi")
     monkeypatch.setattr(executor, "_ensure_tool_server", AsyncMock(return_value=None))
     monkeypatch.setattr(executor, "_load_gateway_model_wire_apis", AsyncMock(return_value={}))
@@ -960,7 +960,7 @@ def test_windows_sandboxed_permission_launcher_preserves_interpreters(monkeypatc
     )
     monkeypatch.setattr(pi_cli, "IS_WINDOWS", True)
     monkeypatch.setattr(sandbox, "resolve_sandbox", lambda *_: policy)
-    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda _: (1, 3, 0))
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda *_, **__: (1, 3, 0))
     # Exercise the Windows launcher template without changing pathlib's host semantics.
     windows_os = SimpleNamespace(
         **{key: getattr(os, key) for key in dir(os) if key not in {"name", "environ"}},
@@ -7635,7 +7635,7 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
         patch("omnigent.inner.pi_executor._find_pi_cli", return_value=str(pi_binary)),
         patch(
             "omnigent.inner._proc.run_isolated",
-            return_value=SimpleNamespace(stdout="0.80.4\n", stderr=""),
+            return_value=SimpleNamespace(returncode=0, stdout="0.80.4\n", stderr=""),
         ) as probe,
     ):
         executor = PiExecutor(
@@ -7648,6 +7648,8 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
         ["/fake/launcher", "--version"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=5.0,
         env=probe_env,
         cwd=str(tmp_path),

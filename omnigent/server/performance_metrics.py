@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import math
@@ -10,6 +11,8 @@ import os
 import re
 import sys
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 try:
     import resource  # POSIX-only; absent on Windows.
@@ -18,12 +21,22 @@ except ImportError:  # pragma: no cover - exercised only on Windows
 from collections import deque
 from dataclasses import dataclass
 from threading import Lock
-from typing import Protocol
+from typing import Any, Protocol
 
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.util.types import Attributes
 from uvicorn.logging import AccessFormatter
 
+from omnigent.host.memory_pressure import (
+    PSI_MEMORY_PATH,
+    UNKNOWN_READING,
+    MemoryPressureReading,
+    SwapRate,
+    grade_psi,
+    memory_pressure_dict,
+    parse_psi_memory,
+    read_memory_pressure,
+)
 from omnigent.process_logging import log_record_display_fields
 
 _DEFAULT_WINDOWS_SECONDS = (1.0, 10.0, 30.0)
@@ -460,6 +473,246 @@ class RequestMetricValues:
     process_cpu_percent: float
 
 
+class MachineSampler(Protocol):
+    """Protocol for dependency-injected whole-machine samplers."""
+
+    def __call__(self, now_mono: float) -> ServerMachineSnapshot | None:
+        """Return a whole-machine telemetry snapshot for *now_mono*."""
+        ...
+
+
+@dataclass(frozen=True)
+class ServerMachineSnapshot:
+    """Whole-machine CPU, memory, swap, and pressure sampled from the server host."""
+
+    cpu_pct: float | None = None
+    mem_available: int | None = None
+    mem_total: int | None = None
+    swap_used: int | None = None
+    swap_total: int | None = None
+    swapout_per_s: float | None = None
+    memory_pressure: dict[str, Any] | None = None
+    sampled_at: str | None = None
+
+
+def parse_proc_stat_cpu(text: str) -> tuple[float, float] | None:
+    """Parse aggregate ``cpu`` counters from Linux ``/proc/stat`` as ``(busy, total)``."""
+    for line in text.splitlines():
+        if not line.startswith("cpu "):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            return None
+        try:
+            values = [float(token) for token in parts[1:]]
+        except ValueError:
+            return None
+        # Fields: user, nice, system, idle, [iowait, irq, softirq, steal, guest, guest_nice].
+        # Linux already includes guest/guest_nice in user/nice, so subtract both from total.
+        guest = values[8] if len(values) > 8 else 0.0
+        guest_nice = values[9] if len(values) > 9 else 0.0
+        total = sum(values) - guest - guest_nice
+        idle = values[3] + (values[4] if len(values) > 4 else 0.0)
+        return total - idle, total
+    return None
+
+
+def parse_proc_meminfo(text: str) -> tuple[int | None, int | None, int | None, int | None]:
+    """Extract ``(mem_total, mem_available, swap_total, swap_used)`` from ``/proc/meminfo``."""
+    parsed: dict[str, int] = {}
+    targets = {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key not in targets:
+            continue
+        tokens = rest.split()
+        if not tokens:
+            continue
+        try:
+            kb = int(tokens[0])
+        except ValueError:
+            continue
+        if kb >= 0:
+            parsed[key] = kb * 1024
+    mem_total = parsed.get("MemTotal")
+    mem_available = parsed.get("MemAvailable")
+    swap_total = parsed.get("SwapTotal")
+    swap_free = parsed.get("SwapFree")
+    swap_used = (
+        max(0, swap_total - swap_free)
+        if swap_total is not None and swap_free is not None
+        else None
+    )
+    return mem_total, mem_available, swap_total, swap_used
+
+
+def parse_proc_vmstat_swapout(text: str, *, page_size: int) -> int | None:
+    """Return cumulative swap-out bytes from Linux ``/proc/vmstat`` (``pswpout``)."""
+    if page_size <= 0:
+        return None
+    for line in text.splitlines():
+        key, _, raw = line.partition(" ")
+        if key != "pswpout":
+            continue
+        try:
+            pages = int(raw.strip())
+        except ValueError:
+            return None
+        return pages * page_size if pages >= 0 else None
+    return None
+
+
+class ServerMachineSampler:
+    """Samples whole-machine CPU, memory, swap, and memory pressure on the server host."""
+
+    def __init__(
+        self,
+        *,
+        platform_name: str | None = None,
+        proc_stat_path: Path = Path("/proc/stat"),
+        proc_meminfo_path: Path = Path("/proc/meminfo"),
+        proc_vmstat_path: Path = Path("/proc/vmstat"),
+        proc_psi_path: Path = PSI_MEMORY_PATH,
+        page_size: int | None = None,
+        wall_clock: FloatSampler = time.time,
+    ) -> None:
+        self._platform = sys.platform if platform_name is None else platform_name
+        self._proc_stat_path = proc_stat_path
+        self._proc_meminfo_path = proc_meminfo_path
+        self._proc_vmstat_path = proc_vmstat_path
+        self._proc_psi_path = proc_psi_path
+        if page_size is not None:
+            self._page_size = page_size
+        else:
+            try:
+                self._page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            except (AttributeError, OSError, ValueError):
+                self._page_size = 4096
+        self._wall_clock = wall_clock
+        self._lock = Lock()
+        self._prev_cpu: tuple[float, float] | None = None
+        self._known_grade: str | None = None
+        self._swap_rate = SwapRate()
+        self._last_swap_mono: float | None = None
+
+    def _read_cpu_counters(self) -> tuple[float, float] | None:
+        if self._platform.startswith("linux"):
+            try:
+                return parse_proc_stat_cpu(self._proc_stat_path.read_text(encoding="ascii"))
+            except (OSError, UnicodeDecodeError):
+                return None
+        try:
+            import psutil
+
+            from omnigent.host.host_telemetry import cpu_busy_total
+
+            return cpu_busy_total(psutil.cpu_times())
+        except (OSError, RuntimeError, AttributeError, ImportError):
+            return None
+
+    def _read_memory_and_swap(
+        self,
+    ) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+        if self._platform.startswith("linux"):
+            mem_total = mem_avail = swap_total = swap_used = swapped_out = None
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                mem_total, mem_avail, swap_total, swap_used = parse_proc_meminfo(
+                    self._proc_meminfo_path.read_text(encoding="ascii")
+                )
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                swapped_out = parse_proc_vmstat_swapout(
+                    self._proc_vmstat_path.read_text(encoding="ascii"),
+                    page_size=self._page_size,
+                )
+            return mem_total, mem_avail, swap_total, swap_used, swapped_out
+        mem_total = mem_avail = swap_total = swap_used = swapped_out = None
+        try:
+            import psutil
+
+            vm = psutil.virtual_memory()
+            mem_total = int(vm.total) if vm.total > 0 else None
+            mem_avail = int(vm.available) if mem_total is not None else None
+        except (OSError, RuntimeError, AttributeError, ImportError):
+            pass
+        if self._platform != "win32":
+            try:
+                import psutil
+
+                swap = psutil.swap_memory()
+                swap_total = int(swap.total)
+                swap_used = int(swap.used)
+                swapped_out = int(swap.sout)
+            except (OSError, RuntimeError, AttributeError, ImportError):
+                pass
+        return mem_total, mem_avail, swap_total, swap_used, swapped_out
+
+    def _read_pressure(self, previous_grade: str | None) -> MemoryPressureReading:
+        if self._platform.startswith("linux") and self._proc_psi_path != PSI_MEMORY_PATH:
+            try:
+                some, full = parse_psi_memory(self._proc_psi_path.read_text(encoding="ascii"))
+            except (OSError, UnicodeDecodeError):
+                return UNKNOWN_READING
+            return MemoryPressureReading(
+                grade=grade_psi(some, full),
+                source="linux_psi",
+                psi_some_avg60=some,
+                psi_full_avg60=full,
+            )
+        if self._platform == sys.platform:
+            return read_memory_pressure(previous_grade)
+        return UNKNOWN_READING
+
+    def sample(self, now_mono: float) -> ServerMachineSnapshot:
+        """Read machine CPU %, memory, swap, swap-out rate, and memory pressure."""
+        cpu_counters = self._read_cpu_counters()
+        mem_total, mem_avail, swap_total, swap_used, swapped_out = self._read_memory_and_swap()
+        now_wall = self._wall_clock()
+        sampled_at = datetime.fromtimestamp(now_wall, UTC).isoformat()
+        swap_used_pct = (
+            round(swap_used / swap_total * 100.0, 2)
+            if swap_total is not None and swap_total > 0 and swap_used is not None
+            else None
+        )
+        with self._lock:
+            cpu_pct: float | None = None
+            if cpu_counters is not None:
+                prev = self._prev_cpu
+                self._prev_cpu = cpu_counters
+                if prev is not None:
+                    busy_delta = cpu_counters[0] - prev[0]
+                    total_delta = cpu_counters[1] - prev[1]
+                    if total_delta > 0.0 and -1e-6 <= busy_delta <= total_delta + 1e-6:
+                        cpu_pct = round(max(0.0, min(100.0, busy_delta / total_delta * 100.0)), 2)
+
+            if self._last_swap_mono is None or now_mono - self._last_swap_mono >= 5.0:
+                self._last_swap_mono = now_mono
+                self._swap_rate.record(now_mono, swapped_out, swap_used_pct)
+            swapout_per_s = self._swap_rate.per_second()
+
+            pressure_reading = self._read_pressure(self._known_grade)
+            if pressure_reading.grade != "unknown":
+                self._known_grade = pressure_reading.grade
+
+        pressure_dict = memory_pressure_dict(
+            pressure_reading
+            if pressure_reading.grade != "unknown" or pressure_reading.source
+            else None,
+            reading_at=sampled_at,
+            swapout_per_s=swapout_per_s,
+            swap_used_pct=swap_used_pct,
+        )
+        return ServerMachineSnapshot(
+            cpu_pct=cpu_pct,
+            mem_available=mem_avail,
+            mem_total=mem_total,
+            swap_used=swap_used,
+            swap_total=swap_total,
+            swapout_per_s=swapout_per_s,
+            memory_pressure=pressure_dict,
+            sampled_at=sampled_at,
+        )
+
+
 @dataclass(frozen=True)
 class ServerMetricsSnapshot:
     """
@@ -532,6 +785,7 @@ class ServerMetricsSnapshot:
     rss_bytes: int
     loop_delay_p95_ms: float | None = None
     loop_delay_max_ms: float | None = None
+    machine: ServerMachineSnapshot | None = None
 
     @property
     def rss_mib(self) -> float:
@@ -569,6 +823,7 @@ class ServerPerformanceMetrics:
         process_time_fn: FloatSampler = time.process_time,
         rss_bytes_fn: RssSampler | None = None,
         load_avg_fn: LoadAverageSampler | None = None,
+        machine_sampler: MachineSampler | None = None,
     ) -> None:
         """
         Initialize the metrics tracker.
@@ -581,11 +836,14 @@ class ServerPerformanceMetrics:
             uses the module's stdlib sampler.
         :param load_avg_fn: Optional system load sampler. ``None``
             uses ``os.getloadavg`` when available.
+        :param machine_sampler: Optional whole-machine sampler. ``None``
+            uses :class:`ServerMachineSampler`.
         """
         self._clock = clock
         self._process_time_fn = process_time_fn
         self._rss_bytes_fn = rss_bytes_fn or _current_rss_bytes
         self._load_avg_fn = load_avg_fn or _load_average
+        self._machine_sampler: MachineSampler = machine_sampler or ServerMachineSampler().sample
         self._lock = Lock()
         self._request_starts: deque[float] = deque()
         self._request_timings: deque[CompletedRequestTiming] = deque()
@@ -753,6 +1011,7 @@ class ServerPerformanceMetrics:
             rss_bytes=self._rss_bytes_fn(),
             loop_delay_p95_ms=loop_delay_p95_ms,
             loop_delay_max_ms=loop_delay_max_ms,
+            machine=self._machine_sampler(now),
         )
 
     def _request_metric_values_locked(

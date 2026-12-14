@@ -927,3 +927,698 @@ async def test_codex_queue_after_a_lost_terminal_edge_starts_the_turn(
     assert resp.status_code == 202, resp.text
     assert resp.json()["status"] == ("queued" if queued else "accepted")
     assert bool(app.state.session_message_buffers.get("conv_codex")) is queued
+
+
+def _posted_body_text(body: dict[str, Any]) -> str:
+    content = body.get("content", [])
+    last = content[-1] if isinstance(content, list) and content else {}
+    blocks = last.get("content", []) if isinstance(last, dict) else []
+    return str(blocks[0]["text"]) if isinstance(blocks, list) and blocks else str(last)
+
+
+async def _build_pi_native_app(
+    conv_id: str,
+    server_handler: Any,
+    *,
+    sse_frames: list[str] | None = None,
+) -> tuple[Any, Any, Any, httpx.AsyncClient]:
+    """Create a pi-native runner app using the shared scripted harness helpers."""
+    from omnigent.runner.app import create_runner_app
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+    from tests.runner.conftest import (
+        _FakeProcessManager,
+        _ScriptedHarnessClient,
+        _spec_resolver_returning,
+        _sse,
+    )
+
+    class _RecordingHarnessClient(_ScriptedHarnessClient):
+        def __init__(self, frames: list[str]) -> None:
+            super().__init__(frames)
+            self.delivered_texts: list[str] = []
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            self.delivered_texts.append(_posted_body_text(json))
+            return super().stream(method, url, json=json, timeout=timeout)
+
+    frames = sse_frames or [
+        _sse({"type": "response.created", "response": {"id": f"resp_{conv_id}"}}),
+        _sse({"type": "response.completed", "response": {"id": f"resp_{conv_id}"}}),
+    ]
+    harness_client = _RecordingHarnessClient(frames)
+    pm = _FakeProcessManager(harness_client)
+    spec = AgentSpec(
+        spec_version=1,
+        name="pi-native-ui",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
+    )
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(server_handler),
+        base_url="http://server",
+    )
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(spec),
+        server_client=server_client,
+    )
+    return app, pm, harness_client, server_client
+
+
+@pytest.mark.asyncio
+async def test_pi_native_pty_quiescence_idle_recovers_raced_queue_and_avoids_double_delivery() -> (
+    None
+):
+    """PTY quiescence idle and failed edges rescue raced buffers cleanly once."""
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _runner_client
+
+    conv_id = "conv_pi_pty_idle_race"
+    app_ref: dict[str, Any] = {}
+    inject_race = False
+
+    def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal inject_race
+        if (
+            inject_race
+            and request.method == "GET"
+            and request.url.path == f"/v1/sessions/{conv_id}/items"
+        ):
+            inject_race = False
+            # Simulate a post-turn PTY prompt redraw arriving while external_session_status
+            # reads items before _maybe_drain_queued_native_turn runs.
+            publish = app_ref["app"].state.session_resource_registry._session_status_publisher
+            assert publish is not None
+            publish(conv_id, "running", None)
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        return httpx.Response(200, json={"id": conv_id, "labels": {}, "claimed": True})
+
+    app, _pm, harness_client, server_client = await _build_pi_native_app(conv_id, _server_handler)
+    app_ref["app"] = app
+
+    try:
+        async with _runner_client(app, permission_harness="pi-native") as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag"}
+            )
+            assert created.status_code == 201, created.text
+            app.state.session_harness_names[conv_id] = "pi-native"
+            publish = app.state.session_resource_registry._session_status_publisher
+            assert publish is not None
+            publish(conv_id, "running", None)
+            assert app.state.native_pane_status[conv_id] == "running"
+
+            q_resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "queued-1"}],
+                    "delivery_mode": "queue",
+                },
+            )
+            assert q_resp.status_code == 202, q_resp.text
+            assert q_resp.json()["delivery_outcome"] == "queued"
+            assert len(app.state.session_message_buffers[conv_id]) == 1
+            assert harness_client.posted_bodies == []
+
+            inject_race = True
+            ext_idle = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            inject_race = False
+            assert ext_idle.status_code == 204
+            assert app.state.native_pane_status[conv_id] == "running"
+            assert len(app.state.session_message_buffers[conv_id]) == 1
+            assert harness_client.posted_bodies == []
+
+            # Repeated PTY quiescence idle edges alone must rescue the buffer once.
+            publish(conv_id, "idle", None)
+            publish(conv_id, "idle", None)
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.posted_bodies) == 1
+                    and not app.state.session_message_buffers.get(conv_id)
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+
+            # A subsequent external idle edge must not re-deliver anything.
+            ext_idle_2 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            assert ext_idle_2.status_code == 204
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert harness_client.delivered_texts == ["queued-1"]
+
+            # PTY quiescence failed edge also drains a newly queued message once.
+            publish(conv_id, "running", None)
+            q_failed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "queued-failed"}],
+                    "delivery_mode": "queue",
+                },
+            )
+            assert q_failed.status_code == 202
+            assert q_failed.json()["delivery_outcome"] == "queued"
+            publish(conv_id, "failed", None)
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.posted_bodies) == 2
+                    and not app.state.session_message_buffers.get(conv_id)
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+            assert harness_client.delivered_texts == [
+                "queued-1",
+                "queued-failed",
+            ]
+    finally:
+        await server_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pi_native_followup_post_onto_orphaned_idle_buffer_drains_fifo() -> None:
+    """A new POST onto an idle non-empty buffer returns queued and drains mixed inputs in FIFO."""
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _runner_client
+
+    conv_id = "conv_pi_post_drain_fifo"
+    app, _pm, harness_client, server_client = await _build_pi_native_app(
+        conv_id,
+        lambda _req: httpx.Response(200, json={"labels": {}, "claimed": True}),
+    )
+
+    try:
+        async with _runner_client(app, permission_harness="pi-native") as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag"}
+            )
+            assert created.status_code == 201, created.text
+            app.state.session_harness_names[conv_id] = "pi-native"
+            app.state.native_pane_status[conv_id] = "running"
+
+            q1 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "q1"}],
+                    "delivery_mode": "queue",
+                },
+            )
+            assert q1.status_code == 202
+            assert q1.json()["delivery_outcome"] == "queued"
+
+            # Default POST while running and buffer is already non-empty buffers behind q1
+            # with honest delivery_outcome="queued" and respects running guard.
+            d1 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "d1"}],
+                },
+            )
+            assert d1.status_code == 202
+            assert d1.json()["delivery_outcome"] == "queued"
+            assert len(app.state.session_message_buffers[conv_id]) == 2
+            assert harness_client.posted_bodies == []
+
+            # Simulate an orphaned buffer whose pane is now idle without firing a new idle edge.
+            app.state.native_pane_status[conv_id] = "idle"
+            d2 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "d2"}],
+                },
+            )
+            assert d2.status_code == 202
+            assert d2.json()["delivery_outcome"] == "queued"
+
+            # Only q1 starts; d1 and d2 must wait for new idle edges rather than steering q1.
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.delivered_texts) == 1
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert harness_client.delivered_texts == ["q1"]
+            assert len(app.state.session_message_buffers[conv_id]) == 2
+
+            publish = app.state.session_resource_registry._session_status_publisher
+            assert publish is not None
+            publish(conv_id, "idle", None)
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.delivered_texts) == 2
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+            assert harness_client.delivered_texts == ["q1", "d1"]
+            assert len(app.state.session_message_buffers[conv_id]) == 1
+
+            publish(conv_id, "idle", None)
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.delivered_texts) == 3
+                    and not app.state.session_message_buffers.get(conv_id)
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+            assert harness_client.delivered_texts == ["q1", "d1", "d2"]
+    finally:
+        await server_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pi_native_drain_guards_hold_active_turn_running_and_signin() -> None:
+    """Recovery drains hold for active turn, sign-in hold, cancel hold, and running flip."""
+    import time as _time
+
+    from omnigent.runner.app import _SignInHold
+    from tests.runner.conftest import _runner_client
+
+    conv_id = "conv_pi_drain_guards"
+    app, pm, harness_client, server_client = await _build_pi_native_app(
+        conv_id,
+        lambda _req: httpx.Response(200, json={"labels": {}, "claimed": True}),
+    )
+    hold = asyncio.Event()
+    active_task = asyncio.create_task(hold.wait())
+    try:
+        async with _runner_client(app, permission_harness="pi-native") as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag"}
+            )
+            assert created.status_code == 201, created.text
+            app.state.session_harness_names[conv_id] = "pi-native"
+            calls_before_guards = len(pm.get_client_calls)
+            publish = app.state.session_resource_registry._session_status_publisher
+            assert publish is not None
+
+            # 1. Active turn guard holds PTY idle drain.
+            app.state.active_turns[conv_id] = active_task
+            app.state.session_message_buffers[conv_id] = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "held-active"}],
+                    "delivery_mode": "queue",
+                }
+            ]
+            publish(conv_id, "idle", None)
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert len(app.state.session_message_buffers[conv_id]) == 1
+            assert len(pm.get_client_calls) == calls_before_guards
+            assert harness_client.posted_bodies == []
+
+            # 2. Sign-in hold guard holds PTY idle drain and follow-up POST drain.
+            app.state.active_turns.pop(conv_id, None)
+            app.state.sign_in_holds[conv_id] = _SignInHold(
+                deadline=_time.monotonic() + 60.0, waiting=True
+            )
+            publish(conv_id, "idle", None)
+            post_during_hold = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "held-signin"}],
+                },
+            )
+            assert post_during_hold.status_code == 202
+            assert post_during_hold.json()["delivery_outcome"] == "queued"
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert len(app.state.session_message_buffers[conv_id]) == 2
+            assert len(pm.get_client_calls) == calls_before_guards
+
+            # 3. Running guard holds buffered follow-up POST drain even for default-mode head.
+            app.state.sign_in_holds.pop(conv_id, None)
+            app.state.session_message_buffers[conv_id] = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "held-default-running"}],
+                }
+            ]
+            publish(conv_id, "running", None)
+            post_during_running = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "held-running-2"}],
+                },
+            )
+            assert post_during_running.status_code == 202
+            assert post_during_running.json()["delivery_outcome"] == "queued"
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert len(app.state.session_message_buffers[conv_id]) == 2
+            assert len(pm.get_client_calls) == calls_before_guards
+
+            # 4. Cancel hold prevents drain on idle.
+            app.state.cancel_hold[conv_id] = (0, [])
+            publish(conv_id, "idle", None)
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert len(app.state.session_message_buffers[conv_id]) == 2
+            assert harness_client.posted_bodies == []
+    finally:
+        app.state.cancel_hold.pop(conv_id, None)
+        hold.set()
+        await active_task
+        await server_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pi_native_recovery_defers_during_external_settlement_and_running_flip() -> None:
+    """Settlement holds queued turns from first lookup, and running flips hold via PTY trigger."""
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _runner_client
+
+    conv_id = "conv_pi_settlement_defer"
+    items_entered = asyncio.Event()
+    release_items = asyncio.Event()
+    gate_items = False
+    session_get_entered = asyncio.Event()
+    release_session_get = asyncio.Event()
+    gate_session_get = False
+    conv_id_for_gate = conv_id
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gate_session_get
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id_for_gate}":
+            if gate_session_get:
+                gate_session_get = False
+                session_get_entered.set()
+                await release_session_get.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "id": conv_id_for_gate,
+                    "agent_id": "ag",
+                    "agent_name": "pi-worker",
+                    "labels": {},
+                    "claimed": True,
+                },
+            )
+        if (
+            request.method == "GET"
+            and request.url.path == f"/v1/sessions/{conv_id_for_gate}/items"
+        ):
+            if gate_items:
+                items_entered.set()
+                await release_items.wait()
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        return httpx.Response(200, json={"id": conv_id_for_gate, "labels": {}, "claimed": True})
+
+    app, _pm, harness_client, server_client = await _build_pi_native_app(conv_id, _server_handler)
+    try:
+        async with _runner_client(app, permission_harness="pi-native") as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag"}
+            )
+            assert created.status_code == 201, created.text
+            app.state.session_harness_names[conv_id] = "pi-native"
+            publish = app.state.session_resource_registry._session_status_publisher
+            assert publish is not None
+            publish(conv_id, "running", None)
+
+            q1 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "after-settle-1"}],
+                    "delivery_mode": "queue",
+                },
+            )
+            assert q1.status_code == 202
+            assert q1.json()["delivery_outcome"] == "queued"
+
+            # Pause external_session_status on the FIRST lookup (_ensure_subagent_work_entry).
+            reset_resp = await client.post(
+                f"/v1/sessions/{conv_id}/agent-cache/reset", json={"agent_id": "ag"}
+            )
+            assert reset_resp.status_code == 200
+            app.state.session_harness_names[conv_id] = "pi-native"
+            gate_session_get = True
+            settle_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={
+                        "type": "external_session_status",
+                        "data": {
+                            "status": "idle",
+                            "turn_completed": True,
+                            "turn_outcome": "completed",
+                            "output": "turn-1-done",
+                        },
+                    },
+                )
+            )
+            await asyncio.wait_for(session_get_entered.wait(), timeout=2.0)
+
+            # Both PTY quiescence idle and a follow-up POST must defer while settling.
+            publish(conv_id, "idle", None)
+            p2 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "after-settle-2"}],
+                },
+            )
+            assert p2.status_code == 202
+            assert p2.json()["delivery_outcome"] == "queued"
+            await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            assert harness_client.delivered_texts == []
+            assert len(app.state.session_message_buffers[conv_id]) == 2
+
+            # Once settlement completes, after-settle-1 drains; after-settle-2 waits for next idle.
+            gate_session_get = False
+            release_session_get.set()
+            settle_resp = await settle_task
+            assert settle_resp.status_code == 204
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.delivered_texts) == 1
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+            assert harness_client.delivered_texts == ["after-settle-1"]
+            publish(conv_id, "idle", None)
+            await poll_until_async(
+                lambda: (
+                    len(harness_client.delivered_texts) == 2
+                    and not app.state.session_message_buffers.get(conv_id)
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+            assert harness_client.delivered_texts == [
+                "after-settle-1",
+                "after-settle-2",
+            ]
+
+            # Running flip while recovery via PTY publisher awaits ingest holds default head.
+            flip_id = "conv_pi_running_flip"
+            created_flip = await client.post(
+                "/v1/sessions", json={"session_id": flip_id, "agent_id": "ag"}
+            )
+            assert created_flip.status_code == 201, created_flip.text
+            app.state.session_harness_names[flip_id] = "pi-native"
+            items_entered.clear()
+            release_items.clear()
+            conv_id_for_gate = flip_id
+            gate_items = True
+            holder_post = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{flip_id}/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "holder"}],
+                        "_cancel_generation": 0,
+                    },
+                )
+            )
+            await asyncio.wait_for(items_entered.wait(), timeout=2.0)
+            app.state.known_cancel_generation[flip_id] = 1
+            app.state.session_message_buffers[flip_id] = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "default-held-on-flip"}],
+                    "_cancel_generation": 1,
+                }
+            ]
+            app.state.native_pane_status[flip_id] = "idle"
+            # Trigger recovery through PTY publisher (twice to cover deduplication).
+            publish(flip_id, "idle", None)
+            publish(flip_id, "idle", None)
+            await asyncio.sleep(0)
+            publish(flip_id, "running", None)
+            gate_items = False
+            release_items.set()
+            holder_resp = await holder_post
+            assert holder_resp.status_code == 409
+            await app.state.check_and_start_next_turn(flip_id, require_idle_native_pane=True)
+            assert harness_client.delivered_texts == [
+                "after-settle-1",
+                "after-settle-2",
+            ]
+            assert len(app.state.session_message_buffers[flip_id]) == 1
+    finally:
+        release_session_get.set()
+        release_items.set()
+        await server_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pi_native_recovery_drain_exits_cleanly_on_session_delete() -> None:
+    """Delete exits parked drains and keeps old POST/settlement finalizers harmless."""
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _runner_client
+
+    conv_id = "conv_pi_delete_ingest_cond"
+    items_entered = asyncio.Event()
+    release_items = asyncio.Event()
+    gate_items = False
+    session_entered = asyncio.Event()
+    release_session = asyncio.Event()
+    gate_session = False
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gate_items, gate_session
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}":
+            if gate_session:
+                gate_session = False
+                session_entered.set()
+                await release_session.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "id": conv_id,
+                    "agent_id": "ag",
+                    "agent_name": "pi-worker",
+                    "labels": {},
+                    "claimed": True,
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}/items":
+            if gate_items:
+                gate_items = False
+                items_entered.set()
+                await release_items.wait()
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        return httpx.Response(200, json={"id": conv_id, "labels": {}, "claimed": True})
+
+    app, _pm, harness_client, server_client = await _build_pi_native_app(conv_id, _server_handler)
+    try:
+        async with _runner_client(app, permission_harness="pi-native") as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag"}
+            )
+            assert created.status_code == 201, created.text
+            app.state.session_harness_names[conv_id] = "pi-native"
+
+            gate_items = True
+            holder_post = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "holder"}],
+                    },
+                )
+            )
+            await asyncio.wait_for(items_entered.wait(), timeout=2.0)
+
+            reset_resp = await client.post(
+                f"/v1/sessions/{conv_id}/agent-cache/reset", json={"agent_id": "ag"}
+            )
+            assert reset_resp.status_code == 200
+            app.state.session_harness_names[conv_id] = "pi-native"
+            gate_session = True
+            stale_settle = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={
+                        "type": "external_session_status",
+                        "data": {
+                            "status": "idle",
+                            "turn_completed": True,
+                            "turn_outcome": "completed",
+                            "output": "old-done",
+                        },
+                    },
+                )
+            )
+            await asyncio.wait_for(session_entered.wait(), timeout=2.0)
+
+            drain_task = asyncio.create_task(
+                app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
+            )
+            await asyncio.sleep(0)
+
+            deleted = await client.delete(f"/v1/sessions/{conv_id}")
+            assert deleted.status_code == 200
+            await asyncio.wait_for(drain_task, timeout=2.0)
+
+            # Recreate same session ID, release both old finalizers, then confirm fresh POST runs.
+            recreated = await client.post(
+                "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag"}
+            )
+            assert recreated.status_code == 201, recreated.text
+            app.state.session_harness_names[conv_id] = "pi-native"
+
+            gate_items = False
+            gate_session = False
+            release_items.set()
+            release_session.set()
+            stale_resp = await stale_settle
+            assert stale_resp.status_code == 204
+            holder_resp = await holder_post
+            assert holder_resp.status_code == 404
+
+            fresh_post = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "fresh-after-recreate"}],
+                    },
+                ),
+                timeout=2.0,
+            )
+            assert fresh_post.status_code == 202
+            assert fresh_post.json()["delivery_outcome"] == "started"
+            await poll_until_async(
+                lambda: (
+                    "fresh-after-recreate" in harness_client.delivered_texts
+                    and conv_id not in app.state.active_turns
+                ),
+                timeout_s=5.0,
+            )
+    finally:
+        release_items.set()
+        release_session.set()
+        await server_client.aclose()

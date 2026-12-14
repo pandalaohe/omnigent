@@ -98,7 +98,9 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_INPUT_MODALITIES,
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
+from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
 from omnigent.runtime.filesystem_registry import detect_git_root, linked_worktree_git_dir
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.sdk_peer_delivery import PeerOutcome, ReportPeerOutcome, SDKPeerInput, SDKPeerOutcome
@@ -138,8 +140,11 @@ from ._subprocess_lifecycle import (
 )
 from .async_utils import run_sync_on_thread
 from .codex_config_sync import (
+    apply_codex_omnigent_zone,
+    copy_codex_context_limits,
     drop_usage_metrics_exporter,
     normalize_codex_catalog_paths,
+    read_codex_current_route_bytes,
     sync_codex_config,
 )
 from .codex_goal_command import goal_objective_from_content as _goal_objective_from_content
@@ -147,6 +152,7 @@ from .codex_goal_command import goal_objective_length_error as _goal_objective_l
 from .codex_staging import (
     CODEX_HOME_PREFIX,
     CODEX_SKILLS_PREFIX,
+    SkillStagingDirectory,
     codex_home_staging_root,
     link_codex_skills_dir,
     prepare_codex_skills_dir,
@@ -1484,12 +1490,11 @@ def _apply_codex_current_route(
     import tomlkit
     import tomlkit.exceptions
 
-    route_path = Path.home() / ".codex-route" / "current.toml"
     try:
-        route_content = route_path.read_bytes()
+        route_content = read_codex_current_route_bytes()
+        if route_content is None:
+            return None
         route = tomlkit.parse(route_content.decode("utf-8"))
-    except FileNotFoundError:
-        return None
     except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("Codex current route skipped: %s", type(exc).__name__)
         return None
@@ -1522,11 +1527,49 @@ def _apply_codex_current_route(
         if source_home is not None:
             normalize_codex_catalog_paths(document, source_home)
         drop_usage_metrics_exporter(document)
+        apply_codex_omnigent_zone(document)
         if _write_codex_config(config_path, tomlkit.dumps(document), expected=original):
             return hashlib.sha256(route_content).hexdigest()
     except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("Codex current route skipped: %s", type(exc).__name__)
     return None
+
+
+def _apply_omnigent_zone_to_file(config_path: Path) -> None:
+    import tomlkit
+    import tomlkit.exceptions
+
+    try:
+        original = config_path.read_text(encoding="utf-8")
+        document = tomlkit.parse(original)
+        if apply_codex_omnigent_zone(document):
+            _write_codex_config(config_path, tomlkit.dumps(document), expected=original)
+    except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
+        logger.warning("Codex zone config skipped: %s", type(exc).__name__)
+
+
+def _copy_codex_config_with_zone(source_file: Path, dest_path: Path) -> None:
+    import tomlkit
+    import tomlkit.exceptions
+
+    raw_bytes = source_file.read_bytes()
+    payload = raw_bytes
+    try:
+        document = tomlkit.parse(raw_bytes.decode("utf-8"))
+        if apply_codex_omnigent_zone(document):
+            payload = tomlkit.dumps(document).encode("utf-8")
+    except (UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
+        logger.warning("Codex zone config skipped: %s", type(exc).__name__)
+    descriptor, temporary = tempfile.mkstemp(prefix=".config.", dir=dest_path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        shutil.copymode(source_file, temporary)
+        replace_config(temporary, dest_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 @config_writer("target_dir", home=True)
@@ -1586,8 +1629,8 @@ def _populate_codex_home_config(
     :param source_dir: The primary ``CODEX_HOME`` directory
         (typically ``$CODEX_HOME`` or ``~/.codex``). Missing files are
         skipped.
-    :param minimal_config: Copy only auth and provider-routing config when
-        ``True``. ``None`` preserves the environment-controlled behavior.
+    :param minimal_config: Copy only auth, provider-routing config and context
+        limits when ``True``. ``None`` preserves the environment-controlled behavior.
     :param refresh_minimal_config: Replace an existing minimal config from
         the source, as required by the persistent model probe.
     :param inject_hooks: Skip the ``hooks.json`` symlink because the caller
@@ -1653,6 +1696,15 @@ def _populate_codex_home_config(
         locked_gateway=require_native_tools_disabled,
         update_only=config_existed,
     )
+    if (
+        minimal_config
+        and include_credentials
+        and not refresh_minimal_config
+        and config_path.is_file()
+        and not config_path.is_symlink()
+        and not (target_dir / ".omnigent-config-profile.toml").exists()
+    ):
+        _apply_omnigent_zone_to_file(config_path)
     if not source_dir.is_dir():
         return
     symlink_files: tuple[str, ...] = _CODEX_HOME_SYMLINK_FILES
@@ -1809,12 +1861,17 @@ def _populate_codex_home_config(
             for key in ("openai_base_url", "model_provider", "model_providers", "profiles"):
                 if key in source_config:
                     minimal_document[key] = source_config[key]
+            copy_codex_context_limits(minimal_document, source_config)
             drop_usage_metrics_exporter(minimal_document)
+            apply_codex_omnigent_zone(minimal_document)
             write_config(dest_path, tomlkit.dumps(minimal_document))
             _normalize_copied_codex_catalog_paths(dest_path, source_dir)
             continue
         if not synced_copy:
-            copy_config(source_file, dest_path)
+            if filename == "config.toml" and include_credentials:
+                _copy_codex_config_with_zone(source_file, dest_path)
+            else:
+                copy_config(source_file, dest_path)
         if filename == "config.toml":
             _normalize_copied_codex_effort(dest_path, supported_efforts=supported_efforts)
             _normalize_copied_codex_catalog_paths(dest_path, source_dir)
@@ -2669,12 +2726,17 @@ def _codex_endpoint_owns_catalog(
     profile: str | None = None,
     source_home: Path | None = None,
     codex_version: tuple[int, int, int] | None = None,
+    include_custom: bool = False,
 ) -> bool:
     """An overridden OpenAI endpoint supplies its own live model catalog."""
-    from omnigent.onboarding.codex_auth_readiness import effective_codex_model_provider
+    from omnigent.onboarding.codex_auth_readiness import (
+        effective_codex_model_provider,
+        effective_custom_provider_table,
+    )
 
     effective = dict(document)
     overrides = {}
+    provider_overrides: dict[str, object] = {}
     for override in config_overrides:
         key, _, value = override.partition("=")
         if key.strip() in {"model_provider", "openai_base_url", "profile"}:
@@ -2682,6 +2744,11 @@ def _codex_endpoint_owns_catalog(
                 overrides.update(tomllib.loads(override))
             except ValueError:
                 overrides[key.strip()] = value.strip()
+        elif include_custom and key.lstrip().startswith(_CODEX_PROVIDER_CONFIG_PREFIX):
+            try:
+                provider_overrides.update(tomllib.loads(override)["model_providers"])
+            except (KeyError, ValueError):
+                continue
     selected_profile = profile or overrides.get("profile") or effective.get("profile")
     if isinstance(selected_profile, str) and selected_profile:
         profiles = effective.get("profiles")
@@ -2698,12 +2765,19 @@ def _codex_endpoint_owns_catalog(
         effective.pop("profile", None)
     effective.update(overrides)
     effective.pop("profile", None)
-    base_url = effective.get("openai_base_url")
-    return (
-        isinstance(base_url, str)
-        and bool(base_url.strip())
-        and effective_codex_model_provider(effective) in (None, "openai")
-    )
+    if provider_overrides:
+        providers = effective.get("model_providers")
+        effective["model_providers"] = {
+            **(providers if isinstance(providers, dict) else {}),
+            **provider_overrides,
+        }
+    if effective_codex_model_provider(effective) in (None, "openai"):
+        base_url = effective.get("openai_base_url")
+    elif include_custom and (custom := effective_custom_provider_table(effective)) is not None:
+        base_url = custom[1].get("base_url")
+    else:
+        return False
+    return isinstance(base_url, str) and bool(base_url.strip())
 
 
 def write_codex_model_catalog(
@@ -2795,6 +2869,18 @@ def _write_codex_config(
             with suppress(FileNotFoundError):
                 temporary_path.unlink()
     return True
+
+
+@config_writer("config_path", required=True)
+def _pin_sdk_config_model(config_path: Path, model: str) -> None:
+    """Seed the private config with the same model used to start the thread."""
+    import tomlkit
+
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else None
+    document = tomlkit.parse(existing) if existing is not None else tomlkit.document()
+    if document.get("model") != model:
+        document["model"] = model
+        write_config(config_path, tomlkit.dumps(document), expected=existing)
 
 
 @config_writer("config_path", busy=False)
@@ -3773,6 +3859,7 @@ class _CodexAppServerSession:
         self._signer_factory = signer_factory
         self._provider_auth_authority = provider_auth_authority
         self._thread_model_provider = thread_model_provider
+        self._pinned_model: str | None = None
         self._signer: ModelSignerSession | None = None
         self._signer_readiness: SignerReadiness | None = None
         self._signer_watch_task: asyncio.Task[None] | None = None
@@ -3987,7 +4074,7 @@ class _CodexAppServerSession:
         # The runner grants only this session's skills directory to its tools.
         # Keep its inode stable so cached sandbox mounts survive worker restarts.
         if self._skills_dir is None:
-            self._owned_skills_dir = tempfile.TemporaryDirectory(prefix=CODEX_SKILLS_PREFIX)
+            self._owned_skills_dir = SkillStagingDirectory(CODEX_SKILLS_PREFIX)
             self._skills_dir = Path(self._owned_skills_dir.name)
         self._skills_dir = prepare_codex_skills_dir(self._skills_dir)
         try:
@@ -4088,6 +4175,10 @@ class _CodexAppServerSession:
                     f"sqlite_home={json.dumps(str(self._codex_home_dir))}",
                     "features.memories=false",
                 ]
+            )
+        elif self._pinned_model is not None:
+            await asyncio.to_thread(
+                _pin_sdk_config_model, self._codex_home_dir / "config.toml", self._pinned_model
             )
         if router_bridge_dir is not None:
             write_codex_router_hooks_file(
@@ -7609,6 +7700,7 @@ class CodexExecutor(Executor):
             app_session._usage_session_id = session_key
             app_session._context_inventory = self._context_inventory
             app_session._launch_prepared = state.codex_path is not None
+            app_session._pinned_model = signature[0]
         state.app_session = app_session
         state.signature = signature
         return app_session
@@ -7634,12 +7726,19 @@ class CodexExecutor(Executor):
             _codex_binary_identity(state.codex_path),
             _codex_binary_identity(runtime_path),
         )
-        # cfg.model (per-request /model override) wins over the spec default.
-        # Codex resolves its own default on native login. With a CLI-config
-        # provider, only an explicit per-turn pick overrides that default.
+        # A subscription may pin OpenAI without changing the selected model.
+        # Native aliases on custom CLI-config providers defer to their CLI model.
         model = cfg.model or self._model_override
-        if self._model_provider_override is not None:
-            model = cfg.model
+        if self._model_provider_override not in (None, "openai"):
+            if not (
+                model is not None
+                and is_databricks_model_id(model)
+                and codex_config_uses_databricks_gateway(
+                    _codex_home_config_source_from_env() / "config.toml",
+                    self._model_provider_override,
+                )
+            ):
+                model = None
         elif model is None and self._gateway_uses_databricks_profile:
             resolution = await run_sync_on_thread(
                 model_catalog.resolve_catalog_model,

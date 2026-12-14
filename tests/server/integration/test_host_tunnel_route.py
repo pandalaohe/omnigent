@@ -1161,6 +1161,8 @@ async def test_host_tunnel_refreshes_harness_readiness_without_reconnect(
 async def test_host_tunnel_keeps_the_latest_harness_admission(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
 ) -> None:
+    from omnigent.host.cxrouter_live_route import LiveRoute
+
     app, registry, _store = host_app
     comm = await _connect_route(app, _TUNNEL_PATH)
     await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
@@ -1170,16 +1172,18 @@ async def test_host_tunnel_keeps_the_latest_harness_admission(
     assert conn.harness_admission is None
 
     full = {"ag-acp": HarnessAdmission(default=False, models={"gemini-": False})}
-    for admission in (full, {}):
+    live = LiveRoute("official", ("official", "krill"), time.time())
+    for admission, route in ((full, live), ({}, None)):
         await comm.send_input(
             {
                 "type": "websocket.receive",
-                "text": encode_host_frame(HostHarnessAdmissionFrame(admission)),
+                "text": encode_host_frame(HostHarnessAdmissionFrame(admission, route)),
             }
         )
         await poll_until_async(
-            lambda admission=admission: (
+            lambda admission=admission, route=route: (
                 (conn.harness_admission[1] if conn.harness_admission else {}) == admission
+                and (conn.codex_relay_route[1] if conn.codex_relay_route else None) == route
             ),
             timeout_s=budget(1.0),
         )

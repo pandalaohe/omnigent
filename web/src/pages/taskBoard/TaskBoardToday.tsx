@@ -15,6 +15,7 @@ import {
   activityMoney,
 } from "./TaskBoardActivityParts";
 import { boardMoment } from "./taskBoardPresentation";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
 import {
   Coins,
@@ -214,7 +215,11 @@ export function TaskBoardToday({
                 </span>
                 <button type="button" className="td-x" onClick={() => onSelect(task)}>
                   <span className="td-task-title">{task.title || activityTaskName(task)}</span>
-                  {activityTaskKey(task) && <code>{activityTaskKey(task)}</code>}
+                  {activityTaskKey(task) && (
+                    <code title={activityTaskKey(task)}>
+                      {clipDisplayWidth(activityTaskKey(task)!)}
+                    </code>
+                  )}
                 </button>
               </li>
             ))}

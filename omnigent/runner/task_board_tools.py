@@ -223,17 +223,12 @@ async def execute_task_tool(
 
         if action == "create":
             payload = {k: v for k, v in args.items() if k != "action"}
-            if "project" in payload:
-                payload["group"] = {"id": payload.pop("project")}
             resp = await server_client.post(
                 "/v1/me/tasks/native", json=payload, headers=headers, timeout=_TIMEOUT_S
             )
         elif action == "update":
             uid = native_uid_from_ref(str(args["ref"]))
             payload = {k: v for k, v in args.items() if k not in {"action", "ref"}}
-            if "project" in payload:
-                proj = payload.pop("project")
-                payload["group"] = {"id": proj} if proj is not None else None
             resp = await server_client.patch(
                 "/v1/me/tasks/native",
                 params={"uid": uid},

@@ -198,6 +198,7 @@ class PeerSweeper:
         clock: Callable[[], int] = now_epoch,
         batch_limit: int = _DEFAULT_BATCH_LIMIT,
         sdk_capable: Callable[[Conversation], bool] = lambda _conv: False,
+        enqueue_scheduled_lead_notices: Callable[[int], None] | None = None,
     ) -> None:
         """
         :param peer_store: Durable record store.
@@ -227,6 +228,7 @@ class PeerSweeper:
         self._clock = clock
         self._batch_limit = batch_limit
         self._sdk_capable = sdk_capable
+        self._enqueue_scheduled_lead_notices = enqueue_scheduled_lead_notices
         self._parked: dict[str, list[tuple[str | None, str]]] = {}
         self._flush_locks: dict[str, asyncio.Lock] = {}
         self._app: Any | None = None
@@ -305,6 +307,11 @@ class PeerSweeper:
         """One sweep: process due records, reconcile stale deliveries, flush notices."""
         assert self._app is not None, "PeerSweeper.start() must run before _tick()"
         now = self._clock()
+        if self._enqueue_scheduled_lead_notices is not None:
+            try:
+                await asyncio.to_thread(self._enqueue_scheduled_lead_notices, now)
+            except Exception:
+                _logger.exception("Peer sweeper failed to admit scheduled run notices")
         try:
             due = await asyncio.to_thread(
                 self._store.list_due, ("pending", "queued", "held"), self._batch_limit

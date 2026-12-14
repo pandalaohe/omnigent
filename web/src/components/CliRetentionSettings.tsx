@@ -35,7 +35,9 @@ import {
 import { useArchiveWorktreePreference } from "@/lib/archiveWorktreePreferences";
 import { Link } from "@/lib/routing";
 import { relativeTime } from "@/lib/relativeTime";
-import { cn } from "@/lib/utils";
+import { StatusBadge, StatusBlock, StatusDetails } from "@/components/StatusBlock";
+import { statusText as text, statusDuration } from "@/lib/statusFormat";
+import { uiLanguage } from "@/lib/uiLanguage";
 
 const STATUS_LABELS: Record<CliRetentionApplicationStatus, string> = {
   legacy: "Using the built-in rule",
@@ -142,10 +144,10 @@ function releaseReasonLabel(reason: HostCliRelease["reason"]): string {
 
 function releaseStatusLabel(status: string): string | null {
   if (status === "completed") return null;
-  if (status === "claimed") return "releasing";
-  if (status === "pending") return "waiting";
-  if (status === "cancelled") return "cancelled";
-  return status;
+  if (status === "claimed") return text("releasing", "释放中");
+  if (status === "pending") return text("waiting", "等待中");
+  if (status === "cancelled") return text("cancelled", "已取消");
+  return null;
 }
 
 function CountRow({
@@ -159,21 +161,19 @@ function CountRow({
 }) {
   const overLimit = maxIdleClis !== null && stats.idle > maxIdleClis;
   return (
-    <tr className="border-b last:border-b-0">
-      <td className="truncate py-1.5 pr-3" title={familyLabel(family)}>
-        {familyLabel(family)}
-      </td>
-      <td className="py-1.5 pr-3 text-right tabular-nums">
-        {stats.idle} / {maxIdleClis === null ? "No limit" : maxIdleClis}
-      </td>
-      <td className="py-1.5 pr-3 text-right tabular-nums text-muted-foreground">{stats.active}</td>
-      <td className="py-1.5 pr-3 text-right tabular-nums text-muted-foreground">
-        {stats.below_threshold}
-      </td>
-      <td className={cn("py-1.5 text-right", overLimit && "text-amber-700 dark:text-amber-400")}>
-        {overLimit ? "Releasing" : "Within limit"}
-      </td>
-    </tr>
+    <StatusBlock
+      title={familyLabel(family)}
+      state={overLimit ? "warn" : "ok"}
+      label={overLimit ? text("Releasing", "正在释放") : text("Within limit", "未超限")}
+      metrics={[
+        [
+          text("Idle / limit", "空闲 / 上限"),
+          stats.idle + " / " + (maxIdleClis ?? text("No limit", "不限")),
+        ],
+        [text("Working", "运行中"), stats.active],
+        [text("Below limit", "未达时限"), stats.below_threshold],
+      ]}
+    />
   );
 }
 
@@ -198,19 +198,28 @@ function RecentReleases({ hostId, open }: { hostId: string; open: boolean }) {
         </p>
       ) : (
         <ul
-          className="max-h-40 overflow-y-auto rounded-lg border bg-muted/20 px-3 py-2 font-mono text-xs"
+          className="max-h-40 overflow-y-auto rounded-lg border bg-muted/20 px-3 py-2 text-xs"
           data-testid="cli-release-log"
         >
           {(releases.data ?? []).map((release) => {
             const state = releaseStatusLabel(release.status);
             return (
-              <li key={`${release.target_session_id}:${release.created_at}`} className="py-0.5">
+              <li
+                key={`${release.target_session_id}:${release.created_at}`}
+                className="flex flex-wrap items-center gap-1 py-1"
+              >
                 <span className="text-muted-foreground">
-                  {relativeTime(release.created_at * 1000)} ago
+                  {uiLanguage === "zh-CN"
+                    ? statusDuration(Date.now() / 1000 - release.created_at) + "前"
+                    : relativeTime(release.created_at * 1000) + " ago"}
                 </span>{" "}
                 {releaseReasonLabel(release.reason)}
                 {release.family !== null && <> · {familyLabel(release.family)}</>}
-                {state !== null && <span className="text-muted-foreground"> · {state}</span>}{" "}
+                {state !== null ? (
+                  <StatusBadge state="info">{state}</StatusBadge>
+                ) : (
+                  release.status !== "completed" && <StatusDetails>{release.status}</StatusDetails>
+                )}{" "}
                 <Link to={`/c/${release.target_session_id}`} className="underline">
                   Open session
                 </Link>
@@ -358,7 +367,19 @@ export function CliRetentionFold({ host }: { host: Host }) {
             className="ml-3 inline-block text-xs"
             data-testid={`cli-retention-status-${host.host_id}`}
           >
-            {statusText}
+            <StatusBadge
+              state={
+                applicationStatus === "applied"
+                  ? "ok"
+                  : applicationStatus === "partial"
+                    ? "warn"
+                    : applicationStatus === "unknown"
+                      ? "unknown"
+                      : "info"
+              }
+            >
+              {statusText}
+            </StatusBadge>
           </span>
         )}
       </summary>
@@ -368,9 +389,7 @@ export function CliRetentionFold({ host }: { host: Host }) {
       {/* A Host this user does not own answers nothing here, so it shows no fold. */}
       {open && response !== undefined && stored !== null && (
         <div className="mt-3 flex flex-col gap-3">
-          <p className="text-sm text-muted-foreground">
-            {applicationDetail(applicationStatus, response.configured)}
-          </p>
+          <StatusDetails>{applicationDetail(applicationStatus, response.configured)}</StatusDetails>
           {retentionQuery.isError && (
             <div
               role="alert"
@@ -482,6 +501,7 @@ export function CliRetentionFold({ host }: { host: Host }) {
             }
           >
             <Switch
+              className="mr-3"
               aria-label="Close CLI on archive"
               checked={gitRemovesWorktrees ? true : (stored?.close_on_archive ?? true)}
               disabled={isBusy || gitRemovesWorktrees}
@@ -507,38 +527,15 @@ export function CliRetentionFold({ host }: { host: Host }) {
               </span>
             </div>
             {response.configured && families.length > 0 ? (
-              <div className="overflow-x-auto rounded-lg border px-3">
-                <table
-                  className="w-full min-w-[620px] table-fixed text-sm"
-                  data-testid="cli-family-table"
-                >
-                  <colgroup>
-                    <col style={{ width: "24%" }} />
-                    <col style={{ width: "19%" }} />
-                    <col style={{ width: "17%" }} />
-                    <col style={{ width: "20%" }} />
-                    <col style={{ width: "20%" }} />
-                  </colgroup>
-                  <thead>
-                    <tr className="border-b text-sm text-muted-foreground">
-                      <th className="py-1.5 pr-3 text-left font-medium">CLI</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Idle / limit</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Working</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Not idle yet</th>
-                      <th className="py-1.5 text-right font-medium">Next</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {families.map(([family, stats]) => (
-                      <CountRow
-                        key={family}
-                        family={family}
-                        stats={stats}
-                        maxIdleClis={response.policy.max_idle_clis}
-                      />
-                    ))}
-                  </tbody>
-                </table>
+              <div className="grid gap-2" data-testid="cli-family-table">
+                {families.map(([family, stats]) => (
+                  <CountRow
+                    key={family}
+                    family={family}
+                    stats={stats}
+                    maxIdleClis={response.policy.max_idle_clis}
+                  />
+                ))}
               </div>
             ) : (
               <p className="rounded-lg border border-dashed p-3 text-sm text-muted-foreground">

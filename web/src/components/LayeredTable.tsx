@@ -7,6 +7,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import type { LayeredLevel } from "@/lib/layeredValues";
 import { cn } from "@/lib/utils";
 import type { SettingsControlProps } from "@/pages/settings/search/settingsControl";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
 
 export interface LayeredTableRow {
   id: string;
@@ -75,6 +77,7 @@ export interface LayeredTableProps {
   foldUnavailableBy?: readonly string[];
   /** Optional settings-search control props for the fold toggle button. */
   foldControlProps?: (foldedCount: number) => SettingsControlProps;
+  settingsAgents?: boolean;
 }
 
 function selectionKey(row: string, col: string): string {
@@ -218,6 +221,7 @@ export function LayeredTable({
   readOnly = false,
   foldUnavailableBy,
   foldControlProps,
+  settingsAgents,
 }: LayeredTableProps) {
   const firstColumn = cn(
     FIRST_COLUMN,
@@ -293,11 +297,24 @@ export function LayeredTable({
   ) {
     const isSelected =
       !!levels?.length && levels.every(({ row, col }) => selected.has(selectionKey(row, col)));
+    const fullName = summary ? `${ariaLabel}: ${summary}` : ariaLabel;
+    const templated = settingsAgents && (at.level === "row" || at.level === "cell");
+    const runtime = fullName.replace(/^(Edit |Select )/, "");
     const button = (
       <button
         type="button"
-        aria-label={summary ? `${ariaLabel}: ${summary}` : ariaLabel}
-        title={summary ? `${ariaLabel}: ${summary}` : ariaLabel}
+        {...(templated
+          ? at.level === "row"
+            ? settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentEdit", {
+                runtime,
+                variant: selecting ? "select" : undefined,
+              })
+            : settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentCell", {
+                runtime,
+                variant: selecting ? "select" : undefined,
+              })
+          : { "aria-label": fullName })}
+        title={fullName}
         aria-pressed={selecting ? isSelected : undefined}
         disabled={selecting && levels?.length === 0}
         data-testid={cellTestId}
@@ -441,7 +458,7 @@ export function LayeredTable({
 
   function renderDetailRow(row: LayeredDetailRow) {
     return (
-      <tr key={`detail:${row.id}`} data-settings-region-row className="[&:last-child>*]:border-b-0">
+      <tr key={`detail:${row.id}`} className="[&:last-child>*]:border-b-0">
         <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
           {row.content}
         </th>
@@ -467,6 +484,9 @@ export function LayeredTable({
               size="sm"
               className="min-h-11 md:min-h-7"
               aria-label={selecting ? "Done selecting" : "Select cells"}
+              data-settings-control={
+                settingsAgents ? "agent-calling-defaults:selectCells" : undefined
+              }
               onClick={() => (selecting ? stopSelecting() : setSelecting(true))}
             >
               {selecting ? "Done" : "Select"}

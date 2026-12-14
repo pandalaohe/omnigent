@@ -1,3 +1,5 @@
+import { retainWaitFacts } from "@/lib/taskWaitFacts";
+
 // Module-scope Zustand store for the active chat session.
 //
 // The streaming state lives outside the React tree so it survives
@@ -42,6 +44,7 @@
 //     stream, fetches the items snapshot, and merges into blocks
 //     deduping by item id.
 
+import { getCachedServerInfo } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import { showToast } from "@/components/ui/toast";
@@ -50,6 +53,7 @@ import type {
   ElicitationBlock,
   ErrorBlock,
   MessageContentBlock,
+  ReasoningStartBlock,
   SendDraftContent,
   TextDone,
   ToolGroup,
@@ -57,9 +61,10 @@ import type {
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import {
-  ATTACHMENT_UPLOAD_FAILED,
   isTerminalCommandInput,
+  itemIdsShownBy,
   LIVE_ITEM_PREFIX,
+  orderedTranscriptItemIds,
   PENDING_FILE_PREFIX,
   slashCommandEchoItemId,
   structuredErrorFields,
@@ -67,7 +72,12 @@ import {
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
-import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
+import {
+  isMessageItem,
+  isTerminalCommandItem,
+  type ConversationItem,
+  type MessageItem,
+} from "@/lib/conversationItems";
 import { buildBubbles } from "@/lib/renderItems";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { clearArtifactOpenRequest, emitArtifactOpenRequest } from "@/lib/artifactOpenBus";
@@ -108,11 +118,13 @@ import {
   type SessionItemsPage,
   updateSession,
 } from "@/lib/sessionsApi";
+import { runSessionTimerMutation, stopSupersededSessionLoop } from "@/lib/sessionTimersApi";
 import { isStaleCursorError } from "@/lib/staleCursor";
 import { recordCallingLast } from "@/lib/callingDefaults";
 import type {
   McpServerStartup,
   SessionInputConsumedEvent,
+  TerminalCommandEvent,
   SessionViewer,
   StreamEvent,
 } from "@/lib/events";
@@ -201,13 +213,16 @@ import type {
   SessionStatus,
 } from "@/lib/types";
 import type { ProviderUsageLimitsSnapshot } from "@/lib/providerUsageLimits";
-import {
-  deleteSessionFile,
-  downloadSessionFile,
-  uploadFile,
-  type FileUploadProgress,
-} from "@/lib/filesApi";
+import { deleteSessionFile, downloadSessionFile, uploadFile } from "@/lib/filesApi";
 import { attachmentFilename, attachmentKey, classifyAttachment } from "@/lib/attachments";
+import {
+  beginUploadProgress,
+  endUploadProgress,
+  reportUploadProgress,
+  uploadProgressKey,
+  useUploadProgressStore,
+} from "./uploadProgress";
+import type { ActiveResponse, UploadFailure } from "./types";
 import { mentionItemPath, mentionMarkerFor } from "@/lib/composerMentions";
 import { insertIntoQuestionCard } from "@/lib/questionCardInput";
 import {
@@ -222,7 +237,6 @@ import {
   sendVerdictFromServer,
   snapshotRefusesSend,
 } from "@/lib/userInputDelivery";
-import type { ActiveResponse } from "./types";
 import { supportsEffortControl, supportsSdkEffortReset } from "@/lib/sessionCapabilities";
 import { fetchHarnessCatalog, isAcpHarness, type HarnessCatalog } from "@/lib/agentLabels";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
@@ -253,6 +267,12 @@ import {
   onResponseEnd,
   onResponseStart,
 } from "./interactionTelemetry";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  noteSessionCreationFailed,
+  noteFirstInputAccepted,
+} from "@/lib/sessionCreations";
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 import {
   codexQuestionReplyMarkerContent,
@@ -299,8 +319,10 @@ export interface SendOptions {
   backgroundQueue?: boolean;
   /** A queue can advance after an upload settles without issuing a message POST. */
   onUploadNotPosted?: () => void;
-  /** A failed-upload card retries its own message without consuming the current draft. */
-  retryingUpload?: boolean;
+  /** True when retrying from a failed-upload bubble; keeps the composer's restored draft alone. */
+  retryOfParkedUpload?: boolean;
+  /** Uploads created by an earlier failed attempt of this send, reused ahead of the shared cache. */
+  inheritedUploads?: OwnedUpload[];
   /** Exact visual composer order. Omitted by legacy text/files callers. */
   composerParts?: ComposerDraftPart[];
   stableId?: string;
@@ -545,18 +567,7 @@ export function beginLocalConversation(
 
   recordOptimisticTitle(tempConvId, text);
   upsertConvRow(makeConvRow(tempConvId, true, project));
-  const selfAuthor = getCurrentAuthorId();
-  const bubble: PendingUserMessage = {
-    tempId: pendingMsgTempId,
-    content: pendingComposerContent(text, files ?? [], composerParts),
-    initialDraft: {
-      text,
-      files: files ?? [],
-      ...(composerParts ? { composerParts: [...composerParts] } : {}),
-    },
-    createdAtS: Math.floor(Date.now() / 1000),
-    ...(selfAuthor !== null ? { author: selfAuthor } : {}),
-  };
+  const bubble = initialDraftBubble(pendingMsgTempId, text, files, composerParts);
 
   // Seed the model/agent identity so the optimistic composer shows the selected
   // model (with the caller's pending spinner) instead of the previous session's
@@ -603,16 +614,42 @@ export function beginLocalConversation(
   return { tempConvId, pendingMsgTempId, createToken };
 }
 
+/** A first message's optimistic bubble, held on screen until the message is sent. */
+function initialDraftBubble(
+  tempId: string,
+  text: string,
+  files: File[] | undefined,
+  composerParts?: readonly ComposerDraftPart[],
+): PendingUserMessage {
+  const selfAuthor = getCurrentAuthorId();
+  return {
+    tempId,
+    content: pendingComposerContent(text, files ?? [], composerParts),
+    initialDraft: {
+      text,
+      files: files ?? [],
+      ...(composerParts ? { composerParts: [...composerParts] } : {}),
+    },
+    createdAtS: Math.floor(Date.now() / 1000),
+    ...(selfAuthor !== null ? { author: selfAuthor } : {}),
+  };
+}
+
 /** Whether a temporary conversation still owns its unsent first message. */
 export function hasPendingLocalMessage(tempConvId: string): boolean {
   const state = conversationRegistry.peek(tempConvId)?.getState();
   return state !== undefined && holdsInitialDraft(state);
 }
 
+function isUploadingTempId(tempId: string): boolean {
+  const uploads = useUploadProgressStore.getState().uploads;
+  return Object.keys(uploads).some((key) => key.startsWith(`${tempId}/`));
+}
+
 /** Whether a first message is still held for startup; nothing queued may overtake it. */
 export function holdsInitialDraft(state: Pick<ConversationState, "pendingUserMessages">): boolean {
   return state.pendingUserMessages.some(
-    (message) => message.initialDraft !== undefined && !message.uploadProgress,
+    (message) => message.initialDraft !== undefined && !isUploadingTempId(message.tempId),
   );
 }
 
@@ -750,8 +787,10 @@ export function removeLocalConversation(tempConvId: string): boolean {
  * real id comes from the consumed event when we promote into `blocks`.
  */
 export interface PendingUserMessage {
-  stableId?: string;
   tempId: string;
+  origin?: string;
+  /** Client submission identity, available before the POST response. */
+  stableId?: string;
   content: MessageContentBlock[];
   /** Unsent draft awaiting session/model readiness, including unuploaded files. */
   initialDraft?: { text: string; files: File[]; composerParts?: ComposerDraftPart[] };
@@ -778,6 +817,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Original server send time while the runner is delivering this input. */
   sendingSinceMs?: number;
+  /** Local submission time, independent of when the runner began forwarding. */
+  nativeSendStartedAtMs?: number;
   /** The native agent accepted this input; a running turn may still hold it queued. */
   received?: boolean;
   canDismiss?: boolean;
@@ -800,22 +841,10 @@ export interface PendingUserMessage {
   beforePost?: boolean;
   /** A standalone skill POST whose bubble is cleared by its slash-command receipt. */
   standaloneSkill?: true;
-  /** The attachment currently being uploaded for this pending bubble. */
-  uploadProgress?: PendingUploadProgress;
+  /** Set on a send whose upload failed before posting; see `failedUploads`. */
+  uploadFailure?: UploadFailure;
   /** Pre-marker authored payload when a `[Viewing: ...]` suffix was appended at send time. */
   viewingSource?: SentViewingSource;
-}
-
-/**
- * Live progress of the attachment upload for one pending bubble.
- */
-export interface PendingUploadProgress {
-  filename: string;
-  fileIndex: number;
-  fileCount: number;
-  loaded: number;
-  total: number | null;
-  fraction: number | null;
 }
 
 /**
@@ -922,6 +951,8 @@ export interface ConversationState {
    * `text_done` branch of `pumpStreamEvents`.
    */
   blocks: AnyBlock[];
+  /** Fetched item order, including items that do not produce blocks; live blocks extend it. */
+  loadedItemIds: string[];
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
   /**
@@ -929,6 +960,7 @@ export interface ConversationState {
    * later message's consumed event can never pair with one. Each shows its failed
    * attachment with Retry and Remove until the user picks one.
    */
+  failedUploads: PendingUserMessage[];
   /**
    * Recent shell mirrors and the bubbles they settled. Retaining both client
    * and server ids protects later inputs from duplicate or legacy receipts.
@@ -937,8 +969,16 @@ export interface ConversationState {
     itemId: string;
     tempId?: string;
     pendingId?: string;
+    stableId?: string;
     contentKey?: string;
   }[];
+  /**
+   * Pending ids that command receipts named before any bubble here had adopted
+   * them: a send still posting settles when its reply returns one of these.
+   */
+  settledCommandIds: string[];
+  /** A confirmed consumed event can arrive before the POST supplies its pending id. */
+  confirmedNativePendingIds: string[];
   /** Lifecycle of the most recent send. `null` when idle pre-send. */
   activeResponse: ActiveResponse | null;
   /**
@@ -1102,6 +1142,7 @@ export interface ConversationState {
    * scroll-up `loadMoreHistory` pages older until this goes false.
    */
   hasMoreHistory: boolean;
+  olderHistoryFailed?: boolean;
   /** True while a `loadMoreHistory` fetch is in flight. */
   loadingMoreHistory: boolean;
   /**
@@ -1179,6 +1220,7 @@ export interface ConversationState {
     /** Carried over from `failedSendDraft.serverRefused`; see there. */
     serverRefused?: boolean;
     nativeDelivery?: "unconfirmed" | "refused";
+    nativePendingId?: string;
     delivered: boolean;
     /**
      * A reloaded send whose sender `/v1/me` has not confirmed yet. Delivery still
@@ -1535,6 +1577,7 @@ export interface ChatActions {
    * `conversationId` targets a live conversation beside the visible one (a side chat).
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
+   * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
    */
   enqueueMessage: (
     text: string,
@@ -1548,12 +1591,14 @@ export interface ChatActions {
           viewingEligible?: boolean;
           viewingTagsSessions?: boolean;
           viewingDismissed?: boolean;
+          drainInStore?: boolean;
         },
     opts?: {
       waitingForHost?: boolean;
       viewingEligible?: boolean;
       viewingTagsSessions?: boolean;
       viewingDismissed?: boolean;
+      drainInStore?: boolean;
     },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
@@ -1583,8 +1628,6 @@ export interface ChatActions {
    * conversation has nothing queued or no agent to send to.
    */
   steerAllQueuedMessages: (conversationId: string) => void;
-  /** Cancel an attachment upload and restore that message into its composer. */
-  cancelUploadingSend: (tempId: string) => void;
   /**
    * Drop and return all queued messages for a conversation. Called when a
    * conversation is deleted so its queue can't linger in memory (it would never
@@ -2076,6 +2119,25 @@ const interruptRequestsInFlight = new Set<string>();
  */
 const inFlightSends = new Map<string, boolean>();
 const inFlightSendSessions = new Map<string, string>();
+interface NativeSendWait {
+  conversationId: string;
+  tempId: string;
+  stableId: string;
+  draft: SendDraftContent;
+  deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
+  needsReadback: boolean;
+  checking: boolean;
+  cardShown: boolean;
+}
+const nativeSendWaits = new Map<string, NativeSendWait>();
+const nativeSendReadbacks = new Map<string, Promise<ReconnectBackfill>>();
+conversationRegistry.subscribeDisposed((id) => {
+  for (const wait of nativeSendWaits.values()) {
+    if (wait.conversationId === id) stopNativeSendWait(wait);
+  }
+  nativeSendReadbacks.delete(id);
+});
 const waitingNativeResends = new Set<{
   conversationId: string;
   stableId: string;
@@ -2230,8 +2292,28 @@ function publishUploads(sessionId: string, uploads: readonly OwnedUpload[]): voi
   }
 }
 const uploadedFileBlockCache = new WeakMap<File, Map<string, UploadedFileBlock>>();
-const cancelPendingUploads = new Map<string, () => void>();
 const queuedHeadUploads = new Set<string>();
+/** The error a stopped upload's send reports; a parked one shows it in place of a server reason. */
+const UPLOAD_CANCELLED_MESSAGE = "Upload cancelled";
+
+/** The placeholder id an attachment carries until its upload returns the real one. */
+function pendingFileIdOf(file: File): string {
+  return `${PENDING_FILE_PREFIX}${attachmentKey(file)}`;
+}
+
+/** How a batch upload is observed and stopped: see `uploadFileBlocks`. */
+export interface UploadBatchGuard {
+  signal?: AbortSignal;
+  /** Told when each file's upload begins, so a failure can name the file. */
+  onFileStart?: (file: File) => void;
+  onProgress?: (file: File, loaded: number, total: number | null) => void;
+  /** Told of each resource this batch created; a reused cache hit is not reported. */
+  onUploaded?: (file: File, block: UploadedFileBlock) => void;
+  /** Uploads already created for these Files, reused before the shared cache is consulted. */
+  reuse?: Map<File, UploadedFileBlock>;
+  /** Keep the batch's uploads out of the shared cache; the caller publishes them once posted. */
+  deferPublish?: boolean;
+}
 
 /** Id-less receipts fall back to the order in which sends actually POST. */
 function pendingForPost(
@@ -2251,119 +2333,33 @@ function pendingForPost(
   return rest;
 }
 
-export function clearFailedAttachmentSend(conversationId: string, stableId: string): void {
-  setterFor(conversationId)((state) => ({
-    blocks: state.blocks.filter(
-      (block) =>
-        block.type !== "error" || !block.failedAttachmentSend || block.ctx.itemId !== stableId,
-    ),
-    ...(state.failedSendDraft?.attachmentRetryCardId === stableId ? { failedSendDraft: null } : {}),
-  }));
-}
-
-export async function retryFailedAttachmentSend(
-  conversationId: string,
-  stableId: string | null,
-): Promise<void> {
-  const state = setterForState(conversationId);
-  if (!state) throw new Error("Session is not available");
-  const card = state.blocks.find(
-    (block) =>
-      block.type === "error" && block.ctx.itemId === stableId && block.failedAttachmentSend,
-  );
-  if (card?.type !== "error" || !card.failedAttachmentSend || !stableId)
-    throw new Error("This upload is no longer available to retry");
-  if (holdsInitialDraft(state)) throw new Error("Wait for the session to start before retrying");
-  const {
-    agentId,
-    text,
-    parts,
-    composerParts,
-    replyDraft,
-    viewingEligible,
-    viewingTagsSessions,
-    viewingDismissed,
-    restoreToComposer,
-  } = card.failedAttachmentSend;
-  const files = composerAttachments(parts);
-  if (restoreToComposer) {
-    if (state.failedSendDraft) throw new Error("Wait for the previous draft to be restored");
-    setterFor(conversationId)({
-      failedSendDraft: {
-        conversationId,
-        text,
-        files,
-        composerParts: composerParts ?? parts,
-        replyDraft,
-        ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
-        replaceComposer: true,
-        attachmentRetryCardId: stableId,
-        onRestored: () => clearFailedAttachmentSend(conversationId, stableId),
-      },
-    });
-    return;
-  }
-  const retryAgent = state.boundAgentId ?? agentId;
-  if (!retryAgent) throw new Error("Wait for the session to load before retrying");
-  clearFailedAttachmentSend(conversationId, stableId);
-  const delivery = prepareViewingDelivery(
-    { text, files, composerParts, replyDraft },
-    conversationId,
-    {
-      viewingEligible,
-      viewingTagsSessions,
-      suppressed: viewingDismissed,
-    },
-  );
-  await useChatStore.getState().send(delivery.text, retryAgent, files, {
-    pinnedConversationId: conversationId,
-    retryingUpload: true,
-    stableId,
-    ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
-    replyDraft: delivery.replyDraft,
-    ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
-    ...(viewingEligible !== undefined ? { viewingEligible } : {}),
-    ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-    ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
-  });
-}
-
-function failedAttachmentCard(
-  error: unknown,
-  stableId: string,
-  draft: NonNullable<ErrorBlock["failedAttachmentSend"]>,
-): ErrorBlock {
-  const card = makeClientErrorBlock(describeSendFailure(error).message, ATTACHMENT_UPLOAD_FAILED);
-  return {
-    ...card,
-    ctx: { ...card.ctx, itemId: stableId },
-    title: "Attachment upload failed",
-    failedAttachmentSend: {
-      ...draft,
-      ...(error instanceof ApiError && (error.status === 413 || error.status === 415)
-        ? { restoreToComposer: true }
-        : {}),
-    },
-  };
-}
-
 /** Keep new uploads private to their batch until every file succeeds. */
 async function uploadFileBlock(
   sessionId: string,
   file: File,
   newUploads: Map<File, UploadedFileBlock>,
-  signal?: AbortSignal,
-  onProgress?: (progress: FileUploadProgress) => void,
+  guard: UploadBatchGuard,
 ): Promise<UploadedFileBlock> {
-  const cached = newUploads.get(file) ?? uploadedFileBlockCache.get(file)?.get(sessionId);
+  const cached =
+    newUploads.get(file) ??
+    guard.reuse?.get(file) ??
+    uploadedFileBlockCache.get(file)?.get(sessionId);
   if (cached !== undefined) return cached;
-  signal?.throwIfAborted();
-  const uploaded = await uploadFile(sessionId, file, onProgress, signal);
+  guard.signal?.throwIfAborted();
+  guard.onFileStart?.(file);
+  const { onProgress } = guard;
+  const uploaded = await uploadFile(
+    sessionId,
+    file,
+    onProgress && (({ loaded, total }) => onProgress(file, loaded, total)),
+    guard.signal,
+  );
   const block: UploadedFileBlock =
     classifyAttachment(file) === "image"
       ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
       : { type: "input_file", file_id: uploaded.id, filename: uploaded.filename };
   newUploads.set(file, block);
+  guard.onUploaded?.(file, block);
   return block;
 }
 
@@ -2413,17 +2409,14 @@ async function rewindAttachmentFiles(
 async function uploadAttachmentBatch(
   sessionId: string,
   build: (upload: (file: File) => Promise<UploadedFileBlock>) => Promise<ContentBlock[]>,
-  signal?: AbortSignal,
-  onProgressForFile?: (file: File) => (progress: FileUploadProgress) => void,
+  guard: UploadBatchGuard = {},
 ): Promise<ContentBlock[]> {
   const newUploads = new Map<File, UploadedFileBlock>();
   let blocks: ContentBlock[];
   try {
-    signal?.throwIfAborted();
-    blocks = await build((file) =>
-      uploadFileBlock(sessionId, file, newUploads, signal, onProgressForFile?.(file)),
-    );
-    signal?.throwIfAborted();
+    guard.signal?.throwIfAborted();
+    blocks = await build((file) => uploadFileBlock(sessionId, file, newUploads, guard));
+    guard.signal?.throwIfAborted();
   } catch (error) {
     await Promise.all(
       [...newUploads.values()].map(async (block) => {
@@ -2436,10 +2429,12 @@ async function uploadAttachmentBatch(
     );
     throw error;
   }
-  publishUploads(
-    sessionId,
-    [...newUploads].map(([file, block]) => ({ file, block })),
-  );
+  if (!guard.deferPublish) {
+    publishUploads(
+      sessionId,
+      [...newUploads].map(([file, block]) => ({ file, block })),
+    );
+  }
   return blocks;
 }
 
@@ -2447,28 +2442,31 @@ async function uploadAttachmentBatch(
 export function uploadFileBlocks(
   sessionId: string,
   files: readonly File[],
+  guard: UploadBatchGuard = {},
 ): Promise<ContentBlock[]> {
-  return uploadAttachmentBatch(sessionId, async (upload) => {
-    const blocks: ContentBlock[] = [];
-    for (const file of files) {
-      // oxlint-disable-next-line no-await-in-loop
-      blocks.push(await upload(file));
-    }
-    return blocks;
-  });
+  return uploadAttachmentBatch(
+    sessionId,
+    async (upload) => {
+      const blocks: ContentBlock[] = [];
+      for (const file of files) {
+        // oxlint-disable-next-line no-await-in-loop
+        blocks.push(await upload(file));
+      }
+      return blocks;
+    },
+    guard,
+  );
 }
 
 export function uploadComposerParts(
   sessionId: string,
   parts: readonly ComposerDraftPart[],
-  signal?: AbortSignal,
-  onProgressForFile?: (file: File) => (progress: FileUploadProgress) => void,
+  guard: UploadBatchGuard = {},
 ): Promise<ContentBlock[]> {
   return uploadAttachmentBatch(
     sessionId,
     (upload) => composerPartsToContentBlocks(parts, upload),
-    signal,
-    onProgressForFile,
+    guard,
   );
 }
 
@@ -2483,7 +2481,8 @@ export const SESSION_READ_TIMEOUT_MS = 15_000;
 export const ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS = SESSION_READ_TIMEOUT_MS;
 // A send whose POST is still open after this says so on its bubble.
 export const SEND_STILL_SENDING_AFTER_MS = 10_000;
-const NATIVE_SEND_CONFIRMATION_MS = 30_000;
+const NATIVE_SEND_CONFIRMATION_MS = 5 * 60_000;
+const NATIVE_SEND_READBACK_RETRY_MS = 10_000;
 // After the stream reconnects, `reconcileActiveSessionStatus` runs once
 // immediately — but a server that just restarted may not have reprocessed the
 // in-flight turn's completion yet, so that read can see a stale "running" and
@@ -2559,7 +2558,8 @@ export function initChatStore(client: QueryClient): void {
   // the next one (production calls this once at boot; tests call it per case).
   // The send latch is per-conversation state now, cleared with the registry above.
   sendChains.clear();
-  cancelPendingUploads.clear();
+  for (const wait of nativeSendWaits.values()) stopNativeSendWait(wait);
+  nativeSendReadbacks.clear();
   queuedHeadUploads.clear();
   startupReads.clear();
   queryClient = client;
@@ -2604,6 +2604,20 @@ function scheduleWorkspaceFilesystemInvalidation(sessionId: string): void {
   workspaceInvalidationTimers.set(sessionId, timer);
 }
 
+/** Refetch the Files panel's queries now that a sandbox runner can serve them. */
+function refetchWorkspaceAfterLaunch(sessionId: string): void {
+  for (const prefix of [
+    "workspace-environment",
+    "workspace-changed-files",
+    "workspace-all-files",
+  ]) {
+    const queryKey = [prefix, sessionId];
+    // Invalidation alone would reuse a request (or retry) sent before the runner was bound.
+    void queryClient?.cancelQueries({ queryKey });
+    void queryClient?.invalidateQueries({ queryKey });
+  }
+}
+
 /**
  * First message handed off from NewChatDialog to ChatPage.
  *
@@ -2626,6 +2640,8 @@ export interface PendingInitialPrompt {
   files?: File[];
   /** Exact visual order of text spans and inline attachments. */
   composerParts?: ComposerDraftPart[];
+  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
+  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2685,11 +2701,6 @@ export function onPendingInitialPrompt(conversationId: string, listener: () => v
   };
 }
 
-/** Whether a page is showing `conversationId` and would take a prompt stashed for it now. */
-export function isListeningForInitialPrompt(conversationId: string): boolean {
-  return (initialPromptListeners.get(conversationId)?.size ?? 0) > 0;
-}
-
 /**
  * Read and remove the pending first message for a conversation. Read-once
  * (get + delete): the delete is what prevents a refresh/back from
@@ -2738,6 +2749,55 @@ function recordSessionCallingLast(session: Session): void {
     harness,
     model: session.modelOverride ?? null,
     effort: session.reasoningEffort ?? null,
+  });
+}
+
+/**
+ * Show a first message handed to this page (a floating-panel launch) on its session at once, as
+ * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
+ * Only while the page's URL names the session.
+ */
+export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
+  // Switch before the route commits so the page's first paint is this session.
+  void useChatStore.getState().switchTo(conversationId);
+  pendingSeq += 1;
+  const pendingTempId = `pend_${pendingSeq}`;
+  setterFor(conversationId)((s) => ({
+    pendingUserMessages: [
+      ...s.pendingUserMessages,
+      initialDraftBubble(pendingTempId, prompt.text, prompt.files, prompt.composerParts),
+    ],
+  }));
+  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
+}
+
+/**
+ * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
+ * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
+ */
+export function sendHandedOffPrompt(
+  conversationId: string,
+  prompt: PendingInitialPrompt,
+  agentId: string,
+): void {
+  const tempId = prompt.pendingTempId;
+  const shown = setterForState(conversationId)?.pendingUserMessages.some(
+    (p) => p.tempId === tempId && p.initialDraft,
+  );
+  if (!shown) return;
+  const store = useChatStore.getState();
+  if (prompt.skill) {
+    setterFor(conversationId)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+    }));
+    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
+      pinnedConversationId: conversationId,
+    });
+    return;
+  }
+  void store.send(prompt.text, agentId, prompt.files ?? [], {
+    pinnedConversationId: conversationId,
+    reusePendingTempId: tempId,
   });
 }
 
@@ -2794,8 +2854,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   redirectToConversationId: null,
   rewindPrefill: null,
   blocks: [],
+  loadedItemIds: [],
   pendingUserMessages: [],
+  failedUploads: [],
   settledShellInputs: [],
+  settledCommandIds: [],
+  confirmedNativePendingIds: [],
   btwSidechat: null,
   queuedMessages: [],
   activeResponse: null,
@@ -2963,6 +3027,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         },
       ],
     }));
+    if (opts?.drainInStore) watchEntryQueue(conversationId);
     if (
       restored?.nativeDelivery &&
       !nativeResend &&
@@ -3089,8 +3154,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       void s.send(delivery.text, agentId, m.files, queuedSendOptions(m, batchOrder, delivery));
     }
   },
-
-  cancelUploadingSend: (tempId) => cancelPendingUploads.get(tempId)?.(),
 
   clearQueuedMessages: (conversationId) => {
     const removed = get().queuedMessages.filter((m) => m.conversationId === conversationId);
@@ -3273,15 +3336,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           .finally(() => backgroundFlushInFlight.delete(conversationId));
         continue;
       }
+      let uploadNotPosted = false;
       const requeue = () => {
         backgroundFlushCooldownUntil.set(conversationId, Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS);
+        const queuedEntry = uploadNotPosted ? { ...head, requiresRetry: true } : head;
         setActive((state) => {
           const index = state.queuedMessages.findIndex((m) => m.conversationId === conversationId);
           const at = index === -1 ? state.queuedMessages.length : index;
           return {
             queuedMessages: [
               ...state.queuedMessages.slice(0, at),
-              head,
+              queuedEntry,
               ...state.queuedMessages.slice(at),
             ],
           };
@@ -3296,7 +3361,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Keep the bubble and its Cancel action available if the user returns
         // to this conversation before the queued upload completes.
         conversationRegistry.acquire(conversationId);
-        let uploadNotPosted = false;
         void s
           .send(delivery.text, uploadAgentId, head.files, {
             composerParts: delivery.composerParts,
@@ -3320,7 +3384,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           })
           .finally(() => {
             backgroundFlushInFlight.delete(conversationId);
-            if (uploadNotPosted) {
+            if (
+              uploadNotPosted &&
+              !get().queuedMessages.some(
+                (m) => m.conversationId === conversationId && m.requiresRetry,
+              )
+            ) {
               if (get().conversationId === conversationId || entryDrainedQueues.has(conversationId))
                 get().maybeFlushQueuedHead(conversationId);
               else get().flushBackgroundQueues();
@@ -3328,31 +3397,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           });
         continue;
       }
-      let postChain = hasAttachments ? undefined : enterSendChain(conversationId);
+      const postChain = enterSendChain(conversationId);
       void (async () => {
         const stableId = head.stableId ?? randomUUID().replace(/-/g, "");
-        let content: ContentBlock[];
-        try {
-          content = await uploadComposerParts(conversationId, deliveryParts);
-        } catch (error) {
-          conversationRegistry.acquire(conversationId);
-          const baseParts = head.composerParts ?? legacyComposerParts(head.text, head.files ?? []);
-          const card = failedAttachmentCard(error, stableId, {
-            text: head.text,
-            parts: baseParts,
-            ...(head.composerParts ? { composerParts: head.composerParts } : {}),
-            replyDraft: head.replyDraft,
-            ...(head.viewingEligible !== undefined
-              ? { viewingEligible: head.viewingEligible }
-              : {}),
-            ...(head.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(head.viewingDismissed !== undefined
-              ? { viewingDismissed: head.viewingDismissed }
-              : {}),
-          });
-          setterFor(conversationId)((state) => ({ blocks: [...state.blocks, card] }));
-          return;
-        }
+        await postChain.waitForPrior();
+        const content = await uploadComposerParts(conversationId, deliveryParts);
         if (delivery.viewingBaseDraft) {
           recordSentViewingSource(
             conversationId,
@@ -3360,8 +3409,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             toSentViewingSource(delivery.viewingBaseDraft),
           );
         }
-        postChain ??= enterSendChain(conversationId);
-        await postChain.waitForPrior();
         await postConversationEvent(conversationId, {
           type: "message",
           data: {
@@ -3375,7 +3422,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         .catch(requeue)
         .finally(() => {
           backgroundFlushInFlight.delete(conversationId);
-          postChain?.releaseSend();
+          postChain.releaseSend();
         });
     }
   },
@@ -3438,14 +3485,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const consumesComposer =
       opts?.stableId === undefined &&
       !opts?.backgroundQueue &&
-      !opts?.retryingUpload &&
+      opts?.retryOfParkedUpload !== true &&
       !opts?.external;
     const retryId = consumesComposer ? (pinnedState?.pendingRetryStableId ?? null) : null;
     const restoredDraft = consumesComposer ? (pinnedState?.restoredSendDraft ?? null) : null;
     // Submitting consumes what the composer held, a restored failed send
     // included: drop its tracker too, or delivery evidence for that send could
     // later retract a NEW draft that merely repeats the same text.
-    if (retryId !== null || restoredDraft !== null) {
+    if ((retryId !== null || restoredDraft !== null) && opts?.retryOfParkedUpload !== true) {
       pinnedSetter({ pendingRetryStableId: null, restoredSendDraft: null });
     }
     const composerConversationId =
@@ -3467,7 +3514,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         };
     const sendDraft: SendDraftContent = {
       ...restoreDraft,
-      files: files ?? [],
+      files:
+        files && files.length > 0 ? files : composerAttachments(restoreDraft.composerParts ?? []),
       ...(viewingSource
         ? { sentText: text, ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}) }
         : {}),
@@ -3538,13 +3586,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // their `/side` text never reaches `send`.
     const targetState = pinnedId === null ? get() : setterForState(pinnedId);
     const orderedParts = opts?.composerParts ?? legacyComposerParts(text, files ?? []);
-    const attachmentCount = orderedParts.filter((part) => part.type === "attachment").length;
-    const hasAttachments = attachmentCount > 0;
+    const hasAttachments = orderedParts.some((part) => part.type === "attachment");
     const opensSideChat =
       usesNativeSideChatFork(targetState?.sessionHarness) &&
       isSideChatCommand(composerPartsToText(orderedParts), hasAttachments);
     const compacts =
       opts?.command === "compact" || isCompactControl(targetState?.sessionHarness, text, files);
+    const tracksNativeDelivery = (state: ChatState | null) =>
+      state?.isNativeTerminalSession === true &&
+      (!opts?.onError || nativeResendId !== undefined) &&
+      !opts?.external &&
+      !compacts &&
+      !opensSideChat &&
+      !(
+        (state.sessionHarness ?? targetState?.sessionHarness) === "claude-native" &&
+        !hasAttachments &&
+        /^\s*\/btw(?:\s|$)/.test(text)
+      );
+    const submittedAt = Date.now();
     if (compacts && rejectBusyCompact(pinnedId ?? get().conversationId)) {
       opts?.onError?.("Compact is disabled while a chat is in progress");
       return false;
@@ -3650,13 +3709,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
     const content = pendingComposerContent(text, files ?? [], orderedParts);
     const selfAuthor = getCurrentAuthorId();
-    if (reuseTempId !== null) {
-      pinnedSetter((s) => ({
-        pendingUserMessages: s.pendingUserMessages.map((pending) =>
-          pending.tempId === tempId ? { ...pending, beforePost: true } : pending,
-        ),
-      }));
-    } else {
+    if (reuseTempId === null) {
       pinnedSetter((s) => ({
         pendingUserMessages: skipPendingBubble
           ? s.pendingUserMessages
@@ -3664,10 +3717,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ...s.pendingUserMessages,
               {
                 tempId,
-                content,
                 stableId,
+                content,
                 ...(initialDraft ? { initialDraft } : {}),
-                createdAtS: Math.floor(Date.now() / 1000),
+                createdAtS: Math.floor(submittedAt / 1000),
+                ...(tracksNativeDelivery(targetState) && !initialDraft
+                  ? { nativeSendStartedAtMs: submittedAt }
+                  : {}),
                 ...(selfAuthor !== null ? { author: selfAuthor } : {}),
                 ...(sentMidTurn ? { sentMidTurn } : {}),
                 ...(viewingSource ? { viewingSource } : {}),
@@ -3682,6 +3738,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // authoritatively. Only the parked-dialog reason clears — a fresh send is
         // not parked on a dialog.
         blockedOn: null,
+      }));
+    } else {
+      pinnedSetter((s) => ({
+        pendingUserMessages: s.pendingUserMessages.map((p) =>
+          p.tempId === tempId ? { ...p, stableId, beforePost: true } : p,
+        ),
       }));
     }
 
@@ -3712,7 +3774,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // binding, then re-enter it only when their files are ready to POST.
     const { waitForPrior, rekey, releaseSend } = enterSendChain(submitConversationId);
     let releaseCurrentSend: (() => void) | undefined = releaseSend;
-    let uploadController: AbortController | undefined;
 
     // The session this send actually posts to, once resolved. Read in the
     // catch to decide whether a failure may touch the active session's UI.
@@ -3720,15 +3781,40 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     let tracksInFlight = false;
     // Whether this attempt reached its POST: a failure before it can't have been delivered.
     let posting = false;
+    // A parked message keeps its reload-recovery record until Remove or Retry settles it.
+    let keepUnsentRecord = false;
     let nativeDeliveryDeadline: number | undefined;
-    let nativeResponseTimer: ReturnType<typeof setTimeout> | undefined;
-    let nativeNoticeShown = false;
+    let nativeSendWait: NativeSendWait | undefined;
     let keepPendingRecord = false;
     let initialDispatched = false;
     const initialSendPending = () => {
       const id = postedSessionId ?? submitConversationId;
       const state = id === null ? get() : setterForState(id);
       return state?.pendingUserMessages.some((p) => p.tempId === tempId && p.initialDraft);
+    };
+
+    // Composer sends only: Cancel stops the upload and, before the fence below, parks the message.
+    const interactive = !opts?.external;
+    const uploadAbort = new AbortController();
+    // Only a send that can park keeps its uploads private; an owner's retry must reuse them.
+    const deferPublish =
+      !opts?.external && opts?.onError === undefined && initialDraft === undefined;
+    const uploadFiles = files && files.length > 0 ? files : composerAttachments(orderedParts);
+    const uploads = {
+      uploading: false,
+      cancelled: false,
+      file: undefined as File | undefined,
+      /** Resources this attempt's batch created, which Remove may delete; reuses are not included. */
+      owned: [...(opts?.inheritedUploads ?? [])] as OwnedUpload[],
+    };
+    const uploadKeyOf = (file: File) => uploadProgressKey(tempId, pendingFileIdOf(file));
+    const cancelUpload = () => {
+      if (posting) return;
+      uploads.cancelled = true;
+      uploadAbort.abort();
+    };
+    const endProgress = () => {
+      for (const file of uploadFiles) endUploadProgress(uploadKeyOf(file));
     };
 
     try {
@@ -3768,7 +3854,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
       // before the new id is published — a send issued during the bind would
       // otherwise resolve that id, find an empty chain, and overtake this POST.
-      const sessionId = await ensureBoundSession(agentId, get, opts, submitConversationId, rekey);
+      const sessionId = await ensureBoundSession(
+        agentId,
+        get,
+        opts,
+        submitConversationId,
+        rekey,
+        text,
+      );
       postedSessionId = sessionId;
       inFlightSendSessions.set(stableId, sessionId);
       recordSentViewingSource(sessionId, [tempId, stableId], viewingSource);
@@ -3817,6 +3910,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (compacts) {
         // Compact controls emit turn status edges, but no user
         // message acknowledgement. Keep the send latch without a pending bubble.
+        if (initialDraft) {
+          // A held first message's fence: a compact shows no bubble, so drop the one it took.
+          setterFor(sessionId)((s) => ({
+            pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          }));
+          initialDispatched = true;
+        }
         posting = true;
         await postConversationEvent(sessionId, { type: "compact", data: {} });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
@@ -3824,50 +3924,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
 
       let serverContent: ContentBlock[];
-      const needsUpload = orderedParts.some(
-        (part) =>
-          part.type === "attachment" && !uploadedFileBlockCache.get(part.file)?.has(sessionId),
-      );
-      if (needsUpload) {
+      if (hasAttachments) {
         const write: Setter = (patch) => setterFor(sessionId)(patch);
-        const updateProgress = (uploadProgress: PendingUploadProgress | undefined) =>
-          write((state) => ({
-            pendingUserMessages: state.pendingUserMessages.map((pending) =>
-              pending.tempId === tempId ? { ...pending, uploadProgress } : pending,
-            ),
-          }));
-        const controller = new AbortController();
-        uploadController = controller;
-        const uploadSignal = opts?.signal ?? controller.signal;
-        if (!opts?.external && !opts?.signal)
-          cancelPendingUploads.set(tempId, () => {
-            cancelPendingUploads.delete(tempId);
-            controller.abort();
-            forgetUnsentSend(sessionId, stableId);
-            forgetRestoredSend(sessionId);
-            write((state) => ({
-              restoredSendDraft: null,
-              pendingRetryStableId: null,
-              pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
-              failedSendDraft: {
-                conversationId: sessionId,
-                text: restoreDraft.text,
-                files: composerAttachments(orderedParts),
-                composerParts: restoreDraft.composerParts,
-                replyDraft: restoreDraft.replyDraft,
-                ...(viewingSource
-                  ? {
-                      sentText: text,
-                      ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
-                    }
-                  : {}),
-                ...(opts?.viewingDismissed !== undefined
-                  ? { viewingDismissed: opts.viewingDismissed }
-                  : {}),
-                replaceComposer: true,
-              },
-            }));
-          });
         if (initialDraft && ownsTurnLatch) {
           // The startup hold still belongs to Stop until POST; it no longer
           // makes an idle conversation look busy once its upload begins.
@@ -3882,87 +3940,70 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           );
           ownsTurnLatch = false;
         }
-        releaseCurrentSend?.();
-        releaseCurrentSend = undefined;
-        let fileIndex = 0;
-        try {
-          if (opts?.external) {
-            serverContent = await unlessAborted(
-              uploadComposerParts(sessionId, orderedParts, uploadSignal),
-              uploadSignal,
-            );
-          } else {
-            serverContent = await uploadComposerParts(
-              sessionId,
-              orderedParts,
-              uploadSignal,
-              (file) => {
-                fileIndex += 1;
-                const report = (progress: FileUploadProgress) => {
-                  if (uploadSignal.aborted) return;
-                  updateProgress({
-                    filename: attachmentFilename(file),
-                    fileIndex,
-                    fileCount: attachmentCount,
-                    ...progress,
-                  });
-                };
-                if (!uploadedFileBlockCache.get(file)?.has(sessionId)) {
-                  report({ loaded: 0, total: null, fraction: null });
-                }
-                return report;
-              },
-            );
+        const needsUpload = uploadFiles.some(
+          (file) =>
+            !opts?.inheritedUploads?.some((upload) => upload.file === file) &&
+            uploadedFileBlockCache.get(file)?.get(sessionId) === undefined,
+        );
+        if (needsUpload) {
+          releaseCurrentSend?.();
+          releaseCurrentSend = undefined;
+        }
+        if (interactive && needsUpload) {
+          for (const file of uploadFiles) {
+            beginUploadProgress(uploadKeyOf(file), {
+              name: attachmentFilename(file),
+              size: file.size,
+              cancel: cancelUpload,
+            });
           }
-          if (controller.signal.aborted) return false;
-        } catch (error) {
-          if (opts?.external || opts?.signal?.aborted) throw error;
-          if (controller.signal.aborted) return false;
-          // A failed first message returns to its composer and keeps the queued
-          // messages behind it until the user retries.
-          if (initialDraft) throw error;
-          opts?.onUploadNotPosted?.();
-          const baseParts =
-            restoreDraft.composerParts ?? legacyComposerParts(restoreDraft.text, files ?? []);
-          const card = failedAttachmentCard(error, stableId, {
-            agentId,
-            text: restoreDraft.text,
-            parts: baseParts,
-            ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
-            replyDraft: restoreDraft.replyDraft,
-            ...(opts?.viewingEligible !== undefined
-              ? { viewingEligible: opts.viewingEligible }
-              : {}),
-            ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(opts?.viewingDismissed !== undefined
-              ? { viewingDismissed: opts.viewingDismissed }
-              : {}),
-          });
-          write((state) => ({
-            pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
-            blocks: [...state.blocks, card],
-          }));
-          return false;
-        } finally {
-          cancelPendingUploads.delete(tempId);
-          if (!uploadSignal.aborted) updateProgress(undefined);
+        }
+        uploads.uploading = needsUpload;
+        const uploadPromise = uploadComposerParts(sessionId, orderedParts, {
+          signal: uploadAbort.signal,
+          onFileStart: (file) => {
+            uploads.file = file;
+          },
+          onUploaded: (file, block) => {
+            uploads.owned.push({ file, block });
+          },
+          reuse: new Map(
+            (opts?.inheritedUploads ?? []).map((upload) => [upload.file, upload.block]),
+          ),
+          deferPublish,
+          onProgress: (file, loaded, total) =>
+            reportUploadProgress(uploadKeyOf(file), loaded, total),
+        });
+        serverContent = await unlessAborted(uploadPromise, opts?.signal);
+        uploads.uploading = false;
+        // Only a failure, or a Cancel while an upload runs, names a file; later stops name the message.
+        uploads.file = undefined;
+        if (initialDraft && !initialSendPending()) return false;
+        if (releaseCurrentSend === undefined) {
+          const postChain = enterSendChain(sessionId);
+          releaseCurrentSend = postChain.releaseSend;
+          await postChain.waitForPrior();
         }
         if (initialDraft && !initialSendPending()) return false;
-        const postChain = enterSendChain(sessionId);
-        releaseCurrentSend = postChain.releaseSend;
-        await postChain.waitForPrior();
-        if (initialDraft && !initialSendPending()) return false;
       } else {
-        serverContent = await uploadComposerParts(sessionId, orderedParts, opts?.signal);
+        serverContent = await uploadComposerParts(sessionId, orderedParts, {
+          signal: opts?.signal,
+        });
       }
 
       opts?.signal?.throwIfAborted();
+      // A Cancel stops waiting on the hook, so the message can't stay stuck behind it.
       const heldBack = opts?.beforePost
-        ? await unlessAborted(opts.beforePost(), opts.signal)
+        ? await unlessAborted(opts.beforePost(), uploadAbort.signal)
         : null;
       opts?.signal?.throwIfAborted();
+      if (uploads.cancelled) throw new DOMException(UPLOAD_CANCELLED_MESSAGE, "AbortError");
       if (initialDraft && !initialSendPending()) return false;
       if (heldBack !== null) throw new Error(heldBack);
+      // The fence: no await since the cancel check above, so Cancel can't race the POST.
+      endProgress();
+      // Only a message that is going to the server publishes its uploads for reuse.
+      publishUploads(sessionId, uploads.owned);
 
       if (resendWait?.delivered) {
         cancelWaitingNativeResend(sessionId, tempId, resendWait.stableId, ownedLatchAt);
@@ -3988,6 +4029,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           postingState?.sessionStatus !== "running";
       }
       const latchNow = hasAttachments ? ownsTurnLatch : initialDraft !== undefined;
+      const nativeStartedAt = tracksNativeDelivery(postingState)
+        ? initialDraft
+          ? Date.now()
+          : submittedAt
+        : undefined;
       if (initialDraft) initialDispatched = true;
       if (latchNow) ownedLatchAt = Date.now();
       setterFor(sessionId)((state) => {
@@ -3996,6 +4042,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             ...pending,
             stableId,
             content: serverContent,
+            ...(nativeStartedAt === undefined ? {} : { nativeSendStartedAtMs: nativeStartedAt }),
             ...(hasAttachments ? { sentMidTurn: sentWhileRunning } : {}),
           })),
           ...(latchNow
@@ -4009,25 +4056,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         };
       });
       posting = true;
-      const noTranscriptEcho =
-        opensSideChat ||
-        ((postingState?.sessionHarness ?? targetState?.sessionHarness) === "claude-native" &&
-          !hasAttachments &&
-          /^\s*\/btw(?:\s|$)/.test(text));
-      if (
-        postingState?.isNativeTerminalSession &&
-        (!opts?.onError || resendWait) &&
-        !opts?.external &&
-        !compacts &&
-        !noTranscriptEcho
-      ) {
-        nativeDeliveryDeadline = Date.now() + NATIVE_SEND_CONFIRMATION_MS;
+      if (nativeStartedAt !== undefined) {
+        nativeDeliveryDeadline = nativeStartedAt + NATIVE_SEND_CONFIRMATION_MS;
+        keepPendingRecord = true;
         if (savedSend) {
           rememberUnsentSend(sessionId, {
             ...savedSend,
             stableId,
             awaitingDelivery: true,
             deliveryDeadline: nativeDeliveryDeadline,
+            nativeSendStartedAtMs: nativeStartedAt,
           });
         }
         if (
@@ -4037,14 +4075,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         )
           forgetUnsentSend(sessionId, resendWait.stableId);
         if (resendWait) waitingNativeResends.delete(resendWait);
-        nativeResponseTimer = setTimeout(() => {
-          if (inFlightSends.get(stableId) !== false) return;
-          nativeNoticeShown = true;
-          keepPendingRecord = true;
-          setterFor(sessionId)((state) =>
-            withNativeSendCard(state, tempId, stableId, sendDraft, nativeDeliveryDeadline),
-          );
-        }, NATIVE_SEND_CONFIRMATION_MS);
+        nativeSendWait = startNativeSendWait(
+          sessionId,
+          tempId,
+          stableId,
+          sendDraft,
+          nativeDeliveryDeadline,
+        );
       }
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
         const post = postConversationEvent(
@@ -4077,14 +4114,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const accepted = postDeliveredInput(postResult);
       if (nativeDeliveryDeadline !== undefined && !accepted && !postResult.denied) {
         if (inFlightSends.get(stableId) === true) return true;
-        keepPendingRecord = true;
+        if (nativeSendWait) stopNativeSendWait(nativeSendWait);
         setterFor(sessionId)((state) =>
           withNativeSendCard(state, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
             refused: true,
-            alreadyShown: nativeNoticeShown,
+            alreadyShown: nativeSendWait?.cardShown,
           }),
         );
       } else if (postResult.denied) {
+        if (nativeSendWait) stopNativeSendWait(nativeSendWait);
+        keepPendingRecord = false;
         opts?.onDenied?.();
         // Target the session this send posted to: the user may have navigated
         // away while the POST was open, and settling the VISIBLE conversation
@@ -4092,7 +4131,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-            ...(nativeNoticeShown
+            ...(nativeSendWait?.cardShown
               ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
                   refused: true,
                   alreadyShown: true,
@@ -4110,9 +4149,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       } else {
         endPlanStop();
+        if (nativeSendWait && postResult.pendingId) {
+          if (setterForState(sessionId)?.confirmedNativePendingIds.includes(postResult.pendingId)) {
+            recordInFlightNativeDelivery(sessionId, stableId);
+            setterFor(sessionId)((state) => ({
+              ...retractDeliveredSendDraft(state, new Set([stableId]), "consumed"),
+              ...settleDeliveryCards(sessionId, state.blocks, [stableId]),
+              pendingUserMessages: state.pendingUserMessages.filter((p) => p.stableId !== stableId),
+            }));
+            forgetUnsentSend(sessionId, stableId);
+            keepPendingRecord = false;
+          } else {
+            linkNativePendingId(nativeSendWait, postResult.pendingId);
+          }
+        }
         if (postResult.pendingId && viewingSource) {
           recordSentViewingSource(sessionId, [postResult.pendingId], viewingSource);
         }
+        noteFirstInputAccepted(sessionId, text);
         // POST accepted: the server can now account for this message
         // (native: pending_inputs replay until the round-trip commits it;
         // non-native: already persisted). Mark the bubble settled — that is
@@ -4120,15 +4174,21 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // server can now replay it. The bubble keeps rendering until its
         // consumed event pops it.
         setterFor(sessionId)((s) => ({
-          pendingUserMessages: s.pendingUserMessages.map((p) =>
-            p.tempId === tempId
-              ? {
-                  ...p,
-                  posted: true,
-                  ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
-                }
-              : p,
-          ),
+          // A command whose receipt beat this reply is already in the transcript.
+          pendingUserMessages:
+            (!nativeSendWait || !nativeSendWaits.has(stableId)) &&
+            postResult.pendingId &&
+            s.settledCommandIds.includes(postResult.pendingId)
+              ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
+              : s.pendingUserMessages.map((p) =>
+                  p.tempId === tempId
+                    ? {
+                        ...p,
+                        posted: true,
+                        ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
+                      }
+                    : p,
+                ),
           settledShellInputs: s.settledShellInputs.map((entry) =>
             entry.tempId === tempId && postResult.pendingId
               ? { ...entry, pendingId: postResult.pendingId }
@@ -4154,10 +4214,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       return accepted;
     } catch (err) {
-      if (uploadController?.signal.aborted) return false;
-      if (initialDraft && !initialDispatched && !uploadController && !initialSendPending())
-        return false;
+      if (initialDraft && !initialDispatched && !initialSendPending()) return false;
       const { message, code } = describeSendFailure(err);
+      endProgress();
+      // A stop counts only when the upload itself was aborted: a press during the cleanup of a
+      // real failure must not replace that failure's reason.
+      const cancelled =
+        uploads.cancelled && (err as { name?: unknown } | null)?.name === "AbortError";
+      // A failed batch removed what it created; what came from an earlier attempt stays owned.
+      if (uploads.uploading) uploads.owned = [...(opts?.inheritedUploads ?? [])];
       if (opts?.external && !posting) {
         // Never posted (held back, or its upload failed or was stopped): drop only this
         // attempt's bubble and latch. A turn seen starting since isn't this send's to end.
@@ -4209,9 +4274,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
         });
       }
-      const callerHandlesError = heldForHost || (opts?.onError !== undefined && !resendWait);
-      // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !opts?.external && !resendWait) opts?.onError?.(message);
+      const cancelledQueuedUpload =
+        cancelled && (opts?.backgroundQueue === true || opts?.deliveryMode === "queue");
+      const callerHandlesError =
+        heldForHost || (opts?.onError !== undefined && !cancelledQueuedUpload && !resendWait);
+      // Mark upload-not-posted before notifying onError so requeue callbacks observe the right failure type.
+      if (!posting) opts?.onUploadNotPosted?.();
+      // An external send hears of the failure below, once it's known. A user Cancel stops it here instead of re-queueing.
+      if (!heldForHost && !opts?.external && !cancelledQueuedUpload && !resendWait)
+        opts?.onError?.(message);
       // Route both the send's status and its draft to the session that owns it,
       // including when the user switched conversations while the POST was open.
       const draftSessionId = postedSessionId ?? submitConversationId;
@@ -4231,6 +4302,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       let refusedThisAttempt = refusedByServer || !posting;
       const draftState =
         draftSessionId === null ? get() : (setterForState(draftSessionId) ?? get());
+      const owned =
+        (opts?.onError !== undefined && !cancelledQueuedUpload) ||
+        heldForHost ||
+        opts?.external === true ||
+        (initialDraft !== undefined && !initialDispatched);
+      // Parking is the upload phase's owner only: once the POST starts, the ordinary send path owns it.
+      const parkable =
+        !owned &&
+        (cancelled || (uploads.uploading && opts?.signal?.aborted !== true)) &&
+        draftSessionId !== null &&
+        uploadFiles.length > 0;
+      const parkedEntry = parkable
+        ? (draftState.pendingUserMessages.find((p) => p.tempId === tempId) ?? {
+            tempId,
+            content,
+            createdAtS: Math.floor(Date.now() / 1000),
+          })
+        : undefined;
       // A live `session_input_consumed` for this very attempt proves the runner
       // took it, whatever became of the POST's answer.
       const ownBlocks =
@@ -4284,11 +4373,21 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       const native = draftState.isNativeTerminalSession;
       const keepsNativeDraft =
-        (nativeDeliveryDeadline !== undefined || resendWait !== null) && !callerHandlesError;
+        (nativeDeliveryDeadline !== undefined || resendWait !== null) &&
+        !callerHandlesError &&
+        !parkable;
       keepPendingRecord = keepsNativeDraft && !deliveredDespiteFailure;
+      const stillWaitingForNativeDelivery =
+        nativeSendWait !== undefined &&
+        nativeSendWaits.get(stableId) === nativeSendWait &&
+        keepsNativeDraft &&
+        !deliveredDespiteFailure &&
+        !refusedThisAttempt;
+      if (nativeSendWait && !stillWaitingForNativeDelivery) stopNativeSendWait(nativeSendWait);
       if (
         !callerHandlesError &&
         !deliveredDespiteFailure &&
+        !parkable &&
         !keepsNativeDraft &&
         draftSessionId !== null &&
         (sendDraft.text.trim() !== "" || sendDraft.files.length > 0)
@@ -4315,22 +4414,117 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const failSet = failTarget === null ? setActive : setterFor(failTarget);
       const failGet = (): ChatState =>
         failTarget === null ? get() : (setterForState(failTarget) ?? get());
+      let parked: PendingUserMessage | null = null;
+      if (parkable && parkedEntry !== undefined && failTarget !== null) {
+        keepUnsentRecord = true;
+        const parkedIn = failTarget;
+        // Retry and Remove each act once, whichever comes first.
+        let settled = false;
+        const failedFile = uploads.file;
+        const ownedUploads = [...uploads.owned];
+        parked = {
+          ...parkedEntry,
+          initialDraft: undefined,
+          uploadFailure: {
+            fileId: failedFile === undefined ? undefined : pendingFileIdOf(failedFile),
+            message: cancelled ? UPLOAD_CANCELLED_MESSAGE : message,
+            stableId,
+            retry: () => {
+              if (settled) return;
+              settled = true;
+              setterFor(parkedIn)((s) => ({
+                failedUploads: s.failedUploads.filter((p) => p.tempId !== tempId),
+              }));
+              const retryFiles =
+                files && files.length > 0 ? files : composerAttachments(orderedParts);
+              const delivery = prepareViewingDelivery(
+                {
+                  text: restoreDraft.text,
+                  files: retryFiles,
+                  composerParts: restoreDraft.composerParts,
+                  replyDraft: restoreDraft.replyDraft,
+                },
+                parkedIn,
+                {
+                  viewingEligible: opts?.viewingEligible,
+                  viewingTagsSessions: opts?.viewingTagsSessions,
+                  suppressed: opts?.viewingDismissed,
+                },
+              );
+              void get().send(delivery.text, agentId, retryFiles, {
+                stableId,
+                ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
+                replyDraft: delivery.replyDraft,
+                ...(delivery.viewingBaseDraft
+                  ? { viewingBaseDraft: delivery.viewingBaseDraft }
+                  : {}),
+                ...(opts?.viewingEligible !== undefined
+                  ? { viewingEligible: opts.viewingEligible }
+                  : {}),
+                ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+                ...(opts?.viewingDismissed !== undefined
+                  ? { viewingDismissed: opts.viewingDismissed }
+                  : {}),
+                pinnedConversationId: parkedIn,
+                retryOfParkedUpload: true,
+                inheritedUploads: ownedUploads,
+              });
+            },
+            remove: () => {
+              if (settled) return;
+              settled = true;
+              setterFor(parkedIn)((s) => ({
+                failedUploads: s.failedUploads.filter((p) => p.tempId !== tempId),
+              }));
+              forgetUnsentSend(parkedIn, stableId);
+              // Only uploads this attempt created privately: none is in the shared cache yet.
+              for (const { file, block } of ownedUploads) {
+                if (uploadedFileBlockCache.get(file)?.get(parkedIn)?.file_id === block.file_id) {
+                  uploadedFileBlockCache.get(file)?.delete(parkedIn);
+                }
+                deleteSessionFile(parkedIn, block.file_id).catch((error: unknown) =>
+                  console.warn("Couldn't remove a removed message's upload", error),
+                );
+              }
+            },
+          },
+        };
+      }
+      // A private upload that never reaches the POST, and isn't parked, is removed rather than orphaned.
+      if (deferPublish && !posting && parked === null && postedSessionId !== null) {
+        for (const { block } of uploads.owned) {
+          deleteSessionFile(postedSessionId, block.file_id).catch((error: unknown) =>
+            console.warn("Couldn't remove an unposted attachment upload", error),
+          );
+        }
+      }
+      // Roll back the optimistic bubble — no server idle will fire. A parked send moves to
+      // `failedUploads` instead, so the consumed-event FIFO never sees it.
       failSet((s) =>
-        keepsNativeDraft && !deliveredDespiteFailure
-          ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
-              refused:
-                refusedThisAttempt &&
-                (posting || stableId !== resendWait?.stableId || resendWait?.refused === true),
-              alreadyShown: nativeNoticeShown,
-            })
-          : { pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId) },
+        stillWaitingForNativeDelivery
+          ? {}
+          : keepsNativeDraft && !deliveredDespiteFailure && parked === null
+            ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
+                refused:
+                  refusedThisAttempt &&
+                  (posting || stableId !== resendWait?.stableId || resendWait?.refused === true),
+                alreadyShown: nativeSendWait?.cardShown,
+              })
+            : {
+                pendingUserMessages: s.pendingUserMessages.flatMap((p) => {
+                  if (p.tempId !== tempId) return [p];
+                  return deliveredDespiteFailure && p.received ? [{ ...p, posted: true }] : [];
+                }),
+                ...(parked !== null ? { failedUploads: [...s.failedUploads, parked] } : {}),
+              },
       );
       if (native && deliveredDespiteFailure) return true;
       // A delivered send needs no card. One the server never answered may still
-      // arrive, so its card names the send for the commit that retracts it.
+      // arrive, so its card names the send for the commit that retracts it. A cancel
+      // or a parked upload already says what happened, so it adds none.
       const sentText = native ? messageContentText(content) : "";
       const failureCard: ErrorBlock | null =
-        deliveredDespiteFailure || keepsNativeDraft
+        deliveredDespiteFailure || keepsNativeDraft || parked !== null
           ? null
           : {
               ...makeClientErrorBlock(message, code),
@@ -4381,7 +4575,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       return false;
     } finally {
-      clearTimeout(nativeResponseTimer);
+      endProgress();
       if (resendWait) waitingNativeResends.delete(resendWait);
       if (tracksInFlight) {
         inFlightSends.delete(stableId);
@@ -4390,13 +4584,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (
         postedSessionId !== null &&
         !keepPendingRecord &&
+        !keepUnsentRecord &&
         !hasWaitingNativeResend(postedSessionId, stableId)
       )
         forgetUnsentSend(postedSessionId, stableId);
       // Release the next queued send regardless of success/failure so one
       // failed POST can't stall the chain forever.
       releaseCurrentSend?.();
-      if (uploadController?.signal.aborted) opts?.onUploadNotPosted?.();
     }
   },
 
@@ -4561,21 +4755,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (initialPending && initialDraft && state) {
       // What was queued behind it must not go first; it waits for an explicit retry.
       suspendQueuedMessages(sessionId);
-      const cancelUpload = cancelPendingUploads.get(initialPending.tempId);
-      if (cancelUpload) {
-        cancelUpload();
-      } else {
-        const draft = getSessionDraft(sessionId) ?? initialDraft;
-        setSessionDraft(sessionId, draft);
-        setterFor(sessionId)((current) => ({
-          pendingUserMessages: current.pendingUserMessages.filter(
-            (p) => p.tempId !== initialPending.tempId,
-          ),
-          status: "idle",
-          sendLatchedAt: null,
-          failedSendDraft: { ...draft, conversationId: sessionId },
-        }));
-      }
+      const cancelUpload = Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+        key.startsWith(`${initialPending.tempId}/`),
+      )?.[1]?.cancel;
+      const draft = getSessionDraft(sessionId) ?? initialDraft;
+      setSessionDraft(sessionId, draft);
+      setterFor(sessionId)((current) => ({
+        pendingUserMessages: current.pendingUserMessages.filter(
+          (p) => p.tempId !== initialPending.tempId,
+        ),
+        status: "idle",
+        sendLatchedAt: null,
+        failedSendDraft: { ...draft, conversationId: sessionId },
+      }));
+      cancelUpload?.();
       // A local follow-up must not prevent Interrupt from stopping earlier work.
       if (
         state.activeResponse?.state !== "streaming" &&
@@ -4767,6 +4960,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       (originalBlock.status !== "pending" || originalBlock.nativeDelivery.state === "sending")
     )
       return false;
+    if (
+      originalBlock?.journalEntryId &&
+      (originalBlock.status !== "pending" || elicitationVerdictsInFlight.has(elicitationId))
+    )
+      return false;
     const targetSessionId = elicitationTargetSession(elicitationId, conversationId) ?? sessionId;
     // Optimistically flip the matching elicitation block to
     // "responded" so the buttons disappear immediately. No server
@@ -4804,7 +5002,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : b,
         ),
       }));
-    } else if (!asyncQuestion) markResponded();
+    } else if (!asyncQuestion && !originalBlock?.journalEntryId) markResponded();
     // Sidebar counts drop now, before the server confirms the verdict.
     const holdToken = beginLocalElicitationResolution(
       elicitationId,
@@ -4838,7 +5036,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         cancelLocalElicitationResolution(elicitationId, holdToken);
         return true;
       }
-      if (asyncQuestion) markResponded();
+      // A duplicate submission may have lost to a different verdict. Only the
+      // canonical resolution and its persisted receipt can settle a workflow wait.
+      if (asyncQuestion && !originalBlock?.journalEntryId) markResponded();
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
@@ -4954,11 +5154,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // `session.superseded` redirect was missed, unless the user moved on or a
     // redirect is already pending. A native clear names none.
     if (!sessionId || sessionId === conversationId) return;
+    const { conversationId: viewed, redirectToConversationId: pending } = get();
+    const followsHere = viewed === conversationId && pending === null;
     useChatStore.setState((s) =>
       s.conversationId === conversationId && s.redirectToConversationId === null
         ? { redirectToConversationId: sessionId }
         : {},
     );
+    // The live redirect, which reports a stopped loop, was missed.
+    if (followsHere) reportLoopStoppedBySupersession(conversationId);
   },
 
   rewindToPrompt: async (itemId) => {
@@ -4974,10 +5178,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const untouched = !sessionDraftWasWritten(target);
     const text: SessionDraft = { text: rewound.prompt, files: [] };
     if (untouched) setSessionDraft(target, text);
+    const { conversationId: viewed, redirectToConversationId: pending } = get();
+    const followsHere = viewed === conversationId && pending !== target;
     useChatStore.setState((s) => ({
       ...(untouched ? { rewindPrefill: { ...text, conversationId: target } } : {}),
       ...(s.conversationId === conversationId ? { redirectToConversationId: target } : {}),
     }));
+    // The live redirect, which reports a stopped loop, has not arrived first.
+    if (followsHere) reportLoopStoppedBySupersession(conversationId);
     if (!untouched || rewound.attachments.length === 0) return;
     // The text is in; the attachments follow once they download, unless the
     // draft has changed since.
@@ -5370,7 +5578,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // strand `loadingMoreHistory: true` on it — and since a live entry is never
     // re-bound on return, that guard would then no-op every future scroll-up.
     const pageSet = setterFor(conversationId);
-    pageSet({ loadingMoreHistory: true });
+    pageSet({ loadingMoreHistory: true, olderHistoryFailed: false });
     // Drop the result if the window was reset while this page was in flight
     // (navigate away-and-back, rebind hydration, reconnect re-hydrate): the
     // page is cursor-relative to the OLD window, and prepending it into the
@@ -5401,7 +5609,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         const retained = withoutDeliveredSendFailureCards(state.blocks, confirmedIds, []);
         return {
           ...retractDeliveredSendDraft(state, confirmedIds, "consumed"),
+          pendingUserMessages: withoutPersistedPendingSends(
+            state.pendingUserMessages,
+            confirmedIds,
+          ),
           ...settleDeliveryCards(state.conversationId, [...unique, ...retained], deliveryProof),
+          loadedItemIds: mergeLoadedItemIds(
+            state.loadedItemIds,
+            items.map((item) => item.id),
+            "older",
+          ),
           hasMoreHistory: hasMore,
           oldestItemId: items[0]?.id ?? state.oldestItemId,
           loadingMoreHistory: false,
@@ -5416,7 +5633,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // for any page failure; a reconnect or revisit rebuilds the window.
       // Disable further fetches on error — a persistent server failure
       // would otherwise re-trigger the scroll listener on every scroll event.
-      pageSet({ loadingMoreHistory: false, hasMoreHistory: false });
+      pageSet({ loadingMoreHistory: false, hasMoreHistory: false, olderHistoryFailed: true });
     }
   },
 }));
@@ -5450,6 +5667,34 @@ function setActive(partial: Partial<ChatState> | ((state: ChatState) => Partial<
 }
 
 // ── Internal helpers ─────────────────────────────────────
+
+// Merge chronological id windows. Ids past the last one they share keep the incoming window's
+// side: an older page goes before what was held, a newer reconnect page after it.
+function mergeLoadedItemIds(
+  existing: string[],
+  incoming: string[],
+  incomingAge: "older" | "newer",
+): string[] {
+  const positions = new Map(existing.map((id, index) => [id, index]));
+  const merged: string[] = [];
+  let existingStart = 0;
+  let incomingStart = 0;
+  for (const [index, id] of incoming.entries()) {
+    const position = positions.get(id);
+    if (position === undefined || position < existingStart) continue;
+    for (; existingStart < position; existingStart += 1) merged.push(existing[existingStart]!);
+    for (; incomingStart < index; incomingStart += 1) merged.push(incoming[incomingStart]!);
+    merged.push(id);
+    existingStart = position + 1;
+    incomingStart = index + 1;
+  }
+  const heldRest = existing.slice(existingStart);
+  const incomingRest = incoming.slice(incomingStart);
+  merged.push(
+    ...(incomingAge === "newer" ? [...heldRest, ...incomingRest] : [...incomingRest, ...heldRest]),
+  );
+  return [...new Set(merged)];
+}
 
 export function isCompactControl(
   harness: string | null | undefined,
@@ -5739,7 +5984,7 @@ function isConversationDisposed(id: string): boolean {
  * next send. `switchTo` rebinds when this is false; `ensureBoundSession` makes
  * the same check before POSTing.
  */
-function isConversationStreamCurrent(id: string): boolean {
+export function isConversationStreamCurrent(id: string): boolean {
   const entry = conversationRegistry.peek(id);
   if (entry === undefined || entry.disposed) return false;
   const state = entry.getState();
@@ -5860,11 +6105,15 @@ function setterFor(conversationId: string | null): Setter {
 }
 
 function removeDismissedInput(conversationId: string, pendingId: string): void {
-  setterFor(conversationId)((state) => ({
-    pendingUserMessages: state.pendingUserMessages.filter(
-      (message) => (message.pendingId ?? message.tempId) !== pendingId,
-    ),
-  }));
+  setterFor(conversationId)((state) => {
+    const message = state.pendingUserMessages.find((p) => (p.pendingId ?? p.tempId) === pendingId);
+    const wait = message?.stableId && nativeSendWaits.get(message.stableId);
+    if (wait && wait.conversationId === conversationId) {
+      stopNativeSendWait(wait);
+      forgetUnsentSend(conversationId, wait.stableId);
+    }
+    return { pendingUserMessages: state.pendingUserMessages.filter((p) => p !== message) };
+  });
 }
 
 export async function dismissNativePendingInput(
@@ -6053,13 +6302,11 @@ export async function ensureConversationStreamed(id: string): Promise<void> {
 
 function localSendsForRebind(entry: ConversationEntry | undefined): Partial<ConversationState> {
   if (!entry) return {};
-  const { blocks, pendingUserMessages, failedSendDraft } = entry.getState();
+  const { blocks, pendingUserMessages, failedUploads, failedSendDraft } = entry.getState();
   return {
-    blocks: blocks.filter(
-      (block) =>
-        block.type === "error" && (block.failedAttachmentSend || block.unansweredSend?.draft),
-    ),
+    blocks: blocks.filter((block) => block.type === "error" && block.unansweredSend?.draft),
     pendingUserMessages: pendingUserMessages.filter((message) => !message.posted),
+    failedUploads,
     ...(failedSendDraft?.replaceComposer ? { failedSendDraft } : {}),
   };
 }
@@ -6244,6 +6491,7 @@ async function ensureBoundSession(
   opts?: SendOptions,
   pinnedConversationId?: string | null,
   onSessionResolved?: (sessionId: string) => void,
+  firstMessage?: string,
 ): Promise<string> {
   // Use the session pinned at submit time so a queued send still targets
   // where it was composed, not wherever the user switched to meanwhile.
@@ -6257,7 +6505,14 @@ async function ensureBoundSession(
     // initial_items dispatch synchronously inside create_session,
     // before we can subscribe to /stream, so early events can be
     // missed). Bind the stream FIRST, then post the first message.
-    const session = await createSession(agentId, []);
+    const creationAttempt = beginSessionCreation();
+    let session: Awaited<ReturnType<typeof createSession>>;
+    try {
+      session = await createSession(agentId, []);
+    } catch (error) {
+      noteSessionCreationFailed(creationAttempt);
+      throw error;
+    }
     for (const warning of session.warnings ?? []) showToast(warning);
     sessionId = session.id;
     // Register the create_session span (see interactionTelemetry). This path
@@ -6265,6 +6520,7 @@ async function ensureBoundSession(
     // session — managed sandboxes are created by the New Chat dialog, which
     // registers itself.
     markSessionCreated(sessionId, "computer");
+    noteSessionCreatedHere(sessionId, firstMessage ?? null, creationAttempt);
     // Claim the send chain for this id NOW, while it is still private to this
     // call. Everything below publishes it (the store write, the navigate
     // callback, the sidebar invalidation) and awaits network work, so a send
@@ -7021,7 +7277,9 @@ async function bindStream(
       // Decide the optimistic user bubbles to render after this bind, and
       // (on cold load) keep the per-conversation stash consistent.
       //
-      // Rebind preserves live pending sends unless history names their send id.
+      // Rebind (``hydratePending=false``): the live ``pendingUserMessages``
+      // are authoritative. Only durable submission identities may acknowledge
+      // shell inputs here; ordinary messages clear via their consumed events.
       //
       // Cold load (``hydratePending=true``): the server's ``pending_inputs``
       // is the source of truth for queued-but-unpersisted messages — replay
@@ -7044,14 +7302,16 @@ async function bindStream(
         ...(p.canDismiss ? { canDismiss: true } : {}),
         replayed: true,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+        ...(p.origin !== undefined ? { origin: p.origin } : {}),
       });
       const serverPending = pendingInputsById(session.pendingInputs);
       let snapshotPending: PendingUserMessage[];
       if (!hydratePending) {
-        snapshotPending = syncPendingSendTimes(state.pendingUserMessages, serverPending);
+        snapshotPending = syncPendingSendTimes(id, state.pendingUserMessages, serverPending);
       } else {
         const stableIds = new Set(Array.from(serverPending.values(), (p) => p.stableId));
         const committedIds = new Set(allBlocks.map((b) => b.ctx.itemId));
+        const committedUserTexts = committedUserTextsOf(allBlocks);
         const unknownToServer = state.pendingUserMessages.filter(
           (p) =>
             !serverPending.has(p.pendingId ?? p.tempId) &&
@@ -7062,7 +7322,19 @@ async function bindStream(
         snapshotPending = [
           ...Array.from(serverPending.values(), toPending),
           ...unknownToServer,
-        ].filter((p) => p.stableId === undefined || !committedIds.has(p.stableId));
+        ].filter((p) => {
+          if (
+            p.nativeSendStartedAtMs === undefined &&
+            p.stableId !== undefined &&
+            committedIds.has(p.stableId)
+          )
+            return false;
+          if (p.stableId === undefined && p.sendingSinceMs === undefined) {
+            const text = messageContentText(p.content);
+            if (text !== "" && committedUserTexts.some((c) => c.endsWith(text))) return false;
+          }
+          return true;
+        });
       }
       const snapshotError = session.lastTaskError;
       const hasSnapshotError = allBlocks.some(
@@ -7087,30 +7359,37 @@ async function bindStream(
               ...(snapshotError.delivery_attempt_id ? { fromSessionStatus: true } : {}),
             }
           : null;
+      const pendingUserMessages = withoutPersistedPendingSends(
+        mergeRecoveredNativeSends(snapshotPending, recovered?.pendingMessages ?? []),
+        new Set([...persistedSendIds, ...nativeSendDraftIds(allBlocks)]),
+      );
+      const failedSendDraft = state.failedSendDraft ?? recovered?.draft ?? null;
+      const shellPatch = recoverShellInputs(
+        { ...state, pendingUserMessages, failedSendDraft },
+        allBlocks,
+      );
       return {
         ...effectiveBindingPatch,
         // A failure re-read that landed during the fetch is newer than this snapshot.
         ...(state.failedInputs !== stateBeforeFetch.failedInputs
           ? { failedInputs: state.failedInputs, startupPending: state.startupPending }
           : {}),
-        pendingUserMessages: withoutPersistedPendingSends(
-          snapshotPending,
-          new Set([...persistedSendIds, ...nativeSendDraftIds(allBlocks)]),
-        ),
-        ...(recovered?.draft && state.failedSendDraft === null
-          ? { failedSendDraft: recovered.draft }
-          : {}),
+        loadedItemIds: items.map((item) => item.id),
+        failedSendDraft,
+        ...shellPatch,
         ...settleDeliveryCards(
           id,
-          syntheticError ? [...allBlocks, syntheticError] : allBlocks,
+          syntheticError !== null ? [...allBlocks, syntheticError] : allBlocks,
           [...persistedSendIds],
           session,
+          shellPatch.pendingUserMessages ?? pendingUserMessages,
         ),
         ...(reloadedSend !== null && state.restoredSendDraft === null
           ? { restoredSendDraft: reloadedSend }
           : {}),
         loadingConversation: false,
         hasMoreHistory: page.hasMore,
+        olderHistoryFailed: false,
         oldestItemId,
         // The window cursor was reset: void any in-flight loadMoreHistory.
         historyGeneration: state.historyGeneration + 1,
@@ -8213,6 +8492,7 @@ async function rehydrateWindowOnReconnect(
       withoutRebuiltUserInputCards(tail, windowBlocks),
     );
     const pendingPatch = recoveredPendingInputPatch(
+      id,
       s,
       settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
       settlementItems,
@@ -8229,19 +8509,24 @@ async function rehydrateWindowOnReconnect(
         preGapElicitations.cards,
         id,
       ) ?? merged;
+    const shellPatch = recoverShellInputs({ ...s, ...pendingPatch }, freshBlocks);
     return {
       ...statusPatch,
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session, deliveryProof),
       ...pendingPatch,
+      ...shellPatch,
       ...settleDeliveryCards(
         id,
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
         deliveryProof,
         session,
+        shellPatch.pendingUserMessages,
       ),
+      loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
+      olderHistoryFailed: false,
       oldestItemId: fresh.items[0]?.id ?? null,
       loadingMoreHistory: false,
       // The window cursor was reset: void any in-flight loadMoreHistory.
@@ -8465,23 +8750,49 @@ async function reconcileOnReconnect(
       s.isNativeTerminalSession && unseen.some((b) => b.type === "text_done" && b.ctx.itemId)
         ? withoutInterruptedNativePreviews(currentBlocks, ignoredNativeMessageIds)
         : currentBlocks;
+    const shellSettlement = recoverShellInputs(s, snapshotBlocks);
+    // Live items older than the page were never fetched; fold them in first so the page lands
+    // after them. Newer live items stay last at render.
+    const pageStart = currentBlocks.findIndex((block) =>
+      itemIdsShownBy(block).some((itemId) => snapshotItemIds.has(itemId)),
+    );
+    const heldItemIds = orderedTranscriptItemIds(
+      s.loadedItemIds,
+      currentBlocks.slice(0, Math.max(pageStart, 0)),
+    );
     const patch: Partial<ChatState> = {
       ...statusPatchFor(s),
+      loadedItemIds: mergeLoadedItemIds(
+        heldItemIds,
+        items.map((item) => item.id),
+        "newer",
+      ),
       // A gap-committed item can be a send whose POST died in the gap: it
       // retracts the draft, or marks it refused when the snapshot says the
       // runner rejected the forward (see `reconcileSendDraftWithSnapshot`).
       ...reconcileSendDraftWithSnapshot(s, snapshotItemIds, session, deliveryProof),
+      ...shellSettlement,
     };
-    Object.assign(
-      patch,
-      recoveredPendingInputPatch(
-        s,
-        settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
-        items,
-        pendingAtReconnectStart,
-        session.pendingInputs,
-      ),
+    const pendingPatch = recoveredPendingInputPatch(
+      id,
+      { ...s, ...shellSettlement },
+      settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
+      items,
+      pendingAtReconnectStart,
+      session.pendingInputs,
     );
+    // Native transcripts can rewrite text or prepend attachment markers. Only
+    // snapshot-replayed entries are owned by this snapshot, never live sends.
+    if (session.pendingInputs !== undefined) {
+      const queuedIds = new Set(session.pendingInputs.map((p) => p.pendingId));
+      const replayedBeforeFetch = new Set(
+        stateBeforeFetch.pendingUserMessages.filter((p) => p.replayed).map((p) => p.tempId),
+      );
+      pendingPatch.pendingUserMessages = pendingPatch.pendingUserMessages.filter(
+        (p) => !replayedBeforeFetch.has(p.tempId) || queuedIds.has(p.tempId),
+      );
+    }
+    Object.assign(patch, pendingPatch);
     let nextBlocks = reconciledBlocks;
     if (unseen.length > 0) {
       const rid = s.activeResponse?.state === "streaming" ? s.activeResponse.responseId : null;
@@ -8493,8 +8804,15 @@ async function reconcileOnReconnect(
       committedUserTextsOf(unseen),
       session,
     );
-    const delivery = settleDeliveryCards(id, nextBlocks, deliveryProof, session);
+    const delivery = settleDeliveryCards(
+      id,
+      nextBlocks,
+      deliveryProof,
+      session,
+      pendingPatch.pendingUserMessages,
+    );
     nextBlocks = delivery.blocks;
+    if (delivery.pendingUserMessages) patch.pendingUserMessages = delivery.pendingUserMessages;
     if (delivery.failedSendDraft) patch.failedSendDraft = delivery.failedSendDraft;
     if (delivery.restoredSendDraft) patch.restoredSendDraft = delivery.restoredSendDraft;
     // Recover elicitation state the dead socket swallowed: gap-fired
@@ -8580,7 +8898,14 @@ function recycleStreamIfStale(): void {
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     presenceIdle.handleVisibilityChange(document.hidden);
-    if (!document.hidden) recycleStreamIfStale();
+    if (document.hidden) {
+      for (const wait of nativeSendWaits.values()) wait.needsReadback = true;
+    } else {
+      recycleStreamIfStale();
+      for (const wait of nativeSendWaits.values()) {
+        if (wait.needsReadback && Date.now() >= wait.deadline) void expireNativeSendWait(wait);
+      }
+    }
   });
 }
 if (typeof window !== "undefined") {
@@ -9153,6 +9478,12 @@ function makeLiveTextBlock(
   };
 }
 
+/** One native live-stream chunk awaiting its frame's commit. */
+interface LiveDeltaChunk {
+  delta: string;
+  index?: number;
+}
+
 /**
  * Fold one streamed chunk into its in-flight preview block in `blocks`.
  *
@@ -9164,45 +9495,119 @@ function makeLiveTextBlock(
  * The server reconciles and deduplicates chunks, so each received delta is
  * appended directly.
  *
+ * :param blocks: the current blocks.
+ * :param activeResponse: the live turn, whose id a new preview joins.
+ * :param itemId: the provisional id, e.g. ``"live:2ca51d97-..."``.
+ * :param chunk: incremental text for this chunk and its stream index.
+ * :returns: the new blocks, or `blocks` itself when the chunk is ignored.
+ */
+function foldLiveDelta(
+  blocks: AnyBlock[],
+  activeResponse: ActiveResponse | null,
+  itemId: string,
+  { delta, index }: LiveDeltaChunk,
+): AnyBlock[] {
+  const at = blocks.findIndex((b) => b.ctx.itemId === itemId);
+  if (at === -1) {
+    const responseId = activeResponse?.state === "streaming" ? activeResponse.responseId : itemId;
+    return [...blocks, makeLiveTextBlock(itemId, delta, responseId, index)];
+  }
+  const existing = blocks[at]!;
+  if (existing.type !== "text_done") return blocks;
+  const fullText = existing.fullText + delta;
+  const next = blocks.slice();
+  const missedChunk =
+    index !== undefined && existing.streamIndex !== undefined && index > existing.streamIndex + 1;
+  next[at] = {
+    ...existing,
+    fullText,
+    hasCodeBlocks: fullText.includes("```"),
+    ...(index !== undefined ? { streamIndex: index } : {}),
+    ...(missedChunk ? { previewInterrupted: true } : {}),
+  };
+  return next;
+}
+
+/**
+ * Fold a message's buffered chunks into its preview in one store commit.
+ *
  * :param set: store setter.
  * :param messageId: vendor's stable per-message id.
- * :param delta: incremental text for this chunk, e.g. ``"Hello "``.
+ * :param chunks: the message's chunks in arrival order.
  * :returns: nothing; mutates `blocks` in the store.
  */
-function applyLiveDelta(set: Setter, messageId: string, delta: string, index?: number): void {
+function applyLiveDeltas(set: Setter, messageId: string, chunks: LiveDeltaChunk[]): void {
   const itemId = LIVE_ITEM_PREFIX + messageId;
   set((s) => {
-    const startupPatch =
-      delta.length > 0
-        ? {
-            mcpStartup: null,
-            mcpStartupLaunch: { ...s.mcpStartupLaunch, dismissed: true },
-          }
-        : {};
-    const at = s.blocks.findIndex((b) => b.ctx.itemId === itemId);
-    if (at === -1) {
-      const live = s.activeResponse;
-      const responseId = live?.state === "streaming" ? live.responseId : itemId;
-      return {
-        ...startupPatch,
-        blocks: [...s.blocks, makeLiveTextBlock(itemId, delta, responseId, index)],
-      };
-    }
-    const existing = s.blocks[at]!;
-    if (existing.type !== "text_done") return {};
-    const fullText = existing.fullText + delta;
-    const next = s.blocks.slice();
-    const missedChunk =
-      index !== undefined && existing.streamIndex !== undefined && index > existing.streamIndex + 1;
-    next[at] = {
-      ...existing,
-      fullText,
-      hasCodeBlocks: fullText.includes("```"),
-      ...(index !== undefined ? { streamIndex: index } : {}),
-      ...(missedChunk ? { previewInterrupted: true } : {}),
-    };
-    return { ...startupPatch, blocks: next };
+    const blocks = chunks.reduce(
+      (acc, chunk) => foldLiveDelta(acc, s.activeResponse, itemId, chunk),
+      s.blocks,
+    );
+    if (blocks === s.blocks) return {};
+    retainWaitFacts(s.blocks, blocks);
+    const startupPatch = chunks.some((chunk) => chunk.delta.length > 0)
+      ? {
+          mcpStartup: null,
+          mcpStartupLaunch: { ...s.mcpStartupLaunch, dismissed: true },
+        }
+      : {};
+    return { ...startupPatch, blocks };
   });
+}
+
+/**
+ * Per-stream buffer that coalesces native live deltas into one commit.
+ *
+ * `queue` holds a chunk until `drain` folds every buffered message into
+ * `blocks`, and reports a message's first chunk so its preview can paint
+ * without waiting a frame. A drain skips messages ignored or conversations
+ * disposed since their chunks arrived, so a late frame cannot recreate a
+ * removed preview. `close` drains one last time and ignores later drains; it
+ * runs when the stream's binding is aborted, before e.g. a retry drops its
+ * previews, so the replaced pump cannot recreate one from its buffered tail.
+ */
+interface LiveDeltaBuffer {
+  queue: (messageId: string, chunk: LiveDeltaChunk) => boolean;
+  drain: () => void;
+  close: () => void;
+}
+
+function createLiveDeltaBuffer(
+  id: string,
+  ignored: Set<string>,
+  set: Setter,
+  signal: AbortSignal,
+): LiveDeltaBuffer {
+  const pending = new Map<string, LiveDeltaChunk[]>();
+  const seen = new Set<string>();
+  let closed = false;
+  const drain = (): void => {
+    if (closed || pending.size === 0) return;
+    const batch = [...pending];
+    pending.clear();
+    if (isConversationDisposed(id)) return;
+    for (const [messageId, chunks] of batch) {
+      if (!ignored.has(messageId)) applyLiveDeltas(set, messageId, chunks);
+    }
+  };
+  const close = (): void => {
+    drain();
+    closed = true;
+    signal.removeEventListener("abort", close);
+  };
+  signal.addEventListener("abort", close);
+  return {
+    queue(messageId, chunk) {
+      const chunks = pending.get(messageId);
+      if (chunks) chunks.push(chunk);
+      else pending.set(messageId, [chunk]);
+      if (seen.has(messageId)) return false;
+      seen.add(messageId);
+      return true;
+    },
+    drain,
+    close,
+  };
 }
 
 /** Append live output to the matching in-progress tool execution. */
@@ -9247,12 +9652,27 @@ export function reviveStrayCompletedResponse(set: Setter): void {
 }
 
 /**
+ * Commit buffered native live deltas before any other event takes effect,
+ * so session edges and items see the preview text that arrived before them.
+ */
+async function* drainLiveDeltasBeforeOtherEvents(
+  events: AsyncIterable<StreamEvent>,
+  live: LiveDeltaBuffer,
+): AsyncIterable<StreamEvent> {
+  for await (const ev of events) {
+    if (ev.type !== "text_delta" || ev.messageId === undefined) live.drain();
+    yield ev;
+  }
+}
+
+/**
  * Wrap a parsed event stream, diverting terminal-observed live deltas.
  *
  * A `text_delta` carrying a `messageId` is native live streaming:
- * it is folded into its provisional preview block in `blocks` (see
- * `applyLiveDelta`) and NOT yielded downstream, because the `BlockStream`
- * reducer's response-scoped text path would otherwise emit a stray bubble
+ * it is queued in `live` for the next frame's commit into its provisional
+ * preview block in `blocks` (see `foldLiveDelta`) and NOT yielded
+ * downstream, because the `BlockStream` reducer's response-scoped text
+ * path would otherwise emit a stray bubble
  * (these deltas carry no response id and their authoritative text arrives
  * as a separate committed item). Every other event passes through
  * untouched.
@@ -9264,6 +9684,8 @@ export function reviveStrayCompletedResponse(set: Setter): void {
  *     deltas arrived before the new turn was named.
  * :param set: store setter.
  * :param get: store getter.
+ * :param live: buffer the deltas wait in until `requestFrame`'s commit.
+ * :param requestFrame: schedules the frame that drains `live`.
  * :returns: events with native live deltas removed.
  */
 async function* tapLiveDeltas(
@@ -9272,6 +9694,8 @@ async function* tapLiveDeltas(
   ignored: Set<string>,
   set: Setter,
   get: Getter,
+  live: LiveDeltaBuffer,
+  requestFrame: () => void,
 ): AsyncIterable<StreamEvent> {
   for await (const ev of events) {
     if (ev.type === "message_done" && ev.messageId !== undefined) {
@@ -9286,7 +9710,10 @@ async function* tapLiveDeltas(
           ignored.add(ev.messageId);
           continue;
         }
-        applyLiveDelta(set, ev.messageId, ev.delta, ev.index);
+        // A message's first and final chunks paint at once; the rest batch per frame.
+        const first = live.queue(ev.messageId, { delta: ev.delta, index: ev.index });
+        if (first || ev.final === true) live.drain();
+        else requestFrame();
       }
       continue;
     }
@@ -9575,7 +10002,9 @@ export async function pumpStreamEvents(
 ): Promise<StreamEndReason> {
   const stream = new BlockStream();
   const sseResult: SseStreamResult = { sawDone: false };
-  const rawEvents = parseSseStream(body, sseResult);
+  // Native live deltas commit once per frame with the buffered blocks below.
+  const live = createLiveDeltaBuffer(id, ignoredMessages, set, controller.signal);
+  const rawEvents = drainLiveDeltasBeforeOtherEvents(parseSseStream(body, sseResult), live);
   // Blocks awaiting their coalesced flush; `seenItemIds` dedupes against
   // both committed and still-buffered blocks. Lives for the whole stream
   // (one SSE connection); bounded by item count like `blocks` itself.
@@ -9624,6 +10053,8 @@ export async function pumpStreamEvents(
     ignoredMessages,
     set,
     get,
+    live,
+    () => scheduler.schedule(() => flush()),
   );
   // First content block of each response flushes synchronously (snappy
   // first-token paint); the rest batch.
@@ -9633,6 +10064,8 @@ export async function pumpStreamEvents(
   // applying any sidecar state in the same commit. No-ops if switched away.
   const flush = (trailing?: AnyBlock, extra?: Partial<ChatState>): void => {
     scheduler.cancel();
+    // Buffered live previews commit ahead of the buffered blocks.
+    live.drain();
     if (isConversationDisposed(id)) {
       buffer.length = 0;
       return;
@@ -9691,8 +10124,47 @@ export async function pumpStreamEvents(
     });
   };
 
+  // Delta-streamed reasoning renders before its persisted item exists, and that item only
+  // closes the section. Record the item on the section's opening block so undelivered
+  // placement can find the thought, without rendering it twice.
+  const stampStreamedReasoning = (itemId: string, responseId: string): void => {
+    const unstamped = (block: AnyBlock | undefined): block is ReasoningStartBlock =>
+      block?.type === "reasoning_start" &&
+      !block.ctx.itemId &&
+      !block.streamedItemId &&
+      block.ctx.responseId === responseId;
+    const names = (block: AnyBlock) => itemIdsShownBy(block).includes(itemId);
+    if (buffer.some(names) || get().blocks.some(names)) return;
+    const buffered = buffer.findLastIndex(unstamped);
+    const opener = buffer[buffered];
+    if (unstamped(opener)) {
+      buffer[buffered] = { ...opener, streamedItemId: itemId };
+      return;
+    }
+    // A mirrored thought has no streamed section to record; skip the store write.
+    if (!get().blocks.some(unstamped)) return;
+    set((s) => {
+      const at = s.blocks.findLastIndex(unstamped);
+      const committed = s.blocks[at];
+      if (!unstamped(committed)) return {};
+      const next = s.blocks.slice();
+      next[at] = { ...committed, streamedItemId: itemId };
+      return { blocks: next };
+    });
+  };
+  async function* withStreamedReasoningIds(
+    source: AsyncIterable<StreamEvent>,
+  ): AsyncIterable<StreamEvent> {
+    for await (const event of source) {
+      if (event.type === "reasoning_done" && event.itemId && event.responseId) {
+        stampStreamedReasoning(event.itemId, event.responseId);
+      }
+      yield event;
+    }
+  }
+
   try {
-    for await (const block of stream.reduce(events)) {
+    for await (const block of stream.reduce(withStreamedReasoningIds(events))) {
       if (controller.signal.aborted) return "aborted";
       if (isConversationDisposed(id)) return "switched";
 
@@ -9959,6 +10431,8 @@ export async function pumpStreamEvents(
     flush();
     return "dropped";
   } finally {
+    // Commit buffered live text, including after a reconnect's attempt abort.
+    live.close();
     // Drop any pending frame + its buffered blocks so a queued flush
     // can't apply this stream's blocks after switchTo bound another.
     // `abortController` lifecycle is owned by `startStreamPump`'s loop,
@@ -10035,6 +10509,155 @@ function confirmedWebSendIds(items: readonly ConversationItem[]): string[] {
 
 function recordInFlightNativeDelivery(conversationId: string | null, stableId: string): void {
   if (inFlightSendSessions.get(stableId) === conversationId) inFlightSends.set(stableId, true);
+  const wait = nativeSendWaits.get(stableId);
+  if (wait && wait.conversationId === conversationId) {
+    stopNativeSendWait(wait);
+    forgetUnsentSend(wait.conversationId, stableId);
+  }
+}
+
+function startNativeSendWait(
+  conversationId: string,
+  tempId: string,
+  stableId: string,
+  draft: SendDraftContent,
+  deadline: number,
+): NativeSendWait {
+  const previous = nativeSendWaits.get(stableId);
+  if (previous) stopNativeSendWait(previous);
+  const wait: NativeSendWait = {
+    conversationId,
+    tempId,
+    stableId,
+    draft,
+    deadline,
+    needsReadback: typeof document !== "undefined" && document.hidden,
+    checking: false,
+    cardShown: false,
+  };
+  nativeSendWaits.set(stableId, wait);
+  wait.timer = setTimeout(
+    () => void expireNativeSendWait(wait),
+    Math.max(0, deadline - Date.now()),
+  );
+  return wait;
+}
+
+function stopNativeSendWait(wait: NativeSendWait): void {
+  clearTimeout(wait.timer);
+  if (nativeSendWaits.get(wait.stableId) === wait) nativeSendWaits.delete(wait.stableId);
+}
+
+function linkNativePendingId(wait: NativeSendWait, pendingId: string): void {
+  const { conversationId, stableId } = wait;
+  wait.draft = { ...wait.draft, nativePendingId: pendingId };
+  const save = peekUnsentSends(conversationId).find((send) => send.stableId === stableId);
+  if (save) rememberUnsentSend(conversationId, { ...save, nativePendingId: pendingId });
+  if (!wait.cardShown) return;
+  const saved = peekRestoredSend(conversationId);
+  if (saved?.stableId === stableId)
+    rememberRestoredSend(conversationId, { ...saved, nativePendingId: pendingId });
+  setterFor(conversationId)((state) => ({
+    blocks: state.blocks.map((block) => {
+      const send = block.type === "error" ? block.unansweredSend : undefined;
+      return block.type === "error" && send?.draft && send.stableId === stableId
+        ? {
+            ...block,
+            unansweredSend: { ...send, draft: { ...send.draft, nativePendingId: pendingId } },
+          }
+        : block;
+    }),
+    ...(state.failedSendDraft?.stableId === stableId
+      ? { failedSendDraft: { ...state.failedSendDraft, nativePendingId: pendingId } }
+      : {}),
+    ...(state.restoredSendDraft?.stableId === stableId
+      ? { restoredSendDraft: { ...state.restoredSendDraft, nativePendingId: pendingId } }
+      : {}),
+  }));
+}
+
+function nativeSendForPendingId(state: ChatState | null, pendingId: string): string | undefined {
+  const pending = state?.pendingUserMessages.find(
+    (p) => p.nativeSendStartedAtMs !== undefined && (p.pendingId ?? p.tempId) === pendingId,
+  );
+  if (pending?.stableId) return pending.stableId;
+  const restored = state?.restoredSendDraft;
+  if (restored?.nativePendingId === pendingId) return restored.stableId;
+  const failed = state?.failedSendDraft;
+  if (failed?.nativePendingId === pendingId) return failed.stableId;
+  for (const block of state?.blocks ?? []) {
+    if (block.type === "error" && block.unansweredSend?.draft?.nativePendingId === pendingId)
+      return block.unansweredSend.stableId;
+  }
+  return undefined;
+}
+
+async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {
+  const { conversationId: id, stableId, tempId, deadline } = wait;
+  if (nativeSendWaits.get(stableId) !== wait || wait.checking) return;
+  if (typeof document !== "undefined" && document.hidden) {
+    wait.needsReadback = true;
+    return;
+  }
+  const state = setterForState(id);
+  if (!state) {
+    stopNativeSendWait(wait);
+    return;
+  }
+  if (wait.needsReadback) {
+    wait.checking = true;
+    wait.needsReadback = false;
+    let readback = nativeSendReadbacks.get(id);
+    if (!readback) {
+      readback = reconcileOnReconnect(
+        id,
+        setterFor(id),
+        () => setterForState(id) ?? state,
+        undefined,
+        false,
+      );
+      nativeSendReadbacks.set(id, readback);
+    }
+    let verdict: ReconnectBackfill = "failed";
+    try {
+      verdict = await readback;
+    } catch {
+      // Keep the bubble while the readback cannot be applied.
+    } finally {
+      if (nativeSendReadbacks.get(id) === readback) nativeSendReadbacks.delete(id);
+      wait.checking = false;
+    }
+    if (nativeSendWaits.get(stableId) !== wait) return;
+    if (document.hidden || wait.needsReadback) {
+      // A second background interval overlapped this read.
+      void expireNativeSendWait(wait);
+      return;
+    }
+    if (verdict !== "applied") {
+      wait.needsReadback = true;
+      wait.timer = setTimeout(() => void expireNativeSendWait(wait), NATIVE_SEND_READBACK_RETRY_MS);
+      return;
+    }
+  }
+  stopNativeSendWait(wait);
+  const current = setterForState(id);
+  if (!current) return;
+  if (current.pendingUserMessages.some((p) => p.stableId === stableId && p.received)) {
+    forgetUnsentSend(id, stableId);
+    return;
+  }
+  if (
+    mirrorNamesSend(current.blocks, stableId) ||
+    current.settledShellInputs.some((entry) => entry.stableId === stableId)
+  ) {
+    forgetUnsentSend(id, stableId);
+    setterFor(id)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.filter((p) => p.stableId !== stableId),
+    }));
+    return;
+  }
+  wait.cardShown = true;
+  setterFor(id)((s) => withNativeSendCard(s, tempId, stableId, wait.draft, deadline));
 }
 
 function hasWaitingNativeResend(conversationId: string, stableId: string): boolean {
@@ -10133,7 +10756,12 @@ function withNativeSendCard(
   deadline: number | undefined,
   { refused = false, alreadyShown = false } = {},
 ): Partial<ChatState> {
-  const pendingUserMessages = state.pendingUserMessages.filter((entry) => entry.tempId !== tempId);
+  const nativePendingId =
+    draft.nativePendingId ??
+    state.pendingUserMessages.find((entry) => entry.stableId === stableId)?.pendingId;
+  const pendingUserMessages = state.pendingUserMessages.filter(
+    (entry) => entry.tempId !== tempId && entry.stableId !== stableId,
+  );
   const index = state.blocks.findIndex(
     (block) => block.type === "error" && block.unansweredSend?.stableId === stableId,
   );
@@ -10147,7 +10775,12 @@ function withNativeSendCard(
         : {}),
     };
   const wasRefused = existing?.type === "error" && existing.unansweredSend?.refused;
-  const card = pendingNativeSendCard(stableId, draft, deadline, refused || wasRefused === true);
+  const card = pendingNativeSendCard(
+    stableId,
+    nativePendingId ? { ...draft, nativePendingId } : draft,
+    deadline,
+    refused || wasRefused === true,
+  );
   return {
     pendingUserMessages,
     ...settleDeliveryCards(
@@ -10191,6 +10824,21 @@ function newPendingSendCards(blocks: AnyBlock[], recovered: ErrorBlock[]): Error
   );
 }
 
+function mergeRecoveredNativeSends(
+  pending: PendingUserMessage[],
+  recovered: PendingUserMessage[],
+): PendingUserMessage[] {
+  if (recovered.length === 0) return pending;
+  const recoveredById = new Map(recovered.map((send) => [send.stableId, send]));
+  const merged = pending.map((send) => {
+    const local = recoveredById.get(send.stableId);
+    if (!local) return send;
+    recoveredById.delete(send.stableId);
+    return { ...send, nativeSendStartedAtMs: local.nativeSendStartedAtMs };
+  });
+  return [...merged, ...recoveredById.values()];
+}
+
 function nativeSendDraftIds(blocks: AnyBlock[]): string[] {
   return blocks.flatMap((block) =>
     block.type === "error" && block.unansweredSend?.draft ? [block.unansweredSend.stableId] : [],
@@ -10202,6 +10850,7 @@ function settleDeliveryCards(
   blocks: AnyBlock[],
   proof: readonly string[] = [],
   snapshot?: Session,
+  pendingMessages?: PendingUserMessage[],
 ): Pick<ChatState, "blocks"> & Partial<ChatState> {
   if (conversationId === null) {
     return { blocks: reconcileDeliveryCards(blocks, proof) };
@@ -10209,10 +10858,14 @@ function settleDeliveryCards(
   const state = setterForState(conversationId);
   const queued = useChatStore.getState().queuedMessages;
   const waits = [...waitingNativeResends].filter((wait) => wait.conversationId === conversationId);
+  const activeSends = [...nativeSendWaits.values()].filter(
+    (send) => send.conversationId === conversationId,
+  );
   if (
     !state?.restoredSendDraft?.nativeDelivery &&
     !state?.failedSendDraft?.nativeDelivery &&
     waits.length === 0 &&
+    activeSends.length === 0 &&
     !queued.some((message) => message.conversationId === conversationId && message.nativeResend) &&
     !blocks.some((block) => block.type === "error" && block.unansweredSend?.draft)
   ) {
@@ -10253,7 +10906,36 @@ function settleDeliveryCards(
     if (!delivered.has(stableId))
       Object.assign(refusalPatch, markNativeSendRefused(conversationId, stableId));
   }
-  const remaining = blocks.flatMap<AnyBlock>((block) => {
+  const refusedSends = new Set<string>();
+  const refusedCards: ErrorBlock[] = [];
+  for (const send of activeSends) {
+    if (delivered.has(send.stableId)) {
+      recordInFlightNativeDelivery(conversationId, send.stableId);
+    } else if (rejected.has(send.stableId)) {
+      stopNativeSendWait(send);
+      send.cardShown = true;
+      refusedSends.add(send.stableId);
+      refusedCards.push(pendingNativeSendCard(send.stableId, send.draft, send.deadline, true));
+    }
+  }
+  const activeSendIds = new Set(activeSends.map((send) => send.stableId));
+  for (const stableId of nativeSendDraftIds(blocks)) activeSendIds.add(stableId);
+  const remaining = [...blocks, ...refusedCards].flatMap<AnyBlock>((block) => {
+    if (
+      block.type === "error" &&
+      block.code === "native_input_delivery_uncertain" &&
+      block.inputStableId &&
+      activeSendIds.has(block.inputStableId)
+    )
+      return [];
+    // The server can persist a failed delivery copy under the original item id.
+    if (
+      block.type === "user_message" &&
+      !block.ctx.webStableId &&
+      block.ctx.itemId &&
+      activeSendIds.has(block.ctx.itemId)
+    )
+      return [];
     const send = block.type === "error" ? block.unansweredSend : undefined;
     if (!send?.draft) return [block];
     if (delivered.has(send.stableId)) {
@@ -10271,7 +10953,14 @@ function settleDeliveryCards(
       ? [block]
       : [pendingNativeSendCard(send.stableId, send.draft, send.deadline, true)];
   });
-  return { blocks: reconcileDeliveryCards(remaining, proof), ...refusalPatch };
+  const pending = pendingMessages ?? state?.pendingUserMessages;
+  return {
+    blocks: reconcileDeliveryCards(remaining, proof),
+    ...refusalPatch,
+    ...(pending && refusedSends.size > 0
+      ? { pendingUserMessages: withoutPersistedPendingSends(pending, refusedSends) }
+      : {}),
+  };
 }
 
 /** Keep the first card's position and prefer the durable error when it arrives. */
@@ -10497,6 +11186,7 @@ export function takeFailedSendDraft(
         : {}),
       serverRefused: failed.serverRefused,
       ...(failed.nativeDelivery ? { nativeDelivery: failed.nativeDelivery } : {}),
+      ...(failed.nativePendingId ? { nativePendingId: failed.nativePendingId } : {}),
       delivered: false,
     };
     // A reload keeps the composer's text but not its files, so only plain text is tracked.
@@ -10510,6 +11200,7 @@ export function takeFailedSendDraft(
         text: failed.text,
         authorId,
         ...(failed.nativeDelivery ? { nativeDelivery: failed.nativeDelivery } : {}),
+        ...(failed.nativePendingId ? { nativePendingId: failed.nativePendingId } : {}),
         ...(failed.replyDraft ? { replyDraft: failed.replyDraft } : {}),
         ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
         ...(failed.sentReplyDraft ? { sentReplyDraft: failed.sentReplyDraft } : {}),
@@ -10555,12 +11246,12 @@ export function takeFailedSendDraft(
  * @returns The state patch, empty when nothing matches.
  */
 function retractDeliveredSendDraft(
-  s: ChatState,
+  s: Partial<Pick<ChatState, "failedSendDraft" | "restoredSendDraft" | "pendingRetryStableId">>,
   committedItemIds: ReadonlySet<string>,
   proof: "consumed" | "persisted",
 ): Partial<ChatState> {
   const patch: Partial<ChatState> = {};
-  type Tracked = { stableId?: string; serverRefused?: boolean } | null;
+  type Tracked = { stableId?: string; serverRefused?: boolean } | null | undefined;
   const delivered = (draft: Tracked): boolean => {
     const stableId = draft?.stableId;
     if (stableId === undefined || !committedItemIds.has(stableId)) return false;
@@ -10571,6 +11262,7 @@ function retractDeliveredSendDraft(
   }
   if (
     s.restoredSendDraft !== null &&
+    s.restoredSendDraft !== undefined &&
     !s.restoredSendDraft.delivered &&
     delivered(s.restoredSendDraft)
   ) {
@@ -10578,7 +11270,7 @@ function retractDeliveredSendDraft(
   }
   // The retry id belongs to the restored draft it came from, so a refused
   // send keeps it: an untouched resend must still dedupe against the item.
-  const retryId = s.pendingRetryStableId;
+  const retryId = s.pendingRetryStableId ?? null;
   if (retryId !== null) {
     const owner =
       s.restoredSendDraft?.stableId === retryId ? s.restoredSendDraft : { stableId: retryId };
@@ -10613,6 +11305,7 @@ async function boundedSendVerdict(
  * Once the viewer is identified, reconstruct a pending row for each of their
  * posted native sends still awaiting a verdict. Other unresolved records and
  * locally queued messages are eligible for the existing composer recovery.
+ * Shell submission identities also settle recovered drafts. Identical text alone does not.
  *
  * @param conversationId - The session being bound.
  * @param items - The snapshot's committed items.
@@ -10625,10 +11318,17 @@ function recoverUnsentSends(
 ): {
   draft?: NonNullable<ConversationState["failedSendDraft"]>;
   pendingCards: ErrorBlock[];
+  pendingMessages: PendingUserMessage[];
 } | null {
+  // A send still open in this tab, or a message parked on its bubble, owns its own record.
+  const current = conversationRegistry.peek(conversationId)?.getState();
+  const parkedHere = current?.failedUploads ?? [];
   const unsent = peekUnsentSends(conversationId).filter(
-    (send) =>
-      !inFlightSends.has(send.stableId) && !hasWaitingNativeResend(conversationId, send.stableId),
+    (record) =>
+      !inFlightSends.has(record.stableId) &&
+      !nativeSendWaits.has(record.stableId) &&
+      !hasWaitingNativeResend(conversationId, record.stableId) &&
+      !parkedHere.some((p) => p.uploadFailure?.stableId === record.stableId),
   );
   // Messages this page still queues aren't lost; only a reload empties the queue.
   const queuedHere = new Set(useChatStore.getState().queuedMessages.map((m) => m.stableId));
@@ -10643,6 +11343,9 @@ function recoverUnsentSends(
     return null;
   }
   const namedReceipts = new Set(confirmedWebSendIds(items));
+  const receivedByStableId = new Set(
+    snapshot.pendingInputs?.filter((input) => input.received).map((input) => input.stableId),
+  );
   if (
     restored?.nativeDelivery &&
     restored.authorId === viewerId &&
@@ -10667,40 +11370,78 @@ function recoverUnsentSends(
       forgetRestoredSend(conversationId);
     unsent.push(saved);
   }
-  const pendingCards = unsent.flatMap((send) => {
-    if (!send.awaitingDelivery || send.authorId !== viewerId || namedReceipts.has(send.stableId)) {
+  const pendingCards: ErrorBlock[] = [];
+  const pendingMessages: PendingUserMessage[] = [];
+  for (const send of unsent) {
+    if (
+      !send.awaitingDelivery ||
+      send.authorId !== viewerId ||
+      namedReceipts.has(send.stableId) ||
+      receivedByStableId.has(send.stableId)
+    ) {
       forgetUnsentSend(conversationId, send.stableId);
-      return [];
+      continue;
     }
-    return [
-      pendingNativeSendCard(
-        send.stableId,
-        { ...send, files: [] },
-        send.deliveryDeadline,
-        send.deliveryRefused,
-      ),
-    ];
-  });
+    const draft = { ...send, files: [] };
+    const refused = send.deliveryRefused || snapshotRefusesSend(snapshot, send.stableId);
+    const { nativeSendStartedAtMs, deliveryDeadline, stableId } = send;
+    if (
+      !refused &&
+      nativeSendStartedAtMs !== undefined &&
+      deliveryDeadline !== undefined &&
+      deliveryDeadline > Date.now()
+    ) {
+      const tempId = `pending_native_${stableId}`;
+      startNativeSendWait(conversationId, tempId, stableId, draft, deliveryDeadline);
+      pendingMessages.push({
+        tempId,
+        stableId,
+        nativeSendStartedAtMs,
+        ...(send.nativePendingId ? { pendingId: send.nativePendingId } : {}),
+        createdAtS: Math.floor(nativeSendStartedAtMs / 1000),
+        author: viewerId,
+        content: [{ type: "input_text", text: send.sentText ?? send.text }],
+      });
+    } else {
+      pendingCards.push(pendingNativeSendCard(stableId, draft, deliveryDeadline, refused));
+    }
+  }
   if (queued.length > 0) {
     rememberQueuedSends(
       conversationId,
       stored.filter((send) => queuedHere.has(send.stableId)),
     );
   }
-  const committedIds = committedSendIdsOf(items);
+  const deliveredIds = new Set(committedSendIdsOf(items));
+  for (const item of items) {
+    if (item.id) deliveredIds.add(item.id);
+    if (isTerminalCommandItem(item) && item.kind === "input" && item.submission?.stable_id) {
+      deliveredIds.add(item.submission.stable_id);
+    }
+  }
+  // Identity can resolve after a live acknowledgement, before its block flushes.
+  for (const shell of current?.settledShellInputs ?? []) {
+    if (shell.stableId) deliveredIds.add(shell.stableId);
+  }
+  for (const block of current?.blocks ?? []) {
+    if (block.ctx.itemId) deliveredIds.add(block.ctx.itemId);
+    if (block.type === "terminal_command" && block.kind === "input" && block.submission?.stableId) {
+      deliveredIds.add(block.submission.stableId);
+    }
+  }
   const sends = [...unsent.filter((send) => !send.awaitingDelivery), ...queued].filter(
     // Another account may have signed in to this tab since.
-    (send) => send.authorId === viewerId && !committedIds.has(send.stableId),
+    (send) => send.authorId === viewerId && !deliveredIds.has(send.stableId),
   );
   const [first] = sends;
-  if (first === undefined) return { pendingCards };
+  if (first === undefined) return { pendingCards, pendingMessages };
   const selected =
     restored?.authorId === viewerId ? restored.viewingDismissed : first.viewingDismissed;
   if (sends.some((send) => send.viewingDismissed !== selected)) {
     // Incompatible choices can't share a composer draft. Hold each row for a
     // deliberate retry or edit, including when the composer is already occupied.
     restoreRecoveredViewingQueue(conversationId, sends);
-    return { pendingCards };
+    return { pendingCards, pendingMessages };
   }
   // Joined as drafts, not text, so each message keeps its reply cards.
   const joined = sends
@@ -10709,6 +11450,7 @@ function recoverUnsentSends(
   const replyDraft = snapshotReplyDraft(joined);
   return {
     pendingCards,
+    pendingMessages,
     draft: {
       conversationId,
       text: serializeReplyDraft(joined),
@@ -10800,6 +11542,7 @@ function restoredSendAfterReload(
     ...(send.nativeDelivery
       ? { nativeDelivery: namedRefusal ? "refused" : send.nativeDelivery }
       : {}),
+    ...(send.nativePendingId ? { nativePendingId: send.nativePendingId } : {}),
     delivered: confirmedWebSendIds(items).includes(send.stableId),
     ...(viewerId === null ? { senderUnconfirmed: true } : {}),
   };
@@ -10861,7 +11604,7 @@ function restoreUnsentSendOnceIdentified(
         snapshot,
       ),
       pendingUserMessages: withoutPersistedPendingSends(
-        state.pendingUserMessages,
+        mergeRecoveredNativeSends(state.pendingUserMessages, recovered.pendingMessages),
         new Set(nativeSendDraftIds(recovered.pendingCards)),
       ),
     }));
@@ -10995,7 +11738,9 @@ function pendingMatchesConsumedEvent(
   // to the server through its POST id or a runner sending timestamp.
   if (
     event.clearedPendingId == null &&
-    (pending.pendingId || pending.sendingSinceMs !== undefined)
+    (pending.pendingId ||
+      pending.sendingSinceMs !== undefined ||
+      pending.nativeSendStartedAtMs !== undefined)
   ) {
     return false;
   }
@@ -11033,6 +11778,7 @@ function committedUserBlock(
   deliveryUnconfirmed = false,
   runtimeNotice = false,
   viewingSource?: SentViewingSource,
+  origin?: string,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -11057,7 +11803,34 @@ function committedUserBlock(
     stableKey,
     ...(viewingSource !== undefined ? { viewingSource } : {}),
     ...(runtimeNotice ? { runtimeNotice: true as const } : {}),
+    ...(origin !== undefined ? { origin } : {}),
   };
+}
+
+/**
+ * A superseded session runs no loop, and the one that continues it starts without
+ * one, so stop the source session's loop now and say so. Best-effort.
+ */
+function reportLoopStoppedBySupersession(sessionId: string): void {
+  if (getCachedServerInfo()?.session_loops !== true) return;
+  // Queued behind a /loop this tab is still arming in that session.
+  runSessionTimerMutation(sessionId, () => stopSupersededSessionLoop(sessionId))
+    .then((hadLoop) => {
+      if (!hadLoop) return;
+      toast.info(
+        "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        { id: `loop-stopped-${sessionId}` },
+      );
+    })
+    .catch(() => {
+      // Cleanup failure must not block the redirect.
+    });
+}
+
+/** The `origin` a consumed user message carries, e.g. `"loop"` for a /loop run. */
+function consumedMessageOrigin(event: SessionInputConsumedEvent): string | undefined {
+  const origin = event.data.origin;
+  return typeof origin === "string" ? origin : undefined;
 }
 
 function appendCorrelatedUserBlock(blocks: AnyBlock[], committed: UserMessageBlock): AnyBlock[] {
@@ -11228,54 +12001,124 @@ function isShellCommandBubble(
   return text.startsWith("!") && text.slice(1).trimStart() === wanted;
 }
 
+/** Settle durable identities on both the live and history paths. */
+function settleShellInputs(
+  conversationId: string | null,
+  state: PendingInputState,
+  inputs: Pick<TerminalCommandEvent, "itemId" | "submission" | "input">[],
+  allowLegacy = false,
+): Pick<ChatState, "pendingUserMessages" | "settledShellInputs"> & Partial<ChatState> {
+  let { pendingUserMessages, settledShellInputs } = state;
+  const consumedIds = new Set<string>();
+  for (const input of inputs) {
+    const { itemId, submission } = input;
+    if (submission?.stableId) {
+      consumedIds.add(submission.stableId);
+      recordInFlightNativeDelivery(conversationId, submission.stableId);
+    }
+    if (
+      submission === undefined &&
+      (!allowLegacy || settledShellInputs.some((e) => e.itemId === itemId))
+    )
+      continue;
+    const at = pendingUserMessages.findIndex((p) => {
+      if (p.initialDraft) return false;
+      if (submission !== undefined) {
+        return (
+          (Boolean(submission.pendingId) &&
+            (p.pendingId === submission.pendingId || p.tempId === submission.pendingId)) ||
+          (Boolean(submission.stableId) && p.stableId === submission.stableId)
+        );
+      }
+      return (
+        (p.nativeSendStartedAtMs === undefined || p.received) &&
+        input.input !== null &&
+        isShellCommandBubble(p, input.input)
+      );
+    });
+    const popped = pendingUserMessages[at];
+    if (submission && popped?.stableId && popped.nativeSendStartedAtMs !== undefined) {
+      consumedIds.add(popped.stableId);
+      recordInFlightNativeDelivery(conversationId, popped.stableId);
+    }
+    if (popped) pendingUserMessages = pendingUserMessages.filter((_, index) => index !== at);
+    const previous = settledShellInputs.find((entry) => entry.itemId === itemId);
+    settledShellInputs = [
+      ...settledShellInputs.filter((entry) => entry.itemId !== itemId),
+      {
+        itemId,
+        tempId: popped?.tempId ?? previous?.tempId,
+        pendingId: submission?.pendingId ?? popped?.pendingId ?? previous?.pendingId,
+        stableId:
+          submission?.stableId ?? (submission ? popped?.stableId : undefined) ?? previous?.stableId,
+        // Modern shells never generate legacy skip receipts; text is not an identity.
+        contentKey: submission === undefined && popped ? contentKeyOf(popped.content) : undefined,
+      },
+    ].slice(-MAX_SETTLED_SHELL_INPUTS);
+  }
+  return {
+    pendingUserMessages,
+    settledShellInputs,
+    ...retractDeliveredSendDraft(state, consumedIds, "consumed"),
+  };
+}
+
+function recoverShellInputs(state: ChatState, blocks: AnyBlock[]) {
+  return settleShellInputs(
+    state.conversationId,
+    state,
+    blocks.flatMap((block) =>
+      block.type === "terminal_command" &&
+      block.kind === "input" &&
+      block.ctx.itemId &&
+      block.submission !== undefined
+        ? [{ itemId: block.ctx.itemId, input: block.input, submission: block.submission }]
+        : [],
+    ),
+  );
+}
+
 /** Bound replay protection to the server's maximum pending queue size. */
 const MAX_SETTLED_SHELL_INPUTS = 64;
 
-type PendingInputState = Pick<ConversationState, "pendingUserMessages" | "settledShellInputs">;
-
-function settledShellInputPatch(
-  s: PendingInputState,
-  itemId: string,
-  command: string,
-): Partial<PendingInputState> {
-  if (s.settledShellInputs.some((entry) => entry.itemId === itemId)) return {};
-  const at = s.pendingUserMessages.findIndex((p) => isShellCommandBubble(p, command));
-  const popped = s.pendingUserMessages[at];
-  return {
-    pendingUserMessages: popped
-      ? [...s.pendingUserMessages.slice(0, at), ...s.pendingUserMessages.slice(at + 1)]
-      : s.pendingUserMessages,
-    settledShellInputs: [
-      ...s.settledShellInputs,
-      {
-        itemId,
-        tempId: popped?.tempId,
-        pendingId: popped?.pendingId,
-        contentKey: popped ? contentKeyOf(popped.content) : undefined,
-      },
-    ].slice(-MAX_SETTLED_SHELL_INPUTS),
-  };
-}
+type PendingInputState = Pick<ConversationState, "pendingUserMessages" | "settledShellInputs"> &
+  Partial<
+    Pick<ConversationState, "failedSendDraft" | "restoredSendDraft" | "pendingRetryStableId">
+  >;
 
 function pendingInputsById(inputs: PendingInput[] | undefined): Map<string, PendingInput> {
   return new Map((inputs ?? []).map((input) => [input.pendingId, input]));
 }
 
 function syncPendingSendTimes(
+  conversationId: string,
   messages: PendingUserMessage[],
   inputs: Map<string, PendingInput>,
 ): PendingUserMessage[] {
+  const byStableId = new Map(
+    Array.from(inputs.values())
+      .filter((p) => p.stableId)
+      .map((p) => [p.stableId, p]),
+  );
   return messages.map((message) => {
-    const input = inputs.get(message.pendingId ?? message.tempId);
+    const input =
+      inputs.get(message.pendingId ?? message.tempId) ??
+      (message.nativeSendStartedAtMs !== undefined ? byStableId.get(message.stableId) : undefined);
     if (!input) return message;
     const received = message.received || input.received;
+    if (received && message.nativeSendStartedAtMs !== undefined && message.stableId)
+      recordInFlightNativeDelivery(conversationId, message.stableId);
     const canDismiss = message.canDismiss || input.canDismiss;
+    const pendingId =
+      message.nativeSendStartedAtMs !== undefined ? input.pendingId : message.pendingId;
     return input.sendingSinceMs !== message.sendingSinceMs ||
       received !== message.received ||
-      canDismiss !== message.canDismiss
+      canDismiss !== message.canDismiss ||
+      pendingId !== message.pendingId
       ? {
           ...message,
           sendingSinceMs: input.sendingSinceMs,
+          ...(pendingId === undefined ? {} : { pendingId }),
           ...(received ? { received } : {}),
           ...(canDismiss ? { canDismiss } : {}),
         }
@@ -11312,6 +12155,7 @@ function* recoveredInputReceipts(
 }
 
 function recoveredPendingInputPatch(
+  id: string,
   s: PendingInputState,
   recovered: AnyBlock[],
   history: ConversationItem[],
@@ -11325,10 +12169,12 @@ function recoveredPendingInputPatch(
     p !== undefined && pendingById.has(p.pendingId ?? p.tempId);
   let state: PendingInputState = {
     pendingUserMessages: syncPendingSendTimes(
+      id,
       s.pendingUserMessages.filter(
         (p) =>
           serverInputs === undefined ||
           !pendingAtReconnectStart.has(p.tempId) ||
+          p.nativeSendStartedAtMs !== undefined ||
           p.sendingSinceMs === undefined ||
           (p.stableId !== undefined && persistedSendIds.has(p.stableId)) ||
           isStillPending(p),
@@ -11350,24 +12196,40 @@ function recoveredPendingInputPatch(
       continue;
     }
     if (isTerminalCommandInput(block) && block.ctx.itemId) {
-      state = { ...state, ...settledShellInputPatch(state, block.ctx.itemId, block.input) };
+      state = {
+        ...state,
+        ...settleShellInputs(
+          id,
+          state,
+          [{ itemId: block.ctx.itemId, input: block.input, submission: block.submission }],
+          true,
+        ),
+      };
       continue;
     }
     let at = -1;
     if (block.type === "slash_command" && ["command", "skill"].includes(block.kind)) {
       const text = `/${block.name} ${block.arguments}`.replace(/\s+/g, " ").trim();
       at = state.pendingUserMessages.findIndex(
-        (p) => eligible(p) && messageContentText(p.content) === text,
+        (p) =>
+          eligible(p) &&
+          (p.nativeSendStartedAtMs === undefined || p.received) &&
+          messageContentText(p.content) === text,
       );
     } else if (
       block.type === "user_message" &&
       !isSystemUserContent(block.content, block.runtimeNotice)
     ) {
       at = state.pendingUserMessages.findIndex(
-        (p) => eligible(p) && block.ctx.itemId && (p.stableId ?? p.tempId) === block.ctx.itemId,
+        (p) =>
+          eligible(p) &&
+          block.ctx.itemId &&
+          (p.stableId ?? p.tempId) === block.ctx.itemId &&
+          p.nativeSendStartedAtMs === undefined,
       );
       if (
         at < 0 &&
+        block.origin === undefined &&
         !state.settledShellInputs.some(
           (entry) => entry.contentKey === contentKeyOf(block.content),
         ) &&
@@ -11377,19 +12239,27 @@ function recoveredPendingInputPatch(
       ) {
         // A named receipt can expose a later send the server has yet to see.
         // Require arrival evidence before matching that new head by content.
-        const head = state.pendingUserMessages[0];
+        const head = state.pendingUserMessages.find((p) => p.origin === undefined);
+        const committedText = messageContentText(block.content);
+        const pendingText = head ? messageContentText(head.content) : "";
         if (
           head &&
           eligible(head) &&
+          (head.nativeSendStartedAtMs === undefined ||
+            (!block.ctx.deliveryUnconfirmed && (head.pendingId !== undefined || head.received))) &&
           (!namedReceiptSuccessors.has(head.tempId) ||
             head.pendingId !== undefined ||
             head.received) &&
-          contentKeyOf(head.content) === contentKeyOf(block.content)
+          (contentKeyOf(head.content) === contentKeyOf(block.content) ||
+            (pendingText !== "" && committedText.endsWith(pendingText)))
         )
-          at = 0;
+          at = state.pendingUserMessages.indexOf(head);
       }
     }
     if (at >= 0) {
+      const matched = state.pendingUserMessages[at];
+      if (matched?.stableId && matched.nativeSendStartedAtMs !== undefined)
+        recordInFlightNativeDelivery(id, matched.stableId);
       state = {
         ...state,
         pendingUserMessages: state.pendingUserMessages.filter((_, index) => index !== at),
@@ -11609,6 +12479,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           })
           .catch(() => {});
       }
+      // The runner is connected only once the launch is ready.
+      if (event.stage === "ready") refetchWorkspaceAfterLaunch(event.conversationId);
       return;
     }
     case "session_mcp_startup": {
@@ -12150,8 +13022,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // server-side pending_inputs TTL), and native denials roll back
           // via the POST `denied` response — so the idle-clear is never
           // needed for them and only races the round-trip.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.length > 0) {
-            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.beforePost);
+          //
+          // A held first message (`initialDraft`) is not sent yet, so no turn
+          // edge settles it; only Stop takes it back.
+          if (
+            !s.isNativeTerminalSession &&
+            s.pendingUserMessages.some((p) => !p.beforePost && !p.initialDraft)
+          ) {
+            patch.pendingUserMessages = s.pendingUserMessages.filter(
+              (p) => p.beforePost || p.initialDraft,
+            );
           }
         }
         // Surface terminal-native failures carried only by session status.
@@ -12283,23 +13163,27 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     case "session_input_sending": {
       if (sourceConversationId === null) break;
       setterFor(sourceConversationId)((s) => ({
-        pendingUserMessages: s.pendingUserMessages.map((p) =>
-          ((p.pendingId ?? p.tempId) === event.pendingId ||
-            (event.canDismiss &&
+        pendingUserMessages: s.pendingUserMessages.map((p) => {
+          const matches =
+            (p.pendingId ?? p.tempId) === event.pendingId ||
+            ((event.canDismiss || (event.received && p.nativeSendStartedAtMs !== undefined)) &&
               !p.pendingId &&
               event.stableId &&
-              p.stableId === event.stableId)) &&
-          (p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
+              p.stableId === event.stableId);
+          if (!matches) return p;
+          if (event.received && p.stableId && p.nativeSendStartedAtMs !== undefined)
+            recordInFlightNativeDelivery(sourceConversationId, p.stableId);
+          return p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
             (event.received === true && !p.received) ||
-            (event.canDismiss === true && !p.canDismiss))
+            (event.canDismiss === true && !p.canDismiss)
             ? {
                 ...p,
                 sendingSinceMs: event.sinceMs ?? undefined,
-                ...(event.received === true ? { received: true } : {}),
+                ...(event.received === true ? { received: true, pendingId: event.pendingId } : {}),
                 ...(event.canDismiss ? { canDismiss: true, pendingId: event.pendingId } : {}),
               }
-            : p,
-        ),
+            : p;
+        }),
       }));
       break;
     }
@@ -12310,6 +13194,18 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     }
     case "session_input_consumed": {
       const deliveryUnconfirmed = event.data.delivery_confirmed === false;
+      // A native input can be persisted before the runner gives a delivery verdict.
+      if (
+        deliveryUnconfirmed &&
+        setterForState(sourceConversationId ?? "")?.pendingUserMessages.some(
+          (p) =>
+            p.nativeSendStartedAtMs !== undefined &&
+            ((p.stableId && p.stableId === (event.webStableId ?? event.itemId)) ||
+              (event.clearedPendingId != null &&
+                (p.pendingId ?? p.tempId) === event.clearedPendingId)),
+        )
+      )
+        return;
       if (event.itemType === "error" && event.clearedPendingId !== null) {
         applyToConversation((s) => ({
           pendingUserMessages: s.pendingUserMessages.filter(
@@ -12346,9 +13242,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       const alias = deliveryUnconfirmed ? undefined : event.webStableId;
       const confirmedUserMessage =
         !deliveryUnconfirmed && event.itemType === "message" && event.data.role === "user";
+      const clearedSendId =
+        confirmedUserMessage && !alias && event.clearedPendingId && sourceConversationId
+          ? nativeSendForPendingId(setterForState(sourceConversationId), event.clearedPendingId)
+          : undefined;
       if (confirmedUserMessage) {
         recordInFlightNativeDelivery(sourceConversationId, event.itemId);
         if (alias) recordInFlightNativeDelivery(sourceConversationId, alias);
+        if (clearedSendId) recordInFlightNativeDelivery(sourceConversationId, clearedSendId);
         // A receipt can beat the identity probe that would recreate its pending card.
         if (sourceConversationId) {
           forgetUnsentSend(sourceConversationId, event.itemId);
@@ -12363,7 +13264,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       applyToConversation((s) => {
         const committedIds = new Set(
-          deliveryUnconfirmed ? [] : [event.itemId, ...(alias ? [alias] : [])],
+          deliveryUnconfirmed
+            ? []
+            : [event.itemId, ...(alias ? [alias] : []), ...(clearedSendId ? [clearedSendId] : [])],
         );
         // A late copy of an item already shown is not a new message.
         const content =
@@ -12383,6 +13286,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return {
           ...retractDeliveredSendDraft(s, committedIds, "consumed"),
           ...delivery,
+          ...(s.isNativeTerminalSession && confirmedUserMessage && event.clearedPendingId
+            ? {
+                confirmedNativePendingIds: [
+                  ...s.confirmedNativePendingIds.filter((id) => id !== event.clearedPendingId),
+                  event.clearedPendingId,
+                ].slice(-MAX_SETTLED_SHELL_INPUTS),
+              }
+            : {}),
         };
       });
       // Hidden meta inputs stay hidden — except a background-task wake,
@@ -12413,8 +13324,17 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       //      client).
       applyToConversation((s) => {
         const eventContent = userContentFromEvent(event);
+        const namesPendingSend = (p: PendingUserMessage) =>
+          (alias !== undefined && p.stableId === alias) ||
+          (confirmedUserMessage &&
+            p.nativeSendStartedAtMs !== undefined &&
+            p.stableId === event.itemId);
         const runtimeNotice = event.data.runtime_notice === true;
         const pendingHead = s.pendingUserMessages.find((p) => !p.standaloneSkill);
+        // A message no human typed (a /loop run) was never an optimistic bubble here, so
+        // it may only clear the entry the server names, never the FIFO head.
+        const origin = consumedMessageOrigin(event);
+        const ownsNoBubble = origin !== undefined;
         // Bare envelopes typed in the terminal must not consume unrelated web input.
         const unmatchedEnvelope =
           eventContent !== null &&
@@ -12443,7 +13363,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           const cleared = event.clearedPendingId;
           const at = s.pendingUserMessages.findIndex(
             (p) =>
-              (alias !== undefined && p.stableId === alias) ||
+              namesPendingSend(p) ||
               (cleared != null && (p.tempId === cleared || p.pendingId === cleared)),
           );
           if (at >= 0) {
@@ -12478,6 +13398,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // and arrives with clearedPendingId unset; dropping the head would
           // steal a real queued message's bubble. Hold the head back for a marker.
           if (
+            ownsNoBubble ||
             unmatchedEnvelope ||
             (eventContent !== null && isSystemUserContent(eventContent, runtimeNotice))
           ) {
@@ -12508,10 +13429,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
 
         // 1. Drop by id when the server names the drained entry.
         const cleared = event.clearedPendingId;
-        if (cleared || alias) {
+        if (cleared || confirmedUserMessage) {
           const idx = s.pendingUserMessages.findIndex(
             (p) =>
-              (alias !== undefined && p.stableId === alias) ||
+              namesPendingSend(p) ||
               (cleared != null && (p.tempId === cleared || p.pendingId === cleared)),
           );
           if (idx >= 0) {
@@ -12544,6 +13465,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   deliveryUnconfirmed,
                   runtimeNotice,
                   matched.viewingSource,
+                  origin,
                 ),
               ),
             };
@@ -12561,6 +13483,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         const head =
           settledShell ||
           alias ||
+          ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent, runtimeNotice)) ||
           pendingHead?.initialDraft ||
@@ -12614,6 +13537,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               alias,
               deliveryUnconfirmed,
               runtimeNotice,
+              undefined,
+              origin,
             ),
           ),
         };
@@ -12632,7 +13557,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Surfaced built-ins keep their FIFO acknowledgement.
       applyToConversation((s) => {
         if (event.kind === "command" && hasCommittedItem(s.blocks, event.itemId)) return {};
-        if (event.kind === "skill") {
+        const receiptId = `item:${event.itemId}`;
+        if (s.settledCommandIds.includes(receiptId)) return {};
+        const named = event.clearedPendingId;
+        const settledCommandIds = [
+          ...s.settledCommandIds,
+          receiptId,
+          ...(named ? [named] : []),
+        ].slice(-MAX_SETTLED_SHELL_INPUTS);
+        let at =
+          named == null
+            ? -1
+            : s.pendingUserMessages.findIndex((p) => p.tempId === named || p.pendingId === named);
+        if (at < 0 && named === undefined && event.kind === "skill") {
           const posted = s.pendingUserMessages.filter((p) => !p.beforePost && !p.initialDraft);
           const command = normalizeMessageText(`/${event.name} ${event.arguments}`);
           // Claude's transcript qualifies plugin skills even when the composer used a short name.
@@ -12652,20 +13589,58 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             (shortCommand === null
               ? undefined
               : posted.find((p) => !p.standaloneSkill && matchesCommand(p, shortCommand)));
-          return skill
-            ? { pendingUserMessages: s.pendingUserMessages.filter((p) => p !== skill) }
-            : {};
+          if (skill !== undefined) at = s.pendingUserMessages.indexOf(skill);
+        } else if (at < 0 && named !== undefined) {
+          // Managed first inputs have no id; expired server entries lose theirs.
+          // Only a unique, accepted local command may use the text fallback.
+          const texts = [event.name, event.name.split(":").at(-1)!].map((name) =>
+            `/${name} ${event.arguments}`.replace(/\s+/g, " ").trim(),
+          );
+          const matches = s.pendingUserMessages.flatMap((p, i) =>
+            p.posted &&
+            !p.replayed &&
+            !p.initialDraft &&
+            (named === null || p.pendingId === undefined) &&
+            (event.createdBy === undefined || event.createdBy === p.author) &&
+            texts.includes(messageContentText(p.content))
+              ? [i]
+              : [],
+          );
+          if (matches.length === 1) at = matches[0]!;
+        } else if (named === undefined) {
+          const head = s.pendingUserMessages.find((p) => !p.standaloneSkill);
+          if (head && !head.initialDraft && !head.beforePost) {
+            at = s.pendingUserMessages.indexOf(head);
+          }
         }
-        const head = s.pendingUserMessages.find((p) => !p.standaloneSkill);
-        if (!head || head.initialDraft || head.beforePost) return {};
-        return { pendingUserMessages: s.pendingUserMessages.filter((p) => p !== head) };
+        const matched = s.pendingUserMessages[at];
+        if (matched?.nativeSendStartedAtMs !== undefined && !matched.received) at = -1;
+        return {
+          ...(at >= 0
+            ? { pendingUserMessages: s.pendingUserMessages.filter((_, i) => i !== at) }
+            : {}),
+          settledCommandIds,
+        };
       });
       return;
     case "terminal_command": {
-      // Shell inputs have no consumed receipt; remove only the matching sent bubble.
-      const command = event.kind === "input" ? event.input : null;
-      if (command === null) return;
-      applyToConversation((s) => settledShellInputPatch(s, event.itemId, command));
+      if (event.kind !== "input") return;
+      applyToConversation((s) => {
+        const shell = settleShellInputs(sourceConversationId, s, [event], true);
+        const stableId = event.submission?.stableId;
+        return stableId
+          ? {
+              ...shell,
+              ...settleDeliveryCards(
+                sourceConversationId,
+                s.blocks,
+                [stableId],
+                undefined,
+                shell.pendingUserMessages,
+              ),
+            }
+          : shell;
+      });
       return;
     }
     case "session_interrupted":
@@ -12736,6 +13711,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // `applyToConversation`: the redirect only makes sense for the
       // conversation on screen, and a background conversation that gets
       // superseded should redirect when the user switches to it, not before.
+      const viewed = useChatStore.getState().conversationId;
+      const movedOn = viewed === event.conversationId && event.targetConversationId !== viewed;
       useChatStore.setState((s) => {
         if (s.conversationId !== event.conversationId) return {};
         if (event.targetConversationId === s.conversationId) return {};
@@ -12748,6 +13725,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       queryClient?.invalidateQueries({
         queryKey: childSessionsQueryKey(event.targetConversationId),
       });
+      // The user is being moved on from this session, so their loop here ends.
+      if (movedOn) reportLoopStoppedBySupersession(event.conversationId);
       // The rotation happened mid-input: the `/clear` (or whatever the user just
       // sent) never gets a `session.input.consumed` on THIS conversation — the
       // runner moved to the new one — so its optimistic bubble would otherwise
@@ -12807,7 +13786,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         isFirstPlan(event.entry) &&
         event.conversationId === useChatStore.getState().conversationId
       ) {
-        showTasksTabBesideChat(event.conversationId, "first-plan");
+        showTasksTabBesideChat(event.conversationId);
       }
       return;
     case "session_changed_files_invalidated":

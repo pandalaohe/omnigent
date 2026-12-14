@@ -126,6 +126,7 @@ export function CreateAgentDialog({
   open,
   onOpenChange,
   onCreate,
+  catalogHostId,
   extraFields,
   submitDisabled = false,
   onImport,
@@ -133,12 +134,14 @@ export function CreateAgentDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreate: (input: AgentBundleInput) => void | Promise<void>;
+  catalogHostId?: string;
   extraFields?: ReactNode;
   submitDisabled?: boolean;
   /** Install a picked bundle; rejects with a user-facing message on failure. */
   onImport?: (bundle: File) => Promise<void>;
 }) {
-  const fields = useAgentFormFields();
+  const defaultHostId = useNewChatHostId();
+  const fields = useAgentFormFields(catalogHostId ?? defaultHostId);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
@@ -281,7 +284,8 @@ export function CreateAgentForm({
   extraFields?: ReactNode;
   submitDisabled?: boolean;
 }) {
-  const fields = useAgentFormFields();
+  const hostId = useNewChatHostId();
+  const fields = useAgentFormFields(hostId);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -337,7 +341,7 @@ export function CreateAgentForm({
   );
 }
 
-function useAgentFormFields() {
+function useAgentFormFields(hostId: string | null) {
   const brainHarnessLabels = useBrainHarnessLabels();
   const registry = useAgentRegistry();
   const harnessOptions = registryHarnessOptions(
@@ -345,7 +349,6 @@ function useAgentFormFields() {
     brainHarnessLabels,
     Object.keys(brainHarnessLabels),
   );
-  const hostId = useNewChatHostId();
   const { trackValueChange } = useOmnigentAnalytics();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -531,6 +534,8 @@ function AgentFormFields({
             trigger: settingsControlProps(CUSTOM_AGENT_CREATE_ENTRY, "harness"),
             content: settingsOverlayProps(CUSTOM_AGENT_CREATE_ENTRY, "harness"),
             harnessChoice: settingsRuntimeChoiceProps(CUSTOM_AGENT_CREATE_ENTRY, "harness"),
+            configRow: (part, runtime) =>
+              settingsControlProps(CUSTOM_AGENT_CREATE_ENTRY, part, { runtime }),
           }}
         />
         {model === null && (

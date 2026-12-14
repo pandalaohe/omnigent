@@ -205,6 +205,8 @@ from omnigent.host.git_worktree import (
 from omnigent.host.host_telemetry import (
     HostTelemetrySampler,
     LivePlayHookCache,
+    StatusHookSetCache,
+    fresh_memory_pressure,
     probe_nvidia_smi_sync,
     read_display_required_and_lock,
 )
@@ -233,6 +235,7 @@ from omnigent.host.maintenance import (
     RunnerLogRunawayTracker,
     RunnerLogWarningCounter,
 )
+from omnigent.host.memory_pressure import memory_pressure_dict, unknown_memory_pressure_dict
 from omnigent.host.post_bind_hook import PostBindHookRunner
 from omnigent.host.pre_launch_command import run_pre_launch_command
 from omnigent.host.presence import (
@@ -342,6 +345,7 @@ from omnigent.util.tunnel_limits import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.host.test_results import ResultSpool
     from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
 
@@ -691,9 +695,10 @@ _SERVER_OFFLINE_CHECKS_TO_RECONNECT = 2
 # full default timeout on each reconnect after an established tunnel drops.
 _INITIAL_CONNECT_OPEN_TIMEOUT_S = 10.0
 _RECONNECT_OPEN_TIMEOUT_S = 3.0
-# Each consecutive reconnect handshake timeout doubles the next one up to this
-# cap, so a replica that is slow to accept during a handoff is still reached.
-_RECONNECT_OPEN_TIMEOUT_CAP_S = 30.0
+# Each consecutive handshake timeout doubles the next one up to this cap, so a
+# server slow to accept (a replica handoff, or a fresh host's first connect
+# under load) is still reached.
+_OPEN_TIMEOUT_CAP_S = 30.0
 # Consecutive handshake recycle failures before the prompt cadence gives way
 # to normal backoff. An ingress cycle is brief; sustained 502 responses are an
 # outage and shouldn't hammer the endpoint twice a second.
@@ -1260,7 +1265,13 @@ def _build_runner_env(
     env[RUNNER_WORKSPACE_ENV_VAR] = workspace
     env[RUNNER_PARENT_PID_ENV_VAR] = str(parent_pid)
     if host_owns_global_cleanup:
+        from omnigent.inner.codex_staging import (
+            SKILL_STAGING_ROOT_ENV_VAR,
+            skill_staging_root_path,
+        )
+
         env[RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR] = "1"
+        env[SKILL_STAGING_ROOT_ENV_VAR] = str(skill_staging_root_path())
     if harness_tmp_parent is not None:
         env[HARNESS_TMP_PARENT_ENV_VAR] = str(absolute_harness_tmp_parent(harness_tmp_parent))
     # Bound glibc allocator RSS in the runner (no-op off Linux). Injected
@@ -1550,6 +1561,7 @@ class HostProcess:
         """
         self._identity = identity
         self._server_url = server_url.rstrip("/")
+        self._test_result_spool: ResultSpool | None = None
         # Configured commands are read from the config file this process was
         # started with; a host launched with an explicit --config must not
         # fall back to the default file.
@@ -1653,8 +1665,9 @@ class HostProcess:
         # Past a bound the reconnect loop escalates instead of fast-recycling.
         self._recycle_streak = 0
         self._silent_connect_streak = 0
-        # Reset to the short default by an accepted upgrade.
-        self._reconnect_open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
+        # The next handshake's open timeout: tolerant until the first accepted
+        # upgrade, short after it, doubled by each handshake timeout.
+        self._open_timeout_s = _INITIAL_CONNECT_OPEN_TIMEOUT_S
         # Per-connection markers feeding the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
@@ -4535,8 +4548,11 @@ class HostProcess:
         """
         from pathlib import Path
 
+        from omnigent.host.file_state import FILE_STATE_OP, handle_file_state_request
         from omnigent.workspace_fs import WorkspaceReaderError, read_repository_branches
 
+        if frame.op == FILE_STATE_OP:
+            return handle_file_state_request(frame)
         try:
             expanded = os.path.expanduser(frame.workspace)
         except (TypeError, ValueError) as exc:
@@ -4857,10 +4873,19 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
+        )
+
         path = quote(frame.session_id or "", safe="")
         return httpx.get(
             f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
+            # This host parses every tool group, so it reads the bundle as written.
+            headers={
+                **self._build_connect_headers(),
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
             timeout=10.0,
             # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
             # deleted bundle; verify like the host tunnel does instead.
@@ -4941,7 +4966,8 @@ class HostProcess:
                 launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
                 rows = await asyncio.to_thread(fresh_codex_launch_catalog, launch=launch)
             else:
-                rows = await codex_launch_catalog(refresh=refresh, preview=True)
+                # The server records a successful forced refresh as a fresh snapshot.
+                rows = await codex_launch_catalog(refresh=refresh, preview=refresh != "force")
         except Exception:
             _logger.warning("Codex model catalog unavailable", exc_info=True)
             return None
@@ -4950,7 +4976,9 @@ class HostProcess:
         routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
         return ModelOptionsResult(models=rows, routable_models=routable)
 
-    async def _probed_claude_model_options(self) -> ModelOptionsResult | None:
+    async def _probed_claude_model_options(
+        self, *, force: bool = False
+    ) -> ModelOptionsResult | None:
         """
         Store-backed harness-truth Claude listing, or ``None`` on failure.
 
@@ -4962,13 +4990,22 @@ class HostProcess:
         :returns: The catalog listing, or ``None`` when unavailable.
         """
         from omnigent.harnesses.claude_native.main import (
+            PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S,
             claude_launch_catalog,
+            claude_reprobed_launch_catalog,
             resolve_native_claude_config,
+            reusing_live_claude_discovery,
         )
 
+        def _resolve_prelaunch_config():
+            # The picker polls; a recent live model discovery answers it.
+            with reusing_live_claude_discovery(PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S):
+                return resolve_native_claude_config(spec=None)
+
         try:
-            config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
-            rows = await claude_launch_catalog(config)
+            config = await asyncio.to_thread(_resolve_prelaunch_config)
+            catalog = claude_reprobed_launch_catalog if force else claude_launch_catalog
+            rows = await catalog(config)
         except Exception:
             _logger.warning("Claude model catalog unavailable", exc_info=True)
             return None
@@ -5265,7 +5302,7 @@ class HostProcess:
                 status="failed",
                 error=f"model options are unsupported for harness {frame.harness!r}",
             )
-        probed = await self._probed_claude_model_options()
+        probed = await self._probed_claude_model_options(force=frame.refresh == "force")
         if probed is not None:
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
@@ -5332,7 +5369,12 @@ class HostProcess:
                 refresh=bool(params.get("refresh", False)),
             )
         if op == "github_info":
-            return r.github_info(session_id, cast("str | None", params.get("pr_url")))
+            return r.github_info(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
+            )
         if op == "github_review_threads":
             return r.github_review_threads(
                 session_id,
@@ -5340,6 +5382,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -5347,6 +5391,7 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
             return r.github_changes(
@@ -6554,11 +6599,7 @@ class HostProcess:
         from omnigent.telemetry.request_headers import pop_client_user_agent
 
         user_agent = pop_client_user_agent(ws_headers)
-        open_timeout = (
-            self._reconnect_open_timeout_s
-            if self._ever_connected
-            else _INITIAL_CONNECT_OPEN_TIMEOUT_S
-        )
+        open_timeout = self._open_timeout_s
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -6576,10 +6617,7 @@ class HostProcess:
             )
             ws = await ws_cm.__aenter__()
         except TimeoutError:
-            if self._ever_connected:
-                self._reconnect_open_timeout_s = min(
-                    open_timeout * 2, _RECONNECT_OPEN_TIMEOUT_CAP_S
-                )
+            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
             raise
         except (InvalidURI, InvalidStatus) as exc:
             if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
@@ -6611,7 +6649,7 @@ class HostProcess:
         # A completed upgrade proves the endpoint healthy — the next drop's
         # prompt reconnect is wanted again.
         self._recycle_streak = 0
-        self._reconnect_open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
+        self._open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
         record_websocket_connected("host", reconnect=reconnect)
         connection_id = uuid.uuid4().hex
         connected_at = time.monotonic()
@@ -6998,6 +7036,9 @@ class HostProcess:
             if SERVER_CAP_HARNESS_ADMISSION in self._server_capabilities
             else None
         )
+        test_results_task = asyncio.create_task(
+            self._test_results_loop(), name="host-test-results"
+        )
         claude_usage_task = (
             asyncio.create_task(self._claude_usage_loop(ws), name="host-claude-usage")
             if claude_usage_enabled()
@@ -7052,6 +7093,9 @@ class HostProcess:
                     self._start_frame_task(ws, raw)
         finally:
             self._startup_generation = None
+            test_results_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await test_results_task
             rate_limits_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await rate_limits_task
@@ -7157,27 +7201,52 @@ class HostProcess:
         self,
         ws: websockets.asyncio.client.ClientConnection,
     ) -> None:
-        """Relay configured launcher admission reports; silent while none is configured."""
+        """Relay configured launcher admission and the local Codex relay route."""
         from omnigent.config import load_effective_config
+        from omnigent.host.cxrouter_live_route import LiveRoute, read_live_route
         from omnigent.host.harness_admission import probe_harness_admission
 
-        def probe() -> dict[str, HarnessAdmission]:
-            return probe_harness_admission(load_effective_config(ignore_invalid_user_config=True))
+        def probe() -> tuple[dict[str, HarnessAdmission], LiveRoute | None]:
+            return (
+                probe_harness_admission(load_effective_config(ignore_invalid_user_config=True)),
+                read_live_route(),
+            )
 
         reported = False
         while True:
             try:
-                reports = await asyncio.to_thread(probe)
+                reports, live_route = await asyncio.to_thread(probe)
                 # An empty frame clears what this tunnel reported before.
-                if reports or reported:
-                    frame = HostHarnessAdmissionFrame(reports)
+                if reports or live_route is not None or reported:
+                    frame = HostHarnessAdmissionFrame(reports, live_route)
                     await self._send_text(ws, self._encode_frame(frame))
-                    reported = bool(reports)
+                    reported = bool(reports) or live_route is not None
             except asyncio.CancelledError:
                 raise
             except Exception:
                 _logger.debug("Harness admission probe unavailable", exc_info=True)
             await asyncio.sleep(HARNESS_ADMISSION_REFRESH_S)
+
+    async def _test_results_loop(self) -> None:
+        """Forward finished test results while this tunnel is connected."""
+        from omnigent.host.test_results import POLL_INTERVAL_S, ResultSpool
+
+        if self._test_result_spool is None:
+            self._test_result_spool = ResultSpool(data_dir())
+        spool = self._test_result_spool
+        spool.reconnect()
+        url = f"{self._server_url}/v1/hosts/{self._identity.host_id}/test-results"
+
+        async def build_headers() -> dict[str, str]:
+            return await self._run_host_subprocess_in_thread(self._build_connect_headers)
+
+        async with httpx.AsyncClient(timeout=5) as client:
+            while True:
+                await asyncio.sleep(POLL_INTERVAL_S)
+                try:
+                    await spool.forward(client, url, build_headers)
+                except Exception:
+                    _logger.debug("Test results spool unavailable", exc_info=True)
 
     async def _codex_rate_limits_loop(
         self,
@@ -7426,7 +7495,8 @@ class HostProcess:
                                     _HOST_LOAD_PUBLISH_RETRY_INTERVAL_S,
                                 )
                             )
-                        if level_changed:
+                        status_changed = await _run_on_telemetry(self._status_hooks_changed)
+                        if level_changed or status_changed:
                             if snapshot_task is not None:
                                 snapshot_urgent = True
                             else:
@@ -7721,6 +7791,14 @@ class HostProcess:
                 delay = _GPU_BACKOFF_INTERVAL_S if in_backoff else self._gpu_poll_interval()
                 await self._wait_gpu_delay(delay, wakeable=not in_backoff)
 
+    def _status_hooks_changed(self) -> bool:
+        """Report whether the host-status entry values changed since the last check."""
+        cache = getattr(self, "_status_hook_set", None)
+        if cache is None:
+            cache = StatusHookSetCache()
+            self._status_hook_set = cache
+        return cache.changed(data_dir(), now=time.time())
+
     def _publish_local_load(self) -> bool:
         """Refresh idle, classify level, and write ``run/host-load.json`` (schema v2)."""
         started = time.thread_time()
@@ -7763,6 +7841,7 @@ class HostProcess:
                 load_equiv_val = load1
                 load_per_core = load1 / cpu_count if load1 is not None and cpu_count else None
             previous = self._load_report
+            pressure = fresh_memory_pressure(snap, now_wall)
             report = self._build_load_report(
                 now_wall=now_wall,
                 load_per_core=load_per_core,
@@ -7771,6 +7850,7 @@ class HostProcess:
                 cpu_covered_s=snap.cpu_covered_s,
                 telemetry_reading_at=snap.reading_at,
                 use_cpu_basis=not IS_POSIX,
+                pressure=pressure.grade if pressure is not None else None,
             )
             report_reading_at = (
                 self._cpu_load_state.reading_at
@@ -7804,6 +7884,16 @@ class HostProcess:
                 report=report,
                 presence=presence_dict,
                 active_cpu_share=active_cpu_share,
+                memory_pressure=memory_pressure_dict(
+                    pressure,
+                    reading_at=(
+                        utc_iso(snap.pressure_reading_at)
+                        if pressure is not None and snap.pressure_reading_at is not None
+                        else None
+                    ),
+                    swapout_per_s=getattr(snap, "swapout_per_s", None),
+                    swap_used_pct=getattr(snap, "swap_used_pct", None),
+                ),
             )
             self._last_publish_write_ok = bool(wrote_ok)
             if previous is None:
@@ -7822,6 +7912,7 @@ class HostProcess:
         cpu_covered_s: float,
         telemetry_reading_at: float | None,
         use_cpu_basis: bool,
+        pressure: str | None = None,
     ) -> LoadLevelReport:
         lines = self._load_lines
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
@@ -7829,6 +7920,7 @@ class HostProcess:
         decision_load: float | None = None
         decision_cpu: float | None = None
         decision_memory: float | None = None
+        decision_pressure: str | None = None
         if use_cpu_basis:
             cpu_state = getattr(self, "_cpu_load_state", None)
             if cpu_state is None:
@@ -7841,16 +7933,19 @@ class HostProcess:
                 mem_pct=mem_pct,
                 reading_at=telemetry_reading_at,
                 lines=cpu_lines,
+                pressure=pressure,
             )
             if cpu_state.decision_reading is not None:
                 decision_cpu, decision_memory = cpu_state.decision_reading
+                decision_pressure = cpu_state.decision_pressure
             basis: LoadBasis = "cpu"
         else:
             if mem_pct is not None:
-                self._load_state.add_sample(now_wall, load_per_core, mem_pct)
+                self._load_state.add_sample(now_wall, load_per_core, mem_pct, pressure)
             level, reason = self._load_state.step(now_wall, lines)
             if self._load_state.decision_reading is not None:
                 decision_load, decision_memory = self._load_state.decision_reading
+                decision_pressure = self._load_state.decision_pressure
             basis = "load"
         return LoadLevelReport(
             level=level,
@@ -7867,6 +7962,7 @@ class HostProcess:
             cpu_heavy=cpu_lines.heavy,
             cpu_new_session=cpu_lines.new_session,
             decision_cpu_pct=decision_cpu,
+            decision_memory_pressure=decision_pressure,
         )
 
     def _write_host_load_file(
@@ -7886,6 +7982,7 @@ class HostProcess:
         report: LoadLevelReport,
         presence: dict[str, Any] | None = None,
         active_cpu_share: float | None = None,
+        memory_pressure: dict[str, Any] | None = None,
     ) -> bool:
         path = data_dir() / "run" / "host-load.json"
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
@@ -7921,6 +8018,9 @@ class HostProcess:
                 presence
                 if presence is not None
                 else {"state": "unknown", "since": None, "reading_at": None, "signals": None}
+            ),
+            "memory_pressure": (
+                memory_pressure if memory_pressure is not None else unknown_memory_pressure_dict()
             ),
             "path": str(path),
         }
@@ -8022,6 +8122,7 @@ class HostProcess:
                 cpu_covered_s=snap.cpu_covered_s if snap is not None else 0.0,
                 telemetry_reading_at=snap.reading_at if snap is not None else None,
                 use_cpu_basis=use_cpu_basis,
+                pressure=machine.memory_pressure,
             )
             self._load_report = report
             cpu_state = getattr(self, "_cpu_load_state", None)

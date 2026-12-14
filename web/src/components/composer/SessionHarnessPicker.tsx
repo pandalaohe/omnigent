@@ -3,14 +3,15 @@ import {
   HarnessPickerConfigRow,
   HarnessPickerConfigPage,
 } from "@/components/composer/HarnessPicker";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCwIcon, UsersIcon, WandSparklesIcon } from "lucide-react";
 import { CompactShortcutKeys, useShortcutHint } from "@/components/KeyboardShortcut";
 import { ComposerConfigTooltipRows } from "@/components/composer/ComposerControls";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import type { NativeModelOption, Session } from "@/lib/types";
-import { Input } from "@/components/ui/input";
+import { defaultLevelLabel } from "@/components/ui/level-meter";
+import { interfaceText } from "@/lib/interfaceText";
 import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
 import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
@@ -75,7 +76,7 @@ function hasSessionConfig({
   return showModels || showEffort;
 }
 
-export function SessionHarnessPicker({
+export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   sessionId,
   appearance = "composer",
   busy,
@@ -104,6 +105,7 @@ export function SessionHarnessPicker({
   disabled,
   openNonce = 0,
   modelPickerShortcutEnabled = false,
+  renderIcon,
   paletteSettingsSource,
 }: {
   appearance?: "composer" | "header";
@@ -140,6 +142,8 @@ export function SessionHarnessPicker({
   modelPickerShortcutEnabled?: boolean;
   /** Read and change this session instead of the active conversation. */
   sessionId?: string;
+  /** Renders the session's harness glyph a second time, e.g. on another surface. */
+  renderIcon?: (icon: ReactNode) => ReactNode;
   /** Offer Model and Reasoning Effort in ⌘K under this; unset while quick_pick_palette is off. */
   paletteSettingsSource?: string;
 }) {
@@ -302,18 +306,6 @@ export function SessionHarnessPicker({
     }
   }, [openNonce, disabled, configurable, membersMenu, cancelCycle]);
   useEffect(() => {
-    if (
-      configOpen &&
-      !membersMenu &&
-      showModels &&
-      !inferenceConfigured &&
-      modelPickerKind !== "configured"
-    )
-      void refreshModels("auto");
-    // Only opening this model menu starts an automatic probe.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configOpen, conversationId]);
-  useEffect(() => {
     cancelCycle();
     setMenuOpen(false);
     setConfigOpen(false);
@@ -411,22 +403,11 @@ export function SessionHarnessPicker({
             <div>
               {(inferenceError || modelOptions.length === 0) && (
                 <span role="status">
-                  {inferenceError ?? "No usable models are available for this session."}
+                  {inferenceError ?? interfaceText("modelCatalogUnavailable")}
                 </span>
               )}
               {refreshError && <div role="alert">{refreshError}</div>}
             </div>
-            {modelPickerKind === "acp" && modelOptions.length < 2 && (
-              <Input
-                aria-label="Model"
-                placeholder="Agent's default"
-                defaultValue={pickerSelectedModel ?? ""}
-                onKeyDown={(event) => {
-                  event.stopPropagation();
-                  if (event.key === "Enter") selectModel(event.currentTarget.value.trim() || null);
-                }}
-              />
-            )}
             {!inferenceConfigured && modelPickerKind !== "configured" && (
               <button
                 type="button"
@@ -499,7 +480,10 @@ export function SessionHarnessPicker({
             ? [
                 {
                   key: "__current__",
-                  label: `${modelSummary ?? "Default"} (current)`,
+                  label:
+                    modelOptions.length > 0
+                      ? interfaceText("modelCatalogUnlisted", { model: pickerSelectedModel })
+                      : (modelSummary ?? pickerSelectedModel),
                   checked: !routingOn,
                   disabled: true,
                   className: "whitespace-normal break-words",
@@ -510,6 +494,8 @@ export function SessionHarnessPicker({
         ],
       }
     : undefined;
+  const effortHeader =
+    modelPickerKind === "pi" || sessionHarness === "pi" ? "Thinking level" : "Effort";
   const buildEffortSection = (
     levels: readonly string[],
     current: string | null,
@@ -518,15 +504,13 @@ export function SessionHarnessPicker({
     model: string | null | undefined,
     onUnset?: () => void,
   ): ComposerConfigSection => {
-    const header =
-      modelPickerKind === "pi" || sessionHarness === "pi" ? "Thinking level" : "Effort";
     const inherited = model
       ? (findNativeModelOption(codexModelOptions, model)?.defaultReasoningEffort ?? null)
       : (codexModelOptions.find((option) => option.isDefault)?.defaultReasoningEffort ?? null);
     return {
       testId: "composer-agent-efforts",
-      header,
-      level: { label: header, inherited, onUnset },
+      header: effortHeader,
+      level: { label: effortHeader, inherited, onUnset },
       choices: levels.map((effort) => ({
         key: effort,
         label: formatStatusEffortLabel(effort) ?? effort,
@@ -574,7 +558,8 @@ export function SessionHarnessPicker({
       ? {
           level: availableEfforts.findIndex((level) => level === currentEffort) + 1,
           total: availableEfforts.length,
-          title: `${modelPickerKind === "pi" ? "Thinking level" : "Effort"}: ${effortLabel ?? "Default"}`,
+          inherited: (piEffort ?? selectedEffort) === null,
+          title: `${effortHeader}: ${effortLabel ?? defaultLevelLabel(formatStatusEffortLabel(currentEffort) ?? undefined)}`,
         }
       : undefined;
   const fusionSections: readonly ComposerConfigSection[] | undefined =
@@ -864,10 +849,11 @@ export function SessionHarnessPicker({
           routing={routing || undefined}
         />
       )}
+      {renderIcon?.(<ComposerAgentIcon agent={iconAgent} />)}
       {picker}
     </>
   );
-}
+});
 
 /**
  * Label/value rows summarizing the session's live run-config, for the gear

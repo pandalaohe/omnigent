@@ -135,7 +135,7 @@ it("previews conversion, saves its proof, then restores legacy constraints insid
   mount();
   fireEvent.click(await screen.findByRole("button", { name: "Preview legacy conversion" }));
   fireEvent.click(await screen.findByRole("button", { name: "Apply conversion to draft" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await screen.findByRole("button", { name: "Undo last conversion" });
   const savedCall = mocks.request.mock.calls.find(([, init]) => init.method === "PUT");
   expect(JSON.parse(savedCall![1].body).conversion_proof).toEqual({
@@ -145,7 +145,7 @@ it("previews conversion, saves its proof, then restores legacy constraints insid
     new_rule_ids: ["converted"],
   });
   fireEvent.click(screen.getByRole("button", { name: "Undo last conversion" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() =>
     expect(mocks.request.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(2),
   );
@@ -161,11 +161,11 @@ it("saves the switch and spending while retaining the table and revision", async
     corrected: [],
   });
   mount();
-  fireEvent.click(await screen.findByRole("switch", { name: "Session choice" }));
+  fireEvent.click(await screen.findByRole("switch", { name: "Session routing" }));
   fireEvent.change(screen.getByRole("combobox", { name: "Spending" }), {
     target: { value: "balance" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(body.expected_revision).toBe("revision-a");
@@ -175,13 +175,13 @@ it("saves the switch and spending while retaining the table and revision", async
     presets: [{ id: "code" }],
     hosts: { "host-a": { work: [[{ weight: 2 }]] } },
   });
-  expect(await screen.findByText("Saved session choice.")).toHaveAttribute("role", "status");
+  expect(await screen.findByText("Saved session routing.")).toHaveAttribute("role", "status");
   expect(screen.queryByRole("link", { name: "Open Usage settings" })).not.toBeInTheDocument();
 });
 
 it("shows a host without a strategy and keeps an unsaved change after a conflict", async () => {
   mocks.request.mockRejectedValue(
-    new Error("Session choice changed. Read it again before saving."),
+    new Error("Session routing changed. Read it again before saving."),
   );
   mount();
   fireEvent.change(await screen.findByRole("combobox", { name: "Host" }), {
@@ -190,10 +190,10 @@ it("shows a host without a strategy and keeps an unsaved change after a conflict
   expect(
     screen.getByText("No strategy for Laptop. Creates use the current defaults."),
   ).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("switch", { name: "Session choice" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("switch", { name: "Session routing" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Read it again");
-  expect(screen.getByRole("switch", { name: "Session choice" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Session routing" })).toBeChecked();
   fireEvent.click(screen.getByRole("button", { name: "Reload" }));
   expect(mocks.refetch).toHaveBeenCalledOnce();
 });
@@ -207,7 +207,7 @@ it("offers a retry when the settings read fails", async () => {
 
 it("retains a dirty draft and its original revision when a background read changes", async () => {
   const view = mount();
-  fireEvent.click(await screen.findByRole("switch", { name: "Session choice" }));
+  fireEvent.click(await screen.findByRole("switch", { name: "Session routing" }));
   mocks.document.current = {
     isPending: false,
     refetch: mocks.refetch,
@@ -220,9 +220,9 @@ it("retains a dirty draft and its original revision when a background read chang
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  expect(screen.getByRole("switch", { name: "Session choice" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Session routing" })).toBeChecked();
   mocks.request.mockRejectedValueOnce(new Error("Conflict"));
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Conflict");
   expect(JSON.parse(mocks.request.mock.calls[0][1].body).expected_revision).toBe("revision-a");
 });
@@ -232,7 +232,7 @@ it("clears a draft to the empty document only when it is saved", async () => {
   mount();
   fireEvent.click(await screen.findByRole("button", { name: "Clear" }));
   expect(mocks.request).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   expect(JSON.parse(mocks.request.mock.calls[0][1].body).settings).toEqual(EMPTY_CHOICE);
 });
@@ -264,7 +264,7 @@ it("saves tile reserve and concurrency separately from the immediate floor contr
     revision: "revision-b",
   }));
   mount();
-  await screen.findByRole("switch", { name: "Session choice" });
+  await screen.findByRole("switch", { name: "Session routing" });
   fireEvent.click(
     screen.getByText("Legacy pool limits and current readings", { selector: "summary" }),
   );
@@ -283,8 +283,8 @@ it("saves tile reserve and concurrency separately from the immediate floor contr
   fireEvent.change(screen.getByRole("spinbutton", { name: "Coding plan max running" }), {
     target: { value: "2" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
-  await screen.findByText("Saved session choice.");
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
+  await screen.findByText("Saved session routing.");
   expect(JSON.parse(mocks.request.mock.calls[0][1].body).settings.limits).toEqual({
     "account-a": { reserve: { mode: "daily", window: "7d", pct: 5, stopPct: null }, maxRunning: 2 },
   });
@@ -349,7 +349,7 @@ function quotaFixture() {
 it("shows server lines, rounds draft days upward and uses enforcement targets for the cut count", async () => {
   quotaFixture();
   mount();
-  await screen.findByRole("switch", { name: "Session choice" });
+  await screen.findByRole("switch", { name: "Session routing" });
   fireEvent.click(
     screen.getByText("Legacy pool limits and current readings", { selector: "summary" }),
   );
@@ -369,7 +369,7 @@ it.each(["warn", "stop", "both"])(
   async (which) => {
     quotaFixture();
     mount();
-    await screen.findByRole("switch", { name: "Session choice" });
+    await screen.findByRole("switch", { name: "Session routing" });
     fireEvent.click(
       screen.getByText("Legacy pool limits and current readings", { selector: "summary" }),
     );
@@ -377,8 +377,8 @@ it.each(["warn", "stop", "both"])(
       fireEvent.change(screen.getByRole("spinbutton", { name: `Plan ${field} percent` }), {
         target: { value: "" },
       });
-    fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
-    await screen.findByText("Saved session choice.");
+    fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
+    await screen.findByText("Saved session routing.");
     const reserve = JSON.parse(mocks.request.mock.calls[0][1].body).settings.limits.plan.reserve;
     expect(reserve).toEqual(
       which === "both"
@@ -399,7 +399,7 @@ it("loads a legacy warning and accepts an explicit zero stop", async () => {
   };
   delete doc.data.settings.limits.plan.reserve.stopPct;
   mount();
-  await screen.findByRole("switch", { name: "Session choice" });
+  await screen.findByRole("switch", { name: "Session routing" });
   fireEvent.click(
     screen.getByText("Legacy pool limits and current readings", { selector: "summary" }),
   );
@@ -408,8 +408,8 @@ it("loads a legacy warning and accepts an explicit zero stop", async () => {
   fireEvent.change(screen.getByRole("spinbutton", { name: "Plan stop percent" }), {
     target: { value: "0" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
-  await screen.findByText("Saved session choice.");
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
+  await screen.findByText("Saved session routing.");
   expect(JSON.parse(mocks.request.mock.calls[0][1].body).settings.limits.plan.reserve.stopPct).toBe(
     0,
   );
@@ -422,7 +422,7 @@ it.each(["no targets", "released", "stale"])("omits the cut notice with %s", asy
     mocks.meters.current.floors.plan = { until: "manual", active: true };
   if (condition === "stale") mocks.meters.current.meters[0].freshness = "old";
   mount();
-  await screen.findByRole("switch", { name: "Session choice" });
+  await screen.findByRole("switch", { name: "Session routing" });
   fireEvent.click(
     screen.getByText("Legacy pool limits and current readings", { selector: "summary" }),
   );
@@ -460,7 +460,7 @@ it("saves explicit unlimited and inherited fields after a visible reorder, retai
   mocks.request.mockResolvedValue({ settings, revision: "scoped-b" });
   mount();
   fireEvent.click(await screen.findByRole("button", { name: "Move rule 2 up" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(body.expected_revision).toBe("scoped-a");
@@ -482,7 +482,7 @@ it("edits null to inheritance and preserves dirty rules after a structured 422",
     }),
     { target: { value: "inherit" } },
   );
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("reserve.window");
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(body.settings.limitRules[1]).not.toHaveProperty("maxRunning");
@@ -508,7 +508,7 @@ it("drags a rule by keyboard with visible insertion feedback and saves that exac
   fireEvent.keyDown(handle, { key: "Enter" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Drag rule 1" })).toHaveFocus());
   expect(screen.getByRole("article", { name: "Rule 1" })).toHaveTextContent("model-x");
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(body.settings.limitRules).toEqual([settings.limitRules[1], settings.limitRules[0]]);
@@ -523,7 +523,7 @@ it("preserves unsupported documents and disables writes", async () => {
   };
   mount();
   expect(await screen.findByRole("alert")).toHaveTextContent("Unsupported version: 9");
-  expect(screen.queryByRole("button", { name: "Save session choice" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save session routing" })).not.toBeInTheDocument();
   expect(mocks.request).not.toHaveBeenCalled();
 });
 
@@ -533,7 +533,7 @@ it("adds and removes explicit rules without deleting old pool constraints", asyn
   mount();
   fireEvent.click(await screen.findByRole("button", { name: "Add rule" }));
   fireEvent.click(screen.getByRole("button", { name: "Remove rule 1" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(body.settings.limitRules).toHaveLength(2);
@@ -567,7 +567,7 @@ it("adds, edits, and saves a multi-member group cap rule", async () => {
     target: { value: "3" },
   });
   expect(within(rule).queryByLabelText("Warning setting")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   const created = body.settings.limitRules[2];
@@ -617,7 +617,7 @@ it("requires clearing reserve fields on a one-member group rule before adding a 
   const addButton = within(rule).getByRole("button", { name: "+ Add member" });
   expect(addButton).not.toBeDisabled();
   fireEvent.click(addButton);
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const body = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(body.settings.limitRules[0].members).toHaveLength(2);
@@ -680,8 +680,8 @@ it.each(["warn", "stop", "both"])(
       });
     fireEvent.click(screen.getByRole("button", { name: "Check draft" }));
     await screen.findByText(/model-x · Blocked/);
-    fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
-    await screen.findByText("Saved session choice.");
+    fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
+    await screen.findByText("Saved session routing.");
     const preview = JSON.parse(
       mocks.request.mock.calls.find(([path]) => path === "/preview")![1].body,
     );
@@ -865,8 +865,8 @@ it("retains saved unreferenced limits with a note and saves their values unchang
       within(row).getByText("Not referenced by current links. Saved limit retained."),
     ).toBeVisible();
   }
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
-  await screen.findByText("Saved session choice.");
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
+  await screen.findByText("Saved session routing.");
   expect(JSON.parse(mocks.request.mock.calls[0][1].body).settings.limits).toEqual(settings.limits);
 });
 
@@ -980,7 +980,7 @@ it("accepts 0 max running on pool limits and limit rules, renders Paused, and sa
   const poolCell = poolInput.closest("td")!;
   expect(within(poolCell).getByText("Paused")).toBeInTheDocument();
 
-  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
   await waitFor(() => expect(mocks.request).toHaveBeenCalled());
   const savedBody = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(savedBody.settings.limitRules[0].maxRunning).toBe(0);

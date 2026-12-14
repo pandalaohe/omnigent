@@ -1,5 +1,11 @@
 import { settingsEntry } from "./types";
 
+export const ARCHIVE_WORKTREE_TIER_LABELS = {
+  never: "Keep all",
+  green_only: "Remove clean",
+  yellow_too: "Remove clean and ignored",
+} as const;
+
 export const ALWAYS_USE_WORKTREE_ENTRY = settingsEntry({
   id: "always-use-worktree",
   section: "git",
@@ -18,13 +24,18 @@ export const DELETE_WORKTREES_ON_ARCHIVE_ENTRY = settingsEntry({
     "Choose when to remove an archived session’s worktree. Source changes and Git branches are kept.",
   keywords: ["worktree", "archive", "delete", "cleanup", "git"],
   parts: {
+    ...ARCHIVE_WORKTREE_TIER_LABELS,
     ask: "Ask before archiving",
-    paths: "Rebuildable ignored directories",
+    directories: "Rebuildable ignored directories",
+    paths: "Ignored directory patterns",
     savePaths: "Save directories",
+    restorePaths: "Restore defaults",
   },
   presence: {
+    directories: { states: ["cleanup enabled"] },
     paths: { states: ["cleanup enabled"] },
     savePaths: { states: ["cleanup enabled"] },
+    restorePaths: { states: ["cleanup enabled"] },
   },
   focus: "ask",
 });

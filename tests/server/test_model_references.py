@@ -93,7 +93,8 @@ def stub_host_launch(monkeypatch, env):
     )
 
 
-async def test_legacy_and_explicit_create_values_resolve_and_missing_is_unknown(references_env):
+async def test_create_resolves_model_aliases_and_refuses_missing_default(references_env):
+    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.server.routes._session_create_validation import resolve_create_calling_stores
 
     env = references_env
@@ -126,23 +127,23 @@ async def test_legacy_and_explicit_create_values_resolve_and_missing_is_unknown(
         assert result.model_resolution.row_id == "new/x"
         assert result.notes[0]["saved"] == "old/x"
     env.catalogs.upsert(HOST, "codex", [{"id": "unrelated"}], 2)
-    warnings = []
-    missing = await resolve_create_calling_stores(
-        user_id=OWNER,
-        project=project,
-        host_id=HOST,
-        explicit={},
-        explicit_fields=set(),
-        path_label="test",
-        host_store=env.hosts,
-        agent_store=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences_store=env.prefs,
-        catalog_store=env.catalogs,
-        warnings=warnings,
-    )
-    assert missing.model == "old/x" and missing.notes[0]["outcome"] == "missing"
-    assert any("passing it to the host unchanged" in warning for warning in warnings)
+    with pytest.raises(OmnigentError) as exc_info:
+        await resolve_create_calling_stores(
+            user_id=OWNER,
+            project=project,
+            host_id=HOST,
+            explicit={},
+            explicit_fields=set(),
+            path_label="test",
+            host_store=env.hosts,
+            agent_store=env.app.state.agent_store,
+            agent_cache=env.app.state.agent_cache,
+            preferences_store=env.prefs,
+            catalog_store=env.catalogs,
+        )
+    assert exc_info.value.code == ErrorCode.INVALID_INPUT
+    assert "Default model 'old/x'" in str(exc_info.value)
+    assert "Available models: unrelated." in str(exc_info.value)
 
 
 async def test_resume_resolves_persists_and_labels_the_override(references_env, db_uri):
@@ -1483,7 +1484,8 @@ async def test_session_choice_maps_before_provider_alias_and_refuses_missing_tar
         hello=SimpleNamespace(
             configured_harnesses={"codex": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -1639,7 +1641,8 @@ async def test_non_acp_single_bundle_create_maps_and_refuses_missing_while_joint
         hello=SimpleNamespace(
             configured_harnesses={"codex": True, "acp:ag-acp": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -2024,7 +2027,8 @@ async def test_empty_model_map_create_paths_match_base_byte_for_byte(references_
         hello=SimpleNamespace(
             configured_harnesses={"codex": True, "acp:ag-acp": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -2222,7 +2226,8 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
         hello=SimpleNamespace(
             configured_harnesses={"codex": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -2622,6 +2627,9 @@ async def test_create_and_patch_reject_client_model_resolution_labels(references
         "agent_controls",
         {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
     )
+    env.prefs.patch_namespace(
+        OWNER, "calling_defaults", {HOST: {"codex": {"model": "new/x", "effort": "high"}}}
+    )
 
     for bad_key in ("omnigent.model_resolution", "omnigent.model_resolution.0"):
         json_bad = await env.client.post(
@@ -2694,7 +2702,8 @@ async def test_session_choice_required_model_maps_and_carries_provenance_onto_ta
         hello=SimpleNamespace(
             configured_harnesses={"codex": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None

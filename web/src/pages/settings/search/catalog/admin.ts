@@ -59,8 +59,8 @@ export const SESSION_ARCHIVE_RETENTION_ENTRY = settingsEntry({
   section: "admin",
   label: "Cold archive retention",
   description:
-    "Whole UTC months kept in the live database besides the current month before archived trees are packed to cold storage (0 disables).",
-  keywords: ["retention", "cold archive", "archive", "months", "storage", "restore", "pack"],
+    "Rolling days to keep archived sessions in the live database before packing to cold storage (0 disables).",
+  keywords: ["retention", "cold archive", "archive", "days", "storage", "restore", "pack"],
   parts: {
     save: "Save",
     preview: "Preview",
@@ -72,9 +72,34 @@ export const SESSION_ARCHIVE_RETENTION_ENTRY = settingsEntry({
   },
 });
 
+export const SESSION_ARCHIVE_AUTO_ENTRY = settingsEntry({
+  id: "session-archive-auto",
+  section: "admin",
+  label: "Auto-archive idle sessions",
+  description:
+    "Idle days before a stopped top-level session or child session is archived automatically (0 turns that tier off). Running, waiting and scheduled sessions, pins and live children are never archived.",
+  keywords: [
+    "auto archive",
+    "idle",
+    "inactive",
+    "sessions",
+    "days",
+    "archive",
+    "retention",
+    "server",
+  ],
+  parts: {
+    "top-days": "Top-level idle days",
+    "child-days": "Child idle days",
+    save: "Save idle windows",
+    preview: "Preview idle archive",
+  },
+});
+
 export const ADMIN_SETTINGS = [
   PROACTIVE_AGENT_WORKSPACE_ENTRY,
   NESTED_AGENT_DESTINATIONS_ENTRY,
   ATTACHMENT_SIZE_LIMIT_ENTRY,
   SESSION_ARCHIVE_RETENTION_ENTRY,
+  SESSION_ARCHIVE_AUTO_ENTRY,
 ] as const;

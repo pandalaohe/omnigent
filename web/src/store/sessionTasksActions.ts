@@ -6,7 +6,10 @@ import type { TaskAction } from "@/lib/workflow";
 /** Opens the composer's workflow dialog, to describe one from `description` or to run `savedWorkflow`. */
 export type StartWorkflow = (description?: string, savedWorkflow?: SavedWorkflow | null) => void;
 
+export type SendTaskReceipt = (message: string, stableId: string) => Promise<boolean>;
+
 interface SessionTasksActionsState {
+  sendReceipt: Readonly<Partial<Record<string, SendTaskReceipt>>>;
   /** Per session: how its composer starts a workflow, when it offers one. */
   startWorkflow: Readonly<Record<string, StartWorkflow>>;
   /** Per session: how its composer saves the plan as a workflow, given the plan's name. */
@@ -21,11 +24,8 @@ interface SessionTasksActionsState {
   tasksTabToOpen: string | null;
   /** The task the Tasks tab should scroll to and highlight; the tab clears it once shown. */
   taskToShow: { conversationId: string; stepId: string } | null;
-  /**
-   * Who asked for the tab: a click opens it; the agent's first plan keeps a phone's drawer
-   * shut; a session opening only selects it, leaving the rail as the session restored it.
-   */
-  tasksTabRequestedBy: "click" | "first-plan" | "session-open";
+  /** Who asked for the tab: a click opens it; the agent's first plan keeps a phone's drawer shut. */
+  tasksTabRequestedBy: "click" | "first-plan";
 }
 
 /**
@@ -36,6 +36,7 @@ interface SessionTasksActionsState {
  * open the Tasks tab.
  */
 export const useSessionTasksActions = create<SessionTasksActionsState>(() => ({
+  sendReceipt: {},
   startWorkflow: {},
   saveWorkflow: {},
   taskAction: {},
@@ -100,8 +101,12 @@ export function registerStopWork(conversationId: string, stop: () => void): () =
   return registerSessionAction("stopWork", conversationId, stop);
 }
 
+export function registerTaskReceipt(conversationId: string, send: SendTaskReceipt): () => void {
+  return registerSessionAction("sendReceipt", conversationId, send);
+}
+
 type SessionActionKey =
-  "startWorkflow" | "saveWorkflow" | "taskAction" | "continuePlan" | "stopWork";
+  "startWorkflow" | "saveWorkflow" | "taskAction" | "continuePlan" | "stopWork" | "sendReceipt";
 
 function registerSessionAction<Key extends SessionActionKey>(
   key: Key,
@@ -136,17 +141,13 @@ export function openTasksTab(conversationId: string, stepId?: string): void {
 }
 
 /**
- * Show a session's Tasks tab beside the chat, not over it on a phone: open it for
- * the agent's first plan, or select it when a session with tasks opens.
- * A session opening keeps a request already waiting for it, e.g. a click that navigated there.
+ * Show a session's Tasks tab beside the chat, not over it on a phone, for the agent's first plan.
+ * Opening a session leaves the tab it last showed.
  */
-export function showTasksTabBesideChat(
-  conversationId: string,
-  requestedBy: "first-plan" | "session-open",
-): void {
-  useSessionTasksActions.setState((state) =>
-    requestedBy === "session-open" && state.tasksTabToOpen === conversationId
-      ? state
-      : { tasksTabToOpen: conversationId, taskToShow: null, tasksTabRequestedBy: requestedBy },
-  );
+export function showTasksTabBesideChat(conversationId: string): void {
+  useSessionTasksActions.setState({
+    tasksTabToOpen: conversationId,
+    taskToShow: null,
+    tasksTabRequestedBy: "first-plan",
+  });
 }

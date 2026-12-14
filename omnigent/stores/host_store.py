@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, tuple_, update
+from sqlalchemy import Engine, case, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -41,6 +41,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.enum_codecs import decode_host_status, encode_host_status
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     get_or_create_conversation_engine,
     get_or_create_engine,
@@ -1263,6 +1264,20 @@ class HostStore:
             if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
         }
 
+    def workspace_online_host_ids(self) -> set[str]:
+        """Return the workspace's fresh hosts, including tunnels on other replicas."""
+        with self._session("workspace_online_host_ids") as session:
+            return set(
+                session.scalars(
+                    select(SqlHost.host_id).where(
+                        SqlHost.workspace_id == current_workspace_id(),
+                        SqlHost.deleted_at.is_(None),
+                        SqlHost.status == encode_host_status("online"),
+                        SqlHost.updated_at >= now_epoch() - HOST_LIVENESS_TTL_S,
+                    )
+                )
+            )
+
     def list_hosts(self, user_id: str) -> list[Host]:
         """
         List all hosts owned by a specific user.
@@ -1318,7 +1333,11 @@ class HostStore:
             )
             if after is not None:
                 stmt = stmt.where(
-                    tuple_(SqlHost.sandbox_id, SqlHost.workspace_id, SqlHost.host_id) > after
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.sandbox_id, SqlHost.workspace_id, SqlHost.host_id),
+                        after,
+                    )
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
@@ -1355,12 +1374,11 @@ class HostStore:
             )
             if after is not None:
                 stmt = stmt.where(
-                    tuple_(
-                        SqlHost.terminating_sandbox_id,
-                        SqlHost.workspace_id,
-                        SqlHost.host_id,
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.terminating_sandbox_id, SqlHost.workspace_id, SqlHost.host_id),
+                        after,
                     )
-                    > after
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
@@ -1479,19 +1497,25 @@ class HostStore:
         :param name: The would-be display name, e.g. ``"managed-a1b2c3d4"``.
         :returns: ``True`` when either key is taken in this workspace.
         """
+        in_workspace = SqlHost.workspace_id == current_workspace_id()
+        # Two point lookups, one per key: the primary key for host_id and the
+        # (user_id, name) unique key. One WHERE that ORs the keys can seek only
+        # the workspace prefix, so MySQL reads every host row in the workspace.
         with self._session("select_host_identity_taken") as session:
-            row = session.execute(
-                select(SqlHost.host_id)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlHost.host_id == host_id,
-                        (SqlHost.user_id == user_id) & (SqlHost.name == name),
-                    ),
+            return bool(
+                session.scalar(
+                    select(
+                        or_(
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.host_id == host_id)
+                            .exists(),
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                            .exists(),
+                        )
+                    )
                 )
-                .limit(1)
-            ).first()
-            return row is not None
+            )
 
     def reserve_sandbox_host(
         self, *, host_id: str, name: str, user_id: str, provider: str

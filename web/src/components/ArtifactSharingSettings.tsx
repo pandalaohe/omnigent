@@ -13,6 +13,8 @@ import { isSingleUserMode } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { interfaceText } from "@/lib/interfaceText";
 import { SettingRow } from "@/components/SettingsFields";
+import { FILE_LINK_ACCESS_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 /** Response shape of `GET`/`PUT /v1/artifact-sharing`. */
 interface SharingState {
@@ -90,6 +92,7 @@ export function ArtifactSharingSettings() {
   if (!state) {
     return loadFailed ? (
       <Button
+        {...settingsControlProps(FILE_LINK_ACCESS_ENTRY, "retry")}
         type="button"
         variant="outline"
         size="sm"
@@ -115,7 +118,7 @@ export function ArtifactSharingSettings() {
         hint="Let visitors open shared file links outside the app."
       >
         <Switch
-          aria-label="External access"
+          {...settingsControlProps(FILE_LINK_ACCESS_ENTRY, "external")}
           checked={state.external}
           disabled={saving}
           onCheckedChange={(external) => void save({ external })}
@@ -131,6 +134,7 @@ export function ArtifactSharingSettings() {
         </label>
         <div className="flex max-w-full flex-wrap items-center gap-2">
           <Input
+            {...settingsControlProps(FILE_LINK_ACCESS_ENTRY, "code")}
             id="artifact-share-code"
             type="password"
             autoComplete="off"
@@ -142,6 +146,7 @@ export function ArtifactSharingSettings() {
             className="h-9 w-48 max-w-full font-mono text-sm"
           />
           <Button
+            {...settingsControlProps(FILE_LINK_ACCESS_ENTRY, "save")}
             type="button"
             size="sm"
             disabled={!canSaveCode || saving || !state.external}
@@ -158,6 +163,7 @@ export function ArtifactSharingSettings() {
               type="button"
               size="sm"
               variant="outline"
+              {...settingsControlProps(FILE_LINK_ACCESS_ENTRY, "clear")}
               disabled={saving || !state.external}
               onClick={() => void save({ share_code: null })}
             >
@@ -174,7 +180,7 @@ export function ArtifactSharingSettings() {
       <div className="mt-5 border-t border-border pt-5">
         <SettingRow label="Visitor comments" hint="Let visitors comment on shared files.">
           <Switch
-            aria-label="Visitor comments"
+            {...settingsControlProps(FILE_LINK_ACCESS_ENTRY, "comments")}
             checked={state.allow_comments ?? true}
             disabled={saving}
             onCheckedChange={(allow_comments) => void save({ allow_comments })}

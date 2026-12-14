@@ -16,11 +16,13 @@ export function HelpTip({
   children,
   className,
   icon,
+  "data-settings-control": settingsControl,
 }: {
   label: string;
   children: ReactNode;
   className?: string;
   icon?: ReactNode;
+  "data-settings-control"?: string;
 }) {
   const { open, setOpen, triggerHandlers, contentHandlers } = useHoverPinFloat();
 
@@ -30,6 +32,7 @@ export function HelpTip({
         <button
           type="button"
           aria-label={label}
+          data-settings-control={settingsControl}
           className={cn(
             "inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:text-foreground",
             className,

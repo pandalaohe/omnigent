@@ -277,7 +277,11 @@ async def test_patch_calling_defaults_changes_only_selected_fields(
             "h1": {
                 "agent_id": "ag_keep",
                 "harnesses": {
-                    "codex": {"effort": "high", "permission": "read-only"},
+                    "codex": {
+                        "effort": "high",
+                        "permission": "read-only",
+                        "harness_wide": ["permission"],
+                    },
                     "claude-native": {"model": "sonnet"},
                 },
             },

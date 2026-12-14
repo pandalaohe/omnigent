@@ -9,12 +9,17 @@ from omnigent.util.atomic_json import atomic_write_json
 
 
 def _buckets(
-    state: LevelState, loads: list[float | None], *, start: int = 0, memory: float = 50
+    state: LevelState,
+    loads: list[float | None],
+    *,
+    start: int = 0,
+    memory: float = 50,
+    pressure: str | None = None,
 ) -> list[tuple[str, str | None]]:
     results = []
     for index, load in enumerate(loads, start):
         if load is not None:
-            state.add_sample(index * 60 + 1, load, memory)
+            state.add_sample(index * 60 + 1, load, memory, pressure)
         results.append(state.step((index + 1) * 60, FACTORY_LINES))
     return results
 
@@ -33,6 +38,38 @@ def test_completed_minute_flags(
     loads: list[float | None], memory: float, expected: tuple[str, str | None]
 ) -> None:
     assert _buckets(LevelState(), loads, memory=memory)[-1] == expected
+
+
+@pytest.mark.parametrize(
+    ("pressure", "expected"),
+    [
+        ("warn", ("heavy_hold", "memory")),
+        ("critical", ("new_session_hold", "memory")),
+        ("none", ("spare", None)),
+        ("unknown", ("spare", None)),
+    ],
+)
+def test_memory_pressure_minutes_raise_the_level(
+    pressure: str, expected: tuple[str, str | None]
+) -> None:
+    """Live pressure holds a host at low load and memory %; unknown never escalates."""
+    state = LevelState()
+    assert _buckets(state, [0.5] * 3, memory=60, pressure=pressure)[-1] == expected
+    if expected[0] != "spare":
+        assert state.decision_pressure == pressure
+        assert _buckets(state, [0.5] * 3, start=3, memory=60, pressure="none")[-1] == (
+            "spare",
+            None,
+        )
+
+
+def test_minute_pressure_grade_needs_half_of_the_samples() -> None:
+    state = LevelState()
+    for minute in range(3):
+        state.add_sample(minute * 60 + 1, 0.5, 50, "warn")
+        state.add_sample(minute * 60 + 20, 0.5, 50, "none")
+        state.add_sample(minute * 60 + 40, 0.5, 50, "none")
+    assert state.step(180, FACTORY_LINES) == ("spare", None)
 
 
 def test_constant_overload_and_clear_across_bands() -> None:
@@ -204,6 +241,33 @@ def test_cpu_level_state_warmup_saturation_deadband_and_staleness() -> None:
         lines=FACTORY_CPU_LINES,
     ) == ("heavy_hold", "memory")
 
+    # Commit-charge pressure holds through low CPU and memory %, then clears.
+    pressure_state = CpuLevelState()
+    readings = [("warn", ("heavy_hold", "memory")), ("critical", ("new_session_hold", "memory"))]
+    for offset, (grade, expected) in enumerate(readings):
+        assert (
+            pressure_state.step(
+                100.0 + offset,
+                cpu_pct_60s=20.0,
+                covered_s=60.0,
+                mem_pct=50.0,
+                reading_at=100.0 + offset,
+                lines=FACTORY_CPU_LINES,
+                pressure=grade,
+            )
+            == expected
+        )
+        assert pressure_state.decision_pressure == grade
+    assert pressure_state.step(
+        110.0,
+        cpu_pct_60s=20.0,
+        covered_s=60.0,
+        mem_pct=50.0,
+        reading_at=110.0,
+        lines=FACTORY_CPU_LINES,
+        pressure="none",
+    ) == ("spare", None)
+
     # Stale reading (> 180 s) -> fail-open unknown.
     assert state.step(
         300.0,
@@ -248,6 +312,17 @@ def test_read_local_load_schema_v2_and_v1_fallback(tmp_path: Path) -> None:
         "lines_synced_at": None,
         "gpu": {"util_pct": 12.0, "vram_used_mb": 3400.0, "vram_total_mb": 24564.0},
         "user_idle_s": 42.5,
+        "memory_pressure": {
+            "grade": "warn",
+            "source": "windows_commit",
+            "reading_at": utc_iso(now),
+            "macos_level": None,
+            "psi_some_avg60": None,
+            "psi_full_avg60": None,
+            "commit_pct": 91.5,
+            "swapout_per_s": None,
+            "swap_used_pct": None,
+        },
         "path": str(path),
     }
     atomic_write_json(path, v2)
@@ -260,6 +335,18 @@ def test_read_local_load_schema_v2_and_v1_fallback(tmp_path: Path) -> None:
     assert decoded["since"] == utc_iso(now - 20)
     assert decoded["gpu"]["util_pct"] == 12.0
     assert decoded["user_idle_s"] == 42.5
+    assert decoded["memory_pressure"]["grade"] == "warn"
+    assert decoded["memory_pressure"]["commit_pct"] == 91.5
+
+    # A v2 file without the optional object (older writer) reads as unknown pressure.
+    atomic_write_json(path, {key: value for key, value in v2.items() if key != "memory_pressure"})
+    decoded_old, fresh_old = read_local_load(path, now=now + 3)
+    assert fresh_old is True
+    assert decoded_old["memory_pressure"]["grade"] == "unknown"
+
+    # A malformed object fails open like any other invalid field.
+    atomic_write_json(path, v2 | {"memory_pressure": {"grade": "high"}})
+    assert read_local_load(path, now=now + 3)[1] is False
 
     # Schema v1 file written by an older daemon still reads cleanly.
     v1 = {
@@ -287,6 +374,7 @@ def test_read_local_load_schema_v2_and_v1_fallback(tmp_path: Path) -> None:
     assert decoded_v1["level_basis"] == "load"
     assert decoded_v1["gpu"] is None
     assert decoded_v1["user_idle_s"] is None
+    assert decoded_v1["memory_pressure"]["grade"] == "unknown"
 
 
 def test_atomic_write_json_does_not_retry_permission_error(

@@ -28,6 +28,7 @@ import { schemaFields } from "@/components/blocks/ElicitationSchemaForm";
 import {
   eventMatchesShortcutAction,
   hasCustomShortcutBindings,
+  isShortcutRecordingActive,
 } from "@/lib/keyboardShortcutPreferences";
 import { useIsEmbedded } from "@/lib/embedded";
 import { getEmbedRoot } from "@/lib/host";
@@ -186,6 +187,7 @@ export function useApproveHotkey(isMac = isMacPlatform()): void {
   const isEmbedded = useIsEmbedded();
   useEffect(() => {
     const handler = (e: globalThis.KeyboardEvent): void => {
+      if (isShortcutRecordingActive()) return;
       // Embedded, keys from the host page around the app aren't the app's.
       const embedRoot = getEmbedRoot();
       if (isEmbedded && (!embedRoot || !e.composedPath().includes(embedRoot))) return;

@@ -31,7 +31,6 @@ import type { ShortcutPageGroup, ShortcutPageRow } from "@/lib/shortcuts/shortcu
 
 import { BARE_KEY_TIER, CHORD_TIER, parseChordQuery, rowsForChord } from "./search/chordQuery";
 import type { SettingsSearchMatcher } from "./search/settingsSearchIndex";
-import { shortcutSettingsEntryId } from "./search/shortcutEntries";
 import {
   filterShortcutPage,
   type FilterableShortcutGroup,
@@ -510,10 +509,19 @@ export function findGroupIdForSettingsItem(
   groups: readonly MergedShortcutGroup[],
   itemId: string,
 ): string | null {
+  if (itemId === "terminal-shortcuts" || itemId.startsWith("terminal-binding.")) return "terminal";
+  if (itemId === "shortcuts-mac-key-positions") return "general";
+  if (itemId === "mobile-key-bar" || itemId.startsWith("mobile-key-bar.")) return "mobile";
   for (const group of groups) {
+    if (itemId === `shortcut-group.${group.id}`) return group.id;
     for (const item of group.items) {
       const shortcutId = item.kind === "editable" ? item.shortcutId : item.row.shortcutId;
-      if (shortcutId !== undefined && shortcutSettingsEntryId({ shortcutId }) === itemId) {
+      if (
+        (shortcutId !== undefined && `shortcut.${shortcutId}` === itemId) ||
+        (item.kind === "editable" &&
+          shortcutId === undefined &&
+          `shortcut-action.${item.actionId}` === itemId)
+      ) {
         return group.id;
       }
     }

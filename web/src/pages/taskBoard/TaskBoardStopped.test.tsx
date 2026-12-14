@@ -1,0 +1,367 @@
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useMemo, type PropsWithChildren } from "react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, expect, it, vi } from "vitest";
+import type * as SessionsApi from "@/lib/sessionsApi";
+import { TaskBoardOverview } from "./TaskBoardOverview";
+import { mergeOverviewWithSessions, type OverviewResponse } from "./taskBoardOverviewData";
+import { boardDefaults } from "./taskBoardPreferences";
+import { TaskBoardStoppedList, useBoardSessionActions } from "./TaskBoardStopped";
+import {
+  sessionActivityState,
+  splitStoppedSessions,
+  useSessionHoldClock,
+} from "./taskBoardLiveness";
+import { isMovingBoardSession } from "./taskBoardSessionData";
+import type { BoardSession } from "./taskBoardNative";
+import { BoardTabState } from "./taskBoardTabState";
+
+const { send, notify, dismiss, success, error, info } = vi.hoisted(() => ({
+  send: vi.fn(),
+  notify: vi.fn(),
+  dismiss: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApi>()),
+  sendUserMessage: send,
+}));
+vi.mock("sonner", () => ({
+  toast: Object.assign(notify, { dismiss, success, error, info }),
+}));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.clearAllMocks();
+  cleanup();
+});
+
+it("separates visible actions from ordinary history without counting mirrors or shared sessions", () => {
+  const idle: BoardSession = {
+    id: "idle",
+    status: "idle",
+    liveness: "stopped",
+    updated_at: 100,
+    viewer_unread: true,
+  };
+  const failure: BoardSession = {
+    ...idle,
+    id: "failure",
+    liveness: "failed",
+    status: "failed",
+    viewer_unread: false,
+  };
+  const reply: BoardSession = { ...idle, id: "reply", reply_state: "needs_reply" };
+  const rows = [
+    idle,
+    failure,
+    reply,
+    { ...failure, id: "seen", viewer_last_seen: 101 },
+    { ...failure, id: "shared", owner: "other" },
+    { ...failure, id: "hidden", labels: { "omnigent.wrapper": "codex-native-ui-subagent" } },
+    { ...failure, id: "acp", labels: { "omnigent.acp.subagent_id": "agent" } },
+    { ...reply, id: "side", labels: { "omnigent.side_chat": "1" } },
+    { ...reply, id: "archived", archived: true },
+    { ...reply, id: "child", parent_session_id: "idle" },
+    reply,
+  ];
+  const { attention, history } = splitStoppedSessions(rows, 200000, "viewer");
+  expect(attention.map((row) => row.id)).toEqual(["failure", "reply"]);
+  expect(history.map((row) => row.id)).toEqual(["idle", "seen", "child"]);
+});
+
+it("holds a single Continue for four seconds and Undo cancels the actual send", async () => {
+  vi.useFakeTimers();
+  notify.mockReturnValue("continue-toast");
+  send.mockResolvedValue({ queued: true });
+  const client = new QueryClient();
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const sessions: BoardSession[] = [
+    { id: "session-1", liveness: "stopped", status: "idle" },
+    { id: "session-2", liveness: "stopped", status: "idle" },
+  ];
+  const { result, unmount, rerender } = renderHook(useBoardSessionActions, {
+    wrapper,
+    initialProps: new Map(sessions.map((row) => [row.id, row])),
+  });
+
+  act(() => {
+    result.current.continueSession("session-1");
+    result.current.continueSession("session-1");
+  });
+  expect(notify).toHaveBeenCalledTimes(1);
+  expect(result.current.pending.has("session-1")).toBe(true);
+  expect(send).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(3999));
+  expect(send).not.toHaveBeenCalled();
+
+  act(() => notify.mock.calls[0][1].action.onClick());
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(send).not.toHaveBeenCalled();
+  expect(result.current.pending.has("session-1")).toBe(false);
+
+  act(() => result.current.continueSession("session-1"));
+  await act(async () => vi.advanceTimersByTimeAsync(4000));
+  expect(send).toHaveBeenCalledExactlyOnceWith("session-1", "Continue", undefined, {
+    onlyIfStopped: true,
+  });
+  expect(success).toHaveBeenCalledTimes(1);
+  send.mockResolvedValueOnce({ queued: false, denied: true });
+  act(() => result.current.continueSession("session-1"));
+  await act(async () => vi.advanceTimersByTimeAsync(4000));
+  expect(success).toHaveBeenCalledTimes(1);
+  expect(error).toHaveBeenCalledTimes(1);
+  act(() => result.current.continueSession("session-1"));
+  rerender(
+    new Map([
+      [sessions[0].id, { ...sessions[0], liveness: "running", status: "running" }],
+      [sessions[1].id, sessions[1]],
+    ]),
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(4000));
+  expect(info).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(2);
+  act(() => result.current.continueSession("session-2"));
+  unmount();
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(send).toHaveBeenCalledTimes(2);
+  client.clear();
+});
+
+it("moves rows out of the idle hold at their own deadlines with one timer", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-01-01T00:02:00Z"));
+  const rows: BoardSession[] = [1, 5].map((delay) => ({
+    id: String(delay),
+    status: "idle",
+    liveness: "settling",
+    idle_since: Date.now() / 1000 - 120 + delay,
+  }));
+  const { result, unmount } = renderHook(() => {
+    const now = useSessionHoldClock(rows, true);
+    return rows.map((row) => sessionActivityState(row, now));
+  });
+  expect(result.current).toEqual(["settling", "settling"]);
+  expect(vi.getTimerCount()).toBe(1);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(result.current).toEqual(["stopped", "settling"]);
+  expect(vi.getTimerCount()).toBe(1);
+  act(() => vi.advanceTimersByTime(4000));
+  expect(result.current).toEqual(["stopped", "stopped"]);
+  expect(vi.getTimerCount()).toBe(0);
+  unmount();
+});
+
+function TabStateWrapper({ children }: PropsWithChildren) {
+  const tabState = useMemo(() => new Map<string, unknown>(), []);
+  return <BoardTabState.Provider value={tabState}>{children}</BoardTabState.Provider>;
+}
+
+it("switches all three Overview KPI cards inline across Stopped, Moving, and Nobody working", () => {
+  const client = new QueryClient();
+  const overview: OverviewResponse = {
+    asOf: "2026-12-14T03:00:00Z",
+    project: null,
+    tiles: {
+      done24: 1,
+      done24Projects: 1,
+      now: 2,
+      otherOpen: 3,
+      shelved: 0,
+      stalled: 1,
+      waitingTasks: 0,
+      runningTasks: 1,
+    },
+    waiting: {
+      decide: [],
+      stalled: [
+        {
+          source: "feed",
+          uid: "u-stalled-1",
+          key: "TKB-10",
+          title: "Unattended smoke item",
+          projectKey: "proj-1",
+          groupId: "TKB",
+          progress: "in-process",
+          state: "stalled",
+          plannedAt: null,
+          scheduled: false,
+          liveSessions: [],
+          workedSessions: [],
+          updated: "2026-12-10T00:00:00Z",
+        },
+      ],
+    },
+    now: { total: 1, items: [] },
+    sessions: {
+      stopped: 1,
+      failed: 0,
+      moving: { running: 1, background: 0, timer: 0, stuck: 0 },
+      by_project: [{ project: "proj-1", stopped: 1, moving: 1 }],
+    },
+    timeline: {
+      pastFrom: "2026-12-13T03:00:00Z",
+      now: "2026-12-14T03:00:00Z",
+      futureTo: "2026-12-14T15:00:00Z",
+      done24Total: 1,
+      started24Total: 1,
+      done6h: [],
+      done2h: [],
+      started6h: [],
+      started3h: [],
+      earlier: { count: 0, items: [] },
+      future12h: { count: 0, items: [] },
+      later: { count: 0, items: [] },
+      unplannedTodo: { count: 0, items: [] },
+      sourcesWithoutPlanned: [],
+    },
+    projects: [],
+  };
+  const stoppedRow: BoardSession = {
+    id: "sess-stop-1",
+    title: "Stopped task session",
+    liveness: "stopped",
+    status: "idle",
+    project_id: "proj-1",
+  };
+  const movingRow: BoardSession = {
+    id: "sess-move-1",
+    title: "Active moving worker",
+    liveness: "running",
+    status: "running",
+    project_id: "proj-1",
+  };
+  const merged = mergeOverviewWithSessions(overview, [], []);
+  const onOpenMovingSessions = vi.fn();
+  const projectNames = new Map([["proj-1", "Omnigent"]]);
+  const hostNames = new Map<string, string>();
+  const actions = {
+    pending: new Set<string>(),
+    continueSession: vi.fn(),
+    setArchived: vi.fn(),
+    archivePendingId: undefined,
+  };
+
+  const scrollObservedText: string[] = [];
+  const scrollIntoViewMock = vi.fn(function (this: Element) {
+    scrollObservedText.push(this.textContent ?? "");
+  });
+  const origScrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = scrollIntoViewMock;
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <TabStateWrapper>
+            <TaskBoardOverview
+              merged={merged}
+              hosts={[]}
+              accounts={[]}
+              preferences={boardDefaults}
+              hostsLoading={false}
+              hostsFailed={false}
+              onRetryHosts={vi.fn()}
+              stopped={{
+                rows: [stoppedRow],
+                history: [],
+                count: 1,
+                now: Date.now(),
+                loading: false,
+                failed: false,
+                retry: vi.fn(),
+                actions,
+                askPrefixes: [],
+                projectNames,
+                hostNames,
+                onSelectTask: vi.fn(),
+                onSelectSession: vi.fn(),
+                onOpenSessions: vi.fn(),
+              }}
+              movingList={{
+                rows: [movingRow],
+                count: 1,
+                loading: false,
+                failed: false,
+                retry: vi.fn(),
+                now: Date.now(),
+                projectNames,
+                hostNames,
+                onSelectTask: vi.fn(),
+                onSelectSession: vi.fn(),
+                onOpenSessions: onOpenMovingSessions,
+              }}
+              unattendedTasks={overview.waiting.stalled}
+              updatePreferences={vi.fn()}
+              onExpandTimeline={vi.fn()}
+              onSelectTask={vi.fn()}
+              onSelectProject={vi.fn()}
+            />
+          </TabStateWrapper>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const stoppedCard = screen.getByRole("button", { name: /^Stopped 1\b/ });
+    const movingCard = screen.getByRole("button", { name: /^Moving 1\b/ });
+    const unattendedCard = screen.getByRole("button", { name: /^Nobody working 1\b/ });
+
+    expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
+    expect(movingCard).toHaveAttribute("aria-pressed", "false");
+    expect(unattendedCard).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Stopped task session")).toBeInTheDocument();
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+    fireEvent.click(movingCard);
+    expect(movingCard).toHaveAttribute("aria-pressed", "true");
+    expect(stoppedCard).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Active moving worker")).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    expect(scrollObservedText[0]).toContain("Active moving worker");
+    fireEvent.click(screen.getByRole("button", { name: "View in Sessions" }));
+    expect(onOpenMovingSessions).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(unattendedCard);
+    expect(unattendedCard).toHaveAttribute("aria-pressed", "true");
+    expect(movingCard).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText(/Unattended smoke item/)).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
+    expect(scrollObservedText[1]).toContain("Unattended smoke item");
+
+    fireEvent.click(stoppedCard);
+    expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Stopped task session")).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(3);
+    expect(scrollObservedText[2]).toContain("Stopped task session");
+  } finally {
+    Element.prototype.scrollIntoView = origScrollIntoView;
+  }
+  void TaskBoardStoppedList;
+  client.clear();
+});
+
+it("excludes runner-disconnected running sessions without liveness from Overview Moving rows", () => {
+  const disconnectedRunner: BoardSession = {
+    id: "sess-no-runner",
+    status: "running",
+    host_id: "h-1",
+    hostObservation: { hostId: "h-1", hostOnline: true, runnerOnline: false },
+  };
+  const liveRunner: BoardSession = {
+    id: "sess-live-runner",
+    status: "running",
+    host_id: "h-1",
+    hostObservation: { hostId: "h-1", hostOnline: true, runnerOnline: true },
+  };
+  const sessionMap = new Map([
+    [disconnectedRunner.id, disconnectedRunner],
+    [liveRunner.id, liveRunner],
+  ]);
+  const offlineHosts = new Set<string>();
+  expect(isMovingBoardSession(disconnectedRunner, sessionMap, offlineHosts, null)).toBe(false);
+  expect(isMovingBoardSession(liveRunner, sessionMap, offlineHosts, null)).toBe(true);
+});

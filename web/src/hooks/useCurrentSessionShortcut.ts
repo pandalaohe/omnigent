@@ -19,23 +19,27 @@ export function useCurrentSessionShortcut(
   onTrigger: () => void,
   enabled = true,
   isMac = isMacPlatform(),
+  matcher?: (event: globalThis.KeyboardEvent, isMac: boolean) => boolean,
 ): void {
-  const latest = useRef(onTrigger);
-  latest.current = onTrigger;
+  const latest = useRef({ onTrigger, matcher });
+  latest.current = { onTrigger, matcher };
   const isEmbedded = useIsEmbedded();
 
   useEffect(() => {
     if (!enabled) return;
     const handler = (event: globalThis.KeyboardEvent): void => {
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
-      if (!matchesShortcut(event, shortcutId, { mac: isMac })) return;
+      const matches = latest.current.matcher
+        ? latest.current.matcher(event, isMac)
+        : matchesShortcut(event, shortcutId, { mac: isMac });
+      if (!matches) return;
       const embedRoot = getEmbedRoot();
       if (isEmbedded && (!embedRoot || !event.composedPath().includes(embedRoot))) return;
       const focused = document.activeElement;
       if (focused instanceof Element && focused.closest(KEY_OWNING_SURFACES)) return;
       event.preventDefault();
       event.stopPropagation();
-      latest.current();
+      latest.current.onTrigger();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);

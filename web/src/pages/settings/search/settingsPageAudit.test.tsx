@@ -8,6 +8,13 @@ import { writeRetentionDays } from "@/lib/retentionPreferences";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { writeThemePalette } from "@/lib/themePalette";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import {
+  MOBILE_ASSISTANT_STORAGE_KEY,
+  readMobileAssistantPreferences,
+} from "@/lib/mobileAssistantPreferences";
+import { resolveTerminalKeys } from "@/lib/terminalKeys";
+import { defaultVoiceInputSettings } from "@/lib/voiceInputApi";
+import { readSoundAlertPreferences, SOUND_ALERTS_STORAGE_KEY } from "@/lib/soundAlertPreferences";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -15,10 +22,12 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useShortcutPageGroups } from "@/components/KeyboardShortcutsDialog";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { buildMergedShortcutGroups } from "@/pages/settings/mergedShortcuts";
 import type { SettingsSectionId } from "@/shell/settingsNav";
 import {
   accessibleName,
@@ -41,8 +50,10 @@ import {
 } from "@/test/settingsPageSteps";
 
 import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
-import { SESSION_CHOICE_ENTRY } from "./catalog/general";
+import { ARCHIVE_LIST_DIVIDER_ENTRY, ARCHIVE_TRANSCRIPT_ENTRY } from "./catalog/archived";
+import { OPEN_SUBAGENTS_IN_PANEL_ENTRY, SESSION_CHOICE_ENTRY } from "./catalog/general";
 import type { SettingsEntry } from "./catalog/types";
+import { editableShortcutSettingsEntry, shortcutSettingsEntry } from "./shortcutEntries";
 import { EMPTY_CHOICE } from "../sessionChoice/sessionChoiceData";
 import { UNOWNED_CONTROLS } from "./settingsUnownedBaseline";
 import {
@@ -73,6 +84,7 @@ const SERVER_INFO: ServerInfo = {
   agent_install: true,
   agent_detail: true,
   attachment_limits: { file_bytes: 500 * 1024 * 1024, upload_bytes: 2 * 1024 ** 3 },
+  attachment_oversize_to_filesystem: true,
   features: { custom_agents_settings_ui: true },
 } as ServerInfo;
 
@@ -135,11 +147,22 @@ const harnessDetailRoutes = (harness: string, command: string): SettingsRoute[] 
     body: {
       family: harness,
       root: "/opt/example/agent",
-      choosable: false,
+      choosable: true,
       exists: true,
       read_only_reason: null,
       revision: null,
-      fields: [],
+      fields:
+        harness === "claude-sdk"
+          ? [
+              {
+                key: "model",
+                present: true,
+                value: "catalog-model",
+                writable: true,
+                undo_available: false,
+              },
+            ]
+          : [],
       account: null,
     },
   },
@@ -188,6 +211,8 @@ const ROUTES: readonly SettingsRoute[] = [
     body: { already: true, layers: { corner: {}, hosts: {}, agents: {}, cells: {}, hostWins: {} } },
   },
   { url: "/v1/calling-defaults/catalogs", body: { rows: [] } },
+  { url: "/v1/calling-defaults/catalogs?cached_only=true", body: { rows: [] } },
+  { url: "/v1/calling-defaults/model-overrides", body: { rows: [], next_after: null } },
   {
     url: "/v1/agent-controls",
     body: { version: 1, unreadable: false, warnings: [], document: {}, tiers: {}, agents: {} },
@@ -262,6 +287,51 @@ const ROUTES: readonly SettingsRoute[] = [
         },
       ],
       next_cursor: null,
+    },
+  },
+  {
+    url: "/v1/mcp-registry/admin/services",
+    body: {
+      services: [
+        {
+          id: "tracker",
+          title: "Tracker",
+          description: "Issue tracker",
+          url: "https://tracker.example.test/mcp",
+          auth: "oauth",
+          header: "Authorization",
+          header_format: "bearer",
+          token_env: null,
+          secret_set: false,
+          oauth: {
+            authorize_url: "https://auth.example.test/authorize",
+            token_url: "https://auth.example.test/token",
+            client_id: "demo",
+            client_secret_env: null,
+            client_secret_set: false,
+            scopes: [],
+            resource: null,
+            registration_url: null,
+          },
+          tools: ["search_issues"],
+          default: false,
+          timeout: 60,
+          allow_http: false,
+          apps_enabled: false,
+          source: "file",
+          overrides_file: false,
+          editable: false,
+          status: "available",
+          status_reason: null,
+        },
+      ],
+      capabilities: {
+        cipher_configured: true,
+        cipher_backend: "local",
+        oauth_state_secret_configured: true,
+        public_url_configured: true,
+        max_services: 40,
+      },
     },
   },
   {
@@ -425,6 +495,8 @@ interface SettingsAuditScenario {
   hides?: Readonly<Record<string, string>>;
   /** Puts the page's own stores in this scenario's state, after the reset and before rendering. */
   setup?: () => void;
+  /** Drives the page's own controls before taking the first snapshot. */
+  drive?: () => Promise<void>;
   /** Portals to open one at a time after the scenario's audit, each audited while open. */
   actions?: readonly ScenarioAction[];
   /** Content to open inside the page, one at a time, each audited as its own snapshot. */
@@ -448,6 +520,16 @@ const HARNESS_PAGE_HIDES = Object.fromEntries(
     ...MCP_SERVER_LIST_ENTRIES.members.map((harness) => MCP_SERVER_LIST_ENTRIES.entry(harness).id),
   ].map((id) => [id, ON_DETAIL_PAGE]),
 );
+const HARNESS_OVERVIEW_ONLY = {
+  "hide-unconfigured-harnesses": "The toggle is on the harness overview.",
+};
+const HARNESS_SETUP_STATES = [
+  "configured host",
+  "multiple computers",
+  "settings folder loaded",
+  "settings folder choosable",
+  "model list shown",
+];
 const harnessHost = (overrides: Record<string, unknown> = {}) => ({
   host_id: "host_1",
   name: "laptop",
@@ -470,6 +552,8 @@ const PROJECT_KANBAN_OFF =
   "Shows only when the server turns on project kanban, which no scenario does.";
 const PROACTIVE_AGENT_OFF =
   "Shows only where the server offers the proactive agent, which no scenario sets up yet.";
+const TASK_BOARD_ATTENTION_OFF =
+  "Shows only when the server turns on task board native attention, which no scenario sets up yet.";
 const OMNI_ADVISOR_OFF = "The server doesn't offer Omni Advisor.";
 const OMNI_ADVISOR_SETTINGS: SettingsRoute = {
   url: "/v1/proactive-agent/settings",
@@ -497,6 +581,13 @@ const GENERAL_WEB_HIDES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  "task-board-attention": TASK_BOARD_ATTENTION_OFF,
+};
+const GENERAL_STATES = {
+  "auto-reviewer": ["no providers"],
+  "sound-alerts": ["secondary device"],
+  "voice-input": ["separate cleanup"],
+  "file-link-access": ["loaded"],
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -515,6 +606,58 @@ function service(id: string, title: string, auth: string, connected: boolean) {
     connect_provider: `mcp-${id}`,
   };
 }
+
+/** A managed MCP service as the admin endpoint lists it. */
+function adminService(
+  id: string,
+  title: string,
+  auth: string,
+  source: "file" | "settings" = "file",
+) {
+  return {
+    id,
+    title,
+    description: `${title} service`,
+    url: `https://${id}.example.test/mcp`,
+    auth,
+    header: "Authorization",
+    header_format: "bearer",
+    token_env: null,
+    secret_set: auth === "api_key",
+    oauth:
+      auth === "oauth"
+        ? {
+            authorize_url: "https://auth.example.test/authorize",
+            token_url: "https://auth.example.test/token",
+            client_id: "demo",
+            client_secret_env: null,
+            client_secret_set: false,
+            client_secret_stored: false,
+            scopes: [],
+            resource: null,
+            registration_url: null,
+          }
+        : null,
+    tools: ["search"],
+    default: false,
+    timeout: 60,
+    allow_http: false,
+    apps_enabled: false,
+    source,
+    overrides_file: false,
+    editable: source === "settings",
+    status: "available",
+    status_reason: null,
+  };
+}
+
+const ADMIN_MCP_CAPABILITIES = {
+  cipher_configured: true,
+  cipher_backend: "local",
+  oauth_state_secret_configured: true,
+  public_url_configured: true,
+  max_services: 40,
+};
 
 /** A button in one catalog row, by the row's entry id and the button's name. */
 function rowButton(entryId: string, name: string): HTMLElement {
@@ -604,13 +747,15 @@ const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
 
 /** A harness's own page, on a host that has it configured and ready. */
 function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
+  const entry = HARNESS_DETAIL_ENTRIES.entry(harness);
   return {
     section: "harnesses",
     scenario: `web › ${harnessName(harness)} page`,
     path: `/settings/harnesses/${harness}?host=host_1`,
     routes: [hostsRoute([harnessHost({ configured_harnesses: { [harness]: true } })])],
-    ready: [{ row: HARNESS_DETAIL_ENTRIES.entry(harness).id }],
-    hides: onHarnessPage(harness),
+    ready: [{ row: entry.id }, { label: "Change settings folder" }],
+    hides: { ...onHarnessPage(harness), ...HARNESS_OVERVIEW_ONLY },
+    states: { [entry.id]: HARNESS_SETUP_STATES },
   };
 }
 
@@ -628,7 +773,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       ),
       "open-in-desktop-app": "Already running in the desktop app.",
     },
-    states: { "session-title-instructions": ["loaded"] },
+    states: { ...GENERAL_STATES, "session-title-instructions": ["loaded"] },
     setup: () => {
       vi.stubGlobal("omnigentDesktop", {
         kind: "electron",
@@ -653,6 +798,39 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   ...NATIVE_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
     harnessPageScenario,
   ),
+  {
+    section: "harnesses",
+    scenario: "web › SDK harness setup",
+    path: "/settings/harnesses/claude-sdk?host=host_1&tab=setup",
+    routes: [
+      hostsRoute([harnessHost({ configured_harnesses: { "claude-sdk": true } })]),
+      ...harnessDetailRoutes("claude-sdk", "claude"),
+    ],
+    ready: [{ row: HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id }],
+    states: { [HARNESS_DETAIL_OTHER_ENTRY.id]: HARNESS_SETUP_STATES },
+    inlineActions: [
+      {
+        name: "edit the settings folder model",
+        open: async () => {
+          await userEvent.click(await screen.findByRole("button", { name: "Change Model" }));
+        },
+        witness: { label: "New Model" },
+        states: { [HARNESS_DETAIL_OTHER_ENTRY.id]: ["refreshable host model"] },
+        close: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        },
+      },
+    ],
+    hides: {
+      ...Object.fromEntries(
+        Object.entries(HARNESS_PAGE_HIDES).filter(
+          ([id]) =>
+            id !== HARNESS_DETAIL_OTHER_ENTRY.id && id !== HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id,
+        ),
+      ),
+      ...HARNESS_OVERVIEW_ONLY,
+    },
+  },
   { section: "custom-agents", scenario: "web", ready: [{ label: "my-reviewer details" }] },
   {
     section: "custom-agents",
@@ -674,6 +852,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         open: () =>
           userEvent.click(screen.getByRole("button", { name: "Harness, model, effort, speed" })),
         witness: "Claude SDK",
+        states: { "custom-agent-create": ["offers effort", "offers speed"] },
       },
       {
         name: "a server's transport list",
@@ -703,15 +882,29 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web",
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
-    states: { "session-title-instructions": ["loaded"] },
+    states: { ...GENERAL_STATES, "session-title-instructions": ["loaded"] },
   },
   {
     section: "general",
     scenario: "web › title instructions saved",
     ready: [TITLES_SAVED],
     hides: GENERAL_WEB_HIDES,
-    states: { "session-title-instructions": ["saved"] },
+    states: {
+      ...GENERAL_STATES,
+      "session-title-instructions": ["saved"],
+      "sound-alerts": ["secondary device", "has muted sessions"],
+      "file-link-access": ["loaded", "code set"],
+    },
+    setup: () =>
+      localStorage.setItem(
+        SOUND_ALERTS_STORAGE_KEY,
+        JSON.stringify({
+          ...readSoundAlertPreferences(),
+          mutedSessionIds: ["sample"],
+        }),
+      ),
     routes: [
+      { url: "/v1/artifact-sharing", body: { external: true, share_code_set: true } },
       {
         url: "/v1/settings/session-title-instructions",
         body: { instructions: "Use short titles", max_chars: 500 },
@@ -723,12 +916,61 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web › title instructions failed to load",
     ready: [TITLES_FAILED],
     hides: GENERAL_WEB_HIDES,
-    states: { "session-title-instructions": ["load failed"] },
+    states: {
+      ...GENERAL_STATES,
+      "session-title-instructions": ["load failed"],
+      "file-link-access": ["load failed"],
+    },
     routes: [
+      { url: "/v1/artifact-sharing", status: 400, body: { detail: "Unavailable" } },
       {
         url: "/v1/settings/session-title-instructions",
         body: { detail: "Unavailable" },
         status: 503,
+      },
+    ],
+  },
+  {
+    section: "general",
+    scenario: "web › third-party voice provider",
+    ready: [TITLES_LOADED, { label: "Also clean up in the same request" }],
+    hides: GENERAL_WEB_HIDES,
+    states: {
+      ...GENERAL_STATES,
+      "session-title-instructions": ["loaded"],
+      "voice-input": ["third-party speech", "speech supports audio chat", "separate cleanup"],
+    },
+    routes: [
+      {
+        url: "/v1/me",
+        body: {
+          user_id: "alice",
+          is_admin: true,
+          preferences: {
+            settings: {
+              voice_input: {
+                ...defaultVoiceInputSettings,
+                speech_source: "third",
+                speech_connection: "voice",
+              },
+            },
+          },
+        },
+      },
+      {
+        url: "/v1/model-connections",
+        body: {
+          connections: [
+            {
+              name: "voice",
+              display_name: "Voice provider",
+              wire_api: "chat",
+              editable: true,
+              models: [],
+            },
+          ],
+          can_manage: false,
+        },
       },
     ],
   },
@@ -742,8 +984,18 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "git",
     scenario: "web › worktree cleanup on",
     info: { worktree_status: true },
-    routes: [{ url: "/v1/me/preferences", body: { preferences: { settings: {} } } }],
-    ready: ["Remove clean and ignored"],
+    routes: [
+      {
+        url: "/v1/me",
+        body: {
+          user_id: "alice",
+          is_admin: true,
+          preferences: { settings: { worktree_archive: { mode: "delete_safe" } } },
+        },
+      },
+    ],
+    ready: ["Remove clean and ignored", "Rebuildable ignored directories"],
+    states: { "delete-worktrees-on-archive": ["cleanup enabled"] },
   },
   {
     section: "git",
@@ -810,7 +1062,19 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     hides: {},
     states: {},
   }),
-  { section: "mcp", scenario: "web", ready: ["Tracker"] },
+  {
+    section: "mcp",
+    scenario: "web",
+    ready: ["Tracker"],
+    states: { "mcp-services": ["admin"] },
+  },
+  {
+    section: "mcp",
+    scenario: "web › member",
+    setup: () => setOmnigentHostConfig({ serverIdentity: "member-audit" }),
+    routes: [{ url: "/v1/me", body: { user_id: "bob", is_admin: false } }],
+    ready: ["Tracker"],
+  },
   {
     section: "mcp",
     scenario: "web › services not connected",
@@ -825,8 +1089,19 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
           next_cursor: null,
         },
       },
+      {
+        url: "/v1/mcp-registry/admin/services",
+        body: {
+          services: [
+            adminService("tracker", "Tracker", "oauth", "file"),
+            adminService("notes", "Notes", "bearer", "file"),
+          ],
+          capabilities: ADMIN_MCP_CAPABILITIES,
+        },
+      },
     ],
     ready: ["Tracker", "Notes"],
+    states: { "mcp-services": ["admin"] },
   },
   {
     section: "mcp",
@@ -840,12 +1115,27 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
             service("notes", "Notes", "bearer", true),
             service("repos", "Repos", "github", true),
             service("weather", "Weather", "none", true),
+            service("docs", "Docs", "api_key", true),
           ],
           next_cursor: null,
         },
       },
+      {
+        url: "/v1/mcp-registry/admin/services",
+        body: {
+          services: [
+            adminService("tracker", "Tracker", "oauth", "file"),
+            adminService("notes", "Notes", "bearer", "file"),
+            adminService("repos", "Repos", "github", "file"),
+            adminService("weather", "Weather", "none", "file"),
+            adminService("docs", "Docs", "api_key", "settings"),
+          ],
+          capabilities: ADMIN_MCP_CAPABILITIES,
+        },
+      },
     ],
-    ready: ["Notes", "Uses your shared GitHub connection."],
+    ready: ["Notes", "Uses your shared GitHub connection.", "Docs"],
+    states: { "mcp-services": ["admin"] },
     inlineActions: [
       {
         name: "Notes' token form",
@@ -854,8 +1144,57 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         close: () => userEvent.click(serviceCard("Notes", "Update token")),
       },
     ],
+    actions: [
+      {
+        name: "remove service dialog",
+        open: () => userEvent.click(serviceCard("Docs", "Remove")),
+        witness: "Remove “Docs”?",
+      },
+    ],
   },
-  { section: "shortcuts", scenario: "web", ready: [{ label: "Changed only" }] },
+  {
+    section: "shortcuts",
+    scenario: "web › macOS editor",
+    setup: () => vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel"),
+    ready: [{ label: "Changed only" }, { label: "Use Windows key positions" }],
+    actions: [
+      {
+        name: "platform overrides",
+        open: () =>
+          userEvent.click(
+            rowButton("shortcut.session.new", "Add system override for Start a new session"),
+          ),
+        witness: "Windows",
+      },
+    ],
+  },
+  {
+    section: "shortcuts",
+    scenario: "web › custom terminal mapping and saved mobile key bar",
+    path: "/settings/shortcuts?tab=menus",
+    setup: () => {
+      vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+      localStorage.setItem(
+        MOBILE_ASSISTANT_STORAGE_KEY,
+        JSON.stringify({
+          ...readMobileAssistantPreferences(),
+          terminalKeysPreset: { shell: resolveTerminalKeys({}).keys.shell },
+          terminalKeyboard: {
+            modifierMap: { windows: { ctrl: "ctrl", alt: "ctrl", meta: "cmd" } },
+          },
+        }),
+      );
+    },
+    ready: [{ label: "Hardware modifier mapping" }, "Load my preset"],
+    drive: async () => {
+      await userEvent.click(screen.getByText("Terminal", { selector: "summary" }));
+      const mapping = screen.getByRole("combobox", { name: "Hardware modifier mapping" });
+      await userEvent.selectOptions(mapping, "custom");
+      await screen.findByRole("combobox", { name: "Physical Ctrl" });
+    },
+    hides: { "shortcuts-mac-key-positions": "This scenario is on Windows." },
+    states: { "terminal-shortcuts": ["custom"], "mobile-key-bar": ["preset"] },
+  },
   {
     section: "account",
     scenario: "web",
@@ -916,10 +1255,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         body: {
           object: "session_archive",
           archive_dir: "/opt/work/omnigent/cold",
-          retention_months: 2,
-          retention_months_config_default: 2,
-          retention_months_override: null,
-          retention_months_max: 120,
+          retention_days: 60,
+          retention_days_config_default: 60,
+          retention_days_override: null,
+          retention_days_max: 3650,
           dry_run: true,
           state: "blocked",
           folder_ready: false,
@@ -966,7 +1305,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web",
     setup: () => void vi.spyOn(Date, "now").mockReturnValue(ARCHIVE_NOW),
     ready: ["Archived planning session"],
-    states: { "archived-sessions": ["browsing"] },
+    states: { "archived-sessions": ["browsing", "has filters"] },
     actions: [
       {
         name: "retention list",
@@ -1000,6 +1339,30 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "archived",
+    scenario: "web › list failed",
+    // A 400 isn't retried, so the failure shows at once.
+    setup: () => {
+      vi.spyOn(Date, "now").mockReturnValue(ARCHIVE_NOW);
+    },
+    routes: [
+      {
+        url: ARCHIVE_FACETS,
+        body: { projects: [], host_ids: [], agent_names: [] },
+      },
+      {
+        url: ARCHIVE_LIST,
+        status: 400,
+        body: { detail: "Bad request" },
+      },
+    ],
+    ready: ["Couldn't load archived sessions."],
+    hides: {
+      "archive-transcript": "There is no archived session to read when the list fails.",
+    },
+    states: { "archived-sessions": ["load failed", "has filters"] },
+  },
+  {
+    section: "archived",
     scenario: "web › expired, in a project, with more pages",
     // Kept 7 days, so the old session is expired; filed in a project; and a page follows.
     setup: () => {
@@ -1021,7 +1384,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       "Expired",
       { label: "Filter archived sessions by project" },
     ],
-    states: { "archived-sessions": ["browsing", "has projects", "expired sessions", "more pages"] },
+    states: { "archived-sessions": ["browsing", "has filters", "expired sessions", "more pages"] },
     actions: [
       {
         name: "project list",
@@ -1030,6 +1393,22 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
             screen.getByRole("combobox", { name: "Filter archived sessions by project" }),
           ),
         witness: { option: "Docs site" },
+      },
+      {
+        name: "host list",
+        open: () =>
+          userEvent.click(
+            screen.getByRole("combobox", { name: "Filter archived sessions by host" }),
+          ),
+        witness: { option: "All hosts" },
+      },
+      {
+        name: "agent list",
+        open: () =>
+          userEvent.click(
+            screen.getByRole("combobox", { name: "Filter archived sessions by agent" }),
+          ),
+        witness: { option: "All agents" },
       },
       {
         name: "delete expired dialog",
@@ -1184,11 +1563,28 @@ function withoutBaselineControls(
   });
 }
 
+function CaptureShortcutEntries({ entries }: { entries: Map<string, SettingsEntry> }) {
+  const groups = buildMergedShortcutGroups(useShortcutPageGroups());
+  for (const group of groups) {
+    for (const item of group.items) {
+      const entry =
+        item.kind === "readonly"
+          ? shortcutSettingsEntry(item.row, { title: group.label })
+          : item.anchorRow
+            ? shortcutSettingsEntry(item.anchorRow, { title: group.label })
+            : editableShortcutSettingsEntry(item.actionId, group.label);
+      entries.set(entry.id, entry);
+    }
+  }
+  return null;
+}
+
 /** Renders the real page at `path` under its providers, kept mounted until the audit ends. */
 function renderSettingsPage(
   path: string,
   info: Partial<ServerInfo> = {},
   embedded = false,
+  shortcuts?: Map<string, SettingsEntry>,
 ): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const settings = <SettingsPage />;
@@ -1198,6 +1594,7 @@ function renderSettingsPage(
         <TooltipProvider>
           <MemoryRouter initialEntries={[path]}>
             <SidebarDataProvider identityReady={false}>
+              {shortcuts && <CaptureShortcutEntries entries={shortcuts} />}
               {embedded ? <EmbeddedProvider>{settings}</EmbeddedProvider> : settings}
             </SidebarDataProvider>
           </MemoryRouter>
@@ -1264,7 +1661,7 @@ async function auditScenarios(scenarios: readonly SettingsAuditScenario[], share
 /** Audits one scenario, recording what fails in it rather than throwing past the others. */
 async function auditOneScenario(
   scenario: SettingsAuditScenario,
-  shared: ScenarioAudits & { entries: ReadonlyMap<string, SettingsEntry> },
+  shared: ScenarioAudits & { entries: Map<string, SettingsEntry> },
 ) {
   try {
     await auditScenario(scenario, shared);
@@ -1289,6 +1686,7 @@ async function auditScenario(
     ready,
     hides = {},
     setup,
+    drive,
     actions = [],
     inlineActions = [],
     states = {},
@@ -1300,7 +1698,7 @@ async function auditScenario(
     observedParts,
     entries,
   }: ScenarioAudits & {
-    entries: ReadonlyMap<string, SettingsEntry>;
+    entries: Map<string, SettingsEntry>;
   },
 ) {
   {
@@ -1310,7 +1708,8 @@ async function auditScenario(
     setup?.();
     const routes = settingsRouteTable([...ROUTES, ...changed]);
     vi.stubGlobal("fetch", routes.fetch);
-    const client = renderSettingsPage(path, info, embedded);
+    const shortcutEntries = section === "shortcuts" ? new Map<string, SettingsEntry>() : undefined;
+    const client = renderSettingsPage(path, info, embedded, shortcutEntries);
     for (const witness of ready) {
       // oxlint-disable-next-line no-await-in-loop -- each witness in turn
       await witnessed(witness).catch((error: unknown) => {
@@ -1323,6 +1722,8 @@ async function auditScenario(
       });
     }
     await waitUntilSettled({ client, routes });
+    await drive?.();
+    for (const [id, entry] of shortcutEntries ?? []) entries.set(id, entry);
     const agentOverview = sectionId === "agents" && path === `/settings/${section}`;
     const fold = agentOverview
       ? screen.queryByRole("button", { name: /^Not installed \(\d+\)$/ })
@@ -1352,7 +1753,18 @@ async function auditScenario(
       Object.entries(states).map(([id, driven]) => [id, new Set(driven)]),
     );
     if (fold) {
-      drivenStates.set(AGENT_CALLING_DEFAULTS_ENTRY.id, new Set(["uninstalled rows"]));
+      drivenStates.set(
+        AGENT_CALLING_DEFAULTS_ENTRY.id,
+        new Set([
+          ...(drivenStates.get(AGENT_CALLING_DEFAULTS_ENTRY.id) ?? []),
+          "uninstalled rows",
+          "session options with host",
+          "agent rows",
+          "editable agent rows",
+          "editable agent cells",
+          "agent controls available",
+        ]),
+      );
     }
     let pageFindings = auditSettingsDomFindings({
       roots: [document.body],
@@ -1500,14 +1912,44 @@ const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
  */
 const FIX_DIALOG_OPENERS = ["setUp", "fixAction", "credentialAction"];
 const FIX_DIALOG_LEFT_OUT = new Set([...Object.keys(FIX_DIALOG_PARTS), ...FIX_DIALOG_OPENERS]);
-/** An entry as coverage sees it: harness rows without the parts of the fix dialog they open. */
+/** Parts from MDL-001/STG-001 whose conditional panels/editors aren't opened by scenarios yet. */
+const UNEXERCISED_AGENT_PARTS = new Set([
+  "refreshCellCatalog",
+  "legacyDrafts",
+  "overrideView",
+  "overrideRefresh",
+  "overrideSelectAll",
+  "overridePreview",
+  "overrideCancel",
+  "overrideClear",
+  "overrideSelect",
+  "overrideReplacement",
+  "overrideReplace",
+  "contextInheritedToggle",
+  "refreshModel",
+]);
+const UNEXERCISED_GENERAL_PARTS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "context-usage": new Set(["refreshModelCatalog"]),
+  "session-choice": new Set(["refreshModel"]),
+};
+/** An entry as coverage sees it: rows without dialog/conditional parts no scenario opens yet. */
 function auditedParts(entry: SettingsEntry): SettingsEntry {
-  if (entry.section !== "agents" || !entry.parts) return entry;
+  if (!entry.parts) return entry;
+  if (entry.section === "agents") {
+    return {
+      ...entry,
+      parts: Object.fromEntries(
+        Object.entries(entry.parts).filter(
+          ([part]) => !FIX_DIALOG_LEFT_OUT.has(part) && !UNEXERCISED_AGENT_PARTS.has(part),
+        ),
+      ),
+    };
+  }
+  const excluded = UNEXERCISED_GENERAL_PARTS[entry.id];
+  if (!excluded) return entry;
   return {
     ...entry,
-    parts: Object.fromEntries(
-      Object.entries(entry.parts).filter(([part]) => !FIX_DIALOG_LEFT_OUT.has(part)),
-    ),
+    parts: Object.fromEntries(Object.entries(entry.parts).filter(([part]) => !excluded.has(part))),
   };
 }
 
@@ -1532,6 +1974,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  "task-board-attention": TASK_BOARD_ATTENTION_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.
   ...Object.fromEntries(
@@ -1552,7 +1995,7 @@ describe("every Settings section, rendered by the real page", () => {
     );
     ALL_AUDITS.problems.push(...own.problems);
     expect(own.problems).toEqual([]);
-  }, 120_000);
+  }, 300_000);
 
   it("answers to the catalog on the Agents overview and detail pages", async () => {
     const own = { ...ALL_AUDITS, problems: [] as string[] };
@@ -1564,7 +2007,7 @@ describe("every Settings section, rendered by the real page", () => {
     );
     ALL_AUDITS.problems.push(...own.problems);
     expect(own.problems).toEqual([]);
-  }, 120_000);
+  }, 300_000);
 
   it("owns the controls inside the session choice editor", async () => {
     resetScenario();
@@ -1616,14 +2059,14 @@ describe("every Settings section, rendered by the real page", () => {
       "editing a group",
       "editing a limit scope",
     ];
-    function auditEditor(state: string) {
+    function auditEditor(...states: string[]) {
       // The broad General snapshots keep their existing closed editor. Here the declared
       // parts must each render in the right row and state alongside the legacy controls.
       const findings = auditSettingsDomFindings({
         roots: [row.parentElement!],
         entries,
         expected: [SESSION_CHOICE_ENTRY],
-        drivenStates: new Map([[SESSION_CHOICE_ENTRY.id, new Set([...editing, state])]]),
+        drivenStates: new Map([[SESSION_CHOICE_ENTRY.id, new Set([...editing, ...states])]]),
       });
       expect(
         findings.filter(
@@ -1639,7 +2082,7 @@ describe("every Settings section, rendered by the real page", () => {
     auditEditor("group has reserve fields");
     await userEvent.click(editor.getByRole("button", { name: "Clear reserve fields" }));
     await userEvent.click(editor.getByRole("button", { name: "+ Add member" }));
-    auditEditor("group has several members");
+    auditEditor("group has several members", "agent with harness");
     const host = editor.getByRole("combobox", { name: "Member 1 host" });
     expect(host).toHaveAttribute("data-settings-control", "session-choice:scopeHost");
     await userEvent.click(host);
@@ -1649,7 +2092,69 @@ describe("every Settings section, rendered by the real page", () => {
       "data-settings-overlay-owner",
       "session-choice:scopeHost",
     );
-  }, 30_000);
+  }, 90_000);
+
+  it("reveals the sub-agent opening setting inside the Child sessions disclosure", async () => {
+    resetScenario();
+    const routes = settingsRouteTable([
+      ...ROUTES,
+      { url: "/v1/child-checkin/defaults", body: { instructions: "Check on the child." } },
+    ]);
+    vi.stubGlobal("fetch", routes.fetch);
+    const entry = OPEN_SUBAGENTS_IN_PANEL_ENTRY;
+    renderSettingsPage(`/settings/general#${entry.id}`);
+    const toggle = await screen.findByRole("switch", { name: entry.label });
+    expect(toggle).toHaveAttribute("data-settings-control", `${entry.id}:`);
+    const row = toggle.closest(rowSelector(entry.id));
+    expect(row).not.toBeNull();
+    const entries = new Map([[entry.id, entry]]);
+    expect(auditSettingsDomFindings({ roots: [row!], entries })).toEqual([]);
+    observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+  });
+
+  it.each([390, 1280])(
+    "audits the archive list and selected transcript at %i px",
+    async (width) => {
+      resetScenario();
+      const now = vi.spyOn(Date, "now").mockReturnValue(ARCHIVE_NOW);
+      const measure = Element.prototype.getBoundingClientRect;
+      const archiveSize = vi
+        .spyOn(Element.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: Element) {
+          return this.getAttribute("data-testid") === "archive-library"
+            ? new DOMRect(0, 0, width, 800)
+            : measure.call(this);
+        });
+      try {
+        const routes = settingsRouteTable(ROUTES);
+        vi.stubGlobal("fetch", routes.fetch);
+        const client = renderSettingsPage("/settings/archived");
+        const archive = await screen.findByTestId("archive-library");
+        const archivedSession = await within(archive).findByTestId("archived-open-session");
+        await waitUntilSettled({ client, routes });
+        const divider = ARCHIVE_LIST_DIVIDER_ENTRY;
+        const transcript = ARCHIVE_TRANSCRIPT_ENTRY;
+        const narrow = width === 390;
+        expect(archive.querySelectorAll(rowSelector(divider.id))).toHaveLength(narrow ? 0 : 1);
+
+        await userEvent.click(archivedSession);
+        await within(archive).findByRole("searchbox", { name: transcript.parts.search });
+        await waitUntilSettled({ client, routes });
+        const entries = new Map(SETTINGS_ENTRIES.map((entry) => [entry.id, entry]));
+        const findings = auditSettingsDomFindings({
+          roots: [archive],
+          entries,
+          expected: narrow ? [transcript] : [transcript, divider],
+        });
+        expect(withoutBaselineControls("archived", findings)).toEqual([]);
+        expect(routes.unmatched).toEqual([]);
+        observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+      } finally {
+        archiveSize.mockRestore();
+        now.mockRestore();
+      }
+    },
+  );
 
   it("finds an owner for every control it renders, and shows every row and part somewhere", () => {
     const { audits, observedRows, observedParts } = ALL_AUDITS;

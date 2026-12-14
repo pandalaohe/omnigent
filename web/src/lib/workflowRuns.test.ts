@@ -110,6 +110,10 @@ describe("describeWorkflowRun", () => {
       kind: "stopped",
       label: "3 of 5 done",
     });
+    expect(describeWorkflowRun(run({ done: 1, queued: 1 }))).toEqual({
+      kind: "queued",
+      label: "Queued · 1 of 5 done",
+    });
   });
 
   it("does not attribute a newer session's failure or activity to a historical run", () => {

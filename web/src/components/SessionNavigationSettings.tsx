@@ -8,8 +8,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow, SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
+import { GOAL_MARKERS_ENTRY, MOBILE_TITLE_ENTRY } from "@/pages/settings/search/catalog/appearance";
+import { OPEN_AT_LATEST_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlId, settingsControlProps } from "@/pages/settings/search/settingsControl";
+import type { SettingsEntry } from "@/pages/settings/search/catalog/types";
 
-export function SessionNavigationSettings() {
+export function SessionNavigationSettings({ entry }: { entry?: SettingsEntry }) {
   const preferences = useSessionNavigationPreferences();
   const pollingDescriptionId = useId();
   const backgroundDescriptionId = useId();
@@ -54,6 +58,7 @@ export function SessionNavigationSettings() {
         >
           <Input
             id="session-polling-active-window"
+            data-settings-control={entry && settingsControlId(entry, "pollingWindow")}
             aria-describedby={pollingDescriptionId}
             type="number"
             inputMode="numeric"
@@ -74,6 +79,7 @@ export function SessionNavigationSettings() {
           descriptionId={backgroundDescriptionId}
         >
           <Switch
+            data-settings-control={entry && settingsControlId(entry, "backgroundPolling")}
             aria-label="Deprioritize background and Goal sessions while polling"
             aria-describedby={backgroundDescriptionId}
             checked={preferences.deprioritizeBackgroundSessions}
@@ -99,7 +105,7 @@ export function OpenAtLatestSetting() {
       hint="Scroll to the bottom when switching sessions, including with Poll."
     >
       <Switch
-        aria-label="Scroll to the bottom when opening a session"
+        {...settingsControlProps(OPEN_AT_LATEST_ENTRY, "toggle")}
         checked={preferences.scrollToBottomOnSessionOpen}
         onCheckedChange={(enabled) =>
           writeSessionNavigationPreferences({
@@ -115,12 +121,9 @@ export function OpenAtLatestSetting() {
 export function GoalMarkersSetting() {
   const preferences = useSessionNavigationPreferences();
   return (
-    <SettingRow
-      label="Goal markers"
-      hint="Show Goal outlines and badges in the session list, including Goals managed by the agent."
-    >
+    <SettingRow label={GOAL_MARKERS_ENTRY.label} hint={GOAL_MARKERS_ENTRY.description}>
       <Switch
-        aria-label="Show Goal markers in the session list"
+        {...settingsControlProps(GOAL_MARKERS_ENTRY, "toggle")}
         checked={preferences.showGoalSessionMarkers}
         onCheckedChange={(enabled) =>
           writeSessionNavigationPreferences({ ...preferences, showGoalSessionMarkers: enabled })
@@ -137,12 +140,9 @@ export function MobileSessionTitleSetting() {
 
   return (
     <div data-testid="mobile-session-title-setting">
-      <SettingRow
-        label="Mobile title"
-        hint="Show the current session title on mobile. In the apps, the Server switcher moves into the left sidebar."
-      >
+      <SettingRow label={MOBILE_TITLE_ENTRY.label} hint={MOBILE_TITLE_ENTRY.description}>
         <Switch
-          aria-label="Show session title in the mobile top bar"
+          {...settingsControlProps(MOBILE_TITLE_ENTRY, "toggle")}
           checked={preferences.nativeMobileHeaderMode === "conversation-title"}
           onCheckedChange={(enabled) =>
             writeSessionNavigationPreferences({

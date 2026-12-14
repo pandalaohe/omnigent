@@ -10,7 +10,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
-    SqlConversation,
+    SqlConversationMetadata,
     SqlSessionPeerMessage,
     current_workspace_id,
     uuid_to_bytes,
@@ -23,6 +23,10 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import SessionPeerMessage
 from omnigent.stores.peer_message_store import PeerMessageStore
+
+
+class _PeerReceiverMissing(RuntimeError):
+    """The receiver disappeared before its peer ordering lock was acquired."""
 
 
 def _record_to_entity(row: SqlSessionPeerMessage) -> SessionPeerMessage:
@@ -88,19 +92,19 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
         )
 
     def _lock_receiver(self, session: Session, receiver_id: str) -> None:
-        """Serialize pair admission and claims on the receiver conversation."""
+        """Lock the receiver metadata row, which lives beside the peer records."""
         if self._engine.dialect.name == "sqlite":
             return  # The managed session already began an IMMEDIATE transaction.
         locked_id = session.execute(
-            select(SqlConversation.id)
+            select(SqlConversationMetadata.id)
             .where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == receiver_id,
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == receiver_id,
             )
             .with_for_update()
         ).scalar_one_or_none()
         if locked_id is None:
-            raise RuntimeError("receiver conversation missing for peer ordering lock")
+            raise _PeerReceiverMissing("receiver conversation missing for peer ordering lock")
 
     def _fill_legacy_pair_sequence(
         self, session: Session, sender_id: str, receiver_id: str
@@ -129,38 +133,57 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
     def create(self, record: SessionPeerMessage) -> SessionPeerMessage:
         """Insert a new peer-message record."""
 
-        def write(session: Session) -> SessionPeerMessage:
-            self._lock_receiver(session, record.receiver_session_id)
-            sequence = (
-                self._fill_legacy_pair_sequence(
-                    session, record.sender_session_id, record.receiver_session_id
-                )
-                + 1
-            )
-            row = SqlSessionPeerMessage(
-                id=record.id,
-                sender_session_id=record.sender_session_id,
-                receiver_session_id=record.receiver_session_id,
-                correlation_id=record.correlation_id,
-                ref=record.ref,
-                text=record.text,
-                state=record.state,
-                reason=record.reason,
-                created_at=record.created_at,
-                updated_at=record.updated_at,
-                expires_at=record.expires_at,
-                reply_peer_id=record.reply_peer_id,
-                replied_at=record.replied_at,
-                relay_depth=record.relay_depth,
-                not_before=record.not_before,
-                notice_owed_at=record.notice_owed_at,
-                pair_sequence=sequence,
-            )
-            session.add(row)
-            session.flush()
-            return _record_to_entity(row)
+        return run_write_transaction(
+            self._session_immediate,
+            "insert_peer_message",
+            lambda session: self._insert(session, record, idempotent=False),
+        )
 
-        return run_write_transaction(self._session_immediate, "insert_peer_message", write)
+    def enqueue_in_transaction(self, session: Session, record: SessionPeerMessage) -> None:
+        """Add a pending peer record to its producer's write transaction once."""
+        try:
+            self._insert(session, record, idempotent=True)
+        except _PeerReceiverMissing:
+            # A deleted destination cannot receive the notice. The producer's
+            # own state change can still commit.
+            return
+
+    def _insert(
+        self, session: Session, record: SessionPeerMessage, *, idempotent: bool
+    ) -> SessionPeerMessage:
+        self._lock_receiver(session, record.receiver_session_id)
+        if idempotent:
+            existing = session.get(SqlSessionPeerMessage, (current_workspace_id(), record.id))
+            if existing is not None:
+                return _record_to_entity(existing)
+        sequence = (
+            self._fill_legacy_pair_sequence(
+                session, record.sender_session_id, record.receiver_session_id
+            )
+            + 1
+        )
+        row = SqlSessionPeerMessage(
+            id=record.id,
+            sender_session_id=record.sender_session_id,
+            receiver_session_id=record.receiver_session_id,
+            correlation_id=record.correlation_id,
+            ref=record.ref,
+            text=record.text,
+            state=record.state,
+            reason=record.reason,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            expires_at=record.expires_at,
+            reply_peer_id=record.reply_peer_id,
+            replied_at=record.replied_at,
+            relay_depth=record.relay_depth,
+            not_before=record.not_before,
+            notice_owed_at=record.notice_owed_at,
+            pair_sequence=sequence,
+        )
+        session.add(row)
+        session.flush()
+        return _record_to_entity(row)
 
     def claim_oldest(
         self,

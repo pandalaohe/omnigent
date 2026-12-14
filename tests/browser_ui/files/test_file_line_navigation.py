@@ -258,7 +258,7 @@ def _mock_markdown_files(page: Page, session: BrowserSession, files: dict[str, s
             writes.append(route.request.url)
             route.fulfill(status=503, json={"error": "Workspace offline"})
             return
-        path = route.request.url.split("/filesystem/", 1)[1]
+        path = route.request.url.split("/filesystem/", 1)[1].split("?", 1)[0]
         content = files[path]
         route.fulfill(
             json={
@@ -272,7 +272,10 @@ def _mock_markdown_files(page: Page, session: BrowserSession, files: dict[str, s
         )
 
     for path in files:
-        session.contract.route(f"{environment_url}/filesystem/{path}", serve_file)
+        session.contract.route(
+            re.compile(rf"^{re.escape(environment_url)}/filesystem/{re.escape(path)}(?:\?.*)?$"),
+            serve_file,
+        )
     return writes
 
 
@@ -303,7 +306,7 @@ def _seed_citation_file(
         ),
     )
     seeded_session.contract.route(
-        f"{environment_url}/filesystem/{_FILE_PATH}",
+        re.compile(rf"^{re.escape(environment_url)}/filesystem/{re.escape(_FILE_PATH)}(?:\?.*)?$"),
         lambda route: route.fulfill(
             json={
                 "object": "session.environment.filesystem.file_content",

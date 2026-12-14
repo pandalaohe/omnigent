@@ -3377,6 +3377,7 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "read_skill_file",
         "sys_session_send",
         "sys_session_list",
+        "sys_session_search",
         "sys_session_get_info",
         "sys_session_get_history",
         "sys_session_create",
@@ -3446,7 +3447,14 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         tool
         for tool in full_tools
         if not tool["name"].startswith(
-            ("browser_", "sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
+            (
+                "browser_",
+                "sys_journal_",
+                "sys_workflow_",
+                "memory_",
+                "sys_user_inbox_",
+                "sys_space_",
+            )
         )
         and tool["name"]
         not in (
@@ -3494,9 +3502,10 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     baseline_child = _fit_agy_mcp_catalog(child_headless)
     assert len(child_fitted) == len(baseline_child)
     assert {tool["name"] for tool in child_fitted} == {tool["name"] for tool in baseline_child}
-    # The child headless catalog still fits with room to spare, so the keep-warm tools
-    # survive there; only the full catalog sits at the budget and drops them (above).
-    assert {"sys_keep_warm_read", "sys_keep_warm_update"} <= set(child_by_name)
+    # Adding core sys_session_search fills the 52 KB child headless catalog to capacity too,
+    # so optional settings tools (sys_keep_warm_*) are dropped while core tools survive.
+    assert not child_by_name.keys() & {"sys_keep_warm_read", "sys_keep_warm_update"}
+    assert "sys_session_search" in child_by_name
     assert "sys_agent_list" in child_by_name
     assert "sys_child_checkin" in child_by_name
     assert child_by_name["sys_os_read"]["description"] == ""
@@ -3526,7 +3535,7 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
             tool
             for tool in full_tools
             if not tool["name"].startswith(
-                ("sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
+                ("sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_", "sys_space_")
             )
             and tool["name"]
             not in (
@@ -4791,15 +4800,20 @@ def test_ordered_prompt_blocks_preserve_text_image_text_order() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["example-agent", "agy acp --stdio"])
 async def test_windows_acp_spawn_hides_window_and_keeps_process_group(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str
 ) -> None:
     import subprocess
     from types import SimpleNamespace
 
     from omnigent.inner import acp_executor
 
-    executor = AcpExecutor(AcpAgentConfig(command="example-agent"), cwd=str(tmp_path))
+    executor = AcpExecutor(AcpAgentConfig(command=command), cwd=str(tmp_path))
+    resolved = [r"C:\Program Files\agent\agent.exe", *command.split()[1:]]
+    monkeypatch.setattr(
+        acp_executor, "resolve_windows_command_argv", lambda *_args, **_kwargs: (resolved, {})
+    )
     no_window = 0x08000000
     new_group = 0x00000200
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
@@ -4819,9 +4833,22 @@ async def test_windows_acp_spawn_hides_window_and_keeps_process_group(
     monkeypatch.setattr(executor, "_read_stdout", AsyncMock())
     monkeypatch.setattr(executor, "_read_stderr", AsyncMock())
 
-    await executor._start_process()
+    try:
+        await executor._start_process()
+    finally:
+        executor._cleanup_agy_runtime_temp_dir()
 
     spawn.assert_awaited_once()
+    expected = resolved
+    if command.startswith("agy "):
+        expected = [
+            sys.executable,
+            "-I",
+            "-m",
+            "omnigent.terminals.windows_desktop_launcher",
+            *resolved,
+        ]
+    assert list(spawn.await_args.args) == expected
     kwargs = spawn.await_args.kwargs
     assert kwargs["creationflags"] == no_window | new_group
     assert all(kwargs[name] == asyncio.subprocess.PIPE for name in ("stdin", "stdout", "stderr"))

@@ -1,5 +1,7 @@
 """Auto-rotation settings, context rounds and label inheritance."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,7 +25,11 @@ from omnigent.server.auto_rotation import (
     auto_rotation_for,
     record_auto_rotation_usage,
 )
-from omnigent.server.routes._sessions.orchestration import _persist_external_session_usage
+from omnigent.server.routes._sessions.orchestration import (
+    _persist_external_session_usage,
+    _resolve_attention_hub,
+    configure_relay_auto_rotation,
+)
 from omnigent.server.routes.sessions.routes_succession import _successor_labels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.user_preferences_store import (
@@ -35,6 +41,54 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.routes.test_project_collaboration_routes import _build_app
 from tests.server.test_user_preferences import _preferences_app
+
+
+@pytest.fixture
+def make_relay_app(db_uri, tmp_path, request):
+    def build(name):
+        app = _build_app(db_uri, tmp_path / name)
+        store = app.state.conversation_store
+        request.addfinalizer(lambda: configure_relay_auto_rotation(store, None))
+        return app, store
+
+    return build
+
+
+def test_live_app_provides_relay_attention_fallback(make_relay_app):
+    app, store = make_relay_app("live")
+    hub = app.state.attention_hub = object()
+
+    assert _resolve_attention_hub(store) is hub
+    configure_relay_auto_rotation(store, None)
+    assert _resolve_attention_hub(store) is None
+
+
+def test_relay_registration_releases_app_without_lifespan(make_relay_app):
+    app, store = make_relay_app("discarded")
+    app_ref = weakref.ref(app)
+    state_ref = weakref.ref(app.state)
+
+    del app
+    gc.collect()
+
+    assert app_ref() is None
+    assert state_ref() is None
+    assert _resolve_attention_hub(store) is None
+
+
+def test_collecting_one_relay_app_preserves_the_other_fallback(make_relay_app):
+    discarded, discarded_store = make_relay_app("discarded")
+    discarded.state.attention_hub = object()
+    live, live_store = make_relay_app("live")
+    live_hub = live.state.attention_hub = object()
+    assert _resolve_attention_hub(discarded_store) is discarded.state.attention_hub
+    assert _resolve_attention_hub(live_store) is live_hub
+
+    del discarded
+    gc.collect()
+
+    assert _resolve_attention_hub(discarded_store) is None
+    assert _resolve_attention_hub(live_store) is live_hub
 
 
 def _compact(store, sid):

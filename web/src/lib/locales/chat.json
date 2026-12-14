@@ -1,4 +1,5 @@
 {
   "sending": "Sending {elapsed}",
+  "sendingWaitingForHost": "Waiting for the host to reconnect · {elapsed}",
   "stillSending": "Still sending…"
 }

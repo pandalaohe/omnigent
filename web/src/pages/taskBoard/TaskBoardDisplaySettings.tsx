@@ -5,18 +5,25 @@ import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
+import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { PALETTES, PALETTE_TOKEN_CSS_NAMES } from "@/lib/themePalette";
 import {
   boardDefaults,
   boardViews,
   type BoardPreferenceChange,
   type BoardPreferences,
+  type BoardView,
 } from "./taskBoardPreferences";
 import type { TaskSource } from "./taskBoardData";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { formatDate, t } from "./taskBoardText";
 import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
-import { quotaAccounts } from "./TaskBoardQuota";
+import {
+  moveQuotaOrder,
+  QuotaMoveButtons,
+  quotaAccounts,
+  railEligibleAccounts,
+} from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
 
@@ -149,6 +156,8 @@ export function TaskBoardDisplaySettings({
   accounts: UsageAccountView[];
   hosts?: SystemStatusHost[];
 }) {
+  const usageBoard = useUsageContextPreferences().board;
+  const ordered = quotaAccounts(railEligibleAccounts(accounts, usageBoard), preferences.quotaOrder);
   const pick = (
     key: "lodStation" | "lodPhase" | "boardHours" | "watch",
     options: number[],
@@ -177,29 +186,6 @@ export function TaskBoardDisplaySettings({
         ))}
       </select>
     );
-  const numberSetting = (key: "doneDays" | "doneMin" | "maxUnits", min: number, max: number) => (
-    <Row label={t(`display.${key}`)} hint={t(`display.${key}Hint`)}>
-      <Input
-        key={preferences[key]}
-        type="number"
-        aria-label={t(`display.${key}`)}
-        min={min}
-        max={max}
-        defaultValue={preferences[key]}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur();
-        }}
-        onBlur={({ currentTarget }) => {
-          if (currentTarget.value && currentTarget.validity.valid) {
-            const value = currentTarget.valueAsNumber;
-            if (value !== preferences[key]) update({ [key]: value });
-          } else {
-            currentTarget.value = String(preferences[key]);
-          }
-        }}
-      />
-    </Row>
-  );
   return (
     <section className="tb-display-settings" aria-label={t("display.settings")}>
       <div>
@@ -208,38 +194,16 @@ export function TaskBoardDisplaySettings({
           <Row label={t("display.defaultView")} hint={t("display.nextOpen")}>
             <Segmented
               label={t("display.defaultView")}
-              value={preferences.defaultView}
+              value={
+                (boardViews as readonly string[]).includes(preferences.defaultView)
+                  ? (preferences.defaultView as BoardView)
+                  : "overview"
+              }
               onChange={(defaultView) => update({ defaultView })}
               options={boardViews.map((value) => ({ value, label: t(`view.${value}`) }))}
               className="flex-wrap"
             />
           </Row>
-          <Row label={t("display.defaultMode")} hint={t("display.nextOpen")}>
-            <Segmented
-              label={t("display.defaultMode")}
-              value={preferences.defaultMode === "time" ? "time" : "group"}
-              onChange={(defaultMode) => update({ defaultMode })}
-              options={(["group", "time"] as const).map((value) => ({
-                value,
-                label: t(`routes.${value}`),
-              }))}
-            />
-          </Row>
-        </section>
-        <section>
-          <h2>{t("view.routes")}</h2>
-          <Row label={t("display.lodStation")} hint={t("display.stationHint")}>
-            {pick("lodStation", [1, 2, 3], t("display.days"))}
-          </Row>
-          <Row label={t("display.lodPhase")} hint={t("display.phaseHint")}>
-            {pick("lodPhase", [7, 14, 30], t("display.days"))}
-          </Row>
-          <Row label={t("display.boardHours")} hint={t("display.boardHint")}>
-            {pick("boardHours", [12, 24, 48, 72], t("display.hours"))}
-          </Row>
-          {numberSetting("doneDays", 0, 90)}
-          {numberSetting("doneMin", 0, 50)}
-          {numberSetting("maxUnits", 1, 50)}
         </section>
         <section>
           <h2>{t("display.appearance")}</h2>
@@ -295,6 +259,30 @@ export function TaskBoardDisplaySettings({
         </section>
         <section>
           <h2>{t("view.sessions")}</h2>
+          <Row label={t("display.askPrefixes")} hint={t("display.askPrefixesHint")}>
+            <Input
+              key={preferences.askPrefixes.join(", ")}
+              className="min-w-0"
+              aria-label={t("display.askPrefixes")}
+              defaultValue={preferences.askPrefixes.join(", ")}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+              onBlur={({ currentTarget }) => {
+                const askPrefixes = [
+                  ...new Set(
+                    currentTarget.value
+                      .split(",")
+                      .map((value) => value.trim().slice(0, 80))
+                      .filter(Boolean),
+                  ),
+                ].slice(0, 10);
+                currentTarget.value = askPrefixes.join(", ");
+                if (currentTarget.value !== preferences.askPrefixes.join(", "))
+                  update({ askPrefixes });
+              }}
+            />
+          </Row>
           <Row label={t("display.replyTier")} hint={t("display.replyTierHint")}>
             <Switch
               aria-label={t("display.replyTier")}
@@ -306,34 +294,38 @@ export function TaskBoardDisplaySettings({
         <PersonalAttentionSettingsSection />
         <section>
           <h2>{t("band.quota")}</h2>
-          <Row label={t("display.pins")} hint={t("display.pinsHint")}>
-            <div className="tb-setting-chips">
-              {quotaAccounts(accounts, []).map((account) => {
-                const pinned = preferences.pinnedQuota.includes(account.id);
-                return (
-                  <button
-                    type="button"
-                    key={account.id}
-                    aria-pressed={pinned}
-                    disabled={!pinned && preferences.pinnedQuota.length >= 4}
-                    onClick={() =>
-                      update({
-                        pinnedQuota: pinned
-                          ? preferences.pinnedQuota.filter((id) => id !== account.id)
-                          : [...preferences.pinnedQuota, account.id],
-                      })
-                    }
-                  >
+          <Row label={t("display.quotaOrder")} hint={t("display.quotaOrderHint")}>
+            {ordered.length ? (
+              <ol className="tb-quota-order" aria-label={t("display.quotaOrder")}>
+                {ordered.map((account, index) => (
+                  <li key={account.id}>
                     <BoardIdentityMark
                       id={account.id}
                       label={account.display_name}
                       product={account.product}
                     />
-                    {account.display_name}
-                  </button>
-                );
-              })}
-            </div>
+                    <span>{account.display_name}</span>
+                    <QuotaMoveButtons
+                      name={account.display_name}
+                      first={index === 0}
+                      last={index === ordered.length - 1}
+                      onMove={(step) =>
+                        update({
+                          quotaOrder: moveQuotaOrder(
+                            preferences.quotaOrder,
+                            ordered.map((item) => item.id),
+                            account.id,
+                            step,
+                          ),
+                        })
+                      }
+                    />
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <span>{t("quota.empty")}</span>
+            )}
           </Row>
           <Row label={t("display.watch")} hint={t("display.watchHint")}>
             {pick("watch", [60, 70, 75, 80, 85, 90], "%")}

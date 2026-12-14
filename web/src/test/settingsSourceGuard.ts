@@ -831,7 +831,7 @@ class SettingsSourceGuard {
     name: string,
   ): Context {
     const entryExpression = attributeExpression(element, "entry");
-    const owner = entryExpression ? this.entryOwner(entryExpression) : undefined;
+    const owner = entryExpression ? this.regionOwner(entryExpression) : undefined;
     const regionName = stringAttribute(element, "region");
     const members = ownerEntries(owner);
     const declarations = members.map((member) =>
@@ -2136,6 +2136,26 @@ class SettingsSourceGuard {
       (property) => type.getProperty(property) !== undefined,
     );
     return isEntry ? {} : undefined;
+  }
+
+  /** The possible entries of a region whose owner is supplied by a shared row's caller. */
+  private regionOwner(expression: ts.Expression): Owner | undefined {
+    const owner = this.entryOwner(expression);
+    if (owner?.entry || !this.isParameterValue(expression)) return owner;
+    const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(expression));
+    const id = type.getProperty("id");
+    if (!id) return undefined;
+    const ids = this.checker.getTypeOfSymbolAtLocation(id, expression);
+    const members = ids.isUnion() ? ids.types : [ids];
+    const catalog = [
+      ...this.input.catalog.values(),
+      ...[...(this.input.families?.values() ?? [])].flatMap((family) => [...family.values()]),
+    ];
+    const entries = members.map((member) =>
+      member.isStringLiteral() ? catalog.find((entry) => entry.id === member.value) : undefined,
+    );
+    if (entries.length === 0 || !entries.every((entry) => entry !== undefined)) return undefined;
+    return { entry: entries[0], family: entries };
   }
 
   /**

@@ -4,7 +4,11 @@ import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
 import { useShortcutPageGroups } from "@/components/KeyboardShortcutsDialog";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { effectiveShortcutPageGroups, mergedChordMatcher } from "@/pages/settings/mergedShortcuts";
+import {
+  buildMergedShortcutGroups,
+  effectiveShortcutPageGroups,
+  mergedChordMatcher,
+} from "@/pages/settings/mergedShortcuts";
 import { SETTINGS_ENTRIES } from "@/pages/settings/search/catalog";
 import {
   type SettingsSearchMatcher,
@@ -12,7 +16,10 @@ import {
   settingsSearchTargets,
   textMatcher,
 } from "@/pages/settings/search/settingsSearchIndex";
-import { shortcutSettingsEntries } from "@/pages/settings/search/shortcutEntries";
+import {
+  editableShortcutSettingsEntry,
+  shortcutSettingsEntries,
+} from "@/pages/settings/search/shortcutEntries";
 import { useSettingsAvailability } from "@/pages/settings/search/useSettingsAvailability";
 import { currentShortcutEnvironment, type ShortcutId } from "@/lib/shortcuts/registry";
 import type { ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
@@ -49,6 +56,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
   const mac = environment.mac;
   const native = environment.native;
   const desktopMenu = environment.desktopMenu;
+  const goMenu = environment.goMenu;
   const submitWithModEnter = environment.submitWithModEnter;
   return useMemo(() => {
     void shortcutsVersion;
@@ -62,14 +70,21 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
       const harness = entry.harness;
       return harness === undefined || !curatedOut.has(harness);
     });
-    const resolvedEnvironment = { mac, native, desktopMenu, submitWithModEnter };
+    const resolvedEnvironment = { mac, native, desktopMenu, goMenu, submitWithModEnter };
     const defaultContext = { submitWithModEnter, nativeShell: native };
     const mergedPageGroups = effectiveShortcutPageGroups(shortcutGroups, {
       environment: resolvedEnvironment,
       defaultContext,
     });
+    const forkOnlyEntries = buildMergedShortcutGroups(shortcutGroups).flatMap((group) =>
+      group.items.flatMap((item) =>
+        item.kind === "editable" && item.shortcutId === undefined
+          ? [editableShortcutSettingsEntry(item.actionId, group.label)]
+          : [],
+      ),
+    );
     const targets = settingsSearchTargets(
-      [...entries, ...shortcutSettingsEntries(mergedPageGroups)],
+      [...entries, ...shortcutSettingsEntries(mergedPageGroups), ...forkOnlyEntries],
       [...sections.values()].map((item) => ({ id: item.id, label: item.label })),
       availability,
     );
@@ -91,6 +106,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
     mac,
     native,
     desktopMenu,
+    goMenu,
     submitWithModEnter,
   ]);
 }

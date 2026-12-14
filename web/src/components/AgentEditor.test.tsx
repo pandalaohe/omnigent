@@ -18,7 +18,8 @@ vi.mock("@/lib/customAgentsApi", () => ({
   updateCustomAgent: mocks.updateCustomAgent,
 }));
 
-vi.mock("@/lib/agentLabels", () => ({
+vi.mock("@/lib/agentLabels", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   BRAIN_HARNESS_LABELS: { "claude-sdk": "Claude SDK" },
   useBrainHarnessLabels: () => ({ "claude-sdk": "Claude SDK" }),
   fetchHarnessCatalog: vi.fn().mockResolvedValue({}),

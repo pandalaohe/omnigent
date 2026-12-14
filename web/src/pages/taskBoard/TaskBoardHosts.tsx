@@ -1,125 +1,49 @@
-import type { SystemStatusHost } from "@/hooks/useSystemStatus";
-import { BoardMeter } from "./TaskBoardQuota";
-import { FixedPane } from "./BoardPane";
-import { hostLabel } from "./boardTags";
-import { useBoardPreferences } from "./taskBoardPreferences";
-import { formatNumber, t } from "./taskBoardText";
+import type { SystemHostLoadBasis, SystemStatusHost } from "@/hooks/useSystemStatus";
 
-export function hostReading(host: SystemStatusHost) {
-  const load = host.state === "online" && host.level !== "unknown" ? host.load_per_core : null;
-  const heavy = host.lines?.heavy;
-  const ratio = load != null && heavy != null && heavy > 0 ? load / heavy : null;
-  return { load, heavy, ratio, memory: host.mem_pct ?? null };
+export type HostDisplayLevel =
+  "spare" | "normal" | "heavy_hold" | "new_session_hold" | "unknown" | "offline";
+
+export interface HostReading {
+  basis: SystemHostLoadBasis;
+  load: number | null;
+  cpu: number | null;
+  heavy: number | null;
+  newSession: number | null;
+  ratio: number | null;
+  memory: number | null;
+  gpu: number | null;
+  level: HostDisplayLevel;
 }
+
+export function hostReading(host: SystemStatusHost): HostReading {
+  const cpu60s = host.cpu_pct?.["60s"] ?? host.last_snapshot?.machine.cpu_pct_60s ?? null;
+  const basis: SystemHostLoadBasis =
+    host.level_basis === "cpu" || (host.load_per_core == null && cpu60s != null) ? "cpu" : "load";
+  const online = host.state === "online";
+  const readable = online && host.level !== "unknown";
+  const load = readable && basis === "load" ? (host.load_per_core ?? null) : null;
+  const cpu = online ? cpu60s : null;
+  const lines = basis === "cpu" ? host.cpu_lines : host.lines;
+  const heavy = lines?.heavy ?? null;
+  const newSession = lines?.new_session ?? null;
+  const primaryValue = basis === "cpu" ? (readable ? cpu : null) : load;
+  const ratio = primaryValue != null && heavy != null && heavy > 0 ? primaryValue / heavy : null;
+  const level: HostDisplayLevel = !online
+    ? "offline"
+    : (host.level ?? (ratio != null ? (ratio >= 1 ? "heavy_hold" : "spare") : "unknown"));
+  return {
+    basis,
+    load,
+    cpu,
+    heavy,
+    newSession,
+    ratio,
+    memory: host.mem_pct ?? null,
+    gpu: host.gpu?.util_pct ?? null,
+    level,
+  };
+}
+
 export function rankedHosts(hosts: SystemStatusHost[]) {
   return [...hosts].sort((a, b) => (hostReading(b).ratio ?? -1) - (hostReading(a).ratio ?? -1));
-}
-function HostLoad({ host }: { host: SystemStatusHost }) {
-  const reading = hostReading(host);
-  return reading.ratio == null ? (
-    <small>{t(host.state === "offline" ? "hosts.offline" : "quota.unknown")}</small>
-  ) : (
-    <BoardMeter value={reading.ratio * 100} warm={reading.ratio >= 0.7} hot={reading.ratio >= 1} />
-  );
-}
-export function TaskBoardHostsBand({
-  hosts,
-  onOpen,
-  loading,
-  failed,
-  retry,
-}: {
-  hosts: SystemStatusHost[];
-  onOpen: () => void;
-  loading: boolean;
-  failed: boolean;
-  retry: () => void;
-}) {
-  const [{ hostAliases }] = useBoardPreferences();
-  const worst = rankedHosts(hosts).slice(0, 2);
-  return (
-    <section className="tb-host-band" aria-label={t("band.hosts")}>
-      <h2>
-        {t("band.hosts")}
-        {hosts.length > 2 && (
-          <button type="button" onClick={onOpen} title={t("band.moreHosts.help")}>
-            {t("band.moreHosts", { count: hosts.length - 2 })}
-          </button>
-        )}
-      </h2>
-      {failed ? (
-        <button type="button" onClick={retry}>
-          {t("band.retryFailure", { message: t("hosts.failed"), retry: t("board.retry") })}
-        </button>
-      ) : !hosts.length ? (
-        <p className="tb-band-empty">{t(loading ? "board.loading" : "display.noHosts")}</p>
-      ) : (
-        <button type="button" className="tb-hostbox" onClick={onOpen}>
-          {worst.map((host) => {
-            const { load, heavy, memory } = hostReading(host);
-            return (
-              <span
-                key={host.host_id}
-                title={t("hosts.hover", {
-                  name: host.name,
-                  load: load == null ? t("quota.unknown") : formatNumber(load),
-                  heavy: heavy == null ? t("quota.unknown") : formatNumber(heavy),
-                  memory: memory == null ? t("quota.unknown") : formatNumber(memory),
-                })}
-              >
-                <b title={host.name}>
-                  {hostLabel({ id: host.host_id, name: host.name }, hostAliases)}
-                </b>
-                <HostLoad host={host} />
-              </span>
-            );
-          })}
-        </button>
-      )}
-    </section>
-  );
-}
-export function TaskBoardHostsPanel({ hosts }: { hosts: SystemStatusHost[] }) {
-  const [{ hostAliases }] = useBoardPreferences();
-  return (
-    <div className="tb-resource-panel">
-      <p>
-        {t("hosts.panelHint", {
-          count: hosts.filter((host) => (hostReading(host).ratio ?? 0) >= 0.7).length,
-          total: hosts.length,
-        })}
-      </p>
-      <FixedPane label={t("band.hosts")}>
-        <div className="tb-host-grid">
-          {hosts.map((host) => {
-            const { load, heavy, memory } = hostReading(host);
-            return (
-              <article key={host.host_id}>
-                <h3 title={host.name}>
-                  {hostLabel({ id: host.host_id, name: host.name }, hostAliases)}
-                </h3>
-                <div className="tb-host-load">
-                  <b>
-                    {load == null
-                      ? t(host.state === "offline" ? "hosts.offline" : "quota.unknown")
-                      : formatNumber(load)}
-                  </b>
-                  <small>
-                    {heavy != null && t("hosts.perCore", { threshold: formatNumber(heavy) })}
-                  </small>
-                </div>
-                <HostLoad host={host} />
-                <small>
-                  {t("hosts.resources", {
-                    cores: host.cpu_count ?? t("quota.unknown"),
-                    memory: memory == null ? t("quota.unknown") : formatNumber(memory),
-                  })}
-                </small>
-              </article>
-            );
-          })}
-        </div>
-      </FixedPane>
-    </div>
-  );
 }

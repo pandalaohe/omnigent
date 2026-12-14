@@ -661,7 +661,7 @@ export const ComposerHarnessTrigger = forwardRef<
     alert?: boolean;
     effort?: string;
     /** Current rung and ladder size; stays visible when the text collapses. */
-    effortLevel?: { level: number; total: number; title?: string };
+    effortLevel?: { level: number; total: number; title?: string; inherited?: boolean };
     icon?: ReactNode;
     testIdPrefix?: string;
     labelClassName?: string;
@@ -751,6 +751,7 @@ export const ComposerHarnessTrigger = forwardRef<
           <LevelGlyph
             level={effortLevel.level}
             total={effortLevel.total}
+            inherited={effortLevel.inherited}
             title={effortLevel.title ?? (effort ? `Effort: ${effort}` : "Effort: Default")}
           />
         </span>

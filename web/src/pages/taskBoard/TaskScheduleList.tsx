@@ -5,13 +5,16 @@ import { Button } from "@/components/ui/button";
 import { attentionHubAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  formatActorName,
   formatAttentionError,
   mergeScheduleItems,
+  recordReminderReceipt,
   suggestScheduleMerges,
   useAttentionSettings,
   useInvalidateAttention,
   useUnifiedSchedule,
   type MergeSuggestionEntry,
+  type ReminderReceiptStatus,
   type UnifiedScheduleItem,
 } from "./taskAttentionApi";
 import { formatDate, t } from "./taskBoardText";
@@ -126,6 +129,37 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
     }
   };
 
+  const handleReceipt = async (item: UnifiedScheduleItem, receiptStatus: ReminderReceiptStatus) => {
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const payload =
+        item.origin === "attention_delivery"
+          ? {
+              delivery_id: item.id,
+              ...(item.reminder_id ? { reminder_id: item.reminder_id } : {}),
+              status: receiptStatus,
+              ...(receiptStatus === "snoozed" ? { snooze_minutes: 60 } : {}),
+            }
+          : {
+              reminder_id: item.id,
+              ...(item.last_receipt?.delivery_id
+                ? { delivery_id: item.last_receipt.delivery_id }
+                : {}),
+              status: receiptStatus,
+              ...(receiptStatus === "snoozed" ? { snooze_minutes: 60 } : {}),
+            };
+      await recordReminderReceipt(payload);
+      invalidate(item.ref ?? undefined);
+      setStatus(t("attn.reminders.receipt.saved"));
+    } catch (err) {
+      setError(formatAttentionError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section className="tb-sched-sec" aria-label={t("attn.schedule.nextUp")}>
       <div className="tb-sched-head">
@@ -150,11 +184,78 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
           <tbody>
             {items.slice(0, 12).map((item) => {
               const stateKey = itemStateKey(item, windowMinutes);
+              const receipt = item.receipt ?? item.last_receipt;
+              const supportsReceipt =
+                item.origin === "attention_reminder" ||
+                (item.origin === "attention_delivery" &&
+                  (item.kind === "reminder" || item.kind === "condition"));
               return (
                 <tr key={`${item.origin}:${item.id}`}>
                   <td className="tb-sched-time">{formatFireTime(item.next_fire_at)}</td>
                   <td className="tb-sched-kind">{t(`attn.schedule.kind.${item.kind}`)}</td>
-                  <td title={item.text}>{item.text}</td>
+                  <td title={item.text}>
+                    <div>{item.text}</div>
+                    {(item.action && item.action !== "custom") || item.channel || receipt ? (
+                      <div className="tb-sched-meta">
+                        {item.action && item.action !== "custom" && (
+                          <span className="tb-attn-rem-pill action">
+                            {t(`attn.reminders.action.${item.action}`)}
+                          </span>
+                        )}
+                        {item.channel && (
+                          <span className="tb-attn-rem-pill">
+                            {t(`attn.reminders.channel.${item.channel}`)}
+                          </span>
+                        )}
+                        {receipt && (
+                          <span
+                            className={`tb-attn-rcpt ${receipt.status}`}
+                            title={[
+                              receipt.actor
+                                ? formatActorName(receipt.actor, t("attn.actor.you"))
+                                : "",
+                              receipt.note ?? "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          >
+                            {t(`attn.reminders.receipt.${receipt.status}`)}
+                          </span>
+                        )}
+                      </div>
+                    ) : null}
+                    {supportsReceipt && (
+                      <div className="tb-sched-rcpt-actions">
+                        <button
+                          type="button"
+                          className="tb-sched-mini-btn"
+                          disabled={busy}
+                          aria-label={t("attn.reminders.receipt.markSeen")}
+                          onClick={() => void handleReceipt(item, "seen")}
+                        >
+                          {t("attn.reminders.receipt.seen")}
+                        </button>
+                        <button
+                          type="button"
+                          className="tb-sched-mini-btn"
+                          disabled={busy}
+                          aria-label={t("attn.reminders.receipt.markDone")}
+                          onClick={() => void handleReceipt(item, "done")}
+                        >
+                          {t("attn.reminders.receipt.done")}
+                        </button>
+                        <button
+                          type="button"
+                          className="tb-sched-mini-btn"
+                          disabled={busy}
+                          aria-label={t("attn.reminders.receipt.snooze1h")}
+                          onClick={() => void handleReceipt(item, "snoozed")}
+                        >
+                          {t("attn.reminders.receipt.snoozeShort")}
+                        </button>
+                      </div>
+                    )}
+                  </td>
                   <td className={`tb-sched-state ${stateKey}`}>
                     {t(`attn.schedule.state.${stateKey}`)}
                   </td>

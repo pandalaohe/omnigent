@@ -26,13 +26,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, MessageData
 from omnigent.entities.session_journal import (
     JOURNAL_PAGE_MAX,
     InvalidJournalEntryError,
@@ -41,6 +41,8 @@ from omnigent.entities.session_journal import (
     JournalEntryTooLargeError,
     JournalFullError,
     StepNotReadyError,
+    is_cleared_plan,
+    normalize_content,
     normalize_description,
     normalize_status,
     normalize_step_id,
@@ -78,6 +80,7 @@ from omnigent.server.schemas import (
     SessionJournalInputRequest,
     SessionJournalInputRequested,
     SessionJournalPage,
+    SessionTodosEvent,
 )
 from omnigent.server.session_provenance import session_provenance
 from omnigent.server.workflow_telemetry import log_journal_entry
@@ -97,6 +100,22 @@ _OMNIGENT_KINDS = frozenset({"dispatch", "dispatch_result", "plan_status"})
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows
 _stores: dict[str, SessionJournalStore] = {}
 _stores_lock = threading.Lock()
+
+
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return set(_stores)
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget the matching store, optionally checking it before removing it."""
+    with _stores_lock:
+        store = _stores.get(database_uri)
+        if predicate is None or (store is not None and predicate(store)):
+            _stores.pop(database_uri, None)
 
 
 class WorkflowNotFoundError(OmnigentError):
@@ -376,6 +395,15 @@ async def _observe_entry(
             store.list_entries, session_id, kind="plan", order="desc", after=entry.id, limit=1
         )
         earlier_plan = page.entries[0] if page.entries else None
+        if appended.created and appended.cleared_todos:
+            session_stream.publish(
+                session_id,
+                SessionTodosEvent(
+                    type="session.todos",
+                    conversation_id=session_id,
+                    todos=[],
+                ).model_dump(),
+            )
         if appended.created:
             await asyncio.to_thread(
                 log_journal_entry,
@@ -524,11 +552,28 @@ def create_session_journal_router(
         user_id: str | None,
         workflow_id: str | None = None,
         start_run: bool = True,
+        require_plan_id: str | None = None,
     ) -> JournalEntry:
         store = _store()
         if kind == "status" and content.get("status") == "needs_input":
             await asyncio.to_thread(_require_attended_session, conversation_store, session)
         with _journal_errors():
+            if kind == "status" and content.get("message_id") is not None:
+                # Only a persisted, visible message of this session can be a wait anchor.
+                content = normalize_content(kind, content)
+                anchor = content["message_id"]
+                item = None
+                if (
+                    isinstance(anchor, str)
+                    and len(anchor) == 32
+                    and all(c in "0123456789abcdef" for c in anchor)
+                ):
+                    item = await asyncio.to_thread(conversation_store.get_item, session.id, anchor)
+                if item is None or not isinstance(item.data, MessageData) or item.data.is_meta:
+                    raise InvalidJournalEntryError(
+                        "message_id must identify a visible message in this session"
+                    )
+
             appended = await asyncio.to_thread(
                 lambda: store.append(
                     session.id,
@@ -539,6 +584,7 @@ def create_session_journal_router(
                     scheduled_task_run_id=_run_id(session),
                     workflow_id=workflow_id,
                     start_run=start_run,
+                    require_plan_id=require_plan_id,
                 )
             )
         await _observe_entry(conversation_store, store, session, appended, user_id=user_id)
@@ -550,12 +596,25 @@ def create_session_journal_router(
     ) -> SessionJournalEntry:
         """Append an entry written by the session's agent; only its runner calls this."""
         session = await _agent_session(request, session_id)
-        if body.kind == "plan" and set(body.content) - {"description"} != {"name", "steps"}:
-            # Only the server can attribute a plan to a saved workflow snapshot.
-            raise OmnigentError(
-                "invalid_entry: a plan's content has name and steps, and optionally description",
-                code=ErrorCode.INVALID_INPUT,
-            )
+        if body.kind == "plan":
+            if "clear" in body.content:
+                if body.content != {"clear": True}:
+                    raise OmnigentError(
+                        "invalid_entry: clearing a plan takes only clear=true",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                if body.workflow_id is not None:
+                    raise OmnigentError(
+                        "invalid_entry: a cleared plan cannot name a workflow",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+            elif set(body.content) - {"description"} != {"name", "steps"}:
+                # Only the server can attribute a plan to a saved workflow snapshot.
+                raise OmnigentError(
+                    "invalid_entry: a plan's content has name and steps, "
+                    "and optionally description",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         description = body.content.get("description") if body.kind == "plan" else None
         if isinstance(description, str) and description.strip():
             await asyncio.to_thread(_check_proposed_description, conversation_store, description)
@@ -610,10 +669,10 @@ def create_session_journal_router(
             (item for item in (plan.content["steps"] if plan else []) if item["id"] == step),
             None,
         )
-        if task is None:
+        if plan is None or is_cleared_plan(plan.content) or task is None:
             raise OmnigentError(
                 "invalid_input: the session has no plan; write one first"
-                if plan is None
+                if plan is None or is_cleared_plan(plan.content)
                 else f"invalid_input: step {step!r} isn't in the current plan",
                 code=ErrorCode.INVALID_INPUT,
             )
@@ -624,7 +683,18 @@ def create_session_journal_router(
             idempotency_key=body.idempotency_key,
             step=step,
             user_id=get_user_id(request, auth_provider),
+            require_plan_id=plan.id,
         )
+        # Re-check before publishing the prompt so a clear landing right after the
+        # append never surfaces an orphaned question in the chat or Inbox.
+        current = await asyncio.to_thread(_store().current_plan, session.id)
+        if current is None or is_cleared_plan(current.content) or current.id != plan.id:
+            raise OmnigentError(
+                "invalid_entry: the session has no plan; write one first"
+                if current is None or is_cleared_plan(current.content)
+                else "invalid_entry: the current plan changed before input was requested",
+                code=ErrorCode.INVALID_INPUT,
+            )
         elicitation_id = workflow_elicitation_id(session.id, body.idempotency_key)
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
@@ -635,6 +705,7 @@ def create_session_journal_router(
                 phase="workflow_request_input",
                 ask_user_question=question_form(questions),
                 journal_step=step,
+                journal_entry_id=entry.id,
             ),
         ).model_dump()
         # Through the session stream, so the pending index puts it in the Inbox.

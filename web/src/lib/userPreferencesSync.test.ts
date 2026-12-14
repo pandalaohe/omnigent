@@ -10,6 +10,7 @@ import {
   collectLocalUserPreferences,
   initializeUserPreferencesSync,
   isUserPreferenceNamespaceDirty,
+  readLegacyCallingDefaultsDrafts,
   queueUserPreferencePatch,
   queueAcknowledgedUserPreferencePatch,
   deactivateUserPreferencesSync,
@@ -1696,6 +1697,29 @@ describe("user preference synchronization", () => {
     expect(JSON.parse(localStorage.getItem("omnigent:calling-last") ?? "null")).toEqual({
       enabled: false,
     });
+  });
+
+  it("keeps a legacy offline calling-default draft without replaying over the server", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    const server = { "host-1": { codex: { model: "current-model" } } };
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { calling_defaults: server } },
+      fetcher,
+      "alice",
+    );
+    const draft = { "host-1": { codex: { model: "older-model", effort: "high" } } };
+    queueUserPreferencePatch("calling_defaults", draft);
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { calling_defaults: server } },
+      fetcher,
+      "alice",
+    );
+    await vi.runOnlyPendingTimersAsync();
+    expect(readLegacyCallingDefaultsDrafts()).toEqual([draft]);
+    expect(isUserPreferenceNamespaceDirty("calling_defaults")).toBe(false);
+    expect(JSON.parse(localStorage.getItem("omnigent:calling-defaults") ?? "null")).toEqual(server);
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("patches and hydrates the keep-warm namespace", async () => {

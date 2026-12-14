@@ -30,6 +30,8 @@ import {
 } from "./sessionDefaultModes";
 
 import { queueUserPreferencePatch } from "./userPreferencesSync";
+import { authenticatedFetch, captureIdentityFence } from "./identity";
+import { apiErrorFromResponse } from "./sessionsApi";
 
 const CALLING_DEFAULTS_STORAGE_KEY = "omnigent:calling-defaults";
 const CALLING_DEFAULTS_CHANGED_EVENT = "omnigent:calling-defaults-changed";
@@ -331,6 +333,63 @@ export function callingDefaultsPatch(
   return Object.fromEntries(
     Object.entries(after).filter(([host, value]) => !sameCallingHost(before[host], value)),
   );
+}
+
+/** Commit only changed leaves, comparing the editor's baseline with the current account. */
+export async function saveCallingDefaults(
+  before: CallingDefaultsTable,
+  after: CallingDefaultsTable,
+): Promise<void> {
+  const changes: {
+    host_id: string;
+    harness: string;
+    fields: Record<string, string | boolean | null>;
+  }[] = [];
+  for (const host of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    for (const harness of new Set([
+      ...Object.keys(before[host] ?? {}),
+      ...Object.keys(after[host] ?? {}),
+    ])) {
+      const fields: Record<string, string | boolean | null> = {};
+      for (const field of ["model", "effort", "speed", "permission", "host_wins"] as const) {
+        if (before[host]?.[harness]?.[field] !== after[host]?.[harness]?.[field]) {
+          fields[field] = after[host]?.[harness]?.[field] ?? null;
+        }
+      }
+      if (Object.keys(fields).length) changes.push({ host_id: host, harness, fields });
+    }
+  }
+  if (!changes.length) return;
+  const isCurrent = captureIdentityFence();
+  const requireCurrent = () => {
+    if (!isCurrent()) throw new Error("Account connection changed. Reopen settings.");
+  };
+  const read = await authenticatedFetch("/v1/me/calling-defaults");
+  if (!read.ok) throw await apiErrorFromResponse(read);
+  const current = (await read.json()) as { settings: CallingDefaultsTable; revision: string };
+  requireCurrent();
+  for (const change of changes) {
+    const old = before[change.host_id]?.[change.harness];
+    const live = current.settings[change.host_id]?.[change.harness];
+    if (
+      Object.keys(change.fields).some(
+        (field) =>
+          old?.[field as keyof CallingDefaultEntry] !== live?.[field as keyof CallingDefaultEntry],
+      )
+    ) {
+      storeObject(CALLING_DEFAULTS_STORAGE_KEY, CALLING_DEFAULTS_CHANGED_EVENT, current.settings);
+      throw new Error("Calling defaults changed. Review the refreshed values and try again.");
+    }
+  }
+  const saved = await authenticatedFetch("/v1/me/calling-defaults/batch", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expected_revision: current.revision, patches: changes }),
+  });
+  if (!saved.ok) throw await apiErrorFromResponse(saved);
+  const result = (await saved.json()) as { settings: CallingDefaultsTable };
+  requireCurrent();
+  storeObject(CALLING_DEFAULTS_STORAGE_KEY, CALLING_DEFAULTS_CHANGED_EVENT, result.settings);
 }
 
 export function callingLevelKeys(at: LayeredLevel): [string, string] {

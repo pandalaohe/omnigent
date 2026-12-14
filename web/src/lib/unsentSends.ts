@@ -1,6 +1,7 @@
 // Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage.
 // The server can hold a POST for minutes (a sandbox launch or wake) without persisting
 // it, and the queue lives in memory, so a reload would otherwise lose the text.
+import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
 
 export interface UnsentSend {
@@ -15,6 +16,8 @@ export interface UnsentSend {
   /** Native message POST started. A reload still needs its delivery verdict. */
   awaitingDelivery?: true;
   deliveryDeadline?: number;
+  nativeSendStartedAtMs?: number;
+  nativePendingId?: string;
   deliveryRefused?: true;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
@@ -29,6 +32,7 @@ export interface RestoredSend {
   sentReplyDraft?: StoredReplyDraft;
   viewingDismissed?: boolean;
   nativeDelivery?: "unconfirmed" | "refused";
+  nativePendingId?: string;
   /** The sender, as on {@link UnsentSend}. */
   authorId: string;
 }
@@ -36,18 +40,6 @@ export interface RestoredSend {
 const UNSENT_SENDS_KEY = "omnigent.unsentSends";
 const QUEUED_SENDS_KEY = "omnigent.queuedSends";
 const RESTORED_SENDS_KEY = "omnigent.restoredSends";
-
-// A page that is going away aborts its open sends, and their cleanup still runs
-// as it unloads; keep their records for the next page instead.
-let pageHiding = false;
-if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", () => {
-    pageHiding = true;
-  });
-  window.addEventListener("pageshow", () => {
-    pageHiding = false;
-  });
-}
 
 function parseViewingFields(
   entry: object,
@@ -67,16 +59,23 @@ function parseViewingFields(
     ...(typeof viewingDismissed === "boolean" ? { viewingDismissed } : {}),
   };
 }
-
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId, awaitingDelivery, deliveryDeadline, deliveryRefused } = entry as {
+  const {
+    stableId,
+    authorId,
+    awaitingDelivery,
+    deliveryDeadline,
+    deliveryRefused,
+    nativeSendStartedAtMs,
+  } = entry as {
     stableId?: unknown;
     authorId?: unknown;
     awaitingDelivery?: unknown;
     deliveryDeadline?: unknown;
     deliveryRefused?: unknown;
+    nativeSendStartedAtMs?: unknown;
   };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
@@ -85,11 +84,15 @@ function parseSend(entry: unknown): UnsentSend | null {
     stableId,
     authorId,
     ...parseViewingFields(entry),
+    ...parseNativePendingId(entry),
     ...(awaitingDelivery === true ? { awaitingDelivery: true } : {}),
     ...(typeof deliveryDeadline === "number" && Number.isFinite(deliveryDeadline)
       ? { deliveryDeadline }
       : {}),
     ...(deliveryRefused === true ? { deliveryRefused: true } : {}),
+    ...(typeof nativeSendStartedAtMs === "number" && Number.isFinite(nativeSendStartedAtMs)
+      ? { nativeSendStartedAtMs }
+      : {}),
   };
 }
 
@@ -107,8 +110,15 @@ function parseRestored(entry: unknown): RestoredSend | null {
     stableId,
     authorId,
     ...parseViewingFields(entry),
+    ...parseNativePendingId(entry),
     ...(nativeDelivery === "unconfirmed" || nativeDelivery === "refused" ? { nativeDelivery } : {}),
   };
+}
+
+function parseNativePendingId(entry: object): Pick<UnsentSend, "nativePendingId"> {
+  return "nativePendingId" in entry && typeof entry.nativePendingId === "string"
+    ? { nativePendingId: entry.nativePendingId }
+    : {};
 }
 
 function parseQueue(entry: unknown): UnsentSend[] | null {
@@ -158,7 +168,8 @@ export function rememberUnsentSend(conversationId: string, send: UnsentSend): vo
 
 /** Drop only the send that settled. Other messages may still be uploading. */
 export function forgetUnsentSend(conversationId: string, stableId: string): void {
-  if (pageHiding) return;
+  // A page going away aborts its open sends; their records stay for the next page.
+  if (isPageHiding()) return;
   const records = read(UNSENT_SENDS_KEY, parseUnsentSends);
   const sends = records[conversationId];
   if (!sends?.some((send) => send.stableId === stableId)) return;
@@ -183,7 +194,7 @@ export function peekUnsentSend(conversationId: string): UnsentSend | null {
 
 /** Record the messages a session's queue holds, in order; an empty list clears it. */
 export function rememberQueuedSends(conversationId: string, sends: UnsentSend[]): void {
-  if (pageHiding) return;
+  if (isPageHiding()) return;
   const queues = Object.entries(read(QUEUED_SENDS_KEY, parseQueue));
   const others = queues.filter(([id]) => id !== conversationId);
   write(

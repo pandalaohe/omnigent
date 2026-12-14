@@ -1,8 +1,10 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type CSSProperties, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronRightIcon,
   FolderIcon,
   FolderOpenIcon,
+  FolderPlusIcon,
   GitBranchIcon,
   PlusIcon,
   SmilePlusIcon,
@@ -30,7 +32,6 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ProjectIconPicker } from "@/components/ProjectIconPicker";
 import { useCreateProject, useProjects } from "@/hooks/useConversations";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/sessionsApi";
 import { listProjects } from "@/lib/projectsApi";
 import { restoreProjectWithNotice } from "@/components/ArchiveProjectDialog";
@@ -45,12 +46,17 @@ import {
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import { setFactoryEnabled } from "@/lib/factoryApi";
+import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
+import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
+import type { PaletteCommand } from "@/store/paletteCommands";
+
+import { useQuickPickPaletteCommands } from "./screenCommands/useQuickPickPaletteCommands";
 
 interface WorkspaceSelection {
   hostId: string;
@@ -178,6 +184,8 @@ function friendlyCloneError(error: unknown): string {
   return "The repository couldn’t be cloned. Check the details and try again.";
 }
 
+const NO_COMMANDS: PaletteCommand[] = [];
+
 /**
  * "New project" control in the Projects group header. Opens a dialog that
  * creates an EMPTY first-class project (`POST /v1/projects`) — the capability
@@ -188,17 +196,23 @@ function friendlyCloneError(error: unknown): string {
  * "Run on" target: a connected host (a folder, or a repository cloned onto it
  * before the project is saved) or a sandbox provider (the repository is saved
  * and cloned when a session starts).
+ *
+ * Memoized: the Projects header re-renders on every row update (a background
+ * turn edge), which never changes this button.
  */
-export function NewProjectButton({
+export const NewProjectButton = memo(function NewProjectButton({
   onCreated,
   hostId,
   hosts,
   hostsLoading,
+  inPalette = false,
 }: {
   onCreated: (name: string) => void;
   hostId: string | null;
   hosts: Host[];
   hostsLoading: boolean;
+  /** Offer New project… in the QuickPick ⌘K palette; one mounted button does. */
+  inPalette?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -229,11 +243,18 @@ export function NewProjectButton({
   const [checkout, setCheckout] = useState<{ key: string; path: string } | null>(null);
   const [repositorySubmitting, setRepositorySubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
+  const [factoryProject, setFactoryProject] = useState<Project | null>(null);
+  const [factorySubmitting, setFactorySubmitting] = useState(false);
+  const factoryInFlight = useRef(false);
+  const queryClient = useQueryClient();
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
   const isComposingRef = useRef(false);
   const serverInfo = useServerInfo();
+  const factoryAvailable = isFeatureEnabled(serverInfo, "factory");
+  const factoryEnabled = factoryEnabledChoice ?? factoryAvailable;
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
   const sandboxProviders =
@@ -242,7 +263,6 @@ export function NewProjectButton({
       : [];
   const { data: projects = [] } = useProjects();
   const createProject = useCreateProject();
-  const queryClient = useQueryClient();
   const archivedName =
     createProject.error instanceof ApiError && createProject.error.code === "project_name_archived";
   const archivedProjects = useQuery({
@@ -256,7 +276,14 @@ export function NewProjectButton({
   const createDirectory = useCreateHostDirectory();
   const cloneRepository = useCloneHostRepository();
   const isPending =
-    createProject.isPending || createDirectory.isPending || cloneRepository.isPending;
+    createProject.isPending ||
+    createDirectory.isPending ||
+    cloneRepository.isPending ||
+    factorySubmitting;
+  const configurationDisabled =
+    repositorySubmitting ||
+    factoryProject !== null ||
+    (factoryAvailable && factoryEnabled && createProject.isPending);
 
   const onlineHosts = hosts.filter((host) => host.status === "online" && !host.sandbox_provider);
   const sandboxProvider = runOn === null ? undefined : sandboxHostChoiceProvider(runOn);
@@ -282,9 +309,65 @@ export function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
+  const finishCreation = (project: Project) => {
+    submissionGeneration.current += 1;
+    setOpen(false);
+    setName("");
+    setIcon(undefined);
+    setRunOn(null);
+    runOnPicked.current = false;
+    setSourceMode("folder");
+    setWorkspace(null);
+    setCreatedWorkspace(null);
+    setWorkspacePickerOpen(false);
+    setCreateWorkspaceFolder(false);
+    setRepositories([]);
+    setPendingRepoUrl("");
+    setPendingRepoBranch("");
+    setDestinationOverride(null);
+    setParentPickerOpen(false);
+    setCheckout(null);
+    setRepositorySubmitting(false);
+    setSubmitError(null);
+    onCreated(project.name);
+    setFactoryProject(null);
+    setFactoryEnabledChoice(null);
+  };
+
+  const enableCreatedFactory = async (project: Project, submission: number) => {
+    if (factoryInFlight.current) return;
+    factoryInFlight.current = true;
+    setFactorySubmitting(true);
+    setSubmitError(null);
+    try {
+      const confirmed = await setFactoryEnabled(project.id, true);
+      if (!confirmed.enabled) throw new Error("Factory is still off.");
+      if (submission !== submissionGeneration.current) return;
+      queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      finishCreation(project);
+    } catch {
+      if (submission !== submissionGeneration.current) return;
+      setSubmitError(
+        "The project was created, but Factory setup could not be confirmed. Try again to turn Factory on for this project.",
+      );
+      setRepositorySubmitting(false);
+    } finally {
+      factoryInFlight.current = false;
+      setFactorySubmitting(false);
+    }
+  };
+
   const submit = async () => {
+    if (factoryInFlight.current || isPending || repositorySubmitting) return;
+    if (factoryProject) {
+      if (factoryAvailable) {
+        await enableCreatedFactory(factoryProject, submissionGeneration.current);
+      }
+      return;
+    }
     const trimmed = name.trim();
-    if (trimmed === "" || isPending || repositorySubmitting) return;
+    if (trimmed === "") return;
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
@@ -400,26 +483,12 @@ export function NewProjectButton({
       {
         onSuccess: (project) => {
           if (submission !== submissionGeneration.current) return;
-          submissionGeneration.current += 1;
-          setOpen(false);
-          setName("");
-          setIcon(undefined);
-          setRunOn(null);
-          runOnPicked.current = false;
-          setSourceMode("folder");
-          setWorkspace(null);
-          setCreatedWorkspace(null);
-          setWorkspacePickerOpen(false);
-          setCreateWorkspaceFolder(false);
-          setRepositories([]);
-          setPendingRepoUrl("");
-          setPendingRepoBranch("");
-          setDestinationOverride(null);
-          setParentPickerOpen(false);
-          setCheckout(null);
-          setRepositorySubmitting(false);
-          setSubmitError(null);
-          onCreated(project.name);
+          if (factoryAvailable && factoryEnabled) {
+            setFactoryProject(project);
+            void enableCreatedFactory(project, submission);
+          } else {
+            finishCreation(project);
+          }
         },
         onError: (error) => {
           if (submission !== submissionGeneration.current) return;
@@ -434,12 +503,73 @@ export function NewProjectButton({
     );
   };
 
+  // Start fresh unless the open dialog still needs to finish its Factory setup.
+  const openDialog = () => {
+    if (
+      open &&
+      (factoryProject !== null ||
+        factoryInFlight.current ||
+        (factoryAvailable && factoryEnabled && isPending))
+    )
+      return;
+    submissionGeneration.current += 1;
+    setName("");
+    setFactoryEnabledChoice(null);
+    setFactoryProject(null);
+    setIcon(undefined);
+    setRunOn(hostId);
+    runOnPicked.current = false;
+    setSourceMode("folder");
+    setWorkspace(null);
+    setCreatedWorkspace(null);
+    setWorkspacePickerOpen(false);
+    setCreateWorkspaceFolder(false);
+    setRepositories([]);
+    setPendingRepoUrl("");
+    setPendingRepoBranch("");
+    setCloneParent("~");
+    setDestinationOverride(null);
+    setParentPickerOpen(false);
+    setCheckout(null);
+    setRepositorySubmitting(false);
+    setSubmitError(null);
+    setOpen(true);
+  };
+  const openDialogRef = useRef(openDialog);
+  openDialogRef.current = openDialog;
+  const paletteCommands = useMemo<PaletteCommand[]>(
+    () =>
+      inPalette
+        ? [
+            {
+              id: "project.new",
+              label: "New project…",
+              icon: FolderPlusIcon,
+              keywords: ["project", "folder", "create", "add"],
+              // The dialog takes focus once the palette has closed.
+              movesFocus: true,
+              run: () => openDialogRef.current(),
+            },
+          ]
+        : NO_COMMANDS,
+    [inPalette],
+  );
+  // Each button's own key: one that doesn't offer the command (Canvas) never withdraws another's.
+  const paletteSource = `new-project:${useId()}`;
+  useQuickPickPaletteCommands(paletteSource, "Project", paletteCommands);
+
   const dialog = (
     <Dialog
       open={open}
       onOpenChange={(next) => {
         // A clone or save in flight keeps the dialog open until it settles.
-        if (!next && repositorySubmitting) return;
+        if (
+          !next &&
+          (repositorySubmitting ||
+            factoryInFlight.current ||
+            (factoryAvailable && factoryEnabled && isPending))
+        )
+          return;
         if (!next) {
           submissionGeneration.current += 1;
         }
@@ -475,7 +605,7 @@ export function NewProjectButton({
             Create a project, then file sessions into it from a session's menu.
           </DialogDescription>
         </DialogHeader>
-        <fieldset disabled={repositorySubmitting} className="contents">
+        <fieldset disabled={configurationDisabled} className="contents">
           {/* One combined control: emoji tile (left) + name (right) share a
             single border, so it reads as a single input. */}
           <div className="flex items-stretch overflow-hidden rounded-lg border border-input">
@@ -555,7 +685,7 @@ export function NewProjectButton({
               <Select
                 value={runOn ?? NO_RUN_ON_TARGET}
                 // Radix opens on pointerdown without checking the fieldset's disabled state.
-                disabled={repositorySubmitting}
+                disabled={configurationDisabled}
                 onValueChange={(next) => {
                   runOnPicked.current = true;
                   if (next !== runOn) {
@@ -779,6 +909,15 @@ export function NewProjectButton({
               </CollapsibleContent>
             </Collapsible>
           )}
+          {factoryAvailable && (
+            <FactoryOptInControl
+              owner
+              checked={factoryEnabled}
+              disabled={isPending || configurationDisabled}
+              onCheckedChange={setFactoryEnabledChoice}
+              saveImmediately={false}
+            />
+          )}
           {(submitError || createProject.isError) && (
             <p className="text-ui text-destructive" role="alert">
               {archivedName
@@ -809,16 +948,21 @@ export function NewProjectButton({
             onClick={() => setOpen(false)}
             disabled={isPending || repositorySubmitting}
           >
-            Cancel
+            {factoryProject ? "Close" : "Cancel"}
           </Button>
           <Button
             type="button"
             data-testid="new-project-confirm"
             loading={isPending}
-            disabled={name.trim() === "" || isPending || repositorySubmitting}
+            disabled={
+              (factoryProject === null && name.trim() === "") ||
+              isPending ||
+              repositorySubmitting ||
+              (factoryProject !== null && !factoryAvailable)
+            }
             onClick={() => void submit()}
           >
-            Create
+            {factoryProject ? "Retry Factory setup" : "Create"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -838,26 +982,7 @@ export function NewProjectButton({
             className="text-muted-foreground mobile-touch-target"
             onClick={(e) => {
               e.stopPropagation();
-              submissionGeneration.current += 1;
-              setName("");
-              setIcon(undefined);
-              setRunOn(hostId);
-              runOnPicked.current = false;
-              setSourceMode("folder");
-              setWorkspace(null);
-              setCreatedWorkspace(null);
-              setWorkspacePickerOpen(false);
-              setCreateWorkspaceFolder(false);
-              setRepositories([]);
-              setPendingRepoUrl("");
-              setPendingRepoBranch("");
-              setCloneParent("~");
-              setDestinationOverride(null);
-              setParentPickerOpen(false);
-              setCheckout(null);
-              setRepositorySubmitting(false);
-              setSubmitError(null);
-              setOpen(true);
+              openDialog();
             }}
           >
             <PlusIcon className="size-3.5" />
@@ -868,4 +993,4 @@ export function NewProjectButton({
       {dialog}
     </>
   );
-}
+});

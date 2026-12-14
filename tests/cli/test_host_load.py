@@ -74,6 +74,17 @@ def test_host_load_contract(state: str, tmp_path: Path, monkeypatch: pytest.Monk
                 "live_play_reason": None,
             },
         },
+        "memory_pressure": {
+            "grade": "none",
+            "source": "macos_kernel",
+            "reading_at": utc_iso(now),
+            "macos_level": 1,
+            "psi_some_avg60": None,
+            "psi_full_avg60": None,
+            "commit_pct": None,
+            "swapout_per_s": 0.0,
+            "swap_used_pct": 12.5,
+        },
         "path": str(path),
     }
     if state == "warmup":

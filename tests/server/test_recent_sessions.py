@@ -25,6 +25,7 @@ from omnigent.db.utils import generate_agent_id
 from omnigent.errors import OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_live_state
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -103,8 +104,11 @@ async def recent_route(
     agent_id = _seed_agent(db_uri)
     peer_store = SqlAlchemyPeerMessageStore(db_uri)
 
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_peer_messaging"})
     app = FastAPI()
     app.state.standing_approval_service = StandingApprovalService(store)
+    # Runner-token posts read the deployment flags for agent session scope.
+    app.state.feature_flags = flags
 
     @app.exception_handler(OmnigentError)
     async def _handle_omnigent_error(request: Request, exc: OmnigentError) -> JSONResponse:
@@ -118,7 +122,7 @@ async def recent_route(
         create_sessions_router(
             store,
             SqlAlchemyAgentStore(db_uri),
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "session_peer_messaging"}),
+            feature_flags=flags,
             peer_message_store=peer_store,
         ),
         prefix="/v1",
@@ -344,9 +348,16 @@ async def test_recent_reconciles_orphaned_running_session_like_the_list(
 
     assert recent.status_code == 200 and listed.status_code == 200
     recent_row = next(row for row in recent.json()["data"] if row["id"] == conv.id)
+    assert recent_row["status"] == "idle"
+    # The settle's liveness edge refreshes the stored projection in the background;
+    # once it lands, both routes must show the same settled row.
+    session_live_state.submit("test_drain", lambda: None).result(timeout=10)
+    recent = await client.get("/v1/me/recent-sessions?limit=5")
+    listed = await client.get("/v1/sessions?limit=50")
+    recent_row = next(row for row in recent.json()["data"] if row["id"] == conv.id)
     list_row = next(row for row in listed.json()["data"] if row["id"] == conv.id)
     assert recent_row == list_row
-    assert recent_row["status"] == "idle"
+    assert recent_row["state"] == "idle"
 
 
 # ── Writes: human-origin only ───────────────────────────────────────────────

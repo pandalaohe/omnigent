@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { CheckIcon, Link2Icon, WandSparklesIcon } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { CheckIcon, Link2Icon, WandSparklesIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
 import { commentAuthorLabel, isVisitorAuthor } from "@/lib/comments";
+import { replaceEmojiShortcodes } from "@/lib/emojiShortcodes";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -40,12 +41,16 @@ export interface CommentsPanelProps {
   comments: Comment[];
   addressedComments: Comment[];
   activeSelection: ActiveSelection | null;
-  /** A returned promise delays the composer/draft clear until the post lands. */
-  onAddComment: (body: string) => void | Promise<void>;
+  /**
+   * Adds a comment on the active selection. One that returns a promise delays the
+   * draft clear until the post lands (or returns `false`), so a failed save can be tried again.
+   */
+  onAddComment: (body: string) => void | Promise<void | boolean>;
   onAddressAll: () => void;
   onEditComment: (id: string, body: string) => void;
   onDeleteComment: (id: string) => void;
-  onClickComment: (comment: Comment) => void;
+  /** Selects a comment's anchor; without it the cards are not clickable. */
+  onClickComment?: (comment: Comment) => void;
   /** When false, "Address All" is disabled (no agent registered). */
   canAddress: boolean;
   /** Draft comments "Address All" sends, including other files'. Defaults to `comments.length`. */
@@ -53,6 +58,8 @@ export interface CommentsPanelProps {
   /** Files those drafts come from. Defaults to 1. */
   addressFileCount?: number;
   addressPending: boolean;
+  /** Error message from the most recent "Address All" attempt, if it failed. */
+  addressError?: string | null;
   /**
    * When false, the add-comment form and all edit/delete buttons are hidden
    * (read-only access). When true, the add-comment form is shown, but the
@@ -61,6 +68,8 @@ export interface CommentsPanelProps {
    * owner/editor access).
    */
   canEdit?: boolean;
+  /** What the panel says to a viewer who can't comment; the default names a session. */
+  readOnlyMessage?: string;
   /**
    * Called when the user clicks the "Copy link" icon on a comment.
    * The caller is responsible for building the URL and writing to clipboard.
@@ -80,6 +89,12 @@ export interface CommentsPanelProps {
   orphanIds?: ReadonlySet<string>;
   /** Fixed wall clock for deterministic embeds and tests. Defaults to now. */
   now?: Date;
+  /** Closes the panel. Shown in its header on small screens, where the toolbar toggle is out of reach. */
+  onClose?: () => void;
+  /** Extra classes for the panel's root, for a caller that sizes it differently. */
+  className?: string;
+  /** When false, no resize handle and no stored width: the caller sizes the panel. Default true. */
+  resizable?: boolean;
 }
 
 type Tab = "open" | "addressed";
@@ -108,13 +123,18 @@ export function CommentsPanel({
   addressCount = comments.length,
   addressFileCount = 1,
   addressPending,
+  addressError,
   canEdit = true,
+  readOnlyMessage = "You have read-only access to this session.",
   pendingBodyRef,
   conversationId,
   commentPath,
   orphanIds,
   onCopyCommentLink,
   now,
+  onClose,
+  className,
+  resizable = true,
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
   const [body, setBody] = useState("");
@@ -126,6 +146,7 @@ export function CommentsPanel({
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
   const { width, containerRef, isDesktop, handleProps } = useResizableCommentsPanel();
+  const sized = isDesktop && resizable;
 
   // Editing or deleting a comment is author-only (the backend enforces this
   // too; this just hides the affordances). A comment with no recorded author
@@ -143,11 +164,17 @@ export function CommentsPanel({
   const activeSelectionEnd = activeSelection?.end_index;
   const activeAnchorContent = activeSelection?.anchor_content ?? "";
   const activeCommentId = activeSelection?.comment_id;
+  // Counts selections, so a save that finishes after the viewer moved on leaves the new text.
+  const selectionGeneration = useRef(0);
+  // While a save is in flight the draft is read-only, so its completion can't erase newer text.
+  const [saving, setSaving] = useState(false);
 
   // An unsent draft follows its page and its anchor: switching files clears the
   // composer, and returning restores the body only against the selection it was
   // typed on — offsets alone can collide across different HTML selections.
   useEffect(() => {
+    selectionGeneration.current += 1;
+    setSaving(false);
     const draft =
       conversationId && commentPath ? getCommentDraft(conversationId, commentPath) : undefined;
     const restored =
@@ -231,19 +258,31 @@ export function CommentsPanel({
   // Submitting clears the composer before the post lands, so nothing is left to
   // send twice; the stored draft survives until the post settles.
   const submitComment = () => {
+    if (saving) return;
     const text = body.trim();
     if (!text) return;
     const posted = { ...composerSnapshot(), body: text };
     const result = onAddComment(text);
-    setBody("");
-    if (pendingBodyRef) pendingBodyRef.current = "";
     if (result && typeof result.then === "function") {
+      const generation = selectionGeneration.current;
+      setSaving(true);
+      setBody("");
+      if (pendingBodyRef) pendingBodyRef.current = "";
       void result.then(
-        () => clearPostedDraft(posted),
-        () => restoreRejectedDraft(text, posted),
+        (saved) => {
+          if (selectionGeneration.current === generation) setSaving(false);
+          if (saved === false) restoreRejectedDraft(text, posted);
+          else clearPostedDraft(posted);
+        },
+        () => {
+          if (selectionGeneration.current === generation) setSaving(false);
+          restoreRejectedDraft(text, posted);
+        },
       );
       return;
     }
+    setBody("");
+    if (pendingBodyRef) pendingBodyRef.current = "";
     clearPostedDraft(posted);
   };
 
@@ -310,11 +349,15 @@ export function CommentsPanel({
   return (
     <div
       ref={containerRef}
-      style={isDesktop && width != null ? { width } : undefined}
-      className="relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l"
+      data-testid="comments-panel"
+      style={sized && width != null ? { width } : undefined}
+      className={cn(
+        "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
+        className,
+      )}
     >
       {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
-      {isDesktop && (
+      {sized && (
         <div
           {...handleProps}
           className="absolute inset-y-0 left-0 z-10 w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors"
@@ -323,38 +366,61 @@ export function CommentsPanel({
       {/* Header — fixed height so layout doesn't shift when button is hidden */}
       <div className="flex h-11 shrink-0 items-center justify-between px-3 border-b border-border">
         <span className="text-sm font-semibold">Comments</span>
-        {tab === "open" && (
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  className="rounded-full px-3 gap-1.5"
-                  disabled={!canAddress || addressCount === 0 || addressPending}
-                  onClick={onAddressAll}
-                >
-                  <WandSparklesIcon className="size-3.5" />
-                  {addressesOtherFiles ? (
-                    `Address All (${addressCount})`
-                  ) : (
-                    <>
-                      Address All
-                      {addressCount > 0 && (
-                        <span className="rounded-full bg-muted px-1.5 text-[10px] tabular-nums">
-                          {addressCount}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </Button>
-              </TooltipTrigger>
-              {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
-            </Tooltip>
-          </TooltipProvider>
-        )}
+        <div className="flex items-center gap-1">
+          {tab === "open" && (
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="rounded-full px-3 gap-1.5"
+                    disabled={!canAddress || addressCount === 0 || addressPending}
+                    onClick={onAddressAll}
+                  >
+                    <WandSparklesIcon className="size-3.5" />
+                    {addressesOtherFiles ? (
+                      `Address All (${addressCount})`
+                    ) : (
+                      <>
+                        Address All
+                        {addressCount > 0 && (
+                          <span className="rounded-full bg-muted px-1.5 text-[10px] tabular-nums">
+                            {addressCount}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
+              </Tooltip>
+            </TooltipProvider>
+          )}
+          {onClose && !isDesktop && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Close comments"
+              className="mobile-touch-target"
+              onClick={onClose}
+            >
+              <XIcon className="size-4" />
+            </Button>
+          )}
+        </div>
       </div>
+
+      {addressError && (
+        <p
+          role="alert"
+          className="shrink-0 border-b border-border bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {addressError}
+        </p>
+      )}
 
       {/* Tabs */}
       <div className="flex shrink-0 border-b border-border">
@@ -385,7 +451,7 @@ export function CommentsPanel({
 
       {!canEdit && (
         <div className="shrink-0 border-b border-border px-3 py-2 text-sm text-muted-foreground">
-          You have read-only access to this session.
+          {readOnlyMessage}
         </div>
       )}
 
@@ -414,6 +480,8 @@ export function CommentsPanel({
                 rows={3}
                 placeholder="Add a comment…"
                 value={body}
+                readOnly={saving}
+                aria-busy={saving || undefined}
                 onChange={(e) => {
                   setBody(e.target.value);
                   if (pendingBodyRef) pendingBodyRef.current = e.target.value;
@@ -427,7 +495,7 @@ export function CommentsPanel({
                 }}
                 onKeyDown={(e) => {
                   if (isImeCompositionKeyEvent(e, isComposingRef.current)) return;
-                  if (e.key === "Enter" && !e.shiftKey && body.trim()) {
+                  if (e.key === "Enter" && !e.shiftKey && body.trim() && !saving) {
                     e.preventDefault();
                     submitComment();
                   }
@@ -437,10 +505,10 @@ export function CommentsPanel({
                 type="button"
                 size="xs"
                 className="w-full"
-                disabled={!body.trim()}
+                disabled={!body.trim() || saving}
                 onClick={submitComment}
               >
-                Add Comment
+                {saving ? "Saving…" : "Add Comment"}
               </Button>
             </div>
           ) : null)}
@@ -462,7 +530,7 @@ export function CommentsPanel({
                     isSelected={isSelected}
                     isOrphan={orphanIds?.has(c.id)}
                     cardRef={isSelected ? selectedCardRef : undefined}
-                    onClick={() => onClickComment(c)}
+                    onClick={onClickComment ? () => onClickComment(c) : undefined}
                     onDelete={canDelete(c) ? () => onDeleteComment(c.id) : undefined}
                     onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
@@ -487,7 +555,7 @@ export function CommentsPanel({
                   isSelected={isSelected}
                   isOrphan={orphanIds?.has(c.id)}
                   cardRef={isSelected ? selectedCardRef : undefined}
-                  onClick={() => onClickComment(c)}
+                  onClick={onClickComment ? () => onClickComment(c) : undefined}
                   onDelete={canDelete(c) ? () => onDeleteComment(c.id) : undefined}
                   onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
                   now={currentTime}
@@ -532,6 +600,8 @@ function CommentCard({
 }: CommentCardProps) {
   const [editing, setEditing] = useState(false);
   const [editBody, setEditBody] = useState(c.body);
+  // Display only: editing still shows the body as typed.
+  const displayBody = useMemo(() => replaceEmojiShortcodes(c.body), [c.body]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [linkCopied, setLinkCopied] = useState(false);
   const linkCopiedTimerRef = useRef<number>(0);
@@ -592,7 +662,7 @@ function CommentCard({
         "rounded-lg border p-3 space-y-2 transition-colors",
         isSelected
           ? "border-primary bg-primary/10 ring-1 ring-primary/30 cursor-default"
-          : "border-border bg-muted/20 cursor-pointer hover:border-foreground/20",
+          : cn("border-border bg-muted/20", onClick && "cursor-pointer hover:border-foreground/20"),
       )}
       onClick={() => {
         if (!editing) onClick?.();
@@ -649,7 +719,7 @@ function CommentCard({
               !expanded && "line-clamp-4",
             )}
           >
-            {c.body}
+            {displayBody}
           </p>
           {(clamped || expanded) && (
             <button

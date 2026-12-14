@@ -60,6 +60,7 @@ def test_legacy_and_rich_display_preserve_input():
                     "archived": True,
                     "versionLabel": "v1",
                     "host": "workstation.example.test",
+                    "modified": STAMP,
                 },
             },
             {"id": "reference", "label": "Reference", "value": "ENG-42", "monospace": True},
@@ -301,3 +302,16 @@ def test_bounds_duplicates_and_reference_validation():
     group = {"@type": "Group", "uid": "group", "updated": STAMP, "entries": [], KEY: display}
     with pytest.raises(ReportError):
         report(group)
+
+
+@pytest.mark.parametrize("state", ["running", "held"])
+def test_in_process_task_reports_running_or_idle(state):
+    parsed = report(task({"version": 1, "state": state}, progress="in-process"))
+    assert parsed.tasks[0][KEY]["state"] == state
+
+
+@pytest.mark.parametrize("state", ["queued", "ready", "done"])
+def test_in_process_task_rejects_other_states(state):
+    with pytest.raises(ReportError) as error:
+        report(task({"version": 1, "state": state}, progress="in-process"))
+    assert error.value.path == KEY + ".state"

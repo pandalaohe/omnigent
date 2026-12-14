@@ -110,6 +110,22 @@ _stores: dict[str, WorkflowStore] = {}
 _stores_lock = threading.Lock()
 
 
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return set(_stores)
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget the matching store, optionally checking it before removing it."""
+    with _stores_lock:
+        store = _stores.get(database_uri)
+        if predicate is None or (store is not None and predicate(store)):
+            _stores.pop(database_uri, None)
+
+
 def open_store(conversation_store: object) -> WorkflowStore | None:
     """Return the workflow store beside the session metadata, or ``None`` without SQL.
 
@@ -196,6 +212,7 @@ def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> Workflow
     return WorkflowRunProgress(
         total=len(steps),
         started=counts["started"],
+        queued=counts["queued"],
         done=counts["done"],
         needs_input=counts["needs_input"],
         failed=counts["failed"],

@@ -19,12 +19,19 @@ from sqlalchemy.orm import InstrumentedAttribute, Session
 from sqlalchemy.sql.dml import Insert
 from sqlalchemy.sql.elements import ColumnElement
 
-from omnigent.db.account_authority import account_generation, lock_account, require_active_account
+from omnigent.db.account_authority import (
+    account_generation,
+    account_registration,
+    lock_account,
+    require_active_account,
+)
 from omnigent.db.db_models import (
     SqlAnnotationReceiver,
+    SqlConversationMetadata,
     SqlScheduledTask,
     SqlScheduledTaskShare,
     SqlSessionPermission,
+    SqlSessionSearchIndex,
     SqlUser,
     SqlWorkflow,
     SqlWorkflowShare,
@@ -103,6 +110,29 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
+
+
+def _sync_search_index_owner_after_revoke(session: Session, conversation_id: str) -> None:
+    workspace_id = current_workspace_id()
+    next_owner = session.scalar(
+        select(SqlSessionPermission.user_id)
+        .where(
+            SqlSessionPermission.workspace_id == workspace_id,
+            SqlSessionPermission.conversation_id == conversation_id,
+            SqlSessionPermission.level >= LEVEL_OWNER,
+        )
+        .order_by(SqlSessionPermission.user_id.asc())
+        .limit(1)
+    )
+    owner_val = None if next_owner in (None, RESERVED_USER_LOCAL) else next_owner
+    session.execute(
+        update(SqlSessionSearchIndex)
+        .where(
+            SqlSessionSearchIndex.workspace_id == workspace_id,
+            SqlSessionSearchIndex.session_id == conversation_id,
+        )
+        .values(owner_id=owner_val)
+    )
 
 
 def _resolve_access_cache_ttl_s() -> float:
@@ -186,7 +216,7 @@ def _clear_annotation_receiver(session: Session, user_id: str, conversation_id: 
 
 def _upsert_grant(
     dialect: str,
-    model: type[SqlSessionPermission] | type[SqlScheduledTaskShare] | type[SqlWorkflowShare],
+    model: (type[SqlSessionPermission] | type[SqlScheduledTaskShare] | type[SqlWorkflowShare]),
     key: dict[str, str],
     level: int,
     *,
@@ -731,15 +761,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
+            dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
-                    self._engine.dialect.name,
+                    dialect,
                     SqlSessionPermission,
                     {"user_id": user_id, "conversation_id": conversation_id},
                     level,
                     ensure_minimum=ensure_minimum,
                 )
             )
+            if dialect == "mysql" and user_id != RESERVED_USER_PUBLIC:
+                # The key's collation can treat a private grantee as the public ID.
+                public_alias = session.scalar(
+                    select(SqlSessionPermission.user_id).where(
+                        SqlSessionPermission.workspace_id == current_workspace_id(),
+                        SqlSessionPermission.conversation_id == conversation_id,
+                        SqlSessionPermission.user_id == user_id,
+                        SqlSessionPermission.user_id == RESERVED_USER_PUBLIC,
+                    )
+                )
+                if public_alias is not None:
+                    raise _reserved_grantee_error(user_id, "A session")
             session.flush()
             granted_level = level
             if ensure_minimum:
@@ -752,6 +795,16 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 ).scalar_one()
             if granted_level < 2:
                 _clear_annotation_receiver(session, user_id, conversation_id)
+            if granted_level >= LEVEL_OWNER and user_id != RESERVED_USER_PUBLIC:
+                owner_val = None if user_id == RESERVED_USER_LOCAL else user_id
+                session.execute(
+                    update(SqlSessionSearchIndex)
+                    .where(
+                        SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                        SqlSessionSearchIndex.session_id == conversation_id,
+                    )
+                    .values(owner_id=owner_val)
+                )
             return granted_level
 
         granted_level = run_write_transaction(
@@ -801,9 +854,21 @@ class SqlAlchemyPermissionStore(PermissionStore):
             if dialect in ("postgresql", "cockroachdb"):
                 # ON CONFLICT DO NOTHING returns no row when a concurrent grant won.
                 inserted = session.execute(insert.returning(SqlSessionPermission.user_id))
-                return inserted.first() is not None
-            session.execute(insert)
-            return True
+                did_insert = inserted.first() is not None
+            else:
+                session.execute(insert)
+                did_insert = True
+            if did_insert and level >= LEVEL_OWNER and user_id != RESERVED_USER_PUBLIC:
+                owner_val = None if user_id == RESERVED_USER_LOCAL else user_id
+                session.execute(
+                    update(SqlSessionSearchIndex)
+                    .where(
+                        SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                        SqlSessionSearchIndex.session_id == conversation_id,
+                    )
+                    .values(owner_id=owner_val)
+                )
+            return did_insert
 
         written = run_write_transaction(
             self._session_immediate, "grant_permission_if_absent", write
@@ -828,6 +893,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
             if result.rowcount > 0:
                 _clear_annotation_receiver(session, user_id, conversation_id)
+                _sync_search_index_owner_after_revoke(session, conversation_id)
             return result.rowcount > 0
 
         deleted = run_write_transaction(
@@ -855,7 +921,11 @@ class SqlAlchemyPermissionStore(PermissionStore):
                     )
                 ),
             )
-            return result.rowcount > 0
+            if result.rowcount > 0:
+                if level >= LEVEL_OWNER:
+                    _sync_search_index_owner_after_revoke(session, conversation_id)
+                return True
+            return False
 
         deleted = run_write_transaction(
             self._session_immediate, "revoke_permission_at_level", write
@@ -945,8 +1015,38 @@ class SqlAlchemyPermissionStore(PermissionStore):
                     )
                     .values(user_id=to_user_id)
                 )
+            # The board's owner index follows the live root-owner grant in
+            # this same transaction, including descendants with no direct grant.
+            metadata = SqlConversationMetadata
+            session.execute(
+                update(metadata)
+                .where(
+                    metadata.workspace_id == current_workspace_id(),
+                    metadata.liveness_owner_id == from_user_id,
+                    select(SqlSessionPermission.conversation_id)
+                    .where(
+                        SqlSessionPermission.workspace_id == metadata.workspace_id,
+                        SqlSessionPermission.conversation_id == metadata.liveness_root_id,
+                        SqlSessionPermission.user_id == to_user_id,
+                        SqlSessionPermission.level == LEVEL_OWNER,
+                    )
+                    .exists(),
+                )
+                .values(liveness_owner_id=to_user_id)
+            )
             for conversation_id in conversation_ids:
                 _clear_annotation_receiver(session, from_user_id, conversation_id)
+            old_owner_val = None if from_user_id == RESERVED_USER_LOCAL else from_user_id
+            new_owner_val = None if to_user_id == RESERVED_USER_LOCAL else to_user_id
+            session.execute(
+                update(SqlSessionSearchIndex)
+                .where(
+                    SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                    SqlSessionSearchIndex.session_id.in_(conversation_ids),
+                    SqlSessionSearchIndex.owner_id == old_owner_val,
+                )
+                .values(owner_id=new_owner_val)
+            )
             return len(reassign_ids), True
 
         moved, changed = run_write_transaction(
@@ -1089,6 +1189,57 @@ class SqlAlchemyPermissionStore(PermissionStore):
         with self._session("read_deleted_accounts") as session:
             deleted = session.execute(select(*probes)).one()
         return {user_id for user_id, gone in zip(wanted, deleted, strict=True) if gone}
+
+    def outlived_accounts(self, user_ids: Sequence[str]) -> set[str]:
+        """Accounts this request authenticated as that are gone. See base class."""
+        wanted = sorted({u for u in user_ids if account_generation(u) is not None})
+        if not wanted:
+            return set()
+        with self._session("read_outlived_accounts") as session:
+            rows = session.execute(
+                select(SqlUser.id, SqlUser.deleted_at, SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(), SqlUser.id.in_(wanted)
+                )
+            ).all()
+        live = {row.id: row.account_generation for row in rows if row.deleted_at is None}
+        return {
+            user_id
+            for user_id in wanted
+            if user_id in live and live[user_id] != account_generation(user_id)
+        } | {row.id for row in rows if row.deleted_at is not None and row.id not in live}
+
+    def account_registrations(self, user_ids: Sequence[str]) -> dict[str, str]:
+        """Name each live account's registration. See base class.
+
+        One primary-key probe per ID in a single statement, so each comes back as given.
+        """
+        wanted = sorted(set(user_ids))
+        if not wanted:
+            return {}
+        probes = [
+            select(SqlUser.created_at)
+            .where(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == user_id,
+                SqlUser.deleted_at.is_(None),
+                # The account this request authenticated as, not one registered under the
+                # name since: a request that outlived its account names no registration.
+                *(
+                    [SqlUser.account_generation == generation]
+                    if (generation := account_generation(user_id)) is not None
+                    else []
+                ),
+            )
+            .scalar_subquery()
+            for user_id in wanted
+        ]
+        with self._session("read_account_registrations") as session:
+            created = session.execute(select(*probes)).one()
+        found = {
+            user_id: account_registration(created_at)
+            for user_id, created_at in zip(wanted, created, strict=True)
+        }
+        return {user_id: name for user_id, name in found.items() if name is not None}
 
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""

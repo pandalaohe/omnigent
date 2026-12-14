@@ -354,6 +354,7 @@ guardrails:
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",

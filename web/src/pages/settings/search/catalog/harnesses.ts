@@ -6,6 +6,7 @@ import {
 import { HARNESS_CREDENTIAL_COPY } from "@/lib/harnessSetup";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 
+import type { CUSTOM_AGENT_DETAIL_ENTRY } from "./customAgents";
 import { type SettingsEntry, settingsEntry, settingsEntryFamily } from "./types";
 
 /** A harness the app knows, by its native id, such as `claude-native`. */
@@ -97,6 +98,7 @@ export type HarnessCredentialActionName = "switch" | "signInAgain";
 
 /** A harness's own page: the setup warning's fix, section tabs, and its title row. */
 export type HarnessDetailEntry = SettingsEntry & {
+  readonly id: `harness-${NativeHarnessId}-detail`;
   readonly parts: Readonly<Record<"back" | "fixAction" | "section", string>>;
   readonly nameAlternatives: {
     readonly fixAction: Readonly<Record<HarnessFixActionName, string>>;
@@ -120,6 +122,36 @@ const HARNESS_SECTIONS = [
   HARNESS_SECTION_LABELS.setup,
   HARNESS_SECTION_LABELS.connections,
 ] as const;
+
+const MACHINE_SETUP_PARTS = {
+  folderPath: "Copy path",
+  changeFolder: "Change settings folder",
+  refreshModels: "Refresh",
+  connectModels: "Connect your own",
+} as const;
+
+const MACHINE_SETUP_PRESENCE = {
+  folderPath: { states: ["settings folder loaded"] },
+  changeFolder: { states: ["settings folder choosable"] },
+  refreshModels: { states: ["model list shown"] },
+  connectModels: { states: ["model list shown"] },
+} as const;
+
+const MACHINE_SETUP_REGIONS = {
+  folderStatus: { rowActions: { retry: "Retry" } },
+  modelGuide: { rowActions: { copy: "Copy rules" } },
+  contextCells: { rowActions: { edit: { dataName: true } } },
+  defaultsCells: { rowActions: { edit: { dataName: true } } },
+  folderFields: {
+    rowActions: {
+      change: { dataName: true },
+      undo: { dataName: true },
+      save: "Save",
+      cancel: "Cancel",
+    },
+    rowFields: { value: { before: "New " } },
+  },
+} as const;
 
 /** A harness's Credential card, whose button signs in again or switches account. */
 export type HarnessCredentialEntry = SettingsEntry & {
@@ -240,7 +272,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
     const name = harnessName(harness);
     const hasInventory = inventoryFamilyOf(harness) !== undefined;
     const page = {
-      id: `harness-${harness}-detail`,
+      id: `harness-${harness}-detail` as const,
       section: "agents" as const,
       harness,
       label: name,
@@ -252,10 +284,21 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         back: "Back to Agents",
         fixAction: "Set up",
         section: `${name} sections`,
+        defaultsMatrix: "Defaults per host",
+        contextMatrix: "Context limits",
+        contextComputer: "Computer",
+        contextInheritedToggle: "Inherited model limits",
+        refreshModel: "Refresh models",
+        ...MACHINE_SETUP_PARTS,
         ...FIX_DIALOG_PARTS,
       },
       partChoices: { ...FIX_DIALOG_PART_CHOICES, section: [...HARNESS_SECTIONS] },
       nameAlternatives: {
+        folderPath: {
+          finder: "Open in Finder",
+          explorer: "Open in File Explorer",
+          fileManager: "Open in file manager",
+        },
         fixAction: {
           install: "Install",
           update: "Update",
@@ -264,8 +307,21 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         },
         ...FIX_DIALOG_ALTERNATIVES,
       },
-      presence: { fixAction: { states: ["needs setup"] }, ...fixDialogPresence("fixAction") },
-      overlays: { fixAction: FIX_DIALOG_OVERLAY },
+      presence: {
+        fixAction: { states: ["needs setup"] },
+        defaultsMatrix: { states: ["configured host"] },
+        contextComputer: { states: ["multiple computers"] },
+        contextInheritedToggle: { states: ["has inherited models"] },
+        refreshModel: { states: ["refreshable host model"] },
+        ...MACHINE_SETUP_PRESENCE,
+        ...fixDialogPresence("fixAction"),
+      },
+      regions: MACHINE_SETUP_REGIONS,
+      overlays: {
+        fixAction: FIX_DIALOG_OVERLAY,
+        connectModels: { captured: true as const },
+        contextComputer: { runtimeChoices: {} },
+      },
     };
     if (!hasInventory) return settingsEntry(page);
     return settingsEntry({
@@ -283,7 +339,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
       },
       presence: { ...page.presence, tab: { states: ["lists its inventory"] } },
       // Each plugin and skill row opens its own page, where its harness has one.
-      regions: { plugins: OPENS_BY_NAME, skills: OPENS_BY_NAME },
+      regions: { ...page.regions, plugins: OPENS_BY_NAME, skills: OPENS_BY_NAME },
     }) as InventoryHarnessDetailEntry;
   },
 });
@@ -300,7 +356,7 @@ export const HARNESS_CREDENTIAL_ENTRIES = settingsEntryFamily({
       id: `harness-${harness}-credential`,
       section: "agents",
       harness,
-      label: "Credential",
+      label: "Sign-in",
       description: `How ${harnessName(harness)} signs in on a machine, and changing it.`,
       keywords: ["credential", "sign in", "account", "login", "api key"],
       parts: {
@@ -451,10 +507,82 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     "model names",
     "model mapping",
   ],
-  parts: { fold: "Not installed" },
-  regions: { agents: OPENS_BY_NAME },
-  nameTemplates: { fold: { before: "Not installed (", after: ")" } },
-  presence: { fold: { states: ["uninstalled rows"] } },
+  parts: {
+    fold: "Not installed",
+    field: "Agent setting",
+    settingsHelp: "About agent settings",
+    syncModels: "Sync models",
+    defaultsHelp: "About agent defaults",
+    selectCells: "Select cells",
+    sessionOptions: "New session options",
+    sessionHelp: "How session defaults are chosen",
+    carryOver: "Reuse last session choices",
+    projectAgent: "New project agent",
+    agentLink: "Agent details",
+    agentEdit: "Edit agent defaults",
+    agentCell: "Edit agent on host",
+    agentModels: "Edit agent model names",
+    refreshCellCatalog: "Refresh models",
+    legacyDrafts: "Earlier offline edits",
+    reviewOverrides: "Review overrides",
+    overrideView: "Saved model overrides",
+    overrideRefresh: "Refresh models",
+    overrideSelectAll: "Select listed overrides",
+    overridePreview: "Review selected",
+    overrideCancel: "Cancel",
+    overrideClear: "Clear selected overrides",
+    overrideSelect: "Select override",
+    overrideReplacement: "Choose a replacement model",
+    overrideReplace: "Replace",
+  },
+  partChoices: {
+    field: ["Model", "Thinking", "Permission", "Prompt", "Provider", "Speed"],
+    overrideView: ["Project overrides", "Stale and unverified"],
+  },
+  nameAlternatives: { selectCells: { done: "Done selecting" } },
+  regions: {
+    hosts: { rowActions: { choose: { dataName: true } } },
+  },
+  nameTemplates: {
+    fold: { before: "Not installed (", after: ")" },
+    agentLink: { before: "", after: " details" },
+    agentEdit: { before: "Edit ", variants: { select: { before: "Select " } } },
+    agentCell: { before: "Edit ", variants: { select: { before: "Select " } } },
+    overridePreview: { before: "Review ", after: " selected" },
+    overrideSelect: { before: "Select " },
+    agentModels: {
+      before: "Edit ",
+      after: " model names",
+      variants: {
+        permissions: { before: "Edit ", after: " permission tiers" },
+        modelsZh: { before: "编辑 ", after: " 模型名称" },
+        permissionsZh: { before: "编辑 ", after: " 权限档位" },
+      },
+    },
+  },
+  presence: {
+    fold: { states: ["uninstalled rows"] },
+    projectAgent: { states: ["session options with host"] },
+    agentLink: { states: ["agent rows"] },
+    agentEdit: { states: ["editable agent rows"] },
+    agentCell: { states: ["editable agent cells"] },
+    agentModels: { states: ["agent controls available"] },
+    refreshCellCatalog: { states: ["empty host catalog"] },
+    legacyDrafts: { states: ["has earlier offline edits"] },
+    overrideView: { states: ["reviewing overrides"] },
+    overrideRefresh: { states: ["reviewing overrides"] },
+    overrideSelectAll: { states: ["reviewing overrides"] },
+    overridePreview: { states: ["reviewing overrides"] },
+    overrideCancel: { states: ["reviewing overrides"] },
+    overrideClear: { states: ["reviewing overrides"] },
+    overrideSelect: { states: ["reviewing overrides"] },
+    overrideReplacement: { states: ["reviewing overrides"] },
+    overrideReplace: { states: ["reviewing overrides"] },
+  },
+  overlays: {
+    projectAgent: { runtimeChoices: { fixed: ["No template", "Unavailable agent"] } },
+    overrideReplacement: { runtimeChoices: {} },
+  },
 });
 
 export const HARNESS_TERMINAL_ACCESS_ENTRIES = settingsEntryFamily({
@@ -480,19 +608,50 @@ export const HARNESS_DETAIL_OTHER_ENTRY = settingsEntry({
   id: "harness-other-detail",
   section: "agents",
   label: "Agent details",
+  // The generic DOM owner is shared by runtime harness routes and has no route of its own.
+  available: () => false,
   description: "Settings sections for a host-reported or SDK agent.",
   keywords: ["agent", "harness", "setup", "defaults", "limits"],
   parts: {
     back: "Back to Agents",
     section: "Harness sections",
+    defaultsMatrix: "Defaults per host",
+    contextMatrix: "Context limits",
+    contextComputer: "Computer",
+    contextInheritedToggle: "Inherited model limits",
+    refreshModel: "Refresh models",
+    ...MACHINE_SETUP_PARTS,
   },
   partChoices: { section: [...HARNESS_SECTIONS] },
+  nameAlternatives: {
+    folderPath: {
+      finder: "Open in Finder",
+      explorer: "Open in File Explorer",
+      fileManager: "Open in file manager",
+    },
+  },
+  presence: {
+    defaultsMatrix: { states: ["configured host"] },
+    contextComputer: { states: ["multiple computers"] },
+    contextInheritedToggle: { states: ["has inherited models"] },
+    refreshModel: { states: ["refreshable host model"] },
+    ...MACHINE_SETUP_PRESENCE,
+  },
+  regions: MACHINE_SETUP_REGIONS,
+  overlays: {
+    connectModels: { captured: true },
+    contextComputer: { runtimeChoices: {} },
+  },
 });
+
+export type HarnessDetailOwner = HarnessDetailEntry | typeof HARNESS_DETAIL_OTHER_ENTRY;
+export type AgentMatrixOwner = HarnessDetailOwner | typeof CUSTOM_AGENT_DETAIL_ENTRY;
 
 export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
   id: "harness-other-terminal-access",
   section: "agents",
   label: "Allow terminal use",
+  available: () => false,
   description: "Allow sessions for this agent on all hosts to use Omnigent terminal tools.",
   keywords: ["terminal", "terminals", "shell", "tools", "all hosts", "允许使用终端"],
   revealedBy: {

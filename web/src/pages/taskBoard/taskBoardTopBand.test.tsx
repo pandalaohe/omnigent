@@ -5,11 +5,14 @@ import {
   render,
   renderHook,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   boardDefaults,
+  type BoardPreferenceChange,
   BOARD_PREFERENCES_KEY,
   BoardRefreshContext,
   useBoardCadence,
@@ -17,8 +20,14 @@ import {
 } from "./taskBoardPreferences";
 import { TaskBoardDisplaySettings } from "./TaskBoardDisplaySettings";
 import { readRouteView } from "./taskBoardRouteView";
-import { quotaAccounts, TaskBoardQuotaBand, TaskBoardQuotaPanel } from "./TaskBoardQuota";
-import { hostReading, rankedHosts, TaskBoardHostsPanel } from "./TaskBoardHosts";
+import { moveQuotaOrder, quotaAccounts, railEligibleAccounts } from "./TaskBoardQuota";
+import {
+  DEFAULT_USAGE_BOARD_PREFERENCES,
+  USAGE_CONTEXT_STORAGE_KEY,
+} from "@/lib/usageContextPreferences";
+import { TaskBoardHostRail } from "./TaskBoardHostRail";
+import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
+import { hostReading, rankedHosts } from "./TaskBoardHosts";
 import { boardAttention } from "./boardAttentionData";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
@@ -103,7 +112,7 @@ it("keeps the opening default separate from the current tab and resets display o
   render(<Settings />);
   fireEvent.click(screen.getByRole("button", { name: "Restore defaults" }));
   expect(JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY)!)).toMatchObject({
-    defaultView: "sessions",
+    defaultView: "overview",
     refresh: 60,
     hiddenSources: [],
   });
@@ -175,22 +184,72 @@ it("falls back from unsupported saved values with a visible storage explanation"
     JSON.stringify({ defaultView: "unknown", refresh: 7 }),
   );
   const hook = renderHook(useBoardPreferences);
-  expect(hook.result.current[0]).toMatchObject({ view: "sessions", refresh: 60 });
+  expect(hook.result.current[0]).toMatchObject({ view: "overview", refresh: 60 });
   expect(hook.result.current[2]).toBe("invalid");
 });
-it("uses pin order then fullest window and excludes expired readings", () => {
+function railAccounts(count: number, extra: Partial<UsageAccountView>[] = []) {
   const base = usageBoardData().accounts[0];
-  const accounts = Array.from({ length: 5 }, (_, index) => ({
-    ...base,
-    id: `a${index}`,
-    display_name: `Account ${index}`,
-    windows: base.windows.map((window, wi) => ({
-      ...window,
-      percent_used: wi === 0 ? 10 : 50 + index,
-      past_reset: false,
-      state: "ok",
+  return [
+    ...Array.from({ length: count }, (_, index) => ({
+      ...base,
+      id: `a${index}`,
+      display_name: `Account ${index}`,
+      freshness: "fresh" as const,
+      state: "ok" as const,
+      windows: base.windows.map((window, wi) => ({
+        ...window,
+        percent_used: wi === 0 ? 10 : 50 + index,
+        past_reset: false,
+        state: "ok",
+      })),
     })),
-  }));
+    ...extra.map((change, index) => ({ ...base, id: `off${index}`, ...change })),
+  ] as UsageAccountView[];
+}
+function railHost(
+  id: string,
+  level: SystemStatusHost["level"],
+  state = "online",
+): SystemStatusHost {
+  return {
+    host_id: id,
+    owner: null,
+    name: `${id}.example.test`,
+    state: state as SystemStatusHost["state"],
+    since: null,
+    last_snapshot: null,
+    last_runner_count: 0,
+    load_per_core: 0.5,
+    cpu_count: 8,
+    level_basis: "load",
+    level,
+  };
+}
+function Rail({
+  hosts,
+  accounts,
+  preferences = boardDefaults,
+  update = vi.fn(),
+}: {
+  hosts: SystemStatusHost[];
+  accounts: UsageAccountView[];
+  preferences?: typeof boardDefaults;
+  update?: (change: BoardPreferenceChange) => boolean;
+}) {
+  return (
+    <TaskBoardHostRail
+      hosts={hosts}
+      accounts={accounts}
+      preferences={preferences}
+      updatePreferences={update}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+    />
+  );
+}
+it("sorts by the user's account order, then by fullest window, and excludes expired readings", () => {
+  const accounts = railAccounts(5);
   expect(quotaAccounts(accounts, ["a2", "a0"]).map((account) => account.id)).toEqual([
     "a2",
     "a0",
@@ -198,35 +257,7 @@ it("uses pin order then fullest window and excludes expired readings", () => {
     "a3",
     "a1",
   ]);
-  const open = vi.fn();
-  render(
-    <TaskBoardQuotaBand
-      accounts={accounts}
-      preferences={{ ...boardDefaults, pinnedQuota: ["a2", "a0"] }}
-      onOpen={open}
-      loading={false}
-      failed={false}
-      retry={vi.fn()}
-    />,
-  );
-  const slots = screen.getByRole("region", { name: "Quota" });
-  expect(within(slots).getAllByRole("button")[1].textContent).toContain("Account 2");
-  fireEvent.click(within(slots).getAllByRole("button")[1]);
-  expect(open).toHaveBeenCalledOnce();
-  cleanup();
-  const update = vi.fn();
-  render(
-    <TaskBoardQuotaPanel
-      accounts={accounts}
-      preferences={{ ...boardDefaults, pinnedQuota: ["a0", "a1", "a2", "a3"] }}
-      update={update}
-    />,
-  );
-  expect(
-    (screen.getByRole("button", { name: "Pin Account 4" }) as HTMLButtonElement).disabled,
-  ).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "Unpin Account 0" }));
-  expect(update).toHaveBeenCalledWith({ pinnedQuota: ["a1", "a2", "a3"] });
+  const base = usageBoardData().accounts[0];
   expect(
     quotaAccounts(
       [
@@ -236,6 +267,227 @@ it("uses pin order then fullest window and excludes expired readings", () => {
       [],
     ),
   ).toEqual([]);
+  // A move saves the visible order; ids with no reading now keep their saved slots.
+  expect(moveQuotaOrder(["gone", "a1"], ["a1", "a0", "a2"], "a0", -1)).toEqual([
+    "gone",
+    "a0",
+    "a1",
+    "a2",
+  ]);
+  expect(moveQuotaOrder(["A", "B", "C"], ["B", "C"], "C", -1)).toEqual(["A", "C", "B"]);
+  // At the size limit the shown accounts are kept and the last unread slots give way.
+  const unread = Array.from({ length: 64 }, (_, index) => `u${index}`);
+  const full = moveQuotaOrder(unread, ["x", "y"], "y", -1);
+  expect(full).toHaveLength(64);
+  expect(full.slice(-2)).toEqual(["y", "x"]);
+  expect(full.slice(0, 62)).toEqual(unread.slice(0, 62));
+  expect(moveQuotaOrder([], ["a1", "a0"], "a1", -1)).toEqual(["a1", "a0"]);
+});
+it("squeezes hosts and usage through one column state", () => {
+  const hosts = [
+    railHost("alpha", "spare"),
+    railHost("bravo", "spare"),
+    railHost("charlie", "heavy_hold"),
+    railHost("delta", "normal", "offline"),
+  ];
+  const accounts = railAccounts(7, [
+    {
+      display_name: "Stale account",
+      freshness: "old",
+      state: "stale",
+      windows: [{ ...usageBoardData().accounts[0].windows[0], percent_used: null, state: "stale" }],
+    } as Partial<UsageAccountView>,
+  ]);
+  render(<Rail hosts={hosts} accounts={accounts} />);
+  const hostSection = () => screen.queryByRole("region", { name: "Hosts" });
+  const usage = () => screen.queryByRole("region", { name: "Usage" });
+  // Folded: hosts needing a look come first; two shown; five accounts shown.
+  expect(
+    within(hostSection()!)
+      .getAllByRole("article")
+      .map((item) => item.textContent),
+  ).toEqual([expect.stringContaining("charlie"), expect.stringContaining("delta")]);
+  const hostToggle = screen.getByRole("button", { name: /2 more hosts/ });
+  expect(hostToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(hostToggle.textContent).toContain("all spare");
+  expect(within(usage()!).getAllByRole("listitem")).toHaveLength(5);
+  const usageToggle = screen.getByRole("button", { name: /2 more accounts/ });
+  expect(usageToggle.textContent).toContain("highest 51%");
+  expect(usageToggle.textContent).toContain("1 without a reading");
+  expect(within(usage()!).queryByText(/Stale account/)).toBeNull();
+  // Unreadable toggle is accessible directly beside the default Usage list even with >5 readable accounts.
+  const collapsedUnreadableFold = within(usage()!).getByRole("button", { name: "No reading 1" });
+  expect(collapsedUnreadableFold.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(collapsedUnreadableFold);
+  expect(collapsedUnreadableFold.getAttribute("aria-expanded")).toBe("true");
+  expect(within(usage()!).getByText("Stale account")).toBeTruthy();
+  expect(within(usage()!).queryByText(/expired|unavailable|paused/i)).toBeNull();
+  fireEvent.click(collapsedUnreadableFold);
+  expect(collapsedUnreadableFold.getAttribute("aria-expanded")).toBe("false");
+  // Opening hosts removes the usage block entirely and keeps focus on the toggle.
+  fireEvent.click(hostToggle);
+  expect(usage()).toBeNull();
+  expect(within(hostSection()!).getAllByRole("article")).toHaveLength(4);
+  const foldHosts = screen.getByRole("button", { name: /Fold hosts/ });
+  expect(foldHosts.getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(foldHosts);
+  fireEvent.click(foldHosts);
+  expect(usage()).not.toBeNull();
+  // Opening usage removes the hosts entirely; every readable account and the folded unreadable toggle show.
+  fireEvent.click(screen.getByRole("button", { name: /2 more accounts/ }));
+  expect(hostSection()).toBeNull();
+  expect(within(usage()!).getAllByRole("listitem")).toHaveLength(7);
+  expect(within(usage()!).queryByText(/Stale account/)).toBeNull();
+  const unreadableFold = within(usage()!).getByRole("button", { name: "No reading 1" });
+  expect(unreadableFold.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(unreadableFold);
+  expect(unreadableFold.getAttribute("aria-expanded")).toBe("true");
+  expect(within(usage()!).getByText("Stale account")).toBeTruthy();
+  expect(within(usage()!).queryByText(/expired|unavailable|paused/i)).toBeNull();
+  const foldUsage = screen.getByRole("button", { name: /Fold usage/ });
+  expect(document.activeElement).toBe(foldUsage);
+  fireEvent.click(foldUsage);
+  expect(hostSection()).not.toBeNull();
+  expect(screen.queryByRole("link")).toBeNull();
+});
+it("folds the column back when a refresh removes the fold that opened it", () => {
+  const hosts = ["a", "b", "c"].map((id) => railHost(id, "spare"));
+  const view = render(<Rail hosts={hosts} accounts={railAccounts(6)} />);
+  fireEvent.click(screen.getByRole("button", { name: /1 more account/ }));
+  expect(screen.queryByRole("region", { name: "Hosts" })).toBeNull();
+  // One account loses its reading: five fit folded, so the hosts come back.
+  view.rerender(
+    <Rail
+      hosts={hosts}
+      accounts={railAccounts(5, [
+        {
+          freshness: "old",
+          state: "stale",
+          windows: [
+            { ...usageBoardData().accounts[0].windows[0], percent_used: null, state: "stale" },
+          ],
+        } as Partial<UsageAccountView>,
+      ])}
+    />,
+  );
+  expect(screen.getByRole("region", { name: "Hosts" })).toBeTruthy();
+  // The reading returns: the column stays folded instead of hiding the hosts again.
+  view.rerender(<Rail hosts={hosts} accounts={railAccounts(6)} />);
+  expect(screen.getByRole("region", { name: "Hosts" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /1 more host/ }));
+  view.rerender(<Rail hosts={hosts.slice(0, 2)} accounts={railAccounts(6)} />);
+  expect(screen.getByRole("region", { name: "Usage" })).toBeTruthy();
+});
+it("shows no fold row for two hosts and five accounts, and no usage block when usage is off", () => {
+  render(
+    <Rail
+      hosts={[railHost("alpha", "spare"), railHost("bravo", "normal")]}
+      accounts={railAccounts(5)}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: /more hosts|more accounts/ })).toBeNull();
+  expect(
+    within(screen.getByRole("region", { name: "Usage" })).getAllByRole("listitem"),
+  ).toHaveLength(5);
+  cleanup();
+  render(<Rail hosts={["a", "b", "c"].map((id) => railHost(id, "spare"))} accounts={[]} />);
+  expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
+  const toggle = screen.getByRole("button", { name: /1 more host/ });
+  expect(toggle.textContent).not.toContain("usage");
+  fireEvent.click(toggle);
+  expect(
+    within(screen.getByRole("region", { name: "Hosts" })).getAllByRole("article"),
+  ).toHaveLength(3);
+});
+it("reorders accounts in the block and saves the order to the board preferences", () => {
+  const update = vi.fn(() => true);
+  render(
+    <Rail
+      hosts={[railHost("alpha", "spare")]}
+      accounts={railAccounts(7)}
+      preferences={{ ...boardDefaults, quotaOrder: ["a1"] }}
+      update={update}
+    />,
+  );
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 1");
+  fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
+  expect(within(usage).getAllByRole("listitem")).toHaveLength(7);
+  expect(within(usage).queryByRole("button", { name: /more accounts/ })).toBeNull();
+  const up = within(usage).getByRole("button", { name: "Move Account 1 up" }) as HTMLButtonElement;
+  expect(up.disabled).toBe(true);
+  const lastDown = within(usage).getByRole("button", {
+    name: "Move Account 0 down",
+  }) as HTMLButtonElement;
+  expect(lastDown.disabled).toBe(true);
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 6 up" }));
+  expect(update).toHaveBeenCalledWith({
+    quotaOrder: ["a6", "a1", "a5", "a4", "a3", "a2", "a0"],
+  });
+  fireEvent.click(within(usage).getByRole("button", { name: "Done" }));
+  expect(within(usage).queryByRole("button", { name: /Move / })).toBeNull();
+});
+it("keeps keyboard focus on the moved row at either end and reports a refused save", async () => {
+  function Stateful() {
+    const [preferences, setPreferences] = useState(boardDefaults);
+    return (
+      <TaskBoardHostRail
+        hosts={[]}
+        accounts={railAccounts(3)}
+        preferences={preferences}
+        updatePreferences={(change) => {
+          setPreferences((current) => ({ ...current, ...change }) as typeof boardDefaults);
+          return true;
+        }}
+        saveFailed
+        hostsLoading={false}
+        hostsFailed={false}
+        onRetryHosts={vi.fn()}
+      />
+    );
+  }
+  render(<Stateful />);
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).getByRole("status").textContent).toContain("could not save");
+  fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 1 up" }));
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      within(usage).getByRole("button", { name: "Move Account 1 down" }),
+    ),
+  );
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 1");
+});
+it("migrates pinned accounts into the account order and clears them on the next save", () => {
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ pinnedQuota: ["x", "y"], quotaOrder: ["y", "z"] }),
+  );
+  const hook = renderHook(useBoardPreferences);
+  expect(hook.result.current[0].quotaOrder).toEqual(["x", "y", "z"]);
+  act(() => {
+    hook.result.current[1]({ quotaOrder: ["z", "y", "x"] });
+  });
+  const stored = JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY)!);
+  expect(stored.quotaOrder).toEqual(["z", "y", "x"]);
+  expect(stored.pinnedQuota).toEqual([]);
+  expect(hook.result.current[0].quotaOrder).toEqual(["z", "y", "x"]);
+});
+it("orders usage accounts in the display settings with the same list", () => {
+  const update = vi.fn(() => true);
+  render(
+    <TaskBoardDisplaySettings
+      preferences={{ ...boardDefaults, quotaOrder: ["a2"] }}
+      update={update}
+      storage="local"
+      sources={[]}
+      accounts={railAccounts(3)}
+    />,
+  );
+  const usage = screen.getByRole("list", { name: "Account order" });
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 2");
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 1 up" }));
+  expect(update).toHaveBeenCalledWith({ quotaOrder: ["a1", "a2", "a0"] });
 });
 it("ranks host load against its own threshold and keeps all short names in the host pane", () => {
   localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ hostAliases: { h9: "bench" } }));
@@ -254,12 +506,22 @@ it("ranks host load against its own threshold and keeps all short names in the h
   }));
   expect(rankedHosts(hosts)[0].host_id).toBe("h8");
   expect(hostReading({ ...hosts[8], state: "offline" }).load).toBeNull();
-  render(<TaskBoardHostsPanel hosts={hosts} />);
-  const pane = screen.getByRole("region", { name: "Hosts" });
-  expect(within(pane).getAllByRole("article")).toHaveLength(10);
-  expect(within(pane).getByRole("heading", { name: "bench" }).title).toBe(
-    "workstation9.example.test",
+  render(
+    <TaskBoardHostRail
+      hosts={hosts}
+      accounts={[]}
+      preferences={{ ...boardDefaults, hostAliases: { h9: "bench" } }}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+      updatePreferences={vi.fn()}
+    />,
   );
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  expect(within(pane).getAllByRole("article")).toHaveLength(2);
+  fireEvent.click(within(pane).getByRole("button", { name: /8 more hosts/i }));
+  expect(within(pane).getAllByRole("article")).toHaveLength(10);
+  expect(within(pane).getByText("bench", { exact: true }).title).toBe("workstation9.example.test");
   expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
 });
 it("ignores archived session questions and shows recent near-context facts", () => {
@@ -391,7 +653,7 @@ it("counts only open tasks waiting on the user or reporting a recent exception",
     new Set(),
     now,
   );
-  expect(result.waiting.map((row) => row.task?.uid)).toEqual(["open-fresh", "open-stale"]);
+  expect(result.waiting).toEqual([]);
   expect(result.anomalies.map((row) => row.task?.uid)).toEqual(["open-fresh"]);
 });
 
@@ -463,42 +725,11 @@ it("uses a failure transition timestamp across later session and task edits", ()
   expect(result.anomalies.map((row) => row.id)).toEqual(["recent:failed"]);
 });
 
-it("keeps same-brand quota accounts distinct only when both occupy a visible slot", () => {
-  const base = usageBoardData().accounts[0];
-  const accounts = ["Claude Code（Team）", "Claude Code (Personal)", "Codex (Work)"].map(
-    (display_name, index) => ({
-      ...base,
-      id: `account-${index}`,
-      display_name,
-      windows: base.windows.map((window) => ({
-        ...window,
-        past_reset: false,
-        state: "ok",
-        percent_used: 50,
-      })),
-    }),
-  );
-  render(
-    <TaskBoardQuotaBand
-      accounts={accounts}
-      preferences={boardDefaults}
-      onOpen={vi.fn()}
-      loading={false}
-      failed={false}
-      retry={vi.fn()}
-    />,
-  );
-  expect(screen.getByRole("button", { name: /Claude Code.*Team/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Claude Code.*Personal/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Codex/ }).textContent).not.toContain("Work");
-});
-
-it("picks an online linked session over a later disconnected one for a waiting task", () => {
+it("picks an online linked session over a later disconnected one for an active prompt", () => {
   const task: BoardTask = {
     uid: "task",
     title: "Waiting work",
     "omnigent.ai:source": "example",
-    "omnigent.ai:waiting": { on: "user" },
     "omnigent.ai:workedBy": [
       { session: "live", from: "" },
       { session: "offline", from: "" },
@@ -510,15 +741,314 @@ it("picks an online linked session over a later disconnected one for a waiting t
       {
         id: "live",
         status: "idle",
-        liveness: { hostId: undefined, runnerOnline: true, hostOnline: null },
+        pending_approval_ids: ["req-1"],
+        pending_elicitations: [{ elicitation_id: "req-1", params: { message: "Approve?" } }],
+        hostObservation: { hostId: undefined, runnerOnline: true, hostOnline: null },
       },
       {
         id: "offline",
         status: "idle",
-        liveness: { hostId: undefined, runnerOnline: false, hostOnline: null },
+        hostObservation: { hostId: undefined, runnerOnline: false, hostOnline: null },
       },
     ],
     new Set(),
   );
   expect(result.waiting[0].native?.id).toBe("live");
+});
+
+it("classifies Windows CPU-basis hosts without showing Unknown and renders vertical cards with hold explanation", () => {
+  const winHost: SystemStatusHost = {
+    host_id: "h-win",
+    name: "win-workstation",
+    owner: null,
+    state: "online",
+    since: null,
+    last_snapshot: {
+      sampled_at: "2026-11-12T04:00:00Z",
+      interval_s: 60,
+      machine: {
+        cpu_pct: 56,
+        cpu_pct_60s: 56,
+        mem_used: 49,
+        mem_total: 100,
+        disk_used: 50,
+        disk_total: 100,
+        load1: null,
+      },
+      processes: [],
+      runner_count: 1,
+      sampler_cpu_ms: 5,
+      monitor_rss_delta: 0,
+    },
+    last_runner_count: 1,
+    load_per_core: null,
+    cpu_count: 24,
+    cpu_pct: { "10s": 52, "60s": 56 },
+    level_basis: "cpu",
+    level: "spare",
+    cpu_lines: { heavy: 85, new_session: 95 },
+    mem_pct: 49,
+    gpu: { util_pct: 74, vram_used_mb: 8000, vram_total_mb: 16000 },
+    queued_children: 0,
+  };
+  const posixHold: SystemStatusHost = {
+    host_id: "h-mac",
+    name: "mac-workstation",
+    owner: null,
+    state: "online",
+    since: null,
+    last_snapshot: null,
+    last_runner_count: 2,
+    load_per_core: 6.9,
+    cpu_count: 12,
+    cpu_pct: { "10s": 90, "60s": 88 },
+    level_basis: "load",
+    level: "new_session_hold",
+    level_since: "2026-11-12T03:55:00Z",
+    lines: { heavy: 4, new_session: 5 },
+    mem_pct: 70,
+    queued_children: 2,
+  };
+  const reading = hostReading(winHost);
+  expect(reading.basis).toBe("cpu");
+  expect(reading.cpu).toBe(56);
+  expect(reading.ratio).toBeCloseTo(56 / 85, 4);
+  render(
+    <TaskBoardHostRail
+      hosts={[posixHold, winHost]}
+      accounts={[]}
+      preferences={boardDefaults}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+      updatePreferences={vi.fn()}
+    />,
+  );
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  const winCard = within(pane).getByText("win-work", { exact: true }).closest("article")!;
+  expect(winCard.textContent).toContain("56%");
+  expect(winCard.textContent).toContain("74%");
+  expect(winCard.textContent).not.toContain("Unknown");
+  const macCard = within(pane).getByText("mac-work", { exact: true }).closest("article")!;
+  expect(macCard.textContent).toContain("6.9");
+  expect(macCard.textContent).toContain("New-session hold");
+  expect(macCard.textContent).not.toContain("queue automatically");
+  expect(pane.textContent).not.toContain("Load per core is checked against");
+});
+
+it("explains memory-triggered heavy_hold accurately without claiming automatic deferral or paused work", () => {
+  const memHold: SystemStatusHost = {
+    host_id: "h-mem",
+    name: "mem-workstation",
+    owner: null,
+    state: "online",
+    since: null,
+    last_snapshot: null,
+    last_runner_count: 2,
+    load_per_core: 1.2,
+    cpu_count: 16,
+    cpu_pct: { "10s": 22, "60s": 25 },
+    level_basis: "load",
+    level: "heavy_hold",
+    reason: "memory",
+    level_since: "2026-11-12T03:58:00Z",
+    lines: { heavy: 4, new_session: 5 },
+    mem_pct: 94,
+    queued_children: 1,
+  };
+  render(
+    <TaskBoardHostRail
+      hosts={[memHold]}
+      accounts={[]}
+      preferences={boardDefaults}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+      updatePreferences={vi.fn()}
+    />,
+  );
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  const card = within(pane).getByText("mem-work", { exact: true }).closest("article")!;
+  expect(card.textContent).toContain("Memory");
+  expect(card.textContent).toContain("Heavy hold");
+  expect(card.textContent).not.toContain("wait automatically");
+  expect(card.textContent).not.toContain("Heavy work paused");
+});
+
+it("honours Usage board hidden switches, omits windowless/disabled accounts, and folds unreadable names without reasons", () => {
+  localStorage.setItem(
+    USAGE_CONTEXT_STORAGE_KEY,
+    JSON.stringify({
+      version: 6,
+      showProviderUsageLimits: true,
+      overrides: {},
+      lastProviderUsageLimits: {},
+      board: {
+        enabled: true,
+        density: "std",
+        bands: [],
+        windows: {},
+        renewals: {},
+        hidden: ["hidden-fresh", "hidden-stale"],
+      },
+    }),
+  );
+  const base = usageBoardData().accounts[0];
+  const freshWin = [{ ...base.windows[0], percent_used: 45, past_reset: false, state: "ok" }];
+  const staleWin = [{ ...base.windows[0], percent_used: null, past_reset: false, state: "stale" }];
+  const accounts: UsageAccountView[] = [
+    {
+      ...base,
+      id: "live-1",
+      display_name: "Visible Live",
+      freshness: "fresh",
+      state: "ok",
+      windows: freshWin,
+    },
+    {
+      ...base,
+      id: "hidden-fresh",
+      display_name: "Hidden Live",
+      freshness: "fresh",
+      state: "ok",
+      windows: freshWin,
+    },
+    {
+      ...base,
+      id: "hidden-stale",
+      display_name: "Hidden Stale",
+      freshness: "old",
+      state: "stale",
+      windows: staleWin,
+    },
+    {
+      ...base,
+      id: "cost-only",
+      display_name: "Gateway · List cost",
+      freshness: "old",
+      state: "ok",
+      windows: [],
+    },
+    {
+      ...base,
+      id: "disabled-silent",
+      display_name: "Silent Account",
+      freshness: "old",
+      state: "disabled",
+      reason: "silent_account",
+      windows: staleWin,
+    },
+    {
+      ...base,
+      id: "stale-1",
+      display_name: "RollDek",
+      freshness: "old",
+      state: "stale",
+      windows: staleWin,
+    },
+    {
+      ...base,
+      id: "paused-1",
+      display_name: "Cline Pass",
+      freshness: "old",
+      state: "paused",
+      quota_source_rejection: { last_valid_at: null, reason: "Account balance depleted" },
+      windows: staleWin,
+    },
+  ];
+
+  expect(railEligibleAccounts(accounts, DEFAULT_USAGE_BOARD_PREFERENCES).map((a) => a.id)).toEqual([
+    "live-1",
+    "hidden-fresh",
+    "hidden-stale",
+    "stale-1",
+    "paused-1",
+  ]);
+
+  render(<Rail hosts={[]} accounts={accounts} />);
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).getAllByRole("listitem")).toHaveLength(1);
+  expect(within(usage).getByText("Visible Live")).toBeTruthy();
+  expect(within(usage).queryByText("Hidden Live")).toBeNull();
+  expect(within(usage).queryByText("Hidden Stale")).toBeNull();
+  expect(within(usage).queryByText("Gateway · List cost")).toBeNull();
+  expect(within(usage).queryByText("Silent Account")).toBeNull();
+
+  const toggle = within(usage).getByRole("button", { name: "No reading 2" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(within(usage).queryByText("RollDek")).toBeNull();
+  expect(within(usage).queryByText("Cline Pass")).toBeNull();
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(within(usage).getByText("RollDek")).toBeTruthy();
+  expect(within(usage).getByText("Cline Pass")).toBeTruthy();
+  expect(within(usage).queryByText(/expired|unavailable|paused|depleted/i)).toBeNull();
+  expect(within(usage).getAllByRole("listitem")).toHaveLength(1);
+
+  cleanup();
+  render(
+    <TaskBoardDisplaySettings
+      preferences={boardDefaults}
+      update={vi.fn()}
+      storage="local"
+      sources={[]}
+      accounts={accounts}
+    />,
+  );
+  const orderList = screen.getByRole("list", { name: "Account order" });
+  expect(within(orderList).getByText("Visible Live")).toBeTruthy();
+  expect(within(orderList).queryByText("Hidden Live")).toBeNull();
+  expect(within(orderList).queryByText("Silent Account")).toBeNull();
+
+  localStorage.setItem(
+    USAGE_CONTEXT_STORAGE_KEY,
+    JSON.stringify({
+      version: 6,
+      showProviderUsageLimits: true,
+      overrides: {},
+      lastProviderUsageLimits: {},
+      board: {
+        enabled: true,
+        density: "std",
+        bands: [],
+        windows: {},
+        renewals: {},
+        hidden: ["hidden-only"],
+      },
+    }),
+  );
+  cleanup();
+  render(
+    <Rail
+      hosts={[]}
+      accounts={[
+        {
+          ...base,
+          id: "hidden-only",
+          display_name: "Hidden Only",
+          freshness: "fresh",
+          state: "ok",
+          windows: freshWin,
+        },
+        {
+          ...base,
+          id: "cost-only-2",
+          display_name: "Cost Only",
+          freshness: "old",
+          state: "ok",
+          windows: [],
+        },
+        {
+          ...base,
+          id: "disabled-2",
+          display_name: "Disabled Only",
+          freshness: "old",
+          state: "disabled",
+          windows: staleWin,
+        },
+      ]}
+    />,
+  );
+  expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
 });

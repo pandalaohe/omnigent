@@ -26,6 +26,7 @@ import {
   useRef,
   useState,
   type ComponentPropsWithoutRef,
+  type ReactElement,
   type ReactNode,
   type RefObject,
   type UIEvent,
@@ -56,12 +57,15 @@ import rehypeSlug from "rehype-slug";
 import { createMathPlugin } from "@streamdown/math";
 import { ExternalPreviewLink } from "./ExternalPreviewLink";
 import { MermaidPreview } from "./MermaidPreview";
+import { VegaLiteChart } from "@/components/charts/VegaLiteChart";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import type { Comment } from "@/hooks/useComments";
 import {
   downloadWorkspaceFile,
   type FileContentResponse,
   FilePreviewTooLargeError,
   fileContentToBlob,
+  isFileGoneError,
   type LargeTextFirstScreen,
   type useBinaryFilePreview,
   type useFileContent,
@@ -78,6 +82,7 @@ import {
   detectLang,
   getSelectionOffsets,
   indexToLine,
+  createLruCache,
   hasRawHtmlNode,
   isBinaryPath,
   isImageFile,
@@ -87,6 +92,7 @@ import {
   isPdfFile,
   lineOverlapsSelection,
   resolveBinaryPreviewKind,
+  rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { formatTooLargeLimitClause } from "./officeHelpers";
 import { NotebookPreview } from "./NotebookPreview";
@@ -199,7 +205,7 @@ function rehypeRawWhenPresent() {
 // iframe. Order matters: alerts transform before sanitize, slug adds IDs to
 // headings, and sanitize runs after raw parsing and GFM — only KaTeX comes
 // later, rendering math from the already-sanitized tree.
-const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
+const MARKDOWN_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
   rehypeRawWhenPresent,
   rehypeSlug,
   rehypeGithubAlerts,
@@ -209,6 +215,8 @@ const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
   // output. Running KaTeX before sanitize would strip its MathML/spans as unknown.
   MATH_PLUGIN.rehypePlugin,
 ];
+// Deferred previews also chunk their blocks (last, so sanitize can't strip the wrappers).
+const MARKDOWN_CHUNKED_REHYPE_PLUGINS = [...MARKDOWN_REHYPE_PLUGINS, rehypeChunkBlocks];
 
 // Tailwind Preflight applies `img { height: auto }`, which overrides the HTML
 // `width`/`height` *attributes* (presentational hints lose to any author CSS).
@@ -303,6 +311,30 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
+// Parsing a large document takes hundreds of ms and a session switch remounts its preview,
+// so keep the last few built previews (capped by count and by total source characters).
+const MARKDOWN_CACHE_MIN_CHARS = 64 * 1024;
+const MARKDOWN_CACHE_MAX_ENTRIES = 4;
+const MARKDOWN_CACHE_MAX_CHARS = 4 * 1024 * 1024;
+const cachedMarkdown = createLruCache<ReactElement>(
+  MARKDOWN_CACHE_MAX_ENTRIES,
+  MARKDOWN_CACHE_MAX_CHARS,
+);
+
+function renderMarkdown(content: string, chunked: boolean): ReactElement {
+  const render = () =>
+    // ReactMarkdown is hook-free, so its element tree can outlive this mount.
+    ReactMarkdown({
+      remarkPlugins: MARKDOWN_REMARK_PLUGINS,
+      rehypePlugins: chunked ? MARKDOWN_CHUNKED_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS,
+      components: MARKDOWN_COMPONENTS,
+      children: normalizeExplicitMathDelimiters(content),
+    });
+  return content.length < MARKDOWN_CACHE_MIN_CHARS
+    ? render()
+    : cachedMarkdown(`${chunked ? "chunked" : "plain"}:${content}`, render);
+}
+
 function MarkdownPreview({
   content,
   path,
@@ -325,16 +357,8 @@ function MarkdownPreview({
   // Rewrite `\(…\)`/`\[…\]` to `$$…$$` as chat does; remark-math only honours `$`.
   // Memoized so resizes and toolbar re-renders skip re-parsing the document.
   const markdown = useMemo(
-    () => (
-      <ReactMarkdown
-        remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-        rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {normalizeExplicitMathDelimiters(content)}
-      </ReactMarkdown>
-    ),
-    [content],
+    () => renderMarkdown(content, deferOffscreen),
+    [content, deferOffscreen],
   );
   return (
     <div className="flex h-full">
@@ -344,8 +368,10 @@ function MarkdownPreview({
         onScroll={onScroll}
         className={cn(
           "markdown-preview flex-1 px-6 py-4 overflow-auto prose dark:prose-invert prose-sm max-w-none",
+          // A chunk contains its edge blocks' margins, so margins no longer collapse across
+          // chunks: drop each last block's bottom margin and the first block's top margin.
           deferOffscreen &&
-            "[&>*]:[content-visibility:auto] [&>*]:[contain-intrinsic-size:auto_2.5rem]",
+            "[&>[data-md-chunk]]:[content-visibility:auto] [&>[data-md-chunk]:first-child>:first-child]:mt-0 [&>[data-md-chunk]>:last-child]:mb-0",
         )}
       >
         <MarkdownPreviewPathContext.Provider value={path}>
@@ -796,6 +822,12 @@ export interface CodeViewerProps {
   contentFitBaselineOffsetPx?: number;
 }
 
+/** Download name for a chart file, e.g. ``"sales"`` for ``"charts/sales.vl.json"``. */
+function chartDownloadName(path: string): string {
+  const name = path.split("/").pop() ?? path;
+  return name.replace(/\.(vl|vega-lite)\.json$/i, "") || "chart";
+}
+
 export function CodeViewer({
   position,
   conversationId,
@@ -920,8 +952,14 @@ export function CodeViewer({
   const isDataTablePreview = viewMode === "preview" && isDataTablePath(path);
   // Excel and Parquet have no text to show, so they open on the table in every mode but diff.
   const isSpreadsheetPreview = viewMode !== "diff" && isSpreadsheetPath(path);
+  // FileViewer offers preview for chart files only while the chart feature is on.
+  const isChartPreview = viewMode === "preview" && isVegaLitePath(path);
   const isRenderedPreview =
-    isHtmlPreview || isMarkdownOrNotebookPreview || isDataTablePreview || isSpreadsheetPreview;
+    isHtmlPreview ||
+    isMarkdownOrNotebookPreview ||
+    isDataTablePreview ||
+    isSpreadsheetPreview ||
+    isChartPreview;
   const contentTypeForFit = binaryQuery?.data?.contentType ?? fileQuery.data?.content_type;
   const isFittedRenderer =
     isHtmlPreview || isImageFile(path, contentTypeForFit) || isPdfFile(path, contentTypeForFit);
@@ -1055,9 +1093,17 @@ export function CodeViewer({
   // Open search on Cmd+F / Ctrl+F in the Shiki source view.
   useEffect(() => {
     // Skip in Monaco mode (Monaco owns Cmd+F), LargeTextViewer (owns its own
-    // find bar), OfficeViewer (owns its own in-document find), and markdown
-    // editor mode (handled above with its own find bar).
-    if (!panelOpen || isMarkdownEditor || showMonaco || largeText || isOfficePreview) return;
+    // find bar), OfficeViewer (owns its own in-document find), chart previews
+    // (no text to find), and markdown editor mode (handled above with its own find bar).
+    if (
+      !panelOpen ||
+      isMarkdownEditor ||
+      showMonaco ||
+      largeText ||
+      isOfficePreview ||
+      isChartPreview
+    )
+      return;
     const handler = (e: KeyboardEvent) => {
       if (
         hasCommandModifier(e) &&
@@ -1099,6 +1145,7 @@ export function CodeViewer({
     showMonaco,
     largeText,
     isOfficePreview,
+    isChartPreview,
     searchOpen,
     setSearchOpen,
     searchInputRef,
@@ -1282,11 +1329,23 @@ export function CodeViewer({
         );
       }
       return (
-        <div className="p-8 text-destructive text-ui">
-          Error loading file:{" "}
-          {binaryQuery.error instanceof Error
-            ? binaryQuery.error.message
-            : String(binaryQuery.error)}
+        <div className="flex flex-col items-start gap-2 p-8 text-destructive text-ui">
+          <div>
+            Error loading file:{" "}
+            {binaryQuery.error instanceof Error
+              ? binaryQuery.error.message
+              : String(binaryQuery.error)}
+          </div>
+          {isFileGoneError(binaryQuery.error) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void binaryQuery.refetch?.()}
+            >
+              Retry
+            </Button>
+          )}
         </div>
       );
     }
@@ -1415,9 +1474,21 @@ export function CodeViewer({
   // A failed refresh keeps the loaded content (and any unsaved edits) on screen.
   if (fileQuery.isLoadingError) {
     return (
-      <div className="p-8 text-destructive text-ui">
-        Error loading file:{" "}
-        {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+      <div className="flex flex-col items-start gap-2 p-8 text-destructive text-ui">
+        <div>
+          Error loading file:{" "}
+          {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+        </div>
+        {isFileGoneError(fileQuery.error) && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void fileQuery.refetch?.()}
+          >
+            Retry
+          </Button>
+        )}
       </div>
     );
   }
@@ -1586,6 +1657,20 @@ export function CodeViewer({
         onContentFitWidth={onContentFitWidth}
         contentFitBaselineOffsetPx={contentFitBaselineOffsetPx}
       />
+    );
+  }
+
+  if (isChartPreview) {
+    return (
+      <div data-preview-scroll className="h-full overflow-auto px-6 py-4">
+        {truncated ? (
+          <p className="text-muted-foreground text-ui">
+            This file is too large to draw as a chart. View its source instead.
+          </p>
+        ) : (
+          <VegaLiteChart spec={content} filename={chartDownloadName(path)} />
+        )}
+      </div>
     );
   }
 

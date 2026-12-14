@@ -219,6 +219,17 @@ function dirtyOwnerKey(): string {
   return `${activeServerId}:${activeOwnerId ?? "__local__"}`;
 }
 
+export function readLegacyCallingDefaultsDrafts(): unknown[] {
+  try {
+    const raw = safeParse(
+      window.localStorage.getItem(`omnigent:calling-defaults-legacy-draft:${dirtyOwnerKey()}`),
+    );
+    return Array.isArray(raw) ? raw : raw == null ? [] : [raw];
+  } catch {
+    return [];
+  }
+}
+
 function readLegacyDirtyNamespaces(
   raw: string | null = window.localStorage.getItem(USER_PREFERENCES_DIRTY_KEY),
 ): Set<UserPreferenceNamespace> {
@@ -624,6 +635,30 @@ function hydrateServerEnvelope(
       }
       if (dirty.has(namespace)) {
         const retained = readDirtyValue(namespace);
+        if (namespace === "calling_defaults") {
+          // The old queue held whole host snapshots, with no revision or
+          // leaf baseline. Keep them recoverable, but never replay over
+          // the account's newer revisioned calling defaults.
+          try {
+            const key = `omnigent:calling-defaults-legacy-draft:${dirtyOwnerKey()}`;
+            const oldDraft = retained.found ? retained.value : localNamespaceValue(namespace);
+            const previous = safeParse(window.localStorage.getItem(key));
+            const drafts = Array.isArray(previous) ? previous : previous == null ? [] : [previous];
+            if (!drafts.some((draft) => JSON.stringify(draft) === JSON.stringify(oldDraft))) {
+              window.localStorage.setItem(key, JSON.stringify([...drafts, oldDraft]));
+            }
+            cancelQueuedPatch(namespace);
+            clearDirty(namespace);
+          } catch {
+            // Keep the original durable queue if local storage cannot preserve it.
+          }
+          applyNamespace(namespace, serverNamespace);
+          announceRejectedNamespace(
+            namespace,
+            "Earlier offline calling defaults were retained for review.",
+          );
+          continue;
+        }
         if (retained.found) {
           applyNamespace(
             namespace,
@@ -777,7 +812,7 @@ function legacyTaskBoardPreferences(): Record<string, unknown> {
   return preferences;
 }
 
-function taskBoardScope() {
+export function taskBoardScope() {
   return window.sessionStorage.getItem(TASK_BOARD_TAB_SCOPE_KEY) ?? UNBOUND_BOARD_OWNER;
 }
 

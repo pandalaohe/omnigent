@@ -1,5 +1,6 @@
 import { type ComponentPropsWithoutRef, type ReactNode, useRef } from "react";
 
+import type { SettingsEntry } from "./catalog/types";
 import type { ShortcutPageGroup, ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
 import { cn } from "@/lib/utils";
 
@@ -8,7 +9,8 @@ import { SETTINGS_HIGHLIGHT_CLASS } from "./settingsReveal";
 import { shortcutSettingsEntry } from "./shortcutEntries";
 
 interface ShortcutSettingsRowProps extends Omit<ComponentPropsWithoutRef<"li">, "children"> {
-  row: ShortcutPageRow;
+  row?: ShortcutPageRow;
+  entry?: SettingsEntry;
   group: Pick<ShortcutPageGroup, "title">;
   children: ReactNode;
 }
@@ -16,12 +18,13 @@ interface ShortcutSettingsRowProps extends Omit<ComponentPropsWithoutRef<"li">, 
 /** A Keyboard shortcuts row in Settings, which search can reveal and highlight. */
 export function ShortcutSettingsRow({
   row,
+  entry: suppliedEntry,
   group,
   className,
   children,
   ...rest
 }: ShortcutSettingsRowProps) {
-  const entry = shortcutSettingsEntry(row, group);
+  const entry = suppliedEntry ?? shortcutSettingsEntry(row!, group);
   const rowRef = useRef<HTMLLIElement | null>(null);
   useSettingsRowReveal(entry, rowRef);
   return (

@@ -1,4 +1,5 @@
 import { PALETTES } from "@/lib/themePalette";
+import { HOST_COLORS } from "@/lib/hostColors";
 
 import { settingsEntry } from "./types";
 
@@ -11,6 +12,7 @@ export const THEME_MODE_ENTRY = settingsEntry({
   // As the radios name them; "Use Databricks setting" replaces System under a Databricks host.
   choices: ["System", "Use Databricks setting", "Light", "Dark"],
   parts: { databricksSettings: "Databricks appearance settings" },
+  nameAlternatives: { databricksSettings: { embedded: "Open Databricks preferences" } },
   presence: { databricksSettings: { states: ["follows Databricks"] } },
 });
 
@@ -304,6 +306,58 @@ export const PROJECT_FOLDER_PAGINATION_ENTRY = settingsEntry({
   presence: { pageSize: { states: ["collapsed"] } },
 });
 
+export const CHAT_MINIMUM_WIDTH_ENTRY = settingsEntry({
+  id: "chat-minimum-width",
+  section: "appearance",
+  label: "Chat minimum width",
+  description:
+    "Minimum width kept for chat when the right panel widens automatically on this device. Manual drags can still narrow chat down to 480 px.",
+  parts: { width: "Chat minimum width", reset: "Reset" },
+  focus: "width",
+});
+
+export const REMEMBER_WORKSPACE_TAB_ENTRY = settingsEntry({
+  id: "remember-workspace-tab",
+  section: "appearance",
+  label: "Remember Workspace tab",
+  description: "New sessions open the last Workspace tab you selected.",
+  parts: { toggle: "Use last explicitly selected right rail tab for new sessions" },
+});
+
+export const MOBILE_TITLE_ENTRY = settingsEntry({
+  id: "mobile-title",
+  section: "appearance",
+  label: "Mobile title",
+  description:
+    "Show the current session title on mobile. In the apps, the Server switcher moves into the left sidebar.",
+  parts: { toggle: "Show session title in the mobile top bar" },
+});
+
+export const GOAL_MARKERS_ENTRY = settingsEntry({
+  id: "goal-markers",
+  section: "appearance",
+  label: "Goal markers",
+  description:
+    "Show Goal outlines and badges in the session list, including Goals managed by the agent.",
+  parts: { toggle: "Show Goal markers in the session list" },
+});
+
+export const HOST_COLORS_ENTRY = settingsEntry({
+  id: "host-colors",
+  section: "appearance",
+  label: "Host colors",
+  description:
+    "The badge beside a sub-agent in the Agents rail takes its colour from its host. Hosts without a pick get a stable automatic colour from their name.",
+  regions: {
+    hosts: {
+      rowActions: {
+        ...Object.fromEntries(HOST_COLORS.map(({ key }) => [key, { dataName: true as const }])),
+        reset: "Reset to automatic",
+      },
+    },
+  },
+});
+
 export const APPEARANCE_SETTINGS = [
   THEME_MODE_ENTRY,
   TERMINAL_THEME_ENTRY,
@@ -327,4 +381,9 @@ export const APPEARANCE_SETTINGS = [
   DEFAULT_WORKSPACE_TAB_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
+  CHAT_MINIMUM_WIDTH_ENTRY,
+  REMEMBER_WORKSPACE_TAB_ENTRY,
+  MOBILE_TITLE_ENTRY,
+  GOAL_MARKERS_ENTRY,
+  HOST_COLORS_ENTRY,
 ] as const;

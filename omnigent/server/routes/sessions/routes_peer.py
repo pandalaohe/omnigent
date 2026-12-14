@@ -2402,6 +2402,9 @@ def register_peer_routes(
             deliver=_deliver,
             sdk_capable=_sdk_capable,
             post_event_impl=post_event_impl,
+            enqueue_scheduled_lead_notices=getattr(
+                app_state, "enqueue_scheduled_lead_notices", None
+            ),
         )
 
     from omnigent.server.child_keep_warm import ChildKeepWarmSweeper
@@ -2467,6 +2470,13 @@ def register_peer_routes(
             and runner_router.runner_is_online(conv.runner_id)
         )
 
+    def _parent_has_blocking_card(conv: Conversation) -> bool:
+        try:
+            events = pending_elicitations.snapshot_for(conv.id)
+        except Exception:  # fail closed when the card index is unreadable
+            return True
+        return _has_blocking_elicitation(conv, events)
+
     async def _idle_notice_eligible(parent: Conversation | None, claim: str) -> bool:
         return bool(
             parent is not None
@@ -2477,16 +2487,16 @@ def register_peer_routes(
             and _session_status_from_cache(parent.id, parent.live_status) == "idle"
             and _owns_idle_parent(parent)
             and await asyncio.to_thread(child_idle._live_parent, parent) is not None
-            and not has_pending_card(parent)
+            and not _parent_has_blocking_card(parent)
             and batch_claim_valid(parent, claim, int(time.time()))
         )
 
-    async def _post_idle_notice(parent_id: str, text: str, claim: str) -> NoticeOutcome:
-        from omnigent.server.peer_sweeper import PeerSweeper
-
+    async def _ready_idle_notice(
+        parent_id: str, claim: str
+    ) -> tuple[Conversation, str | None] | None:
         parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
         if parent is None or not await _idle_notice_eligible(parent, claim):
-            return "deferred"
+            return None
         state, _online = await _true_state(parent)
         fresh = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
         if (
@@ -2496,7 +2506,17 @@ def register_peer_routes(
             or fresh.archive_revision != parent.archive_revision
             or not await _idle_notice_eligible(fresh, claim)
         ):
-            return "deferred"
+            return None
+        acting_user = await asyncio.to_thread(
+            effective_owner_id, fresh, conversation_store, permission_store
+        )
+        return fresh, acting_user
+
+    async def _deliver_idle_notice(
+        parent_id: str, text: str, acting_user: str | None
+    ) -> NoticeOutcome:
+        from omnigent.server.peer_sweeper import PeerSweeper
+
         try:
             result = await post_event_impl(
                 PeerSweeper._synthetic_request(parent_id, child_idle._app, runtime_notice=True),
@@ -2505,7 +2525,7 @@ def register_peer_routes(
                     type="message",
                     data={"role": "user", "content": [{"type": "input_text", "text": text}]},
                 ),
-                acting_user_id=effective_owner_id(fresh, conversation_store, permission_store),
+                acting_user_id=acting_user,
             )
         except Exception:
             _logger.warning("Idle-child notice acceptance uncertain", exc_info=True)
@@ -2515,6 +2535,40 @@ def register_peer_routes(
         if isinstance(result, dict) and result.get("forwarded") is True:
             return "accepted"
         return "uncertain"
+
+    async def _post_idle_notice(parent_id: str, text: str, claim: str) -> NoticeOutcome:
+        ready = await _ready_idle_notice(parent_id, claim)
+        if ready is None:
+            return "deferred"
+        _fresh, acting_user = ready
+        return await _deliver_idle_notice(parent_id, text, acting_user)
+
+    async def _post_idle_checkin(
+        parent_id: str,
+        render_text: Callable[[str | None], Awaitable[str]],
+        claim: str,
+    ) -> NoticeOutcome:
+        ready = await _ready_idle_notice(parent_id, claim)
+        if ready is None:
+            return "deferred"
+        fresh, acting_user = ready
+        # Render protected server summaries only against the freshly resolved owner.
+        text = await render_text(acting_user)
+        # A blocking card can land while rendering: re-check before delivering.
+        try:
+            post_render = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
+            eligible = (
+                post_render is not None
+                and post_render.runner_id == fresh.runner_id
+                and post_render.archive_revision == fresh.archive_revision
+                and await _idle_notice_eligible(post_render, claim)
+            )
+        except Exception:
+            _logger.warning("Post-render idle-child check failed; deferring", exc_info=True)
+            return "deferred"
+        if not eligible:
+            return "deferred"
+        return await _deliver_idle_notice(parent_id, text, acting_user)
 
     async def _resume_frozen_child(child: Conversation, claim: str) -> NoticeOutcome:
         from omnigent.server.peer_sweeper import PeerSweeper
@@ -2611,10 +2665,12 @@ def register_peer_routes(
         permission_store=permission_store,
         owns_parent=_owns_idle_parent,
         post_notice=_post_idle_notice,
+        post_checkin=_post_idle_checkin,
         liveness_lookup=liveness_lookup,
         resume_child=_resume_frozen_child,
     )
     if app_state is not None:
+        from omnigent.server.auth import effective_admin
         from omnigent.server.auto_rotation_notices import AutoRotationNotices
         from omnigent.server.host_load_notices import HostLoadNotices
 
@@ -2634,6 +2690,13 @@ def register_peer_routes(
             owns_parent=_owns_idle_parent,
             true_state=_true_state,
             post_event=post_event_impl,
+            is_admin_owner=(
+                None
+                if permission_store is None
+                else lambda owner: (
+                    owner is not None and effective_admin(permission_store.is_admin(owner))
+                )
+            ),
         )
         app_state.peer_sweeper = sweeper
         app_state.child_keep_warm = child_keep_warm

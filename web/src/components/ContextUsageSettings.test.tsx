@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Host } from "@/hooks/useHosts";
@@ -65,6 +66,20 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   useHosts: () => ({ data: mocks.hosts }),
   useCodexRateLimits: () => ({ data: null, isLoading: false }),
+}));
+vi.mock("@/lib/callingDefaultCatalogQuery", () => ({
+  refreshCallingDefaultCatalogs: vi.fn(),
+  useCallingDefaultCatalogs: () => ({
+    data: [
+      {
+        host_id: "host-a",
+        harness: "claude-native",
+        error: null,
+        stale: false,
+        models: [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }, { id: "brand-new" }],
+      },
+    ],
+  }),
 }));
 
 import { AgentContextLimits, ContextUsageSettings } from "./ContextUsageSettings";
@@ -156,11 +171,17 @@ function LocationProbe() {
 }
 
 function renderSettings(entry = "/settings/general#context-usage") {
+  const client = new QueryClient();
   return render(
     <MemoryRouter initialEntries={[entry]}>
       <ContextUsageSettings />
       <LocationProbe />
     </MemoryRouter>,
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
   );
 }
 
@@ -500,7 +521,7 @@ describe("ContextUsageSettings", () => {
     expect(screen.getByTestId(`context-row-${CODEX_ROW}`)).toBeInTheDocument();
   });
 
-  it("offers each agent only its own recorded models", async () => {
+  it("offers each agent only models from its harness catalog", async () => {
     store(
       [AGENT, CODEX_AGENT],
       {},
@@ -518,10 +539,10 @@ describe("ContextUsageSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add a model to Codex" }));
     const picker = await screen.findByTestId("context-model-picker");
     expect(within(picker).queryByRole("option")).not.toBeInTheDocument();
-    expect(within(picker).getByText("Type a model name.")).toBeInTheDocument();
+    expect(within(picker).getByText("Model catalog unavailable")).toBeInTheDocument();
   });
 
-  it("adds a typed model from the agent's name and opens its values", async () => {
+  it("adds a catalog model beside the agent's name and opens its values", async () => {
     store([AGENT, OPUS]);
     renderSettings();
     await addModelFromName("Claude Code", "brand-new");
@@ -543,7 +564,7 @@ describe("ContextUsageSettings", () => {
     const picker = await screen.findByTestId("context-model-picker");
     fireEvent.change(within(picker).getByRole("combobox"), { target: { value: OPUS.model } });
     expect(within(picker).queryByRole("option")).not.toBeInTheDocument();
-    expect(within(picker).getByText(`${OPUS.model} is already listed.`)).toBeInTheDocument();
+    expect(within(picker).getByText("No matching models")).toBeInTheDocument();
   });
 
   it("adds only agents from the bottom button", async () => {

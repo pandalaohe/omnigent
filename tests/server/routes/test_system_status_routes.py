@@ -583,3 +583,78 @@ def test_put_cpu_load_lines_pushes_updated_frame(tmp_path: Path) -> None:
         == 400
     )
     hub.close()
+
+
+def test_status_admin_sees_server_machine_and_status_entries_while_member_sees_none(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Admin status includes server machine and server-status.d; members see server=None."""
+    from datetime import UTC
+
+    from omnigent.server.performance_metrics import (
+        ServerMachineSnapshot,
+        ServerPerformanceMetrics,
+        SystemLoadAverage,
+    )
+
+    now = time.time()
+    machine = ServerMachineSnapshot(
+        cpu_pct=48.0,
+        mem_available=8 * 1024**3,
+        mem_total=32 * 1024**3,
+        swap_used=1024**3,
+        swap_total=4 * 1024**3,
+        swapout_per_s=0.0,
+        memory_pressure={"grade": "none", "source": "linux_psi"},
+        sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+    )
+    metrics = ServerPerformanceMetrics(
+        clock=lambda: now,
+        process_time_fn=lambda: 0.0,
+        rss_bytes_fn=lambda: 256 * 1024 * 1024,
+        load_avg_fn=lambda: SystemLoadAverage(4.0, 3.0, 2.0),
+        machine_sampler=lambda _mono: machine,
+    )
+    metrics.last_snapshot = metrics.snapshot()
+
+    status_dir = tmp_path / "run" / "server-status.d"
+    status_dir.mkdir(parents=True)
+    (status_dir / "door.json").write_text(
+        json.dumps(
+            {
+                "label": "queue",
+                "value": "1/4 run",
+                "expires_at": datetime.fromtimestamp(now + 120, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client, hub = _build(tmp_path)
+    hub._metrics = metrics
+    orig_view = hub.view
+    observed_prefetched: list[int] = []
+
+    def spy_view(*args, **kwargs):
+        observed_prefetched.append(len(kwargs["server_status_entries"]))
+        return orig_view(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "view", spy_view)
+    try:
+        admin = client.get("/v1/system/status", headers={"X-Test-User": "admin@example.com"})
+        assert admin.status_code == 200
+        server = admin.json()["server"]
+        assert server["machine"]["cpu_pct"] == 48.0
+        assert server["status_entries"][0]["writer"] == "door"
+        assert observed_prefetched[-1] == 1
+
+        member = client.get("/v1/system/status", headers={"X-Test-User": _BOB})
+        assert member.status_code == 200
+        assert member.json()["server"] is None
+        assert observed_prefetched[-1] == 0
+
+        brief = client.get("/v1/system/brief", headers={"X-Test-User": "admin@example.com"})
+        assert brief.status_code == 200
+        assert observed_prefetched[-1] == 1
+    finally:
+        hub.close()
