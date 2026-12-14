@@ -1658,16 +1658,25 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert "warn" in (notice_fb.json()["notice"] or "")
 
     # 3. Cooldown keeps skipped[].pool canonical; aliased raw limits match legacyChecks & lines.
-    from omnigent.models.model_reference import provider_groups
     from omnigent.server.session_choice import state_for
 
-    groups = provider_groups([("codex-pro", "official-alias")])
+    env.app.state.user_preferences_store.patch_namespace(
+        OWNER, "model_provider_aliases", {"pairs": [["codex-pro", "official-alias"]]}
+    )
+    orig_readings = service.pool_readings
     monkeypatch.setattr(
-        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: groups
+        service,
+        "pool_readings",
+        lambda context, *, now=None, record_evidence=True: {
+            ("codex:codex-pro/tier" if k == "codex-pro" else k): (
+                v.model_copy(update={"id": "codex:codex-pro/tier"}) if k == "codex-pro" else v
+            )
+            for k, v in orig_readings(context, now=now, record_evidence=False).items()
+        },
     )
     service.report_account(
         OWNER,
-        "codex:codex-pro",
+        "codex-pro",
         usage_report(
             account_product="codex",
             observed_at=now + 2,
@@ -1683,18 +1692,21 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
         ),
         now=now + 2,
     )
-    state_for(env.app).cooldowns[(OWNER, "codex:codex-pro")] = now + 300
+    state_for(env.app).cooldowns[(OWNER, "codex:codex-pro/tier")] = now + 300
     alias_doc = (await env.client.get(URL)).json()
     alias_settings = alias_doc["settings"]
     alias_settings["schemaVersion"] = 2
     alias_settings.setdefault("limitRules", [])
-    alias_settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex:official-alias"}
+    alias_settings["codexRoutePools"] = {
+        "cxrouter": "krill",
+        "official": "codex:official-alias/tier",
+    }
     alias_settings["limits"] = {
-        "codex:official-alias": {
+        "codex:official-alias/tier": {
             "reserve": {"mode": "daily", "window": "7d", "pct": 30},
             "reserveExempt": ["debug"],
         },
-        "codex:codex-pro": {"reserve": {"mode": "total", "window": "7d", "pct": 1}},
+        "codex:codex-pro/tier": {"reserve": {"mode": "total", "window": "7d", "pct": 1}},
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4}},
     }
     save_alias = await env.client.put(
@@ -1702,12 +1714,11 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
         json={"settings": alias_settings, "expected_revision": alias_doc["revision"]},
     )
     assert save_alias.status_code == 200, save_alias.text
-    # At 10% left and 1 day left, codex:official-alias daily pct=30% warns (exempt -> cooldown),
-    # whereas canonical codex:codex-pro total pct=1% would report ok.
+    # At 10%/1d left, alias daily pct=30% warns (exempt -> cooldown); canonical total=1% is ok.
     scoped_cooled = await env.client.get(URL, params={"target_host": HOST, "profile": "debug"})
     assert scoped_cooled.status_code == 200, scoped_cooled.text
     cooled_skipped = scoped_cooled.json()["selection"]["skipped"][0]
-    assert (cooled_skipped["why"], cooled_skipped["pool"]) == ("cooldown", "codex:codex-pro")
+    assert (cooled_skipped["why"], cooled_skipped["pool"]) == ("cooldown", "codex:codex-pro/tier")
     assert cooled_skipped["legacyChecks"]["limits"]["reserve"]["pct"] == 30
     assert cooled_skipped["lines"][0]["state"] == "warn"
 

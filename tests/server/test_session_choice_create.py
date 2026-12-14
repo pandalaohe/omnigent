@@ -6944,7 +6944,7 @@ async def test_drain_lock_continuing_on_krill_updates_pool_and_closes_on_krill_r
     )
     env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
     env.settings["limits"] = {
-        "claude:test-model": {"reserve": {"mode": "total", "window": "7d", "pct": 10.0}},
+        "claude-primary": {"reserve": {"mode": "total", "window": "7d", "pct": 10.0}},
         "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
     }
@@ -6952,7 +6952,7 @@ async def test_drain_lock_continuing_on_krill_updates_pool_and_closes_on_krill_r
         [
             {
                 "links": [
-                    {"agent": claude, "model": "test-model"},
+                    {"agent": claude, "model": "test-model", "meter": "claude-primary"},
                     {
                         "agent": codex["id"],
                         "model": "cxrouter/gpt-6.2-sol",
@@ -6991,7 +6991,7 @@ async def test_drain_lock_continuing_on_krill_updates_pool_and_closes_on_krill_r
     )
     env.app.state.agent_quota_service.report_account(
         owner,
-        "claude:test-model",
+        "claude-primary",
         usage_report(
             account_product="claude",
             observed_at=now,
@@ -7213,7 +7213,6 @@ async def test_cxrouter_release_keeps_inline_pause_after_route_removed_from_map(
 async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_create(
     choice_env, monkeypatch
 ):
-    from omnigent.models.model_reference import provider_groups
     from omnigent.server.session_choice import state_for
     from omnigent.server.session_choice_runtime import stopped_line
     from tests.server.test_agent_quota import usage_report
@@ -7222,9 +7221,18 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
     owner = RESERVED_USER_LOCAL
     now = time.time()
     claude = env.agents[0]["id"]
-    groups = provider_groups([("prov-a", "prov-b")])
+    env.prefs.patch_namespace(owner, "model_provider_aliases", {"pairs": [["prov-a", "prov-b"]]})
+    service = env.app.state.agent_quota_service
+    orig_readings = service.pool_readings
     monkeypatch.setattr(
-        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: groups
+        service,
+        "pool_readings",
+        lambda context, *, now=None, record_evidence=True: {
+            ("claude:prov-a/m1" if k == "claude-prov-a" else k): (
+                v.model_copy(update={"id": "claude:prov-a/m1"}) if k == "claude-prov-a" else v
+            )
+            for k, v in orig_readings(context, now=now, record_evidence=False).items()
+        },
     )
     env.settings["schemaVersion"] = 1
     env.settings.pop("limitRules", None)
@@ -7239,14 +7247,18 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
             "reserve": {"mode": "total", "window": "7d", "pct": 2.0, "stopPct": 1.0},
         },
     }
-    env.settings["presets"][0]["links"] = [{"agent": claude, "model": "prov-b/m1"}]
-    env.settings["hosts"][HOST]["work"] = [[{"links": [{"agent": claude, "model": "prov-b/m1"}]}]]
+    env.settings["presets"][0]["links"] = [
+        {"agent": claude, "model": "prov-b/m1", "meter": "claude:prov-b/m1"}
+    ]
+    env.settings["hosts"][HOST]["work"] = [
+        [{"links": [{"agent": claude, "model": "prov-b/m1", "meter": "claude:prov-b/m1"}]}]
+    ]
     env.prefs.replace_session_choice(
         owner, env.settings, env.prefs.session_choice(owner)["revision"]
     )
-    env.app.state.agent_quota_service.report_account(
+    service.report_account(
         owner,
-        "claude:prov-a/m1",
+        "claude-prov-a",
         usage_report(
             account_product="claude",
             observed_at=now,
@@ -7266,9 +7278,9 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
     assert stopped.json()["detail"]["legacyChecks"]["limits"]["maxRunning"] == 1
 
     # At 50% (>35%): one runs, second queues on cap=1, then stop fires when down to 20%.
-    env.app.state.agent_quota_service.report_account(
+    service.report_account(
         owner,
-        "claude:prov-a/m1",
+        "claude-prov-a",
         usage_report(
             account_product="claude",
             observed_at=now + 1,
@@ -7285,7 +7297,9 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
     assert first_conv is not None
     assert choice_record(first_conv)["rawPool"] == "claude:prov-b/m1"
     env.store.set_runner_id(first_id, "8" * 32)
-    env.store.touch_runner_liveness(["8" * 32], int(now + 1))
+    bound_runner = env.store.get_conversation(first_id).runner_id
+    assert bound_runner is not None
+    env.store.touch_runner_liveness([bound_runner], int(now + 1))
     env.store.set_session_live_status(first_id, "running")
 
     # Queued on cooldown -> queue release must still see prov-b's cap=1 while first is running.
@@ -7300,9 +7314,9 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
     monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
     assert not await queue.release(env.app, queued_id, HOST)
 
-    env.app.state.agent_quota_service.report_account(
+    service.report_account(
         owner,
-        "claude:prov-a/m1",
+        "claude-prov-a",
         usage_report(
             account_product="claude",
             observed_at=now + 2,
@@ -7339,7 +7353,7 @@ async def test_drain_lock_continuing_after_host_load_hold_refreshes_lock_on_rele
     )
     env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
     env.settings["limits"] = {
-        "claude:test-model": {"reserve": {"mode": "total", "window": "7d", "pct": 10.0}},
+        "claude-primary": {"reserve": {"mode": "total", "window": "7d", "pct": 10.0}},
         "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
     }
@@ -7347,7 +7361,7 @@ async def test_drain_lock_continuing_after_host_load_hold_refreshes_lock_on_rele
         [
             {
                 "links": [
-                    {"agent": claude, "model": "test-model"},
+                    {"agent": claude, "model": "test-model", "meter": "claude-primary"},
                     {
                         "agent": codex["id"],
                         "model": "cxrouter/gpt-6.2-sol",
@@ -7386,7 +7400,7 @@ async def test_drain_lock_continuing_after_host_load_hold_refreshes_lock_on_rele
     )
     env.app.state.agent_quota_service.report_account(
         owner,
-        "claude:test-model",
+        "claude-primary",
         usage_report(
             account_product="claude",
             observed_at=now,
