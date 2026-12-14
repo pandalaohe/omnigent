@@ -1320,7 +1320,7 @@ def tile_line(
     if reading.group is not None:
         if reading.state == "unknown":
             return replace(result, reason=reading.reason)
-        if reading.state == "exhausted" and not live_balance:
+        if reading.state == "exhausted":
             base = effective_line if usable and effective_line is not None else result
             return replace(
                 base,

@@ -1597,6 +1597,7 @@ class AgentQuotaService:
             "quota_lockout_retirement",
             "account_group",
             "route",
+            "pool_admission",
         }:
             if name != "pool_relation" or data[name] is not None:
                 stored[name] = data[name]
@@ -1612,8 +1613,9 @@ class AgentQuotaService:
             record["host_id"] = previous_host
         else:
             record["host_id"] = stored.get("host_id") or previous_host
-        incoming_source = report.source or (event or {}).get("source") or source
-        effective_source = incoming_source or record.get("source")
+        explicit_source = report.source or (event or {}).get("source")
+        effective_source = explicit_source or record.get("source") or source
+        publisher_source = explicit_source or source
         if (
             effective_source is not None
             and report.quota_source_rejection is None
@@ -1766,6 +1768,11 @@ class AgentQuotaService:
                 if report.fresh_until is not None
                 else observed + 600.0
             )
+            publisher = (
+                str(publisher_source)[:64]
+                if publisher_source is not None
+                else section.get("source", source)
+            )
             if name == "account_group":
                 assert isinstance(value, AccountGroupSection)
                 self._check_account_group_hierarchy(key[:2], account_id, value)
@@ -1774,14 +1781,10 @@ class AgentQuotaService:
                     "last_attempt_at": observed,
                     "fresh_until": section_fresh_until,
                     "host_id": report.host_id or previous_host,
+                    "source": publisher,
                 }
             else:
                 assert isinstance(value, RouteClaim)
-                publisher = (
-                    str(incoming_source)[:64]
-                    if incoming_source is not None
-                    else section.get("source", source)
-                )
                 if now <= section_fresh_until:
                     self._check_route_claim_uniqueness(key[:2], account_id, value, publisher, now)
                 sections[name] = {
@@ -2994,13 +2997,7 @@ class AgentQuotaService:
         *,
         accounts: Sequence[tuple[str, dict[str, Any]]],
         now: float,
-        owner_id: str | None = None,
     ) -> dict[str, Any] | None:
-        if owner_id is not None and _has_active_account_group(record) is not None:
-            group_view = self.resolve_quota_view(owner_id, account_id, None, now)
-            if group_view is None:
-                return None
-            return self._provider_usage_limits_from_view(account_id, pool_id, group_view, now=now)
         if self._freshness(record, now) != "fresh":
             return None
         read_at = record.get("read_at")
@@ -3188,7 +3185,6 @@ class AgentQuotaService:
                     record,
                     accounts=accounts,
                     now=now,
-                    owner_id=owner_id,
                 )
                 reported_ts = float(record.get("read_at") or 0)
 
@@ -3586,7 +3582,7 @@ class AgentQuotaService:
             combined.balance_read_at = base_leaf.balance_read_at
             combined.balance_freshness = base_leaf.balance_freshness
             combined.source_type = base_leaf.source_type
-            combined.source = base_leaf.source
+            combined.source = group_sec.get("source") or base_leaf.source
             combined.source_at = base_leaf.source_at
             combined.hosts = base_leaf.hosts
             combined.models = base_leaf.models
@@ -3696,12 +3692,7 @@ class AgentQuotaService:
                     continue
                 specificity += 1
             if claim.model_prefixes:
-                candidates = [
-                    c for c in (target.route_prefix, target.model, target.full_model) if c
-                ]
-                if not any(
-                    cand.startswith(pref) for cand in candidates for pref in claim.model_prefixes
-                ):
+                if target.route_prefix is None or target.route_prefix not in claim.model_prefixes:
                     continue
                 specificity += 1
             if claim.launcher and target.is_launcher is False:
@@ -3743,35 +3734,73 @@ class AgentQuotaService:
             settings.quota_floor_pct,
         )
         workspace = current_workspace_id()
+        target = (
+            self._normalize_route_target(owner, route) if route is not None else _RouteTarget()
+        )
+        canon_pool = canonical_pool(pool, model_groups)
         with self._lock:
-            all_owner_records = [
-                (key[2], deepcopy(record))
+            raw_accounts = {
+                key[2]: record
                 for key, record in self._accounts.items()
                 if key[:2] == (workspace, owner)
-            ]
+            }
+            group_decls: dict[str, AccountGroupSection] = {}
+            for aid, rec in raw_accounts.items():
+                decl = _has_active_account_group(rec)
+                if decl is not None:
+                    group_decls[aid] = decl
+            claimed_id = (
+                self._matching_route_claim(target, list(raw_accounts.items()), now)
+                if route is not None
+                else None
+            )
+            seed_ids = (
+                {claimed_id}
+                if claimed_id is not None and claimed_id in raw_accounts
+                else {
+                    aid
+                    for aid in raw_accounts
+                    if aid == pool or canonical_pool(aid, model_groups) == canon_pool
+                }
+            )
+            needed_ids: set[str] = set()
+            stack = list(seed_ids)
+            while stack:
+                aid = stack.pop()
+                if aid in needed_ids or aid not in raw_accounts:
+                    continue
+                needed_ids.add(aid)
+                decl = group_decls.get(aid)
+                if decl is not None:
+                    stack.extend(m.account_id for m in decl.members if m.account_id is not None)
+                rel = (raw_accounts[aid].get("report") or {}).get("pool_relation")
+                if isinstance(rel, dict) and isinstance(rel.get("target_account"), str):
+                    stack.append(rel["target_account"])
+            if needed_ids:
+                for aid, rec in raw_accounts.items():
+                    if aid in needed_ids:
+                        continue
+                    rel = (rec.get("report") or {}).get("pool_relation")
+                    if isinstance(rel, dict) and rel.get("target_account") in needed_ids:
+                        needed_ids.add(aid)
+            selected_records = [(aid, deepcopy(raw_accounts[aid])) for aid in sorted(needed_ids)]
+            member_of_override: dict[str, list[str]] = defaultdict(list)
+            for gid, decl in sorted(group_decls.items()):
+                for m in decl.members:
+                    if m.account_id is not None and m.account_id in needed_ids:
+                        member_of_override[m.account_id].append(gid)
+            _, codex_native_pool = self._codex_official_pool(
+                settings.session_choice, model_groups, list(raw_accounts.items())
+            )
             display_records = [
                 (key[2], key[3], deepcopy(record))
                 for key, record in self._display.items()
                 if key[:2] == (workspace, owner)
+                and (route is None or target.host_id is None or key[2] in {None, target.host_id})
             ]
-        _, codex_native_pool = self._codex_official_pool(
-            settings.session_choice, model_groups, all_owner_records
-        )
-        target = (
-            self._normalize_route_target(owner, route) if route is not None else _RouteTarget()
-        )
-        scoped_display = (
-            [
-                item
-                for item in display_records
-                if target.host_id is None or item[0] in {None, target.host_id}
-            ]
-            if route is not None
-            else display_records
-        )
-        all_views, member_of_map = self._resolve_owner_account_views(
-            account_records=all_owner_records,
-            display_records=scoped_display,
+        all_views, _ = self._resolve_owner_account_views(
+            account_records=selected_records,
+            display_records=display_records,
             tiers=tiers,
             settings=settings,
             model_groups=model_groups,
@@ -3779,23 +3808,20 @@ class AgentQuotaService:
             now=now,
         )
         for aid, view in all_views.items():
-            view.member_of = list(member_of_map.get(aid, ()))
-        if route is not None:
-            claimed_id = self._matching_route_claim(target, all_owner_records, now)
-            if claimed_id is not None and claimed_id in all_views:
-                claimed_view = all_views[claimed_id]
-                return claimed_view.model_copy(
-                    update={
-                        "route": RouteView(
-                            label=claimed_view.display_name,
-                            source="router",
-                            state=_route_state_for_view(claimed_view),
-                        )
-                    }
-                )
+            view.member_of = list(member_of_override.get(aid, ()))
+        if claimed_id is not None and claimed_id in all_views:
+            claimed_view = all_views[claimed_id]
+            return claimed_view.model_copy(
+                update={
+                    "route": RouteView(
+                        label=claimed_view.display_name,
+                        source="router",
+                        state=_route_state_for_view(claimed_view),
+                    )
+                }
+            )
 
-        canon_pool = canonical_pool(pool, model_groups)
-        records_by_id = dict(all_owner_records)
+        records_by_id = dict(selected_records)
         candidates: list[tuple[tuple[int, int, int, float, str], UsageAccountView]] = []
         for aid, view in all_views.items():
             if aid != pool and canonical_pool(aid, model_groups) != canon_pool:

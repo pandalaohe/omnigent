@@ -155,12 +155,12 @@ def _normalize_windows(
         updates: dict[str, Any] = {}
         if window.window_minutes is None and window.kind in KIND_MINUTES:
             updates["window_minutes"] = KIND_MINUTES[window.kind]
-        if (
-            window.percent_used is None
-            and window.remaining_pct is not None
-            and not window.past_reset
-        ):
-            updates["percent_used"] = max(0.0, min(100.0, 100.0 - window.remaining_pct))
+        if window.remaining_pct is not None and not window.past_reset:
+            clamped_remaining = max(0.0, min(100.0, float(window.remaining_pct)))
+            if window.remaining_pct < 0 or window.remaining_pct > 100:
+                updates["remaining_pct"] = clamped_remaining
+            if window.percent_used is None:
+                updates["percent_used"] = max(0.0, min(100.0, 100.0 - clamped_remaining))
         normalized.append(window.model_copy(update=updates) if updates else window)
     return normalized
 
@@ -250,7 +250,11 @@ def _evaluate_member(
     is_inline = member.inline_id is not None
     kind: Literal["account", "inline"] = "inline" if is_inline else "account"
     advisory = member.advisory if router_fresh else None
-    router_held = router_fresh and member.available is False
+    router_held = (
+        router_fresh
+        and member.available is False
+        and (member.available_at is None or member.available_at > now)
+    )
 
     account_view: UsageAccountView | None = None
     windows: list[UsageWindowView] = []
@@ -323,19 +327,27 @@ def _evaluate_member(
 
     deciding_ref = _deciding_window(windows, deciding_id) if readable else None
     resets_at = deciding_ref.resets_at if deciding_ref is not None else None
-    if (
-        resets_at is None
-        and account_view is not None
-        and account_view.group is not None
-        and account_view.group.next_available_at is not None
-    ):
-        resets_at = account_view.group.next_available_at
+    child_group_recovery = (
+        account_view.group.next_available_at
+        if account_view is not None and account_view.group is not None
+        else None
+    )
+    if resets_at is None and child_group_recovery is not None:
+        resets_at = child_group_recovery
+    recovery_resets_at = (
+        child_group_recovery
+        if account_view is not None and account_view.group is not None
+        else resets_at
+    )
     remaining_pct = deciding_ref.remaining_pct if deciding_ref is not None else None
     has_exhausted_window = (
         readable
         and member_state == "exhausted"
         and deciding_ref is not None
-        and (deciding_ref.resets_at is not None or deciding_ref.remaining_pct == 0)
+        and (
+            deciding_ref.resets_at is not None
+            or (deciding_ref.remaining_pct is not None and deciding_ref.remaining_pct <= 0)
+        )
     )
 
     reserve_held, reserve_until = (
@@ -347,7 +359,7 @@ def _evaluate_member(
     if router_held:
         blocker_times.append(member.available_at)
     if readable and member_state == "exhausted":
-        blocker_times.append(resets_at)
+        blocker_times.append(recovery_resets_at)
     if reserve_held:
         blocker_times.append(reserve_until)
 
@@ -363,7 +375,7 @@ def _evaluate_member(
             available_at = max(known_times)
     elif member_state == "exhausted":
         status = "exhausted"
-        available_at = resets_at
+        available_at = recovery_resets_at
     else:
         status = "available"
 

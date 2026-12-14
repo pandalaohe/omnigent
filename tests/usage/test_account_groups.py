@@ -605,3 +605,110 @@ def test_s4_combined_blockers_short_window_daily_reserve_and_timed_windows():
     )
     assert views[0]._read_at == NOW - 1000
     assert views[0]._is_fresh is False
+
+
+def test_group_timed_hold_expiry_nested_recovery_and_overage_clamp():
+    from omnigent.usage.contract import GroupView
+
+    # 1. Expired timed hold reevaluates the member's readable quota window.
+    expired_hold_decl = AccountGroupSection.model_validate(
+        {"members": [{"account_id": "acc-1", "available": False, "available_at": NOW - 5}]}
+    )
+    ready_member = {
+        "acc-1": _member_view(
+            "acc-1",
+            window_id="5h",
+            kind="session",
+            window_minutes=300,
+            remaining_pct=80.0,
+            resets_at=NOW + 1800,
+            state="normal",
+        )
+    }
+    resumed = account_group_view(
+        "grp-expired", expired_hold_decl, ready_member, router_fresh=True, now=NOW
+    )
+    assert resumed.group is not None
+    assert resumed.group.usable == 1
+    assert resumed.group.members[0].status == "available"
+    assert resumed.state == "normal"
+
+    # 2. Nested child group uses next_available_at for recovery while keeping display resets_at.
+    child_view = UsageAccountView(
+        id="child-grp",
+        kind="account",
+        display_name="child-grp",
+        state="exhausted",
+        freshness="fresh",
+        deciding_window="5h",
+        windows=[
+            UsageWindowView(
+                id="5h",
+                kind="session",
+                percent_used=100.0,
+                remaining_pct=0.0,
+                resets_at=NOW + 100,
+                state="exhausted",
+            )
+        ],
+        group=GroupView(
+            declared_by="router",
+            usable=0,
+            total=1,
+            next_available_at=NOW + 300,
+        ),
+    )
+    parent = account_group_view(
+        "parent-grp",
+        AccountGroupSection.model_validate({"members": [{"account_id": "child-grp"}]}),
+        {"child-grp": child_view},
+        router_fresh=True,
+        now=NOW,
+    )
+    assert parent.group is not None
+    assert parent.group.next_available_at == NOW + 300
+    assert parent.group.members[0].resets_at == NOW + 100
+    assert parent.group.members[0].available_at == NOW + 300
+
+    # 3. Over-100% Krill projects clamped remaining_pct=0.0 / percent_used=100.0 in group views
+    # while preserving raw amounts.
+    over_views, _ = build_window_views(
+        [
+            UsageWindow(
+                id="monthly",
+                kind="monthly",
+                used_value=120.0,
+                limit_value=100.0,
+                unit="USD",
+                resets_at=NOW + 86400,
+            )
+        ],
+        True,
+        NOW,
+        QuotaTiers(),
+        None,
+    )
+    assert over_views[0].used_value == 120.0
+    assert over_views[0].limit_value == 100.0
+    over_member = {
+        "krill-card": UsageAccountView(
+            id="krill-card",
+            kind="account",
+            display_name="krill-card",
+            state="exhausted",
+            freshness="fresh",
+            deciding_window="monthly",
+            windows=over_views,
+        )
+    }
+    over_group = account_group_view(
+        "krill-grp",
+        AccountGroupSection.model_validate({"members": [{"account_id": "krill-card"}]}),
+        over_member,
+        router_fresh=True,
+        now=NOW,
+    )
+    assert over_group.windows[0].remaining_pct == 0.0
+    assert over_group.windows[0].percent_used == 100.0
+    assert over_group.windows[0].used_value == 120.0
+    assert over_group.windows[0].limit_value == 100.0

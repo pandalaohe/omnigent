@@ -1619,3 +1619,200 @@ def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri)
         "grp-inline"
     ]
     assert stale_inline._pool_observations == (False, float(NOW))
+
+
+@pytest.mark.asyncio
+async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
+    db_uri, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.usage.contract import (
+        GroupView,
+        UsageAccountView,
+        UsageBalance,
+        UsageWindowView,
+    )
+
+    app, service, _ = _setup_app(db_uri)
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    obs_iso = datetime.fromtimestamp(NOW, tz=UTC).isoformat()
+    valid_iso = datetime.fromtimestamp(NOW + 300, tz=UTC).isoformat()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. Mixed Batch 73 report (account_group + excluded pool_admission) succeeds atomically.
+        mixed = await client.put(
+            "/v1/me/usage/accounts/mixed-grp",
+            json={
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 300,
+                "source": "ag-router",
+                "account_group": {"members": [{"inline_id": "m-1"}]},
+                "pool_admission": {
+                    "schemaVersion": 1,
+                    "observations": [
+                        {
+                            "host": HOST,
+                            "pool": "gemini",
+                            "admission": "ready",
+                            "observedAt": obs_iso,
+                            "validUntil": valid_iso,
+                            "retryAt": None,
+                        }
+                    ],
+                },
+            },
+        )
+        assert mixed.status_code == 200, mixed.text
+        # Windows-only report from another source keeps group.source intact.
+        win_only = await client.put(
+            "/v1/me/usage/accounts/mixed-grp",
+            json={
+                "schema_version": 2,
+                "observed_at": NOW + 10,
+                "source": "native-reader",
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 10.0,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            },
+        )
+        assert win_only.status_code == 200, win_only.text
+        grp_view = account(service.overview(RESERVED_USER_LOCAL, now=NOW + 10), "mixed-grp")
+        assert grp_view.source == "ag-router"
+        assert grp_view.group is not None and grp_view.group.source == "ag-router"
+
+        # Invalid pool_admission leaves account_group unchanged.
+        bad = await client.put(
+            "/v1/me/usage/accounts/mixed-bad",
+            json={
+                "schema_version": 2,
+                "observed_at": NOW,
+                "source": "ag-router",
+                "account_group": {"members": [{"inline_id": "m-bad"}]},
+                "pool_admission": {"schemaVersion": 1, "observations": []},
+            },
+        )
+        assert bad.status_code == 422
+        assert all(
+            acc.id != "mixed-bad"
+            for acc in service.overview(RESERVED_USER_LOCAL, now=NOW).accounts
+        )
+
+    # 2. model_prefixes compares route provider component by equality (relay != relay-other).
+    service.report_account(
+        OWNER,
+        "relay-grp",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 300,
+                "source": "relay-router",
+                "route": {"product": "codex", "host_id": HOST, "model_prefixes": ["relay"]},
+                "account_group": {"members": [{"inline_id": "r-1"}]},
+            }
+        ),
+        now=NOW,
+    )
+    assert (
+        service.resolve_quota_view(
+            OWNER, "fallback", json.dumps([HOST, "codex", "relay/gpt-5"]), NOW
+        ).id  # type: ignore[union-attr]
+        == "relay-grp"
+    )
+    assert (
+        service.resolve_quota_view(
+            OWNER, "fallback", json.dumps([HOST, "codex", "relay-other/gpt-5"]), NOW
+        )
+        is None
+    )
+
+    # 3. Exhausted group reading stays exhausted even with a stale legacy positive balance.
+    exhausted_grp = UsageAccountView(
+        id="grp-bal",
+        kind="account",
+        display_name="grp-bal",
+        state="exhausted",
+        freshness="fresh",
+        windows=[
+            UsageWindowView(
+                id="5h",
+                kind="session",
+                percent_used=100.0,
+                remaining_pct=0.0,
+                resets_at=NOW + 600,
+                state="exhausted",
+            )
+        ],
+        balances=[UsageBalance(id="b1", label="Legacy", remaining=5.0, unit="USD")],
+        group=GroupView(declared_by="router", usable=0, total=1, next_available_at=NOW + 600),
+    )
+    line = tile_line(TileLimits(), exhausted_grp, None, NOW)
+    assert line.state == "exhausted"
+    assert line.clears_at == NOW + 600
+
+    # 4. Single-pool resolve_quota_view stays O(selected) regardless of unrelated pools.
+    scale_owner = f"{OWNER}-scale"
+    service.report_account(
+        scale_owner,
+        "target-pool",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 20.0,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    calls = 0
+    orig_reported = service._reported_account
+
+    def counting_reported(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_reported(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_reported_account", counting_reported)
+    assert service.resolve_quota_view(scale_owner, "target-pool", None, NOW) is not None
+    assert calls == 1
+
+    for idx in range(15):
+        service.report_account(
+            scale_owner,
+            f"unrelated-{idx}",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "windows": [
+                        {
+                            "id": "5h",
+                            "kind": "session",
+                            "percent_used": 10.0,
+                            "resets_at": NOW + 3600,
+                        }
+                    ],
+                }
+            ),
+            now=NOW,
+        )
+    calls = 0
+    assert service.resolve_quota_view(scale_owner, "target-pool", None, NOW) is not None
+    assert calls == 1
