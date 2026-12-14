@@ -336,3 +336,105 @@ async def test_overlapping_success_keeps_late_older_failure_from_restoring_hold(
     healthy = state_for(app).route_holds.get(owner, provider_route(host, agent, None))
     assert healthy is not None and healthy.status(now[0]) == "usable"
     assert healthy.last_success_at == now[0] - 3
+
+
+@pytest.mark.asyncio
+async def test_owner_events_quota_isolates_routes_and_persists_across_restart(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.child_cap import ChildCapLocks
+    from omnigent.server.json_labels import encode_json_labels
+    from omnigent.server.session_choice import CHOICE_LABEL, RunningIdentity, SessionChoice
+    from omnigent.server.session_choice_runtime import (
+        _hydrate_route_holds,
+        record_quota_exhaustion,
+        state_for,
+    )
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    owner = RESERVED_USER_LOCAL
+    now = 2_000_000.0
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings",
+        lambda _app, _owner: SessionChoice(),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: {}
+    )
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+
+    route_a = json.dumps(["host-a", "codex", "pool-0"])
+    route_b = json.dumps(["host-b", "codex", "pool-0"])
+    routes = {
+        "codex": SimpleNamespace(
+            providers={"primary": "pool-0"},
+            default_provider="primary",
+            launcher=False,
+            official=False,
+        )
+    }
+
+    def make_app(store: UsageSnapshotStore) -> SimpleNamespace:
+        return SimpleNamespace(
+            state=SimpleNamespace(
+                agent_quota_service=SimpleNamespace(snapshot_store=store),
+                conversation_store=SimpleNamespace(),
+                child_cap_locks=ChildCapLocks(),
+                host_registry=SimpleNamespace(
+                    get=lambda host: (
+                        SimpleNamespace(owner=owner, hello=SimpleNamespace(routes=routes))
+                        if host in {"host-a", "host-b"}
+                        else None
+                    )
+                ),
+            )
+        )
+
+    store = UsageSnapshotStore(db_uri)
+    app = make_app(store)
+    session_a = Conversation(
+        id="conv_route_a",
+        root_conversation_id="conv_route_a",
+        created_at=0,
+        updated_at=0,
+        agent_id="codex",
+        host_id="host-a",
+        labels=encode_json_labels(
+            CHOICE_LABEL,
+            {"pool": "pool-0", "poolRoute": route_a},
+            metadata={"pool": "pool-0"},
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _app, sess: RunningIdentity(sess.id, "codex", sess.host_id, None, product="codex"),
+    )
+
+    await record_quota_exhaustion(
+        app,
+        session_a,
+        "Individual quota reached. Resets in 2h",
+        actor=owner,
+        from_runner=False,
+        response_id=None,
+    )
+
+    state = state_for(app)
+    assert state.exhausted == {}
+    hold_a = state.route_holds.get(owner, route_a)
+    assert hold_a is not None
+    assert hold_a.state == "limited"
+    assert hold_a.until == now + 7200
+    assert state.route_holds.get(owner, route_b) is None
+
+    restarted_app = make_app(UsageSnapshotStore(db_uri))
+    restarted_state = state_for(restarted_app)
+    _hydrate_route_holds(restarted_app, restarted_state, owner, now)
+    persisted_a = restarted_state.route_holds.get(owner, route_a)
+    assert persisted_a is not None
+    assert persisted_a.blocks(now)
+    assert persisted_a.until == now + 7200
+    assert restarted_state.route_holds.get(owner, route_b) is None

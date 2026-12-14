@@ -44,6 +44,7 @@ from omnigent.server.session_choice import (
     Link,
     PermissionTierSource,
     ProviderAttempt,
+    ProviderGroups,
     RunningIdentity,
     RunningSnapshot,
     SessionChoice,
@@ -263,6 +264,51 @@ def _session_provider_route(
         ),
         host_capabilities=getattr(connection.hello, "capabilities", ()) if connection else (),
     )
+
+
+def _valid_bound_route(bound_route: object, groups: ProviderGroups) -> str | None:
+    if not isinstance(bound_route, str) or not bound_route:
+        return None
+    try:
+        saved_route = json.loads(bound_route)
+    except ValueError:
+        return None
+    if (
+        isinstance(saved_route, list)
+        and len(saved_route) == 3
+        and isinstance(saved_route[0], str)
+        and saved_route[0]
+        and isinstance(saved_route[1], str)
+        and isinstance(saved_route[2], str)
+    ):
+        return json.dumps([saved_route[0], saved_route[1], canonical_pool(saved_route[2], groups)])
+    return None
+
+
+def _bound_or_host_route(
+    session: Conversation,
+    current: RunningIdentity,
+    bound_route: object,
+    host_route: str,
+    groups: ProviderGroups,
+) -> str:
+    canonical_bound = _valid_bound_route(bound_route, groups)
+    try:
+        parsed_route = json.loads(host_route)
+    except ValueError:
+        parsed_route = None
+    if (
+        _launched_endpoint(session) is None
+        and canonical_bound is not None
+        and not (
+            isinstance(parsed_route, list)
+            and len(parsed_route) == 3
+            and str(parsed_route[2]).startswith("ep-")
+        )
+    ):
+        saved_route = json.loads(canonical_bound)
+        return json.dumps([current.host, current.agent, saved_route[2]])
+    return host_route
 
 
 def _launched_endpoint(session: Conversation) -> str | None:
@@ -953,56 +999,74 @@ async def record_quota_exhaustion(
             return
         if any(receipt == identity for receipt, _ in state.pending_drain_closures.get(owner, ())):
             return
-        # Older status producers have no generation receipt. Preserve their
-        # existing quota-window overlay for already-bound policy pools.
+        # Older status producers have no generation receipt. Preserve router refusal
+        # overlays, and scope owner /events quota windows to routes when known.
         attempt = state.provider_attempts.get((owner, session.id))
         if (
             input_generation is None
             and attempt is None
             and pool is not None
-            and (
-                (refusal is not None and until is not None)
-                or (quota_until is not None and (not from_runner or not response_id))
-            )
+            and refusal is not None
+            and until is not None
         ):
-            key = (owner, pool)
-            effective_until = until if refusal is not None else quota_until
-            assert effective_until is not None
-            if refusal is not None:
-                recorded = state.record_router_refusal(
-                    owner,
-                    pool,
-                    refusal,
-                    host=session.host_id,
-                    source="exhausted",
-                    source_until=effective_until,
-                    observed_at=now,
-                    expires_at=effective_until,
-                )
-                if not recorded:
-                    return
-            else:
-                new_exhausted = max(state.non_router_exhausted.get(key, 0.0), effective_until)
-                state.non_router_exhausted[key] = new_exhausted
-                state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
-            if effective_until > now:
+            recorded = state.record_router_refusal(
+                owner,
+                pool,
+                refusal,
+                host=session.host_id,
+                source="exhausted",
+                source_until=until,
+                observed_at=now,
+                expires_at=until,
+            )
+            if not recorded:
+                return
+            if until > now:
                 await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
             else:
                 state.quota_rejections.add(identity)
             return
-        if not from_runner or not response_id:
+        legacy_quota_until = (
+            refusal is None
+            and quota_until is not None
+            and reason is None
+            and (not from_runner or not response_id)
+        )
+        if not legacy_quota_until and (not from_runner or not response_id):
             return
         current = session_identity(app, session)
         if input_generation is None and attempt is None:
-            if reason is not None or not current.host:
+            if reason is not None:
                 return
-            settings = await asyncio.to_thread(choice_settings, app, owner)
             groups = await asyncio.to_thread(
                 read_provider_groups, getattr(app.state, "user_preferences_store", None), owner
             )
-            route = _session_provider_route(
-                app, session, current, current.model, settings.codex_route_pools, groups
-            )
+            bound_route = record.get("poolRoute") if record else None
+            route: str | None = None
+            if current.host:
+                settings = SessionChoice()
+                with suppress(HTTPException):
+                    settings = await asyncio.to_thread(choice_settings, app, owner)
+                host_route = _session_provider_route(
+                    app, session, current, current.model, settings.codex_route_pools, groups
+                )
+                route = _bound_or_host_route(session, current, bound_route, host_route, groups)
+            else:
+                route = _valid_bound_route(bound_route, groups)
+            if route is None:
+                if legacy_quota_until and pool is not None:
+                    assert quota_until is not None
+                    key = (owner, pool)
+                    new_exhausted = max(state.non_router_exhausted.get(key, 0.0), quota_until)
+                    state.non_router_exhausted[key] = new_exhausted
+                    state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
+                    if quota_until > now:
+                        await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
+                    else:
+                        state.quota_rejections.add(identity)
+                return
+            if legacy_quota_until:
+                until = quota_until
             started_at = now
         else:
             if (
@@ -1065,7 +1129,7 @@ async def record_quota_exhaustion(
             state.refusals[(owner, attempt.pool, route)] = ProviderRefusal(
                 reason, now, until, session.id, identity[1]
             )
-        if pool:
+        if pool and (until is None or until > now):
             await _close_drain_locks(app, owner, receipt=identity, pools=(pool,), route=route)
         else:
             state.quota_rejections.add(identity)
@@ -1137,21 +1201,7 @@ async def record_provider_recovery(
         attempt = state.provider_attempts.get(execution)
         if newer(attempt):
             bound_route = record.get("poolRoute") if record else None
-            try:
-                saved_route = json.loads(bound_route) if isinstance(bound_route, str) else None
-            except ValueError:
-                saved_route = None
-            route_key = route
-            if (
-                _launched_endpoint(session) is None
-                and isinstance(saved_route, list)
-                and len(saved_route) == 3
-                and isinstance(saved_route[2], str)
-                and not str(json.loads(route)[2]).startswith("ep-")
-            ):
-                route_key = json.dumps(
-                    [current.host, current.agent, canonical_pool(saved_route[2], groups)]
-                )
+            route_key = _bound_or_host_route(session, current, bound_route, route, groups)
             state.provider_attempts[execution] = ProviderAttempt(
                 response_id,
                 generation,
