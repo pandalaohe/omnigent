@@ -989,3 +989,37 @@
     display: none;
   }
 }
+
+@container (max-width: 620px) {
+  .tb-docs-lhdr {
+    padding: 7px 9px;
+    gap: 5px;
+  }
+
+  .tb-docs-lhdr-top {
+    gap: 6px;
+  }
+
+  .tb-docs-scope-title {
+    font-size: var(--tb-fs-item, 13px);
+  }
+
+  .tb-docs-scope-summary {
+    font-size: var(--tb-fs-xs, 11px);
+  }
+
+  .tb-docs-filters {
+    gap: 5px;
+  }
+
+  .tb-docs-input {
+    height: 26px;
+    font-size: var(--tb-fs-control, 12.5px);
+  }
+
+  .tb-docs-chip {
+    height: 22px;
+    padding: 0 7px;
+    font-size: var(--tb-fs-sm, 11.5px);
+  }
+}

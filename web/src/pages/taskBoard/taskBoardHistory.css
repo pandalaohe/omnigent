@@ -1052,3 +1052,19 @@
 .s-open-task:hover {
   text-decoration: underline;
 }
+
+@container (max-width: 620px) {
+  .hq-search input,
+  .hq-run,
+  .hq-field select,
+  .hq-presets button,
+  .hq-pager button {
+    min-height: var(--tb-control-h, 30px);
+    font-size: var(--tb-fs-control, 12.5px);
+  }
+
+  .hq-form {
+    padding: 8px;
+    gap: 6px;
+  }
+}

@@ -34,10 +34,10 @@ describe("uiFontPreferences", () => {
     expect(UI_FONT_SIZE_DEFAULT).toBe(14);
   });
 
-  it("uses a 15px default on mobile without scaling explicit choices", () => {
+  it("uses a 14px default on mobile without scaling explicit choices", () => {
     vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: true }));
     expect(readUiFontSizePx()).toBe(UI_FONT_SIZE_MOBILE_DEFAULT);
-    expect(UI_FONT_SIZE_MOBILE_DEFAULT).toBe(15);
+    expect(UI_FONT_SIZE_MOBILE_DEFAULT).toBe(14);
 
     writeUiFontSizePx(12);
     expect(readUiFontSizePx()).toBe(12);
@@ -51,7 +51,7 @@ describe("uiFontPreferences", () => {
   });
 
   it.each([
-    ["narrow viewport", true, true, 15],
+    ["narrow viewport", true, true, 14],
     ["wide touch viewport", false, true, 14],
     ["wide mouse viewport", false, false, 14],
   ] as const)("uses one applied size on a %s", (_label, narrow, coarse, size) => {
