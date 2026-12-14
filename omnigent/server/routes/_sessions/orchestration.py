@@ -12286,6 +12286,7 @@ async def _forward_event_to_runner(
     notice_input_delivery: Mapping[str, object] | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
     attention_hub: Any | None = None,
+    discussion_wake: Mapping[str, Any] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12542,6 +12543,16 @@ async def _forward_event_to_runner(
     runner_body.pop("runtime_notice", None)
     runner_body.pop("_approval_notice", None)
     runner_body.pop("_queue_own_turn", None)
+    runner_body.pop("discussion_capability", None)
+    if discussion_wake is not None:
+        runner_body["discussion_capability"] = {
+            "discussion_id": discussion_wake.get("discussion_id"),
+            "wake_id": discussion_wake.get("wake_id"),
+            "turn_token": discussion_wake.get("turn_token"),
+            "generation": discussion_wake.get("generation", 0),
+            "turn_phase": discussion_wake.get("turn_phase"),
+            "seat_letter": discussion_wake.get("seat_letter"),
+        }
     if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
         runner_body["runtime_notice"] = True
     if approval_notice:
@@ -13680,6 +13691,7 @@ async def _dispatch_session_event_to_runner_impl(
     resolved_question_content: list[dict[str, Any]] | None = None,
     attention_hub: Any | None = None,
     input_timing: Callable[[str], None] | None = None,
+    discussion_wake: Mapping[str, Any] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -14478,6 +14490,7 @@ async def _dispatch_session_event_to_runner_impl(
                 allow_terminals=resolved_allow_terminals,
                 notice_input_delivery=notice_input_delivery or None,
                 attention_hub=attention_hub,
+                discussion_wake=discussion_wake,
                 **resolved_options,
             )
             sdk_notice_forwarded = True

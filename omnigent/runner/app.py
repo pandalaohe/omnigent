@@ -2663,8 +2663,11 @@ def create_runner_app(
     # warned about. Keyed by conversation so a session that switches harnesses
     # warns again for the new pair rather than inheriting the old one's silence.
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
-    # session_id → (spec_entry, routing_available, schemas)
-    _session_builtin_tool_schemas: dict[str, tuple[object | None, bool, list[_JsonObject]]] = {}
+    # session_id → (spec_entry, routing_available, discussion_cap_gen, schemas)
+    _session_builtin_tool_schemas: dict[
+        str, tuple[object | None, bool, int, list[_JsonObject]]
+    ] = {}
+    _session_discussion_capabilities: dict[str, dict[str, Any]] = {}
     # Monotonic per-session invalidation counter (never popped) so an in-flight
     # turn detects a mid-await init or cache reset and rebuilds its built-ins.
     _session_builtin_tool_schemas_epoch: dict[str, int] = {}
@@ -6774,6 +6777,7 @@ def create_runner_app(
         # Clear all desync/turn state so a recreated same-id session starts clean.
         _turn_bind_epoch.pop(session_id, None)
         _turn_identities.pop(session_id, None)
+        _session_discussion_capabilities.pop(session_id, None)
         _recovery_turn_ids.pop(session_id, None)
         _replay_started_item_ids.pop(session_id, None)
         _recovery_blocked_sessions.discard(session_id)
@@ -8502,6 +8506,11 @@ def create_runner_app(
         if source.get("recovered") is True:
             identity["recovered"] = True
         _turn_identities[conv_id] = identity
+        raw_disc_cap = source.get("discussion_capability")
+        if isinstance(raw_disc_cap, dict) and int(raw_disc_cap.get("generation", 0)) > 0:
+            _session_discussion_capabilities[conv_id] = dict(raw_disc_cap)
+        else:
+            _session_discussion_capabilities.pop(conv_id, None)
         pending_id = body.get("pending_id") if body is not None else None
         if isinstance(pending_id, str):
             _turn_pending_ids[conv_id] = {pending_id}
@@ -8583,6 +8592,7 @@ def create_runner_app(
         """
         _live_response_id.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
+        _session_discussion_capabilities.pop(conv_id, None)
         _admission_history_entries.pop(conv_id, None)
         _agy_running_during_input.discard(conv_id)
         if process_manager is not None:
@@ -9327,7 +9337,28 @@ def create_runner_app(
             await _cancel_active_turn(conv_id, expected_task=target)
         return True
 
-    async def _interrupt_session_turn(session_id: str) -> Response:
+    async def _interrupt_session_turn(
+        session_id: str,
+        *,
+        expected_turn_id: str | None = None,
+        expected_input_id: str | None = None,
+        expected_response_id: str | None = None,
+    ) -> Response:
+        # Compare-and-interrupt (#2): refuse to interrupt a subsequent turn.
+        active_identity = _turn_identities.get(session_id) or {}
+        active_response = _live_response_id.get(session_id)
+        if expected_turn_id is not None and active_identity.get("turn_id") != expected_turn_id:
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
+        if expected_input_id is not None and active_identity.get("input_id") != expected_input_id:
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
+        if expected_response_id is not None and active_response != expected_response_id:
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
         # A Claude pane parked on a question may otherwise appear idle.
         prompt_pending = session_id in _claude_prompt_waiters
         _recovery_blocked_sessions.add(session_id)
@@ -11929,15 +11960,23 @@ def create_runner_app(
                 conv, spec_cache_generation
             )
 
+        _raw_disc_cap = msg_body.get("discussion_capability")
+        _turn_disc_cap = (
+            dict(_raw_disc_cap)
+            if isinstance(_raw_disc_cap, dict) and int(_raw_disc_cap.get("generation", 0)) > 0
+            else _session_discussion_capabilities.get(conv)
+        )
+        _disc_cap_gen = (
+            int(_turn_disc_cap.get("generation", 0)) if isinstance(_turn_disc_cap, dict) else 0
+        )
+
         async def _ensure_session_builtin_tool_schemas(
             *,
             check_routing: bool,
             fallback: list[_JsonObject] | None = None,
         ) -> tuple[list[_JsonObject], int | None]:
-            # Built-in schemas depend on the effective spec, init flags, and
-            # process routing answer. Fencing writes by epoch, spec identity,
-            # and spec_cache_generation keeps a concurrent init or reset from
-            # dropping built-ins or caching a superseded spec's surface.
+            # Built-in schemas depend on the effective spec, init flags,
+            # process routing answer, and active turn discussion capability generation.
             builtin_tools: list[_JsonObject] = list(fallback) if fallback is not None else []
             for _ in range(3):
                 epoch_before = _session_builtin_tool_schemas_epoch.get(conv, 0)
@@ -11947,14 +11986,16 @@ def create_runner_app(
                     cached_entry is not None
                     and cached_entry[0] is cached_spec_entry
                     and (not check_routing or cached_entry[1] == routing_now)
+                    and cached_entry[2] == _disc_cap_gen
                 ):
-                    return list(cached_entry[2]), epoch_before
+                    return list(cached_entry[3]), epoch_before
 
                 built: list[_JsonObject] = []
                 build_succeeded = True
                 if cached_spec is not None:
                     _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
                     try:
+                        from omnigent.server.feature_flags import Feature
                         from omnigent.tools.manager import (
                             ToolManager,
                         )
@@ -11971,6 +12012,10 @@ def create_runner_app(
                             os_env_schema_only=True,
                             skill_registry=_tmgr_registry,
                             terminal_access_requests_enabled=server_client is not None,
+                            discussions_enabled=bool(
+                                resource_registry._feature_flags.enabled(Feature.DISCUSSIONS)
+                                and _disc_cap_gen > 0
+                            ),
                         )
                         built.extend(_tmgr.get_tool_schemas())
                     except (
@@ -11995,6 +12040,7 @@ def create_runner_app(
                         _session_builtin_tool_schemas[conv] = (
                             cached_spec_entry,
                             routing_now,
+                            _disc_cap_gen,
                             list(builtin_tools),
                         )
                     return builtin_tools, epoch_before
@@ -12056,9 +12102,11 @@ def create_runner_app(
             sync_terminal_access_state(conv, allow_terminals=_session_allow_terminals[conv])
 
         from omnigent.runner.tool_dispatch import (
+            filter_discussion_tool_schemas,
             filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
+        from omnigent.server.feature_flags import Feature as _DiscFeature
 
         _turn_allow_terminals = _session_allow_terminals.get(conv, True)
         _spec_tools = filter_workflow_tool_schemas(
@@ -12068,6 +12116,11 @@ def create_runner_app(
         _spec_tools = filter_terminal_tool_schemas(
             _spec_tools,
             enabled=_turn_allow_terminals,
+        )
+        _spec_tools = filter_discussion_tool_schemas(
+            _spec_tools,
+            enabled=resource_registry._feature_flags.enabled(_DiscFeature.DISCUSSIONS),
+            capability=_turn_disc_cap,
         )
         # Request-driven harnesses should not advertise browser tools when no
         # renderer is subscribed. Native harnesses ignore this per-turn list
@@ -13643,6 +13696,19 @@ def create_runner_app(
                                                         else None
                                                     ),
                                                     permission_tiers=permission_tiers,
+                                                    discussion_capability=(
+                                                        cast(
+                                                            dict[str, Any],
+                                                            body.get("discussion_capability"),
+                                                        )
+                                                        if isinstance(
+                                                            body.get("discussion_capability"),
+                                                            dict,
+                                                        )
+                                                        else _session_discussion_capabilities.get(
+                                                            conv_id
+                                                        )
+                                                    ),
                                                 )
                                             )
                                         )
@@ -15792,7 +15858,24 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
-            control_response = await _interrupt_session_turn(conversation_id)
+            control_response = await _interrupt_session_turn(
+                conversation_id,
+                expected_turn_id=(
+                    body.get("expected_turn_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_turn_id"), str)
+                    else None
+                ),
+                expected_input_id=(
+                    body.get("expected_input_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_input_id"), str)
+                    else None
+                ),
+                expected_response_id=(
+                    body.get("expected_response_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_response_id"), str)
+                    else None
+                ),
+            )
             await _settle_control_input(body, control_response)
             return control_response
 

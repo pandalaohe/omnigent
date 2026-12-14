@@ -756,6 +756,7 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
 _TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES | frozenset({SysDigestTool.name()})
+_DISCUSSION_TOOLS = frozenset({"sys_discussion_contribute", "sys_discussion_moderate"})
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -921,6 +922,31 @@ def filter_terminal_tool_schemas(
 ) -> list[_JsonObject]:
     """Hide Omnigent terminal tools when disabled for the session's agent."""
     return schemas if enabled else _strip_tool_schemas(schemas, _TERMINAL_TOOLS)
+
+
+def _positive_cap_generation(capability: _JsonObject | None) -> bool:
+    if not isinstance(capability, dict):
+        return False
+    gen = capability.get("generation")
+    return isinstance(gen, int) and not isinstance(gen, bool) and gen > 0
+
+
+def filter_discussion_tool_schemas(
+    schemas: list[_JsonObject],
+    *,
+    enabled: bool,
+    capability: _JsonObject | None,
+) -> list[_JsonObject]:
+    """Expose only the discussion tool allowed by ``Feature.DISCUSSIONS`` and the active wake."""
+    if not enabled or not _positive_cap_generation(capability):
+        return _strip_tool_schemas(schemas, _DISCUSSION_TOOLS)
+    assert capability is not None
+    phase = capability.get("turn_phase")
+    if phase in ("synthesis", "closing"):
+        return _strip_tool_schemas(schemas, frozenset({"sys_discussion_contribute"}))
+    if phase in ("member", "interject"):
+        return _strip_tool_schemas(schemas, frozenset({"sys_discussion_moderate"}))
+    return _strip_tool_schemas(schemas, _DISCUSSION_TOOLS)
 
 
 def _strip_tool_schemas(
@@ -1511,6 +1537,7 @@ _ALL_LOCAL_TOOLS = (
     | _USER_INBOX_TOOLS
     | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
+    | _DISCUSSION_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
 
@@ -9411,6 +9438,73 @@ async def _ask_user_async_via_rest(
     )
 
 
+async def _execute_discussion_tool(
+    tool_name: str,
+    args: _JsonObject,
+    *,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+    resource_registry: SessionResourceRegistry | None,
+    discussion_capability: _JsonObject | None,
+) -> str:
+    """Execute ``sys_discussion_contribute`` or ``sys_discussion_moderate`` with gate."""
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    if resource_registry is not None:
+        feat_flags = getattr(resource_registry, "_feature_flags", None)
+        flag_on = (
+            bool(feat_flags.enabled(Feature.DISCUSSIONS))
+            if feat_flags is not None
+            else resolve_feature_flags().enabled(Feature.DISCUSSIONS)
+        )
+    else:
+        flag_on = resolve_feature_flags().enabled(Feature.DISCUSSIONS)
+    if not flag_on:
+        return json.dumps({"error": f"{tool_name} is disabled by Feature.DISCUSSIONS"})
+    if not _positive_cap_generation(discussion_capability):
+        return json.dumps({"error": f"{tool_name} requires an active turn discussion_capability"})
+    assert discussion_capability is not None
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": f"{tool_name} requires bound runner server access"})
+
+    did = args.get("discussion_id")
+    token = args.get("turn_token")
+    if not isinstance(did, str) or not did or not isinstance(token, str) or not token:
+        return json.dumps({"error": f"{tool_name} requires discussion_id and turn_token"})
+    if did != discussion_capability.get("discussion_id") or token != discussion_capability.get(
+        "turn_token"
+    ):
+        return json.dumps({"error": "discussion_capability mismatch for active turn"})
+
+    phase = discussion_capability.get("turn_phase")
+    if tool_name == "sys_discussion_contribute" and phase not in ("member", "interject"):
+        return json.dumps(
+            {"error": "sys_discussion_contribute not permitted in current wake phase"}
+        )
+    if tool_name == "sys_discussion_moderate":
+        if phase not in ("synthesis", "closing") or args.get("phase") != phase:
+            return json.dumps({"error": "sys_discussion_moderate phase mismatch"})
+
+    endpoint = "contribute" if tool_name == "sys_discussion_contribute" else "moderate"
+    payload = {**args, "session_id": conversation_id}
+    try:
+        response = await server_client.post(
+            f"/v1/discussions/{_route_identifier(did, 'Discussion')}/{endpoint}",
+            json=payload,
+            timeout=30.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"{tool_name} failed: {type(exc).__name__}: {exc}"})
+    if response.status_code >= 400:
+        return json.dumps(
+            {
+                "error": f"{tool_name} returned {response.status_code}",
+                "detail": response.text[:300],
+            }
+        )
+    return response.text
+
+
 def _browser_screenshot_output(output: str) -> str:
     """Carry a successful browser data URL through the shared image transport."""
     try:
@@ -14710,6 +14804,7 @@ async def execute_tool(
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
+    discussion_capability: _JsonObject | None = None,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -15228,6 +15323,15 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name in _DISCUSSION_TOOLS:
+            output = await _execute_discussion_tool(
+                tool_name,
+                args,
+                conversation_id=conversation_id,
+                server_client=server_client,
+                resource_registry=resource_registry,
+                discussion_capability=discussion_capability,
+            )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(
                 tool_name,
@@ -15355,6 +15459,7 @@ async def dispatch_tool_locally(
     caller_user_id: str | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
     invocation_id: str | None = None,
+    discussion_capability: _JsonObject | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -15420,6 +15525,7 @@ async def dispatch_tool_locally(
         invocation_id=invocation_id,
         caller_user_id=caller_user_id,
         permission_tiers=permission_tiers,
+        discussion_capability=discussion_capability,
     )
 
     # A file-mutating tool just ran — nudge the web to refetch the

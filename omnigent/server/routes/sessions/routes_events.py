@@ -2932,6 +2932,11 @@ def register_events_routes(
             )
         if any(key in body.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS):
             raise OmnigentError("Startup metadata is server-owned", code=ErrorCode.FORBIDDEN)
+        if any(
+            key in body.data
+            for key in ("discussion_capability", "discussion_wake", "_discussion_capability")
+        ):
+            raise OmnigentError("Discussion capability is server-owned", code=ErrorCode.FORBIDDEN)
         if not trusted_peer and (
             any(
                 key in body.data
@@ -7037,6 +7042,11 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
             input_timing=input_timing,
+            discussion_wake=(
+                getattr(request.state, "discussion_wake", None)
+                if isinstance(request, Request)
+                else None
+            ),
         )
         if not dispatch.forwarded and (
             comment_ids
@@ -7347,6 +7357,7 @@ def register_events_routes(
         app_state.standing_approval_post_event = post_standing_approval_notice
         app_state.host_restart_post_event = _post_event_impl
         app_state.quota_stop_post_event = _post_event_impl
+        app_state.discussion_post_event_impl = _post_event_impl
 
     # ── GET /sessions/{session_id}/stream ────────────────────────
 

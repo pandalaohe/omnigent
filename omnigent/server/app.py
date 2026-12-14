@@ -3529,6 +3529,25 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        discussion_coordinator = getattr(app_inst.state, "discussion_coordinator", None)
+        unregister_discussion_hooks = None
+        discussion_flag_off_sweep = None
+        if discussion_coordinator is not None:
+            from omnigent.server.discussions.coordinator import DiscussionSessionHooks
+            from omnigent.server.feature_flags import Feature as _DiscFeature
+            from omnigent.server.session_hooks import register_session_hooks
+
+            unregister_discussion_hooks = register_session_hooks(
+                DiscussionSessionHooks(
+                    coordinator=discussion_coordinator,
+                    loop=asyncio.get_running_loop(),
+                )
+            )
+            if not app_inst.state.feature_flags.enabled(_DiscFeature.DISCUSSIONS):
+                discussion_flag_off_sweep = asyncio.create_task(
+                    discussion_coordinator.adjourn_on_feature_disabled_sweep(),
+                    name="discussion-flag-off-sweep",
+                )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
@@ -3614,6 +3633,12 @@ def create_app(
                     await runner_work_expiry
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            if discussion_flag_off_sweep is not None:
+                discussion_flag_off_sweep.cancel()
+                with suppress(asyncio.CancelledError):
+                    await discussion_flag_off_sweep
+            if unregister_discussion_hooks is not None:
+                unregister_discussion_hooks()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             if unregister_factory_tools is not None:
@@ -6940,6 +6965,39 @@ def create_app(
             ),
             prefix="/v1",
             tags=["session_archive"],
+        )
+        from omnigent.server.discussions.coordinator import DiscussionCoordinator as _DiscCoord
+        from omnigent.server.discussions.routes import create_discussions_router as _disc_router
+        from omnigent.server.discussions.store import SqlAlchemyDiscussionStore as _DiscStore
+        from omnigent.server.discussions.wakes import DiscussionWakeDispatcher as _DiscDispatcher
+
+        _disc_store = _DiscStore(
+            conversation_store.storage_location, artifact_store=artifact_store
+        )
+        _disc_dispatcher = _DiscDispatcher(
+            discussion_store=_disc_store,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            app=app,
+        )
+        _disc_coordinator = _DiscCoord(
+            store=_disc_store,
+            conversation_store=conversation_store,
+            dispatcher=_disc_dispatcher,
+            permission_store=permission_store,
+        )
+        app.state.discussion_store = _disc_store
+        app.state.discussion_coordinator = _disc_coordinator
+        app.include_router(
+            _disc_router(
+                store=_disc_store,
+                coordinator=_disc_coordinator,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["discussions"],
         )
     if shared_folders_service.is_configured:
         from omnigent.server.routes.server_folders import create_server_folders_router
