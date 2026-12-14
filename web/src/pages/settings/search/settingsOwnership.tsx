@@ -51,21 +51,32 @@ export function useSettingsWidgetPortal(): SettingsWidgetPortalProps {
 
 /** A list of user data inside `entry`'s row, as `entry.regions[region]` declares it. */
 export function SettingsDataRegion({
+  as: Element = "div",
   entry,
   region,
   className,
+  hidden,
+  "data-testid": testId,
   children,
 }: {
-  entry: SettingsEntry;
+  as?: "div" | "tr";
+  entry: SettingsEntry | undefined;
   /** One of `entry.regions`, which declares its row actions and fields. */
   region: string;
   className?: string;
+  hidden?: boolean;
+  "data-testid"?: string;
   children: ReactNode;
 }) {
   return (
-    <div className={className} data-settings-region={`${entry.id}:${region}`}>
+    <Element
+      className={className}
+      hidden={hidden}
+      data-testid={testId}
+      data-settings-region={entry ? `${entry.id}:${region}` : undefined}
+    >
       {children}
-    </div>
+    </Element>
   );
 }
 

@@ -38,6 +38,22 @@
   color: var(--muted-foreground);
   white-space: nowrap;
 }
+.tb-dc-full-identity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 20px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  border-bottom: 1px solid var(--tb-dc-line);
+  overflow-wrap: anywhere;
+}
+.tb-dc-full-identity code {
+  color: var(--foreground);
+}
+.tb-dc-group-desc {
+  color: var(--muted-foreground);
+}
 .tb-dc-body {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
@@ -412,10 +428,34 @@
 }
 .tb-dc-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 8px 20px;
   font-size: 12px;
+}
+.tb-dc-follow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tb-dc-follow:hover {
+  background: var(--muted);
+}
+.tb-dc-follow.on {
+  border-color: color-mix(in srgb, var(--tb-line-1, #d97706) 45%, var(--border));
+  color: var(--tb-line-1, #d97706);
+}
+.tb-dc-follow.on svg {
+  fill: currentColor;
 }
 .tb-fold-text {
   display: block;
@@ -752,6 +792,61 @@
 }
 .tb-file.failed [role="status"] {
   color: var(--destructive);
+}
+.tb-file-state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.tb-file-state [role="status"] {
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.tb-file-state > a,
+.tb-file-check {
+  min-height: 28px;
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.tb-file-check:disabled {
+  color: var(--muted-foreground);
+  cursor: progress;
+}
+.tb-file-removed {
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--warning) 50%, transparent);
+  border-radius: 4px;
+  color: var(--warning);
+  font-weight: 600;
+}
+.tb-file-state .tb-file-error,
+.tb-file-error {
+  color: var(--destructive);
+}
+.tb-file-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  font-size: 13px;
+}
+.tb-file-view-path {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.tb-file-view {
+  max-height: 60dvh;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 @container (max-width: 420px) {
   .tb-source-fields > div {

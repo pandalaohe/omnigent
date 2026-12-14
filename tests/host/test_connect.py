@@ -666,11 +666,13 @@ async def test_handle_model_options_serves_the_claude_catalog(
             "system.ai.claude-sonnet-5[1m]",
         ),
     )
-    monkeypatch.setattr(
-        claude_native,
-        "resolve_native_claude_config",
-        lambda *, spec, refresh_models=True: config,
-    )
+    discovery_max_ages: list[float] = []
+
+    def _resolve(*, spec: object, refresh_models: bool = True) -> object:
+        discovery_max_ages.append(claude_native._live_discovery_max_age_s.get())
+        return config
+
+    monkeypatch.setattr(claude_native, "resolve_native_claude_config", _resolve)
     probe_calls: list[int] = []
 
     async def _fake_probe(_config: object) -> claude_native.ClaudeModelProbe:
@@ -696,6 +698,9 @@ async def test_handle_model_options_serves_the_claude_catalog(
     second = await host._handle_model_options(
         HostModelOptionsFrame(request_id="req_2", harness="claude-native"),
     )
+    # The picker accepts a recent live model discovery; nothing outside it does.
+    assert discovery_max_ages == [claude_native.PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S] * 2
+    assert claude_native._live_discovery_max_age_s.get() == 0.0
 
     assert first == HostModelOptionsResultFrame(
         request_id="req_1",
@@ -2769,12 +2774,15 @@ async def test_periodic_readiness_refresh_reports_native_cli_loss(
 async def test_live_host_relays_launcher_admission_and_clears_it_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A report goes out each refresh; when the command stops answering, one empty frame."""
+    """Refresh launcher and relay reports, then send one empty frame when both clear."""
     from omnigent.host import harness_admission
+    from omnigent.host.cxrouter_live_route import LiveRoute
     from omnigent.host.frames import HarnessAdmission
 
     full = {"ag-acp": HarnessAdmission(default=False, models={"gemini-": False})}
+    live = LiveRoute("official", ("official", "krill"), time.time())
     reports = [full, {}, {}]
+    routes = iter((live, live))
     probed = asyncio.Event()
 
     def _probe(_cfg: object) -> dict[str, HarnessAdmission]:
@@ -2783,6 +2791,9 @@ async def test_live_host_relays_launcher_admission_and_clears_it_once(
         return reports.pop(0) if len(reports) > 1 else reports[0]
 
     monkeypatch.setattr(harness_admission, "probe_harness_admission", _probe)
+    monkeypatch.setattr(
+        "omnigent.host.cxrouter_live_route.read_live_route", lambda: next(routes, None)
+    )
     monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_kwargs: {})
     monkeypatch.setattr("omnigent.host.connect.HARNESS_ADMISSION_REFRESH_S", 0)
     host = _make_host_process()
@@ -2796,7 +2807,8 @@ async def test_live_host_relays_launcher_admission_and_clears_it_once(
         await _cancel(task)
 
     assert [decode_host_frame(sent) for sent in ws.sent] == [
-        HostHarnessAdmissionFrame(full),
+        HostHarnessAdmissionFrame(full, live),
+        HostHarnessAdmissionFrame({}, live),
         HostHarnessAdmissionFrame({}),
     ]
     _cleanup_host(host)
@@ -5031,6 +5043,52 @@ async def test_fast_capability_discovery_is_included_in_hello(
     assert hello.gateway_inference == {"codex-native": True}
 
 
+async def test_connected_host_forwards_results_using_its_connect_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _make_host_process()
+    spool = tmp_path / "run" / "test-results.d"
+    spool.mkdir(parents=True)
+    path = spool / "ci--sample.json"
+    now = datetime.now(UTC)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "run": "sample",
+                "environment": {"id": "ci", "label": "Test server"},
+                "label": "Sample suite",
+                "conclusion": "passed",
+                "finished_at": now.isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("omnigent.host.connect.data_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.host.test_results.POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(host, "_build_connect_headers", lambda: {"X-Workspace": "example"})
+    requests: list[httpx.Request] = []
+
+    def post(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"consumed": ["sample"]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(post))
+    monkeypatch.setattr("omnigent.host.connect.httpx.AsyncClient", lambda **_: client)
+    tunnel = _BlockingTunnel()
+    serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
+    try:
+        await poll_until_async(lambda: not path.exists(), timeout_s=5.0)
+    finally:
+        await _cancel(serve_task)
+
+    assert len(requests) == 1
+    assert requests[0].url.path == "/v1/hosts/host_test_connect/test-results"
+    assert requests[0].headers["X-Workspace"] == "example"
+    assert client.is_closed
+
+
 @pytest.mark.parametrize("serving", [True, False])
 async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
     monkeypatch: pytest.MonkeyPatch, serving: bool
@@ -7122,7 +7180,10 @@ def test_handle_stat_expands_tilde(tmp_path: Path, monkeypatch) -> None:
     assert result.canonical_path == os.path.realpath(target)
 
 
-def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path) -> None:
+def test_build_runner_env_allowlists_host_env_and_strips_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runtime"))
     """
     A spawned runner inherits only allowlisted host env vars — process
     essentials pass through, the host owner's NON-HARNESS secrets do
@@ -7257,6 +7318,10 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env[RUNNER_PARENT_PID_ENV_VAR] == "42"
     assert env[HARNESS_TMP_PARENT_ENV_VAR] == str((tmp_path / "harness-sockets").resolve())
     assert env[RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR] == "1"
+    from omnigent.inner.codex_staging import skill_staging_root_path
+
+    assert env["OMNIGENT_SKILL_STAGING_ROOT"] == str(skill_staging_root_path())
+    assert Path(env["OMNIGENT_SKILL_STAGING_ROOT"]).is_absolute()
 
 
 def test_build_runner_env_omits_cleanup_owner_without_active_janitor() -> None:
@@ -10328,22 +10393,34 @@ async def test_reconnect_uses_shorter_handshake_timeout(
     assert [call["open_timeout"] for call in spy.calls] == [10.0, 3.0]
 
 
-async def test_reconnect_handshake_timeout_grows_until_an_upgrade_is_accepted(
+async def test_handshake_timeout_grows_until_an_upgrade_is_accepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A replica slow to accept during a handoff gets longer handshakes, up to a cap."""
+    """A server slow to accept gets longer handshakes, up to a cap, on first connect too."""
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
     monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
     monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
     handshake_timeout = TimeoutError("timed out during handshake")
-    spy = _ConnectSpy([None, *[handshake_timeout] * 5, None, asyncio.CancelledError()])
+    spy = _ConnectSpy(
+        [
+            *[handshake_timeout] * 2,
+            None,
+            *[handshake_timeout] * 5,
+            None,
+            asyncio.CancelledError(),
+        ]
+    )
     _patch_connect(monkeypatch, spy)
     host = _host()
 
     await host.run()
 
     assert [call["open_timeout"] for call in spy.calls] == [
+        # A fresh host that never connected backs off from the tolerant default.
         10.0,
+        20.0,
+        30.0,
+        # After an accepted upgrade, reconnects start short and grow again.
         3.0,
         6.0,
         12.0,
@@ -11240,7 +11317,7 @@ async def test_handle_model_options_serves_codex_probe_rows_and_caches(
 
 @pytest.mark.parametrize("harness", ["codex-native", "codex"])
 @pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("refresh", [None, "auto", "force"])
+@pytest.mark.parametrize("refresh", [None, "auto"])
 async def test_slow_codex_picker_keeps_probe_running_and_serves_matching_cache(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -11295,6 +11372,64 @@ async def test_slow_codex_picker_keeps_probe_running_and_serves_matching_cache(
     finally:
         release.set()
         await store.shutdown_catalog_probes()
+        _cleanup_host(host)
+
+
+@pytest.mark.parametrize("probe_succeeds", [True, False])
+async def test_forced_codex_model_refresh_reports_the_probe_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, probe_succeeds: bool
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.models import model_catalog_store as store
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(app_server, "_PICKER_CATALOG_WAIT_SECONDS", 0)
+    launch = app_server.NativeCodexLaunch(config_overrides=[], model=None, profile=None)
+    monkeypatch.setattr(app_server, "resolve_native_codex_launch", lambda **_: launch)
+    monkeypatch.setattr(app_server, "codex_catalog_fingerprint", lambda *_, **__: "target")
+    monkeypatch.setattr(
+        "omnigent.host.connect._model_configuration_source_for_harness", lambda _: None
+    )
+    old_rows = [{"id": "last-good"}]
+    new_rows = [{"id": "refreshed"}]
+    store.write_catalog("codex-native", "target", old_rows)
+    probe = AsyncMock(return_value=new_rows if probe_succeeds else [])
+    monkeypatch.setattr(app_server, "probe_codex_model_options", probe)
+    host = _make_host_process()
+    try:
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="r", harness="codex-native", refresh="force")
+        )
+        probe.assert_awaited_once()
+        assert result.status == ("ok" if probe_succeeds else "failed")
+        assert result.models == (new_rows if probe_succeeds else [])
+        assert store.read_catalog("codex-native", "target") == (
+            new_rows if probe_succeeds else old_rows
+        )
+    finally:
+        await store.shutdown_catalog_probes()
+        _cleanup_host(host)
+
+
+async def test_forced_claude_model_refresh_reports_probe_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.claude_native import main as claude_native
+
+    cached_catalog = AsyncMock(return_value=[{"id": "last-good"}])
+    fresh_catalog = AsyncMock(return_value=None)
+    monkeypatch.setattr(claude_native, "claude_launch_catalog", cached_catalog)
+    monkeypatch.setattr(claude_native, "claude_reprobed_launch_catalog", fresh_catalog)
+    monkeypatch.setattr(claude_native, "resolve_native_claude_config", lambda **_: None)
+    host = _make_host_process()
+    try:
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="r", harness="claude-native", refresh="force")
+        )
+        fresh_catalog.assert_awaited_once_with(None)
+        cached_catalog.assert_not_awaited()
+        assert result.status == "failed"
+    finally:
         _cleanup_host(host)
 
 
@@ -11469,7 +11604,7 @@ async def test_handle_model_options_claude_sdk_serves_the_replayed_store_rows(
         assert result == HostModelOptionsResultFrame(
             request_id="req_sdk_store",
             status="ok",
-            models=rows,
+            models=[{**rows[0], "defaultReasoningEffort": "high"}],
             routable_models=["claude-sonnet-5"],
         )
     finally:
@@ -15735,6 +15870,75 @@ async def test_snapshot_emits_unknown_when_published_report_reading_expired(
         assert stale_frame.load_level.level == "unknown"
         assert stale_frame.load_level.reason is None
         assert add_calls == 0
+    finally:
+        _cleanup_host(host)
+
+
+async def test_memory_pressure_raises_published_level_and_status_change_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live pressure grade holds a lightly loaded host; status value changes are noticed."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.memory_pressure import MemoryPressureReading
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", True)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+
+    now_wall = 1_796_210_000.0
+    monkeypatch.setattr(connect_mod.time, "time", lambda: now_wall)
+    monkeypatch.setattr(connect_mod.os, "getloadavg", lambda: (5.0, 5.0, 5.0), raising=False)
+    monkeypatch.setattr(connect_mod.psutil, "cpu_count", lambda logical=True: 10)
+    times_type = namedtuple("scputimes", "user system idle")
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=400),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+    monkeypatch.setattr(
+        telemetry_mod,
+        "read_memory_pressure",
+        lambda previous_grade=None: MemoryPressureReading(
+            grade="warn", source="macos_kernel", macos_level=2
+        ),
+    )
+
+    try:
+        for minute in range(4):
+            now_wall = 1_796_210_000.0 + minute * 60.0
+            host._telemetry.tick_1hz(1000.0 + minute * 60.0, now_wall)
+            host._publish_local_load()
+        payload = json.loads((tmp_path / "run" / "host-load.json").read_text())
+        assert payload["schema_version"] == 2
+        assert payload["load_per_core"] == pytest.approx(0.5)
+        assert payload["mem_pct"] == pytest.approx(60.0)
+        assert (payload["level"], payload["reason"], payload["level_basis"]) == (
+            "heavy_hold",
+            "memory",
+            "load",
+        )
+        assert payload["memory_pressure"]["grade"] == "warn"
+        assert payload["memory_pressure"]["source"] == "macos_kernel"
+        assert payload["memory_pressure"]["macos_level"] == 2
+        assert host._load_report is not None
+        assert host._load_report.decision_memory_pressure == "warn"
+
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True)
+        hook = hook_dir / "slots-writer.json"
+        expires = datetime.fromtimestamp(now_wall + 90, UTC).isoformat()
+        hook.write_text(json.dumps({"label": "slots", "value": "2", "expires_at": expires}))
+        assert host._status_hooks_changed() is False
+        replacement = hook_dir / "slots-writer.tmp"
+        replacement.write_text(json.dumps({"label": "slots", "value": "1", "expires_at": expires}))
+        os.replace(replacement, hook)  # writers replace their file atomically
+        assert host._status_hooks_changed() is True
     finally:
         _cleanup_host(host)
 

@@ -355,7 +355,13 @@ def test_build_app_mounts_env_mcp_registry(
     run_migrations(database_url)
     app = build_app().app
 
-    assert app.state.mcp_registry.store is None
+    # Single-node Docker deploys auto-generate a persistent 0600 local key and
+    # OAuth state secret in artifact_dir so typed secrets and OAuth work out of the box.
+    assert app.state.mcp_registry.store is not None
+    assert app.state.mcp_registry.cipher_backend == "local"
+    assert len(app.state.mcp_registry.state_secret) >= 32
+    assert (tmp_path / "artifacts" / "credential-local-key").is_file()
+    assert (tmp_path / "artifacts" / "mcp-oauth-state-secret").is_file()
     assert app.state.mcp_registry.service("tracker", "local").auth == "env"
     assert "/v1/mcp-registry/services" in {route.path for route in app.routes}
 

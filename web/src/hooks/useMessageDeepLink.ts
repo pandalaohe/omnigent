@@ -62,6 +62,7 @@ interface MessageDeepLinkOptions {
   ready?: boolean;
   pendingElicitationReady?: boolean;
   onElicitationLocated?: () => void;
+  onTaskJump?: (target: string, element: Element | null, pageFailed?: boolean) => void;
   rangeNonce?: number;
 }
 
@@ -73,6 +74,7 @@ export function useMessageDeepLink(
     ready = true,
     pendingElicitationReady = false,
     onElicitationLocated,
+    onTaskJump,
     rangeNonce = 0,
     root = document,
   }: MessageDeepLinkOptions = {},
@@ -86,6 +88,8 @@ export function useMessageDeepLink(
   const showTerminal = terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal";
   const loadingConversation = useChatStore((s) => s.loadingConversation);
   const hasMoreHistory = useChatStore((s) => s.hasMoreHistory);
+  const historyFailed = useChatStore((s) => s.olderHistoryFailed);
+  const attemptedPage = useRef<string | null>(null);
   const loadingMoreHistory = useChatStore((s) => s.loadingMoreHistory);
   const historyGeneration = useChatStore((s) => s.historyGeneration);
   const flashUserMessage = useChatStore((s) => s.flashUserMessage);
@@ -106,6 +110,7 @@ export function useMessageDeepLink(
       appliedKeyRef.current = key;
       if (elicitationId) onElicitationLocated?.();
       scrollToMessage(messageId, flashUserMessage, undefined, root);
+      onTaskJump?.(messageId, element);
       return true;
     };
     if (elicitationId) {
@@ -122,11 +127,19 @@ export function useMessageDeepLink(
       observer.observe(root, { childList: true, subtree: true });
       return () => observer.disconnect();
     }
+    if (historyFailed && request && attemptedPage.current !== key) {
+      attemptedPage.current = key;
+      void useChatStore.getState().loadMoreHistory(undefined, { force: true });
+      return;
+    }
     if (hasMoreHistory) {
+      attemptedPage.current = key;
       void useChatStore.getState().loadMoreHistory();
       return;
     }
     appliedKeyRef.current = key;
+    if (historyFailed) onTaskJump?.(messageId, null, true);
+    else onTaskJump?.(messageId, null);
   }, [
     conversationId,
     messageId,
@@ -135,10 +148,12 @@ export function useMessageDeepLink(
     ready,
     pendingElicitationReady,
     onElicitationLocated,
+    onTaskJump,
     showTerminal,
     loadingConversation,
     loadingMoreHistory,
     hasMoreHistory,
+    historyFailed,
     historyGeneration,
     flashUserMessage,
     ensureMessageVisible,

@@ -1,3 +1,5 @@
+import { StatusBadge, StatusDetails } from "@/components/StatusBlock";
+import { retryMetric } from "./UsageStatus";
 // One account on the board: its rings, the window name inside each, the
 // countdown under it, and the renewal in the footer. The whole tile is the way
 // into the account's detail page — on a phone a tap anywhere on it goes
@@ -30,6 +32,7 @@ import {
 } from "./usageBoardSelect";
 import {
   formatAge,
+  formatFullDate,
   formatRingPercent,
   formatTileAmount,
   splitPercentReading,
@@ -120,7 +123,9 @@ export function UsageTile({
         role="link"
         tabIndex={0}
         aria-label={tileLabel(account, picks, stale)}
-        onClick={activate}
+        onClick={(event) => {
+          if (!(event.target as HTMLElement).closest("details")) activate();
+        }}
         onKeyDown={(event) => {
           // Only the tile itself: a nested control's Enter or Space must not be
           // swallowed into a navigation.
@@ -130,7 +135,7 @@ export function UsageTile({
             activate();
           }
         }}
-        className="usage-mini flex min-h-[54px] min-w-0 cursor-pointer items-center gap-2"
+        className="usage-mini flex flex-wrap min-h-[54px] min-w-0 cursor-pointer items-center gap-2"
         data-tone={tone === "warn" || tone === "crit" ? tone : undefined}
         data-testid="usage-tile"
         data-account={account.id}
@@ -210,7 +215,7 @@ export function UsageTile({
       data-testid="usage-tile"
       data-account={account.id}
       onClick={(event) => {
-        if (!arrange && !(event.target as HTMLElement).closest("a, button")) activate();
+        if (!arrange && !(event.target as HTMLElement).closest("a, button, details")) activate();
       }}
     >
       <div className="usage-tile-head">
@@ -231,11 +236,12 @@ export function UsageTile({
               aria-label={alert === "crit" ? t("tileAlertCrit") : t("tileAlertWarn")}
             />
           ) : null}
-          <ReadingButton account={account} />
+          {!account.quota_source_rejection && <ReadingButton account={account} />}
           <UsageErrorMark account={account} />
         </span>
         <UsageName className="usage-tile-plan">{plan || "\u00a0"}</UsageName>
       </div>
+      {account.quota_source_rejection && <ReadingButton account={account} />}
       {attention?.reasons[0] ? (
         <span className="usage-attention-label self-start" data-severity={attention.severity}>
           {attentionLabel(attention.reasons[0])}
@@ -430,8 +436,26 @@ export function UsageTile({
 
 /** The state of the reading: how old it is when it is not current. */
 function ReadingButton({ account }: { account: UsageAccountView }) {
-  const rejection = quotaSourceRejectionLabel(account);
-  if (rejection) return <span className="usage-caption min-w-0 break-words">{rejection}</span>;
+  const rejection = account.quota_source_rejection;
+  if (rejection) {
+    const time = formatFullDate(rejection.last_valid_at);
+    return (
+      <div className="grid min-w-0 basis-full gap-1 text-xs wrap-anywhere">
+        <StatusBadge state="warn">{t("quotaSourceRejected")}</StatusBadge>
+        <span>{time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading")}</span>
+        {rejection.reason && (
+          <>
+            {retryMetric(rejection.reason).map(([label, value]) => (
+              <span key={label}>
+                {label} · {value}
+              </span>
+            ))}
+            <StatusDetails>{rejection.reason}</StatusDetails>
+          </>
+        )}
+      </div>
+    );
+  }
   if (account.freshness === "fresh") return null;
   const label =
     account.age_s === null

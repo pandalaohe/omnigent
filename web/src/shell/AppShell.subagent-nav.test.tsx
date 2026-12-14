@@ -22,6 +22,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
+import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseConversationsModule from "@/hooks/useConversations";
@@ -64,7 +65,8 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
 }));
 // AppShell reads the GitHub info to gate the rail's GitHub tab; keep it
 // loading here so no network-backed query fires.
-vi.mock("@/hooks/usePullRequests", () => ({
+vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
+  ...(await importOriginal<typeof UsePullRequestsModule>()),
   usePullRequestInfo: vi.fn(() => ({ data: undefined, isLoading: true })),
 }));
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({

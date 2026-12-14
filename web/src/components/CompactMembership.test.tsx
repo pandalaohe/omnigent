@@ -37,7 +37,10 @@ it.each([390, 1280])("keeps membership actions and keyboard dismissal at %ipx", 
   const matchMedia = window.matchMedia;
   vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
     ...matchMedia(query),
-    matches: query === "(max-width: 767.98px)" ? width < 768 : matchMedia(query).matches,
+    matches:
+      query === "(max-width: 767.98px)" || query === "(max-width: 1180.98px)"
+        ? width < 768
+        : matchMedia(query).matches,
   }));
   const user = userEvent.setup();
   const onRemove = vi.fn();

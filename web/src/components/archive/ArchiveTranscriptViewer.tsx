@@ -1,5 +1,6 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArchiveRestoreIcon,
   ArrowDownIcon,
   ArrowDownToLineIcon,
   ArrowLeftIcon,
@@ -39,12 +40,19 @@ import { cn } from "@/lib/utils";
 import { BubbleView, collectBubbleMarkdown } from "@/pages/ChatPage";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import type { Conversation } from "@/hooks/useConversations";
+import { useIsAdmin } from "@/hooks/useIsAdmin";
+import { isSingleUserMode } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { coldSessionRoute, useRestoreSessionArchiveTree } from "@/lib/sessionArchiveApi";
+import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 interface ArchiveTranscriptViewerProps {
   conversation: Conversation | null;
   onBack?: () => void;
   className?: string;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  inSettings?: boolean;
 }
 
 interface SelectedQuote {
@@ -125,9 +133,16 @@ export function ArchiveTranscriptViewer({
   onBack,
   className,
   returnFocusRef,
+  inSettings = false,
 }: ArchiveTranscriptViewerProps) {
   const navigate = useNavigate();
   const rebasePath = useRebasePath();
+  const queryClient = useQueryClient();
+  const isAdmin = useIsAdmin();
+  const serverInfo = useServerInfo();
+  const canManageCold = (serverInfo !== "loading" && isSingleUserMode(serverInfo)) || isAdmin;
+  const restoreColdTree = useRestoreSessionArchiveTree();
+  const [coldRestoreError, setColdRestoreError] = useState<string | null>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [selectedQuote, setSelectedQuote] = useState<SelectedQuote | null>(null);
@@ -142,6 +157,7 @@ export function ArchiveTranscriptViewer({
   const requestedFocusItemId = conversation?.search_match?.item_id ?? null;
   const [showMatchWindow, setShowMatchWindow] = useState(requestedFocusItemId !== null);
   const sessionId = conversation?.id ?? null;
+  const isCold = conversation?.storage_tier === "cold";
 
   useEffect(() => {
     const timeout = window.setTimeout(() => setDebouncedSessionSearch(sessionSearch.trim()), 200);
@@ -151,7 +167,7 @@ export function ArchiveTranscriptViewer({
   const sessionSearchQuery = useQuery({
     queryKey: ["archive-transcript-search", sessionId, debouncedSessionSearch],
     queryFn: () => searchSessionItems(sessionId as string, debouncedSessionSearch),
-    enabled: sessionId !== null && debouncedSessionSearch.length > 0,
+    enabled: sessionId !== null && !isCold && debouncedSessionSearch.length > 0,
     staleTime: 60_000,
     retry: false,
   });
@@ -166,6 +182,7 @@ export function ArchiveTranscriptViewer({
   useEffect(() => {
     setSelectedQuote(null);
     setCopied(null);
+    setColdRestoreError(null);
     setSessionSearch("");
     setDebouncedSessionSearch("");
     setMatchIndex(0);
@@ -180,7 +197,7 @@ export function ArchiveTranscriptViewer({
   const focusedQuery = useQuery({
     queryKey: ["archive-transcript-window", sessionId, focusItemId],
     queryFn: () => fetchSessionItemsWindow(sessionId as string, focusItemId as string),
-    enabled: sessionId !== null && focusItemId !== null,
+    enabled: sessionId !== null && !isCold && focusItemId !== null,
     staleTime: 60_000,
     retry: false,
   });
@@ -193,7 +210,7 @@ export function ArchiveTranscriptViewer({
       }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => (page.hasMore && page.items[0]?.id ? page.items[0].id : undefined),
-    enabled: sessionId !== null && focusItemId === null,
+    enabled: sessionId !== null && !isCold && focusItemId === null,
     staleTime: 60_000,
     retry: false,
   });
@@ -354,7 +371,100 @@ export function ArchiveTranscriptViewer({
     );
   }
 
+  if (conversation.storage_tier === "cold") {
+    const coldRootId = conversation.root_id ?? conversation.id;
+    const coldRoute = coldSessionRoute(conversation.archive_month, coldRootId);
+    const projectLabel = conversation.labels?.omni_project;
+    return (
+      <div
+        data-testid="archive-cold-preview"
+        className={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-6", className)}
+      >
+        <div className="mx-auto w-full max-w-2xl space-y-4">
+          {onBack && (
+            <Button type="button" variant="ghost" size="sm" onClick={onBack} className="-ml-2">
+              <ArrowLeftIcon className="mr-1.5 size-4" />
+              Back to archived list
+            </Button>
+          )}
+          <div className="space-y-2 rounded-lg border border-border bg-card p-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-foreground">
+                {conversation.title?.trim() || "Untitled session"}
+              </h2>
+              <span className="inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+                Cold
+              </span>
+              {conversation.archive_month && (
+                <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                  {conversation.archive_month}
+                </span>
+              )}
+              {projectLabel && (
+                <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                  {projectLabel}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span className="font-mono">Root {coldRootId}</span>
+              {conversation.agent_name && <span>Agent {conversation.agent_name}</span>}
+              {conversation.archived_at && (
+                <span>
+                  Archived {new Date(conversation.archived_at * 1000).toISOString().slice(0, 10)}
+                </span>
+              )}
+            </div>
+            <div className="rounded-md border border-border bg-muted/30 p-3 text-sm whitespace-pre-wrap text-foreground">
+              {conversation.digest_text || conversation.snippet || "No indexed summary recorded."}
+            </div>
+            {coldRestoreError && (
+              <p role="alert" className="text-xs text-destructive">
+                {coldRestoreError}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {canManageCold ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={restoreColdTree.isPending}
+                  onClick={() => {
+                    setColdRestoreError(null);
+                    restoreColdTree.mutate(coldRootId, {
+                      onSuccess: () => {
+                        void queryClient.invalidateQueries({
+                          queryKey: ["archived-conversations"],
+                        });
+                        navigate(`/c/${conversation.id}`);
+                      },
+                      onError: (err) => setColdRestoreError(err.message),
+                    });
+                  }}
+                >
+                  <ArchiveRestoreIcon className="mr-1.5 size-4" />
+                  {restoreColdTree.isPending ? "Restoring..." : "Restore tree"}
+                </Button>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Archived to cold storage — ask a workspace admin to restore full transcript.
+                </p>
+              )}
+              <Button type="button" size="sm" variant="outline" onClick={() => navigate(coldRoute)}>
+                <ExternalLinkIcon className="mr-1.5 size-4" />
+                Open in Cold Archive
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const title = conversation.title?.trim() || "Untitled session";
+  const rowAction = (
+    action: keyof typeof ARCHIVE_TRANSCRIPT_ENTRY.regions.transcript.rowActions,
+  ) => (inSettings ? { "data-settings-row-action": action } : {});
   const sessionLink = getSessionDeepLink(conversation.id, rebasePath);
   const copy = (value: string, key: string) => {
     void copyText(value).then(() => setCopied(key));
@@ -362,6 +472,7 @@ export function ArchiveTranscriptViewer({
 
   return (
     <section
+      data-settings-region={inSettings ? `${ARCHIVE_TRANSCRIPT_ENTRY.id}:transcript` : undefined}
       className={cn(
         "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
         className,
@@ -370,7 +481,13 @@ export function ArchiveTranscriptViewer({
     >
       <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         {onBack && (
-          <Button type="button" variant="ghost" size="icon-sm" onClick={onBack}>
+          <Button
+            {...rowAction("back")}
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={onBack}
+          >
             <ArrowLeftIcon className="size-4" />
             <span className="sr-only">Back to archive list</span>
           </Button>
@@ -392,6 +509,7 @@ export function ArchiveTranscriptViewer({
             variant="ghost"
             size="icon-sm"
             aria-label="Copy session ID"
+            {...rowAction("copyId")}
             onClick={() => copy(conversation.id, "session-id")}
           >
             {copied === "session-id" ? <CheckIcon /> : <CopyIcon />}
@@ -403,6 +521,7 @@ export function ArchiveTranscriptViewer({
             variant="ghost"
             size="icon-sm"
             aria-label="Copy session link"
+            {...rowAction("copyLink")}
             onClick={() => copy(sessionLink, "session-link")}
           >
             {copied === "session-link" ? <CheckIcon /> : <LinkIcon />}
@@ -414,6 +533,7 @@ export function ArchiveTranscriptViewer({
             variant="ghost"
             size="icon-sm"
             aria-label="Open full session"
+            {...rowAction("openFull")}
             onClick={() => navigate(`/c/${conversation.id}`)}
           >
             <ExternalLinkIcon />
@@ -429,6 +549,7 @@ export function ArchiveTranscriptViewer({
             value={sessionSearch}
             onChange={(event) => setSessionSearch(event.target.value)}
             aria-label="Search this archived session"
+            {...(inSettings ? settingsControlProps(ARCHIVE_TRANSCRIPT_ENTRY, "search") : {})}
             placeholder="Search this session…"
             className="h-8 pl-8 text-base md:text-sm"
           />
@@ -450,6 +571,7 @@ export function ArchiveTranscriptViewer({
               variant="ghost"
               size="icon-xs"
               aria-label="Previous session search match"
+              {...rowAction("previousMatch")}
               disabled={matches.length < 2}
               onClick={() =>
                 setMatchIndex((current) => (current - 1 + matches.length) % matches.length)
@@ -462,6 +584,7 @@ export function ArchiveTranscriptViewer({
               variant="ghost"
               size="icon-xs"
               aria-label="Next session search match"
+              {...rowAction("nextMatch")}
               disabled={matches.length < 2}
               onClick={() => setMatchIndex((current) => (current + 1) % matches.length)}
             >
@@ -479,6 +602,7 @@ export function ArchiveTranscriptViewer({
           <ExplainedAction content="Copy the selected words together with source metadata and a deep link, ready to paste into another session as directed context.">
             <Button
               aria-label="Copy citation"
+              {...rowAction("citation")}
               type="button"
               variant="outline"
               size="icon-sm"
@@ -509,6 +633,8 @@ export function ArchiveTranscriptViewer({
             {markerIndexes.map((index) => (
               <button
                 key={index}
+                data-settings-region-row={inSettings || undefined}
+                {...rowAction("match")}
                 type="button"
                 aria-label={`Open search match ${index + 1}`}
                 aria-current={matchIndex === index || undefined}
@@ -540,6 +666,7 @@ export function ArchiveTranscriptViewer({
               size="icon-sm"
               className="rounded-full"
               aria-label="Previous turn"
+              {...rowAction("previousTurn")}
               disabled={activeTurnIndex === 0}
               onClick={() => jumpToTurn(Math.max(0, activeTurnIndex - 1))}
             >
@@ -554,6 +681,7 @@ export function ArchiveTranscriptViewer({
               size="icon-sm"
               className="rounded-full"
               aria-label="Next turn"
+              {...rowAction("nextTurn")}
               disabled={activeTurnIndex >= turnBubbleIndexes.length - 1}
               onClick={() =>
                 jumpToTurn(Math.min(turnBubbleIndexes.length - 1, activeTurnIndex + 1))
@@ -566,6 +694,8 @@ export function ArchiveTranscriptViewer({
         <div
           ref={transcriptRef}
           data-testid="archive-transcript"
+          aria-label="Archived conversation"
+          {...rowAction("transcript")}
           tabIndex={0}
           className={cn(
             "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto px-3 pt-4 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pb-4",
@@ -639,6 +769,7 @@ export function ArchiveTranscriptViewer({
                   size="sm"
                   disabled={historyQuery.isFetchingNextPage}
                   onClick={loadEarlier}
+                  {...rowAction(historyQuery.isFetchingNextPage ? "loadingEarlier" : "loadEarlier")}
                 >
                   {historyQuery.isFetchingNextPage ? "Loading…" : "Load earlier conversation"}
                 </Button>
@@ -651,6 +782,7 @@ export function ArchiveTranscriptViewer({
                     variant="ghost"
                     size="xs"
                     onClick={() => setShowMatchWindow(false)}
+                    {...rowAction("fullConversation")}
                   >
                     View full conversation
                   </Button>
@@ -694,6 +826,7 @@ export function ArchiveTranscriptViewer({
                             variant="ghost"
                             size="xs"
                             aria-label="Copy message citation"
+                            {...rowAction("messageCitation")}
                             onClick={() =>
                               copy(
                                 citation(text, conversation, link, target),
@@ -715,6 +848,7 @@ export function ArchiveTranscriptViewer({
                             variant="ghost"
                             size="icon-sm"
                             aria-label="Copy message link"
+                            {...rowAction("messageLink")}
                             onClick={() => copy(link, `link:${bubbleKey(bubble)}`)}
                           >
                             {copied === `link:${bubbleKey(bubble)}` ? <CheckIcon /> : <LinkIcon />}
@@ -737,6 +871,7 @@ export function ArchiveTranscriptViewer({
                 size="icon-sm"
                 className="absolute right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-20 rounded-full shadow-md max-md:size-11 md:bottom-3"
                 aria-label="Jump to end of session"
+                {...rowAction("end")}
                 onClick={jumpToBottom}
               >
                 <ArrowDownToLineIcon className="size-4" />

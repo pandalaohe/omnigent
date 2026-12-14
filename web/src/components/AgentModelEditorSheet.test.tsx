@@ -162,6 +162,10 @@ describe("AgentModelEditorSheet", () => {
     const targetInput = screen.getByRole("combobox", { name: "Send" });
     await user.type(requestedInput, "claude-opus");
     await user.type(targetInput, "custom-unlisted");
+    expect(screen.getByTestId("agent-model-add-rule")).toBeDisabled();
+    await user.clear(targetInput);
+    await user.type(targetInput, "gemini-4-neon-high");
+    await user.click(await screen.findByRole("option", { name: /gemini-4-neon-high/ }));
     await user.click(screen.getByTestId("agent-model-add-rule"));
 
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
@@ -169,7 +173,7 @@ describe("AgentModelEditorSheet", () => {
       version: 1,
       agents: {
         "antigravity-native": {
-          model: { map: { "claude-opus": "custom-unlisted" } },
+          model: { map: { "claude-opus": "gemini-4-neon-high" } },
         },
       },
     });
@@ -178,6 +182,7 @@ describe("AgentModelEditorSheet", () => {
     await user.clear(requestedInput);
     await user.type(requestedInput, "-bad-flag");
     await user.type(targetInput, "gemini-4-neon-high");
+    await user.click(await screen.findByRole("option", { name: /gemini-4-neon-high/ }));
     await user.click(screen.getByTestId("agent-model-add-rule"));
     expect(screen.getByRole("alert")).toHaveTextContent(/valid model id/i);
     expect(onSave).toHaveBeenCalledTimes(1);

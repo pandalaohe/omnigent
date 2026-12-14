@@ -2,15 +2,18 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
+import type * as IdentityModule from "@/lib/identity";
 import { sessionIdForPanel, TaskBoardSessionDetail, TaskBoardSessions } from "./TaskBoardSessions";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { taskIdentity } from "./taskBoardData";
 import {
-  archivedToday,
   boardSessionRows,
-  recentSessionFacts,
-  sessionGroups,
+  clipDisplayColumns,
+  mergeBoardSessionDetail,
+  sessionFamilyView,
+  sessionPlanSummary,
+  sessionWaitingState,
 } from "./taskBoardSessionData";
 import type { BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
@@ -20,7 +23,12 @@ import type { SourceCache } from "./taskBoardSnapshotData";
 const now = Date.parse("2026-11-12T04:00:00Z"),
   asOf = new Date(now).toISOString();
 const fetcher = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetcher }));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: fetcher,
+  getCurrentUserId: () => "viewer",
+  subscribeIdentity: () => () => {},
+}));
 const clients: QueryClient[] = [];
 afterEach(() => {
   cleanup();
@@ -29,6 +37,7 @@ afterEach(() => {
   fetcher.mockClear();
   vi.restoreAllMocks();
 });
+
 const session = (id: string, change: Partial<DisplaySession> = {}): DisplaySession => ({
   id,
   task: { source: "source", uid: "task" },
@@ -42,6 +51,7 @@ const session = (id: string, change: Partial<DisplaySession> = {}): DisplaySessi
   idleSeconds: 0,
   ...change,
 });
+
 const task = (sessions: DisplaySession[]): BoardTask => ({
   uid: "task",
   title: "Linked task",
@@ -52,6 +62,7 @@ const task = (sessions: DisplaySession[]): BoardTask => ({
     sessions,
   },
 });
+
 function mount(
   tasks: BoardTask[],
   sessions: BoardSession[] = [],
@@ -59,18 +70,27 @@ function mount(
     details?: BoardSession[];
     sourceCaches?: Record<string, SourceCache>;
     projects?: { id: string; name: string }[];
+    replyTier?: boolean;
+    bySession?: (path: string) => unknown;
+    bySessionResponse?: (path: string) => Response;
   } = {},
 ) {
   vi.spyOn(Date, "now").mockReturnValue(now);
-  fetcher.mockImplementation(async (path: string) =>
-    Response.json(
-      path === "/v1/sessions/projects"
-        ? (options.projects ?? [])
-        : path.includes("/sessions/")
-          ? (options.details ?? sessions).find((row) => path.includes(`/sessions/${row.id}?`))
-          : tasks[0],
-    ),
-  );
+  fetcher.mockImplementation(async (path: string) => {
+    if (path.startsWith("/v1/me/tasks/by-session")) {
+      if (options.bySessionResponse) return options.bySessionResponse(path);
+      return Response.json(
+        options.bySession ? options.bySession(path) : { session: "", entries: [] },
+      );
+    }
+    if (path === "/v1/sessions/projects") return Response.json(options.projects ?? []);
+    if (path.includes("/sessions/")) {
+      return Response.json(
+        (options.details ?? sessions).find((row) => path.includes(`/sessions/${row.id}?`)),
+      );
+    }
+    return Response.json(tasks[0] ?? {});
+  });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   clients.push(client);
   const view = vi.fn();
@@ -83,6 +103,7 @@ function mount(
         <TaskBoardSessions
           tasks={tasks}
           sessions={currentSessions}
+          replyTier={options.replyTier}
           sourceCaches={options.sourceCaches}
           sidePanel={sidePanel}
           onView={view}
@@ -126,106 +147,328 @@ function mount(
   };
 }
 
-it("moves detail-only archived transitions out of live groups and keeps the observation while folded", async () => {
-  const list = [{ id: "transition", title: "Transition", status: "running" }];
-  const detail = { ...list[0], archived: true, archived_at: now / 1000 };
-  const { container, client } = mount([], list, { details: [detail] });
-  const archive = await screen.findByRole("button", { name: "1 archived today" });
-  expect(container.querySelectorAll(".tb-session-group")).toHaveLength(0);
-  fireEvent.click(archive);
-  expect(container.querySelectorAll(".tb-session-line.archived")).toHaveLength(1);
-  fireEvent.click(archive);
-  await act(async () => client.setQueryData(["taskBoard", "session", "transition"], detail));
-  expect(container.querySelectorAll(".tb-session-group")).toHaveLength(0);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+it("clips keys to 20 display columns accounting for East Asian wide characters", () => {
+  expect(clipDisplayColumns("SHORT-1", 20)).toBe("SHORT-1");
+  expect(clipDisplayColumns("12345678901234567890", 20)).toBe("12345678901234567890");
+  expect(clipDisplayColumns("123456789012345678901", 20)).toBe("1234567890123456789…");
+  expect(clipDisplayColumns("十个汉字刚好二十列宽", 20)).toBe("十个汉字刚好二十列宽");
+  expect(clipDisplayColumns("十一个汉字超过二十列宽度", 20)).toBe("十一个汉字超过二十…");
 });
 
-it("groups sessions by registered project and keeps recent archives under the parent", async () => {
-  mount(
+it("computes D2 plan summaries and distinguishes waiting-on-user from offered-to-parent cards", () => {
+  expect(sessionPlanSummary(session("none"))).toBeNull();
+  expect(
+    sessionPlanSummary(
+      session("planned", {
+        steps: [
+          { id: "1", kind: "plan", label: "A", state: "done" },
+          { id: "2", kind: "plan", label: "B", state: "current" },
+          { id: "3", kind: "plan", label: "C", state: "future" },
+        ],
+      }),
+    ),
+  ).toEqual({ done: 1, total: 3, percent: 33, currentLabel: "B" });
+
+  const offered = boardSessionRows(
     [],
     [
       {
-        id: "parent",
-        title: "Upload recovery",
-        status: "idle",
-        project_id: "transfers",
-        runner_online: false,
-      },
-      {
-        id: "recent",
-        title: "Recent check",
-        status: "archived",
+        id: "child",
+        status: "running",
         parent_session_id: "parent",
-        archived_at: now / 1000 - 60,
+        pending_approval_ids: [],
+        pending_elicitations: [
+          {
+            elicitation_id: "e-1",
+            params: {
+              message: "Child card",
+              triage: {
+                offer_id: "off-1",
+                root_session_id: "parent",
+                mode: "answer",
+                state: "offered",
+              },
+            },
+          },
+        ],
       },
-      {
-        id: "nested",
-        title: "Nested check",
-        status: "archived",
-        parent_session_id: "recent",
-        archived_at: now / 1000 - 37 * 3600,
-      },
-      {
-        id: "old",
-        title: "Older check",
-        status: "archived",
-        parent_session_id: "parent",
-        archived_at: now / 1000 - 96 * 3600,
-      },
-      { id: "other", title: "Unassigned", status: "idle" },
     ],
-    { projects: [{ id: "transfers", name: "File transfers" }] },
-  );
-  const project = (await screen.findByRole("heading", { name: "File transfers" })).closest(
-    "section",
-  )!;
-  expect(project.querySelector('[data-state="disconnected"]')).toBeTruthy();
-  expect(
-    within(project).getByRole("button", { name: "Session details: Recent check" }),
-  ).toHaveClass("archived");
-  const nested = within(project).getByRole("button", { name: "Session details: Nested check" });
-  expect(nested.style.getPropertyValue("--tb-session-depth")).toBe("2");
-  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
-  expect(
-    within(document.querySelector(".tb-session-archived")! as HTMLElement).getByRole("button", {
-      name: "Session details: Recent check",
-    }),
-  ).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Session details: Older check" })).toBeNull();
-  expect(within(project).getByRole("link", { name: "Earlier archived sessions" })).toHaveAttribute(
-    "href",
-    "/settings/archived",
-  );
-  expect(screen.getByRole("heading", { name: "Without a project" })).toBeTruthy();
+  )[0];
+  expect(sessionWaitingState(offered)).toMatchObject({ needsMe: false, offeredToParent: true });
+
+  const reviewOnly = boardSessionRows(
+    [],
+    [{ id: "rev", status: "idle", reply_state: "done_for_review" }],
+  )[0];
+  expect(sessionWaitingState(reviewOnly)).toMatchObject({ needsMe: false, offeredToParent: false });
+
+  const archived = boardSessionRows(
+    [],
+    [{ id: "old", status: "archived", archived: true, reply_state: "needs_reply" }],
+  )[0];
+  expect(sessionWaitingState(archived)).toMatchObject({ needsMe: false, offeredToParent: false });
 });
 
-it("reorders a newly waiting child from refreshed detail without fetching hidden children", async () => {
+it("defaults to running scope, keeps active parents visible, aligns D2 plan column, and distinguishes running vs idle icons", async () => {
+  const native: BoardSession[] = [
+    {
+      id: "parent-idle",
+      title: "Coordinator session",
+      status: "idle",
+      agent_id: "claude",
+      host_id: "h-main",
+      project_id: "proj-1",
+      updated_at: now / 1000 - 120,
+      last_message_preview: "Coordinating child tasks",
+    },
+    {
+      id: "child-run",
+      title: "Worker session",
+      status: "running",
+      parent_session_id: "parent-idle",
+      agent_id: "codex",
+      host_id: "h-main",
+      project_id: "proj-1",
+      updated_at: now / 1000 - 10,
+      last_message_preview: "Running unit tests",
+      todos: [
+        { content: "Read spec", status: "completed" },
+        { content: "Implement", status: "in_progress", activeForm: "Implementing layout" },
+        { content: "Verify", status: "pending" },
+      ],
+    },
+    {
+      id: "solo-idle",
+      title: "Quiet idle session",
+      status: "idle",
+      agent_id: "pi",
+      host_id: "h-win",
+      project_id: "proj-2",
+      updated_at: now / 1000 - 300,
+    },
+    {
+      id: "wait-reply",
+      title: "Needs user reply",
+      status: "idle",
+      reply_state: "needs_reply",
+      agent_id: "claude",
+      host_id: "h-main",
+      project_id: "proj-1",
+      updated_at: now / 1000 - 60,
+    },
+    {
+      id: "child-offered",
+      title: "Child card offered to parent",
+      status: "running",
+      parent_session_id: "parent-idle",
+      agent_id: "antigravity",
+      host_id: "h-main",
+      project_id: "proj-1",
+      updated_at: now / 1000 - 20,
+      pending_approval_ids: [],
+      pending_elicitations: [
+        {
+          elicitation_id: "e-1",
+          params: {
+            message: "Check parent",
+            triage: {
+              offer_id: "off-1",
+              root_session_id: "parent-idle",
+              mode: "answer",
+              state: "offered",
+            },
+          },
+        },
+      ],
+    },
+  ];
+  const { container } = mount([], native, {
+    replyTier: true,
+    projects: [
+      { id: "proj-1", name: "Core App" },
+      { id: "proj-2", name: "Docs" },
+    ],
+  });
+  const region = screen.getByRole("region", { name: "Sessions" });
+  const scopeGroup = within(region).getByRole("group", { name: "Session scope" });
+  expect(
+    within(scopeGroup)
+      .getByRole("button", { name: /Running/ })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
+  expect(
+    within(region).getByRole("button", { name: "Session details: Coordinator session" }),
+  ).toBeTruthy();
+  expect(
+    within(region).getByRole("button", { name: "Session details: Worker session" }),
+  ).toBeTruthy();
+  expect(
+    within(region).getByRole("button", { name: "Session details: Needs user reply" }),
+  ).toBeTruthy();
+  expect(
+    within(region).queryByRole("button", { name: "Session details: Quiet idle session" }),
+  ).toBeNull();
+  const head = container.querySelector(".tb-s2-head");
+  expect(head?.textContent).toContain("Plan");
+  expect(head?.textContent).toContain("Project");
+  expect(head?.textContent).toContain("Activity");
+  const childRow = container.querySelector('[data-session-id="child-run"]')!;
+  expect(childRow.querySelector(".tb-s2-plan")?.textContent).toContain("1/3");
+  const parentRow = container.querySelector('[data-session-id="parent-idle"]')!;
+  expect(parentRow.querySelector(".tb-s2-plan")?.textContent?.trim()).toBe("—");
+  expect(childRow.querySelector('.tb-s2-icon[data-state="running"]')).toBeTruthy();
+  expect(parentRow.querySelector('.tb-s2-icon[data-state="idle"]')).toBeTruthy();
+  expect(
+    container.querySelector('[data-session-id="wait-reply"] .tb-s2-icon[data-state="waiting"]'),
+  ).toBeTruthy();
+  const offeredRow = container.querySelector('[data-session-id="child-offered"]')!;
+  expect(offeredRow.querySelector('.tb-s2-icon[data-state="waiting"]')).toBeNull();
+  expect(offeredRow.textContent).toContain("Parent");
+  fireEvent.click(within(scopeGroup).getByRole("button", { name: /Online/ }));
+  expect(
+    within(region).getByRole("button", { name: "Session details: Quiet idle session" }),
+  ).toBeTruthy();
+  // Filter by host and search
+  fireEvent.change(within(region).getByRole("combobox", { name: "Filter by host" }), {
+    target: { value: "h-win" },
+  });
+  expect(
+    within(region).getByRole("button", { name: "Session details: Quiet idle session" }),
+  ).toBeTruthy();
+  expect(
+    within(region).queryByRole("button", { name: "Session details: Needs user reply" }),
+  ).toBeNull();
+  fireEvent.click(within(region).getByRole("button", { name: "Clear host filter" }));
+  fireEvent.change(within(region).getByRole("searchbox", { name: "Search sessions" }), {
+    target: { value: "Core App" },
+  });
+  expect(
+    within(region).queryByRole("button", { name: "Session details: Quiet idle session" }),
+  ).toBeNull();
+});
+
+it("fetches S9 /v1/me/tasks/by-session only when a session detail is opened and renders bound tasks with paging", async () => {
+  const native: BoardSession[] = [
+    {
+      id: "sess-a",
+      title: "Active work",
+      status: "running",
+      agent_id: "codex",
+      host_id: "h-main",
+      updated_at: now / 1000 - 30,
+      todos: [
+        { content: "Step one", status: "completed" },
+        { content: "Step two", status: "in_progress" },
+      ],
+    },
+  ];
+  const boundPage1 = {
+    session: "sess-a",
+    entries: [
+      {
+        uid: "t-1",
+        title: "First bound task",
+        progress: "in-process",
+        "omnigent.ai:source": "src",
+        "omnigent.ai:key": "APP-1",
+        "omnigent.ai:sessionWork": {
+          firstAt: "2026-11-12T01:00:00Z",
+          lastAt: "2026-11-12T03:30:00Z",
+        },
+      },
+    ],
+    cursor: "next-page-token",
+  };
+  const boundPage2 = {
+    session: "sess-a",
+    entries: [
+      {
+        uid: "t-2",
+        title: "Second bound task",
+        progress: "completed",
+        "omnigent.ai:source": "src",
+        "omnigent.ai:sessionWork": {
+          firstAt: "2026-11-11T01:00:00Z",
+          lastAt: "2026-11-11T03:00:00Z",
+        },
+      },
+    ],
+  };
+  mount([], native, {
+    bySession: (path) => (path.includes("cursor=next-page-token") ? boundPage2 : boundPage1),
+  });
+  expect(fetcher.mock.calls.some(([url]) => String(url).includes("/v1/me/tasks/by-session"))).toBe(
+    false,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Session details: Active work" }));
+  const side = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(await within(side).findByText("First bound task")).toBeTruthy();
+  expect(within(side).getByText("APP-1")).toBeTruthy();
+  expect(within(side).getByText("Step one")).toBeTruthy();
+  expect(within(side).getByText("Step two")).toBeTruthy();
+  // S9 reverse-index tasks alone must not invent a header Resume CTA for an unattached session.
+  expect(within(side).queryByRole("button", { name: "Resume in a new session" })).toBeNull();
+  fireEvent.click(within(side).getByRole("button", { name: "Load more tasks" }));
+  expect(await within(side).findByText("Second bound task")).toBeTruthy();
+});
+
+it("moves detail-only archived transitions out of running scope and lets newer list observations restore them", async () => {
   const list = [
-    { id: "root", title: "Root", status: "running" },
-    { id: "one", title: "First", status: "running", parent_session_id: "root" },
-    { id: "two", title: "Second", status: "running", parent_session_id: "root" },
+    { id: "transition", title: "Transition", status: "running", updated_at: now / 1000 },
+  ];
+  const detail = { ...list[0], archived: true, archived_at: now / 1000 };
+  const { container, updateSessions } = mount([], list, { details: [detail] });
+  await waitFor(() => expect(container.querySelectorAll(".tb-s2-family")).toHaveLength(0));
+  fireEvent.click(screen.getByRole("button", { name: /All/ }));
+  expect(container.querySelectorAll('[data-session-id="transition"].state-archived')).toHaveLength(
+    1,
+  );
+  updateSessions([{ ...list[0], updated_at: now / 1000 + 10 }]);
+  fireEvent.click(screen.getByRole("button", { name: /Running/ }));
+  expect(container.querySelectorAll('[data-session-id="transition"].state-running')).toHaveLength(
+    1,
+  );
+});
+
+it("reorders a newly waiting child from refreshed detail without fetching children on page 2", async () => {
+  const list: BoardSession[] = [
+    { id: "root", title: "Root", status: "running", updated_at: now / 1000 },
+    {
+      id: "one",
+      title: "First",
+      status: "running",
+      parent_session_id: "root",
+      updated_at: now / 1000 - 1,
+    },
+    {
+      id: "two",
+      title: "Second",
+      status: "running",
+      parent_session_id: "root",
+      updated_at: now / 1000 - 2,
+    },
     ...Array.from({ length: 8 }, (_, index) => ({
       id: `later-${index}`,
-      status: "idle",
+      title: `Later ${index}`,
+      status: "running",
       parent_session_id: "root",
+      updated_at: now / 1000 - 10 - index,
     })),
   ];
-  const { container, client } = mount([], list);
+  const details = [...list];
+  const { container, client } = mount([], list, { details });
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(9));
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  await act(async () =>
-    client.setQueryData(["taskBoard", "session", "two"], {
-      ...list[2],
-      status: "waiting",
-      need: "Approve the next step",
-    }),
-  );
+  details[2] = { ...list[2], status: "waiting", need: "Approve the next step" };
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ["taskBoard", "session", "two"], type: "active" });
+  });
   await waitFor(() =>
     expect(container.querySelector(".tb-session-line.child")?.getAttribute("data-session-id")).toBe(
       "two",
     ),
   );
-  expect(fetcher.mock.calls.some(([path]) => path.includes("later-7"))).toBe(false);
+  expect(fetcher.mock.calls.some(([path]) => String(path).includes("later-7"))).toBe(false);
 });
 
 it("keeps source-only tools and durations at the retained snapshot clock while native rows stay live", () => {
@@ -249,7 +492,6 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
       display: { version: 1, asOf: snapshot, timeZone: "UTC" },
       tasks: [supplied],
       history: [],
-      counts: [],
     },
   };
   const native = {
@@ -261,8 +503,6 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
   const { container } = mount([supplied], [native], { sourceCaches });
   const cached = screen.getByRole("button", { name: "Session details: cached" });
   expect(cached.classList.contains("state-running")).toBe(true);
-  fireEvent.mouseEnter(cached);
-  expect(screen.getByRole("tooltip").textContent).toContain("1m / 2m");
   expect(
     container
       .querySelector('.tb-session-line[data-session-id="live"]')
@@ -274,156 +514,45 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
     sourceCaches,
   );
   expect(rows[0].asOf).toBeUndefined();
-  expect(sessionGroups(rows, asOf)[0].root.session.tool).toBeUndefined();
+  expect(
+    sessionFamilyView(rows, asOf, {
+      scope: "all",
+      query: "",
+      hostFilter: "",
+      sort: "recent",
+      projectNames: new Map(),
+      hostLabels: new Map(),
+    }).families[0].root.session.tool,
+  ).toBeUndefined();
 });
 
-function measureFiveRootGroupsPerPane() {
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
-    this: HTMLElement,
-  ) {
-    return this.classList.contains("tb-fixed-pane-body") ? 880 : 0;
-  });
-  const measure = HTMLElement.prototype.getBoundingClientRect;
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-    this: HTMLElement,
-  ) {
-    return this.classList.contains("tb-session-group")
-      ? new DOMRect(0, 0, 600, 150)
-      : measure.call(this);
-  });
-}
+it("opens session detail card in the side panel, links to in-board tasks, shows hot context, and returns focus on close", async () => {
+  const source = task([
+    session("external", {
+      next: "Verify the recovery path",
+      context: 0.9,
+      cost: { amount: 1.234, kind: "estimate", sourceLabel: "Transcript" },
+    }),
+  ]);
+  const native = [{ id: "native", title: "Native row", status: "running", updated_at: now / 1000 }];
+  mount([source], native);
+  const row = screen.getByRole("button", { name: "Session details: external" });
+  fireEvent.click(row);
+  const side = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(await within(side).findByText("Verify the recovery path")).toBeTruthy();
+  expect(side.querySelector(".tb-sd-context-bar b.hot")).toBeTruthy();
+  expect(within(side).getByText("$1.23")).toBeTruthy();
+  // Clicking the bound task navigates to the task detail card
+  fireEvent.click(within(side).getByRole("button", { name: /Linked task/ }));
+  expect(await within(side).findByRole("region", { name: "Details: Linked task" })).toBeTruthy();
+  fireEvent.click(within(side).getByRole("button", { name: "Close details panel" }));
+  expect(document.activeElement).toBe(row);
 
-it("clamps the root page after the last visible root moves to archives", async () => {
-  measureFiveRootGroupsPerPane();
-  const list = Array.from({ length: 6 }, (_, index) => ({
-    id: `root-${index}`,
-    status: "running",
-  }));
-  const { container } = mount([], list, {
-    details: list.map((row, index) =>
-      index === 5 ? { ...row, archived: true, archived_at: now / 1000 } : row,
-    ),
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByRole("button", { name: "1 archived today" });
-  expect(container.querySelectorAll(".tb-session-line.root")).toHaveLength(5);
-  expect(fetcher).toHaveBeenCalledTimes(6);
-});
-
-it("lets a newer list observation replace a retained older archive detail", async () => {
-  const list = [{ id: "transition", status: "running", updated_at: now / 1000 }];
-  const { container, updateSessions } = mount([], list, {
-    details: [{ ...list[0], archived: true, archived_at: now / 1000 }],
-  });
-  await screen.findByRole("button", { name: "1 archived today" });
-  updateSessions([{ ...list[0], updated_at: now / 1000 + 10 }]);
-  expect(container.querySelectorAll(".tb-session-line.root.state-running")).toHaveLength(1);
-  expect(screen.getByRole("button", { name: "0 archived today" })).toBeTruthy();
-});
-
-it("shows passed, failed, flaky and missing recent check results without implying success", () => {
-  const supplied = task([]),
-    display = supplied["omnigent.ai:sourceDisplay"]!;
-  display.checks = (["passed", "failed", "flaky"] as const).map((verdict, index) => ({
-    id: verdict,
-    host: `host-${index}`,
-    verdict,
-    count: index,
-    at: asOf,
-  }));
-  display.events = [
-    ...display.checks.map((check) => ({
-      id: check.id,
-      kind: "check" as const,
-      task: { source: "source", uid: "task" },
-      at: asOf,
-      checkId: check.id,
-    })),
-    {
-      id: "missing",
-      kind: "check",
-      task: { source: "source", uid: "task" },
-      at: asOf,
-      checkId: "absent",
-    },
-  ];
-  const { container } = mount([supplied]);
-  for (const [index, verdict] of ["passed", "failed", "flaky"].entries()) {
-    const row = screen.getByRole("button", { name: new RegExp(`host-${index} ${verdict}`) });
-    expect(row.querySelector(`.tb-recent-kind.${verdict}`)).toBeTruthy();
-    expect(row.textContent).toContain(index === 1 ? "1 test" : `${index} tests`);
-  }
-  const unknown = screen.getByRole("button", { name: /Check result unavailable/ });
-  expect(unknown.querySelector(".passed")).toBeNull();
-  expect(container.querySelectorAll(".tb-recent-event")).toHaveLength(4);
-});
-
-it("renders the recent task card on hover and keyboard focus, including state, handlers, relations and receipts", () => {
-  const supplied = task([session("preview-archive", { status: "archived", archivedAt: asOf })]),
-    display = supplied["omnigent.ai:sourceDisplay"]!;
-  display.state = "blocked";
-  display.current = "Checking a slow connection";
-  display.actors = [{ id: "actor", agentId: "codex", label: "Recovery owner" }];
-  display.relations = [
-    {
-      id: "dependency",
-      from: { source: "source", uid: "task" },
-      to: { source: "source", uid: "other" },
-      kind: "dependency",
-      origin: "observed",
-      provenance: "source",
-    },
-    {
-      id: "include",
-      from: { source: "source", uid: "task" },
-      to: { source: "source", uid: "other" },
-      kind: "include",
-      origin: "observed",
-      provenance: "source",
-    },
-  ];
-  display.checks = [{ id: "check", host: "worker", verdict: "failed", count: 4, at: asOf }];
-  display.events = [
-    {
-      id: "event",
-      kind: "start",
-      at: asOf,
-      task: { source: "source", uid: "task" },
-      label: "Started work",
-    },
-  ];
-  mount([supplied, { uid: "other", title: "Upstream task", "omnigent.ai:source": "source" }]);
-  const row = screen.getByRole("button", { name: /Started work/ });
-  fireEvent.mouseEnter(row);
-  const hover = screen.getByRole("tooltip");
-  expect(hover.textContent).toContain("Blocked");
-  expect(hover.textContent).toContain("ENG-1");
-  expect(hover.textContent).toContain("Recovery owner");
-  expect(hover.textContent).toContain("Checking a slow connection");
-  expect(hover.textContent).toContain("Dependency · Upstream task");
-  expect(hover.textContent).toContain("Includes · Upstream task");
-  expect(hover.textContent).toContain("worker failed · 4");
-  fireEvent.mouseLeave(row);
-  expect(screen.queryByRole("tooltip")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
-  const archive = screen.getByRole("button", { name: "Session details: preview-archive" });
-  fireEvent.mouseEnter(archive);
-  act(() => row.focus());
-  fireEvent.mouseLeave(archive);
-  expect(row.getAttribute("aria-describedby")).toBe(screen.getByRole("tooltip").id);
-  fireEvent.keyDown(row, { key: "Escape" });
-  expect(screen.queryByRole("tooltip")).toBeNull();
-});
-
-it("shows archive time and the high-context branch rather than an idle duration", () => {
-  mount([task([session("archive", { status: "archived", archivedAt: asOf, context: 0.86 })])]);
-  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
-  fireEvent.mouseEnter(screen.getByRole("button", { name: "Session details: archive" }));
-  const hover = screen.getByRole("tooltip");
-  expect(hover.textContent).toContain("Archived");
-  expect(hover.textContent).toContain("2026");
-  expect(hover.textContent).not.toContain("Idle");
-  expect(hover.querySelector(".tb-session-context b.hot")).toBeTruthy();
+  // Native session detail includes Open session link
+  fireEvent.click(screen.getByRole("button", { name: "Session details: Native row" }));
+  const reopened = screen.getByRole("complementary", { name: "Selected item details" });
+  const openLink = await within(reopened).findByRole("link", { name: "Open session" });
+  expect(openLink.getAttribute("href")).toBe("/c/native");
 });
 
 it("joins only explicit source/task ids and preserves supplied identity, steps and estimated cost", () => {
@@ -462,20 +591,8 @@ it("joins only explicit source/task ids and preserves supplied identity, steps a
     [],
   );
   expect(missing[0].task).toBeUndefined();
-  const waiting = boardSessionRows(
-    [task([supplied])],
-    [
-      {
-        id: "native",
-        status: "waiting",
-        pending_elicitations_count: 1,
-        questions: [{ id: "approval", text: "Approve this change?" }],
-      },
-    ],
-  )[0].session;
-  expect(waiting.questions).toHaveLength(1);
-  expect(waiting.need).toBeUndefined();
 });
+
 it("preserves mother/peer order and ranks children while retaining orphans and cycles", () => {
   const sessions = [
     session("root"),
@@ -486,160 +603,476 @@ it("preserves mother/peer order and ranks children while retaining orphans and c
     session("cycle-a", { role: "child", parentId: "cycle-b" }),
     session("cycle-b", { role: "child", parentId: "cycle-a" }),
   ];
-  const groups = sessionGroups(boardSessionRows([task(sessions)], []), asOf);
-  expect(groups[0].root.session.id).toBe("root");
-  expect(groups[0].children.map(({ row }) => row.session.id)).toEqual([
+  const { families } = sessionFamilyView(boardSessionRows([task(sessions)], []), asOf, {
+    scope: "all",
+    query: "",
+    hostFilter: "",
+    sort: "recent",
+    projectNames: new Map(),
+    hostLabels: new Map(),
+  });
+  expect(families[0].root.session.id).toBe("root");
+  expect(families[0].children.map(({ row }) => row.session.id)).toEqual([
     "waiting",
     "running",
     "idle",
   ]);
   expect(
-    groups
+    families
       .flatMap((group) => [group.root, ...group.children.map(({ row }) => row)])
       .map((row) => row.session.id)
       .sort(),
   ).toEqual(sessions.map((row) => row.id).sort());
 });
-it("shows only local-today archives, with no guessed time for unknown archives", () => {
-  const rows = boardSessionRows(
-    [
-      task([
-        session("today", { status: "archived", archivedAt: asOf }),
-        session("old", { status: "archived", archivedAt: "2020-01-01T00:00:00Z" }),
-        session("unknown", { status: "archived" }),
-      ]),
+
+it("carries offered-to-parent cards from detail when pending_approval_ids is empty without promoting to Waiting on me", async () => {
+  const listRow: BoardSession = {
+    id: "child-offered",
+    title: "Offered child",
+    status: "running",
+    parent_session_id: "mother",
+    updated_at: now / 1000 - 10,
+    pending_approval_ids: [],
+    pending_elicitations_count: 1,
+  };
+  const detailRow: BoardSession = {
+    ...listRow,
+    pending_elicitations: [
+      {
+        elicitation_id: "e-off",
+        params: {
+          message: "Ask mother first",
+          triage: {
+            offer_id: "off-1",
+            root_session_id: "mother",
+            mode: "answer",
+            state: "offered",
+          },
+        },
+      },
     ],
-    [],
+  };
+  const merged = mergeBoardSessionDetail(listRow, detailRow);
+  expect(merged.pending_approval_ids).toEqual([]);
+  const waiting = sessionWaitingState(boardSessionRows([], [merged])[0]);
+  expect(waiting).toMatchObject({ needsMe: false, offeredToParent: true });
+
+  const mother: BoardSession = {
+    id: "mother",
+    title: "Mother session",
+    status: "idle",
+    updated_at: now / 1000 - 20,
+  };
+  const { container } = mount([], [mother, listRow], { details: [mother, detailRow] });
+  await waitFor(() =>
+    expect(container.querySelector('[data-session-id="child-offered"]')?.textContent).toContain(
+      "Parent",
+    ),
   );
-  expect(archivedToday(rows, now).map((row) => row.session.id)).toEqual(["today"]);
+  const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+  expect(within(scopeGroup).getByRole("button", { name: /Waiting on me/ }).textContent).toContain(
+    "0",
+  );
 });
-it("selects seven non-commit events and three eligible quotes by their supplied task refs", () => {
-  const source = task([]),
-    display = source["omnigent.ai:sourceDisplay"]!;
-  display.events = Array.from({ length: 10 }, (_, index) => ({
-    id: `event-${index}`,
-    task: { source: "source", uid: "task" },
-    kind: index === 9 ? "commit" : "start",
-    at: new Date(now + index * 1000).toISOString(),
-  }));
-  display.quotes = Array.from({ length: 6 }, (_, index) => ({
-    id: `quote-${index}`,
-    task: { source: "source", uid: "task" },
-    text: index === 4 ? "推荐保留这条来自外部来源的决定" : `A decision long enough ${index}`,
-    showInSummary: index === 5 ? false : undefined,
-    date: `2026-11-0${index + 1}`,
-  }));
-  display.quotes.push({
-    id: "unknown",
-    task: { source: "absent", uid: "task" },
-    date: "2026-12-01",
-    text: "Never attach to the containing task",
+
+it("excludes disconnected sessions from Running and Waiting on me while keeping offline parents of live children", () => {
+  const native: BoardSession[] = [
+    {
+      id: "idle-parent",
+      title: "Idle parent",
+      status: "idle",
+      host_id: "h-mac",
+      updated_at: now / 1000 - 100,
+    },
+    {
+      id: "offline-child",
+      title: "Offline child",
+      status: "running",
+      parent_session_id: "idle-parent",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "offline-wait",
+      title: "Offline waiting",
+      status: "idle",
+      reply_state: "needs_reply",
+      host_id: "h-mac",
+      hostObservation: { hostId: "h-mac", runnerOnline: false, hostOnline: true },
+      updated_at: now / 1000 - 20,
+    },
+    {
+      id: "offline-parent",
+      title: "Offline parent with live child",
+      status: "idle",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 50,
+    },
+    {
+      id: "live-child",
+      title: "Live child",
+      status: "running",
+      parent_session_id: "offline-parent",
+      host_id: "h-mac",
+      hostObservation: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
+      runner_online: false,
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const { container } = mount([], native);
+  expect(container.querySelector('[data-session-id="idle-parent"]')).toBeNull();
+  expect(container.querySelector('[data-session-id="offline-child"]')).toBeNull();
+  expect(container.querySelector('[data-session-id="offline-wait"]')).toBeNull();
+  expect(
+    container.querySelector('[data-session-id="offline-parent"].state-disconnected'),
+  ).toBeTruthy();
+  expect(container.querySelector('[data-session-id="live-child"].state-running')).toBeTruthy();
+  const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+  expect(within(scopeGroup).getByRole("button", { name: /Waiting on me/ }).textContent).toContain(
+    "0",
+  );
+});
+
+it("paginates dense family pages within the 24-row hydration budget so every visible row hydrates", async () => {
+  const native: BoardSession[] = [];
+  for (let f = 0; f < 20; f++) {
+    native.push({
+      id: `root-${f}`,
+      title: `Root ${f}`,
+      status: "running",
+      updated_at: now / 1000 - f,
+    });
+    for (let c = 0; c < 8; c++) {
+      native.push({
+        id: `child-${f}-${c}`,
+        title: `Child ${f}-${c}`,
+        status: "running",
+        parent_session_id: `root-${f}`,
+        updated_at: now / 1000 - f - c,
+      });
+    }
+  }
+  const { client, container } = mount([], native);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const renderedIds = [...container.querySelectorAll<HTMLElement>("[data-session-id]")].map(
+    (el) => el.dataset.sessionId!,
+  );
+  const fetchedIds = new Set(
+    fetcher.mock.calls
+      .map(([url]) => String(url).match(/\/v1\/sessions\/([^?]+)/)?.[1])
+      .filter((id): id is string => Boolean(id)),
+  );
+  expect(renderedIds.length).toBeGreaterThan(0);
+  expect(renderedIds.length).toBeLessThanOrEqual(24);
+  expect(fetchedIds.size).toBeLessThanOrEqual(24);
+  for (const id of renderedIds) {
+    expect(fetchedIds.has(id)).toBe(true);
+  }
+});
+
+it("lets pending_approval_ids win when a cached parent offer returns to the user at equal updated_at", () => {
+  const listRow: BoardSession = {
+    id: "child-returned",
+    title: "Returned card child",
+    status: "running",
+    parent_session_id: "mother",
+    updated_at: now / 1000 - 10,
+    pending_approval_ids: ["e-ret"],
+    pending_elicitations_count: 1,
+  };
+  const staleDetail: BoardSession = {
+    ...listRow,
+    pending_elicitations: [
+      {
+        elicitation_id: "e-ret",
+        params: {
+          message: "Needs user now",
+          triage: {
+            offer_id: "off-ret",
+            root_session_id: "mother",
+            mode: "answer",
+            state: "offered",
+          },
+        },
+      },
+    ],
+  };
+  const merged = mergeBoardSessionDetail(listRow, staleDetail);
+  const waiting = sessionWaitingState(boardSessionRows([], [merged])[0]);
+  expect(waiting).toMatchObject({
+    needsMe: true,
+    kind: "card",
+    offeredToParent: false,
+    elicitationId: "e-ret",
   });
-  const facts = recentSessionFacts([source]);
-  expect(facts.events.map(({ event }) => event.id)).toEqual([
-    "event-8",
-    "event-7",
-    "event-6",
-    "event-5",
-    "event-4",
-    "event-3",
-    "event-2",
-  ]);
-  expect(facts.quotes.map(({ quote }) => quote.id)).toEqual(["quote-4", "quote-3", "quote-2"]);
 });
-it("opens source-only rows in the side panel, keeps native exits separate, and returns focus on close", async () => {
-  const source = task([
-    session("external", {
-      next: "Verify the recovery path",
-      context: 0.42,
-      cost: { amount: 1.234, kind: "estimate", sourceLabel: "Transcript" },
-    }),
-  ]);
-  const native = [{ id: "native", title: "Native row", status: "running", updated_at: now / 1000 }];
-  const { container } = mount([source], native);
-  const row = screen.getByRole("button", { name: "Session details: external" });
-  expect(within(row).queryByRole("link")).toBeNull();
-  expect(within(row).getByText("$1.23").getAttribute("title")).toContain("Transcript");
-  fireEvent.mouseEnter(row, { clientX: 100, clientY: 100 });
-  expect(screen.getByRole("tooltip").textContent).toContain("Verify the recovery path");
-  expect(screen.getByRole("tooltip").textContent).toContain("42%");
-  fireEvent.click(row);
-  const details = await screen.findByRole("region", { name: "Details: Linked task" });
+
+it("respects replyTier=false in Sessions list and detail while keeping question cards actionable", () => {
+  localStorage.setItem("omnigent.taskBoard.preferences.v1", JSON.stringify({ replyTier: false }));
+  try {
+    const native: BoardSession[] = [
+      {
+        id: "reply-only",
+        title: "Idle reply parent",
+        status: "idle",
+        reply_state: "needs_reply",
+        updated_at: now / 1000 - 20,
+      },
+      {
+        id: "card-wait",
+        title: "Card waiting parent",
+        status: "idle",
+        pending_approval_ids: ["e-card"],
+        pending_elicitations_count: 1,
+        updated_at: now / 1000 - 10,
+      },
+    ];
+    const { container } = mount([], native, { replyTier: false });
+    const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+    expect(within(scopeGroup).getByRole("button", { name: /Running/ }).textContent).toContain("1");
+    expect(within(scopeGroup).getByRole("button", { name: /Waiting on me/ }).textContent).toContain(
+      "1",
+    );
+    expect(container.querySelector('[data-session-id="reply-only"]')).toBeNull();
+    expect(container.querySelector('[data-session-id="card-wait"]')?.textContent).toContain(
+      "Question card",
+    );
+
+    // Switch to Online and open reply-only detail: neither row nor detail should show Waiting for reply.
+    fireEvent.click(within(scopeGroup).getByRole("button", { name: /Online/ }));
+    const replyRow = container.querySelector('[data-session-id="reply-only"]')!;
+    expect(replyRow.textContent).not.toContain("Waiting for reply");
+    fireEvent.click(screen.getByRole("button", { name: "Session details: Idle reply parent" }));
+    const side = screen.getByRole("complementary", { name: "Selected item details" });
+    expect(side.textContent).not.toContain("Waiting for your reply");
+  } finally {
+    localStorage.removeItem("omnigent.taskBoard.preferences.v1");
+  }
+});
+
+it("excludes known-offline sessions from Online count and direct matches while keeping offline parents of live children", () => {
+  const native: BoardSession[] = [
+    {
+      id: "online-idle",
+      title: "Online idle",
+      status: "idle",
+      host_id: "h-mac",
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "offline-solo",
+      title: "Offline solo",
+      status: "idle",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 20,
+    },
+    {
+      id: "offline-parent",
+      title: "Offline parent",
+      status: "idle",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 30,
+    },
+    {
+      id: "online-child",
+      title: "Online child",
+      status: "idle",
+      parent_session_id: "offline-parent",
+      host_id: "h-mac",
+      hostObservation: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const { container } = mount([], native);
+  const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+  expect(within(scopeGroup).getByRole("button", { name: /Online/ }).textContent).toContain("2");
+  fireEvent.click(within(scopeGroup).getByRole("button", { name: /Online/ }));
+  expect(container.querySelector('[data-session-id="online-idle"]')).toBeTruthy();
+  expect(container.querySelector('[data-session-id="offline-solo"]')).toBeNull();
+  expect(container.querySelector('[data-session-id="offline-parent"]')).toBeTruthy();
+  expect(container.querySelector('[data-session-id="online-child"]')).toBeTruthy();
+  fireEvent.click(within(scopeGroup).getByRole("button", { name: /All/ }));
+  expect(container.querySelector('[data-session-id="offline-solo"]')).toBeTruthy();
+});
+
+it("inherits parent host for native child sessions in labels and host filtering", () => {
+  const native: BoardSession[] = [
+    {
+      id: "parent-host",
+      title: "Parent on remote",
+      status: "running",
+      effective_host_id: "h-remote",
+      updated_at: now / 1000 - 20,
+    },
+    {
+      id: "child-no-host",
+      title: "Child inheriting host",
+      status: "running",
+      parent_session_id: "parent-host",
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "other-host",
+      title: "Other host session",
+      status: "running",
+      host_id: "h-local",
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const { container } = mount([], native);
+  const childRow = container.querySelector('[data-session-id="child-no-host"]')!;
+  expect(childRow.textContent).toContain("h-remote");
+  fireEvent.change(screen.getByRole("combobox", { name: "Filter by host" }), {
+    target: { value: "h-remote" },
+  });
+  expect(container.querySelector('[data-session-id="child-no-host"]')).toBeTruthy();
+  expect(container.querySelector('[data-session-id="other-host"]')).toBeNull();
+});
+
+it("keeps header Resume CTA tied to the explicitly attached task and supports S9 error + retry", async () => {
+  const attachedTask: BoardTask = {
+    uid: "attached",
+    title: "Current explicit task",
+    "omnigent.ai:source": "src",
+    "omnigent.ai:key": "CUR-1",
+    "omnigent.ai:actions": [{ kind: "new-session", label: "Resume current", prompt: "resume-cur" }],
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      identity: { key: "CUR-1", label: "Current explicit task", groupId: "work" },
+      sessions: [
+        session("sess-err", {
+          task: { source: "src", uid: "attached" },
+          label: "Err session",
+          title: "Err session",
+        }),
+      ],
+    },
+  };
+  const native: BoardSession[] = [
+    {
+      id: "sess-err",
+      title: "Err session",
+      status: "running",
+      updated_at: now / 1000 - 10,
+    },
+  ];
+  let attempt = 0;
+  let page2Attempt = 0;
+  mount([attachedTask], native, {
+    bySessionResponse: (path) => {
+      if (path.includes("cursor=page-2")) {
+        page2Attempt += 1;
+        if (page2Attempt === 1) {
+          return Response.json({ detail: "boom" }, { status: 500 });
+        }
+        return Response.json({
+          session: "sess-err",
+          entries: [
+            {
+              uid: "hist-2",
+              title: "Second historical task",
+              progress: "completed",
+              "omnigent.ai:source": "src",
+            },
+          ],
+        });
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        return Response.json({ detail: "unavailable" }, { status: 503 });
+      }
+      return Response.json({
+        session: "sess-err",
+        entries: [
+          {
+            uid: "hist-1",
+            title: "Earlier historical task",
+            progress: "completed",
+            "omnigent.ai:source": "src",
+            "omnigent.ai:actions": [
+              { kind: "new-session", label: "Resume old", prompt: "resume-old" },
+            ],
+          },
+        ],
+        cursor: "page-2",
+      });
+    },
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Session details: Err session" }));
   const side = screen.getByRole("complementary", { name: "Selected item details" });
-  expect(side).toContainElement(details);
-  fireEvent.click(within(side).getByRole("button", { name: "Close details panel" }));
-  expect(document.activeElement).toBe(row);
-  const link = screen.getByRole("link", { name: "Open session: Native row" });
-  expect(link.getAttribute("href")).toBe("/c/native");
-  expect(container.querySelectorAll(".tb-session-line.is-open")).toHaveLength(0);
+  // First-page failure shows alert + Try again while preserving the fallback attached task.
+  expect(await within(side).findByRole("alert")).toBeTruthy();
+  expect(within(side).getByText("Current explicit task")).toBeTruthy();
+  fireEvent.click(within(side).getByRole("button", { name: "Try again" }));
+  expect(await within(side).findByText("Earlier historical task")).toBeTruthy();
+  expect(within(side).queryByRole("alert")).toBeNull();
+
+  // Header resume CTA still belongs to attachedTask ("Current explicit task"), not hist-1.
+  const resumeBtn = within(side).getByRole("button", { name: "Resume in a new session" });
+  expect(resumeBtn).toBeTruthy();
+
+  // Next-page failure surfaces alert + Try again while keeping page 1 visible.
+  fireEvent.click(within(side).getByRole("button", { name: "Load more tasks" }));
+  expect(await within(side).findByRole("alert")).toBeTruthy();
+  expect(within(side).getByText("Earlier historical task")).toBeTruthy();
+  fireEvent.click(within(side).getByRole("button", { name: "Try again" }));
+  expect(await within(side).findByText("Second historical task")).toBeTruthy();
+  expect(within(side).queryByRole("alert")).toBeNull();
 });
-it("compacts more than eight steps, omits absent rails and uses source/native step precedence", () => {
-  const steps = Array.from({ length: 10 }, (_, index) => ({
-    id: `s${index}`,
-    label: `Step ${index}`,
-    kind: "code",
-    state: index === 4 ? ("current" as const) : ("future" as const),
-  }));
-  mount([task([session("many", { steps }), session("none")])]);
-  const many = screen.getByRole("button", { name: "Session details: many" }),
-    none = screen.getByRole("button", { name: "Session details: none" });
-  expect(many.querySelectorAll(".tb-session-station")).toHaveLength(1);
-  expect(many.textContent).toContain("Step 4 · 5/10");
-  expect(none.querySelector(".tb-session-track")).toBeNull();
-  const step = within(many).getByRole("button", { name: /Step 4 · Step 5 of 10/ });
-  fireEvent.focus(step);
-  expect(screen.getByRole("tooltip").textContent).toContain("Step 5 of 10");
-});
-it("packs roots by height, and pages eight children and ten archives without stranding the last page", () => {
-  measureFiveRootGroupsPerPane();
-  const supplied = [
-    ...Array.from({ length: 7 }, (_, index) => session(`root-${index}`)),
+
+it("pages up to 20 standalone families per page and 8 children per family", () => {
+  const standalone = Array.from({ length: 22 }, (_, index) => session(`root-${index}`));
+  const { unmount } = mount([task(standalone)]);
+  let region = screen.getByRole("region", { name: "Sessions" });
+  expect(region.querySelectorAll(".tb-session-line.root")).toHaveLength(20);
+  unmount();
+
+  const familyWithKids = [
+    session("root-0"),
     ...Array.from({ length: 9 }, (_, index) =>
       session(`child-${index}`, { role: "child", parentId: "root-0" }),
     ),
-    ...Array.from({ length: 11 }, (_, index) =>
-      session(`archive-${index}`, { status: "archived", archivedAt: asOf }),
-    ),
   ];
-  mount([task(supplied)]);
-  const region = screen.getByRole("region", { name: "Sessions" });
-  expect(region.querySelectorAll(".tb-session-line.root")).toHaveLength(5);
-  const group = within(region.querySelector(".tb-session-group")! as HTMLElement);
+  mount([task(familyWithKids)]);
+  region = screen.getByRole("region", { name: "Sessions" });
+  const group = within(region.querySelector('[data-session-group="root-0"]')! as HTMLElement);
   expect(group.getAllByRole("button", { name: /Session details: child-/ })).toHaveLength(8);
   fireEvent.click(group.getByRole("button", { name: "Next page" }));
   expect(group.getByRole("button", { name: "Session details: child-8" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "11 archived today" }));
-  const archive = within(region.querySelector(".tb-session-archived")! as HTMLElement);
-  expect(archive.getAllByRole("button", { name: /Session details: archive-/ })).toHaveLength(10);
-  fireEvent.click(archive.getByRole("button", { name: "Next page" }));
-  expect(archive.getByRole("button", { name: "Session details: archive-10" })).toBeTruthy();
 });
-it("routes recent facts to the right task and the Log/Today tabs", () => {
-  const source = task([]);
-  source["omnigent.ai:sourceDisplay"]!.events = [
+
+it("excludes running sessions without liveness on offline hosts from move scope", () => {
+  const native: BoardSession[] = [
     {
-      id: "ev",
-      task: { source: "source", uid: "task" },
-      kind: "start",
-      at: asOf,
-      label: "Started work",
+      id: "sess-offline-host",
+      title: "On offline host",
+      status: "running",
+      host_id: "h-offline",
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "sess-online-host",
+      title: "On online host",
+      status: "running",
+      host_id: "h-online",
+      updated_at: now / 1000 - 5,
     },
   ];
-  source["omnigent.ai:sourceDisplay"]!.quotes = [
-    {
-      id: "quote",
-      task: { source: "source", uid: "task" },
-      text: "Keep the recovery path available",
-      date: "2026-11-12",
-    },
-  ];
-  const { view } = mount([source]);
-  fireEvent.click(screen.getByRole("button", { name: /Started work/ }));
-  expect(screen.getByRole("region", { name: "Details: Linked task" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Close details panel" }));
-  fireEvent.click(screen.getByRole("button", { name: /Keep the recovery path available/ }));
-  expect(screen.getByRole("region", { name: "Details: Linked task" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "See all log" }));
-  fireEvent.click(screen.getByRole("button", { name: "See today" }));
-  expect(view.mock.calls).toEqual([["log"], ["today"]]);
+  const rows = boardSessionRows([], native);
+  const view = sessionFamilyView(rows, asOf, {
+    scope: "move",
+    query: "",
+    hostFilter: "",
+    sort: "recent",
+    projectNames: new Map(),
+    hostLabels: new Map(),
+    offlineHosts: new Set(["h-offline"]),
+  });
+  expect(view.counts.move).toBe(1);
+  expect(view.families.map((family) => family.root.session.id)).toEqual(["sess-online-host"]);
 });

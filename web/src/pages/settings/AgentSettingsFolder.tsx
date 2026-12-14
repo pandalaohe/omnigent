@@ -1,9 +1,10 @@
-import { useId, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { type Host, useHostModelOptions } from "@/hooks/useHosts";
+import { CatalogModelField } from "@/components/CatalogModelField";
+import { refreshHostModelOptions, type Host } from "@/hooks/useHosts";
 import {
   agentFolderQueryKey,
   requestAgentFolderSettings,
@@ -15,6 +16,12 @@ import { ApiError } from "@/lib/sessionsApi";
 import { useDesktopHostId } from "@/lib/desktopHostId";
 import { revealLabel } from "@/shell/RevealInFileManager";
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
+import {
+  HARNESS_DETAIL_ENTRIES,
+  HARNESS_DETAIL_OTHER_ENTRY,
+  type HarnessDetailOwner,
+} from "./search/catalog/harnesses";
+import { SettingsDataRegion, SettingsOwner } from "./search/settingsOwnership";
 
 const LABELS: Record<string, string> = {
   model: "Model",
@@ -44,12 +51,30 @@ function failure(error: unknown): string {
   return "Couldn't reach the settings folder. Try again.";
 }
 
-export function AgentSettingsFolder({ host, harness }: { host: Host; harness: string }) {
+export function AgentSettingsFolder({
+  host,
+  harness,
+  owner,
+}: {
+  host: Host;
+  harness: string;
+  owner?: HarnessDetailOwner;
+}) {
   // A target change discards drafts and operation notices, including in-flight results.
-  return <FolderCard key={`${host.host_id}:${harness}`} host={host} harness={harness} />;
+  return (
+    <FolderCard key={`${host.host_id}:${harness}`} host={host} harness={harness} owner={owner} />
+  );
 }
 
-function FolderCard({ host, harness }: { host: Host; harness: string }) {
+function FolderCard({
+  host,
+  harness,
+  owner = HARNESS_DETAIL_OTHER_ENTRY,
+}: {
+  host: Host;
+  harness: string;
+  owner?: HarnessDetailOwner;
+}) {
   const client = useQueryClient();
   const online = host.status === "online";
   const queryKey = agentFolderQueryKey(host.host_id, harness);
@@ -62,13 +87,10 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
   const view = query.data;
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const nativeHarness = HARNESS_DETAIL_ENTRIES.members.find((member) => member === harness);
   const [choosing, setChoosing] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const localHostId = useDesktopHostId();
-  const models = useHostModelOptions(host.host_id, harness, online && editing === "model", {
-    poll: false,
-  });
-  const listId = useId();
   const operation = useMutation({
     mutationFn: (change: AgentFolderChange) =>
       requestAgentFolderSettings(host.host_id, harness, change),
@@ -102,7 +124,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
               : `${LABELS[change.key] ?? change.key} saved.`,
       });
       if (change.action === "root") {
-        void client.resetQueries({ queryKey: ["host-model-options", host.host_id] });
+        void refreshHostModelOptions(client, host.host_id, harness).catch(() => {});
         void client.invalidateQueries({ queryKey: ["hosts"] });
         void client.invalidateQueries({ queryKey: ["harness-startup", host.host_id] });
       }
@@ -149,12 +171,18 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
             disabled={locked || editing !== null}
             onClick={() => setChoosing(true)}
             aria-label="Change settings folder"
+            data-settings-control={owner ? `${owner.id}:changeFolder` : undefined}
           >
             Change
           </Button>
         )}
         {view && (
-          <Button size="sm" variant="ghost" onClick={() => void openPath()}>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-settings-control={owner ? `${owner.id}:folderPath` : undefined}
+            onClick={() => void openPath()}
+          >
             {supportsFileReveal() && localHostId === host.host_id ? revealLabel(true) : "Copy path"}
           </Button>
         )}
@@ -178,7 +206,10 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
         <p className="mt-2 text-sm text-muted-foreground">Loading settings…</p>
       )}
       {query.isError && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+        <div
+          data-settings-region={owner ? `${owner.id}:folderStatus` : undefined}
+          className="mt-2 flex flex-wrap items-center gap-2 text-sm"
+        >
           <p role="alert">{failure(query.error)}</p>
           {!unknownFolder && (
             <Button
@@ -186,6 +217,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
               variant="outline"
               disabled={!online || busy || query.isFetching}
               onClick={() => void query.refetch()}
+              data-settings-row-action={owner ? "retry" : undefined}
             >
               Retry
             </Button>
@@ -206,11 +238,19 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
         <p className="mt-2 text-sm text-muted-foreground">No settings file yet.</p>
       )}
       {view && !query.isError && (
-        <div className="mt-3 divide-y divide-border">
+        <SettingsDataRegion
+          entry={owner}
+          region="folderFields"
+          className="mt-3 divide-y divide-border"
+        >
           {view.fields.map((field) => {
             const label = LABELS[field.key] ?? field.key;
             return (
-              <div key={field.key} className="py-3 first:pt-0 last:pb-0">
+              <div
+                key={field.key}
+                data-settings-region-row={owner ? true : undefined}
+                className="py-3 first:pt-0 last:pb-0"
+              >
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-medium">{label}</span>
                   <span className="min-w-0 break-all text-muted-foreground">
@@ -222,6 +262,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       variant="ghost"
                       disabled={locked || editing !== null}
                       aria-label={`Change ${label}`}
+                      data-settings-row-action={owner ? "change" : undefined}
                       onClick={() => {
                         setEditing(field.key);
                         setDraft(field.present ? String(field.value ?? "") : "");
@@ -237,6 +278,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       variant="ghost"
                       disabled={locked || editing !== null}
                       aria-label={`Undo ${label}`}
+                      data-settings-row-action={owner ? "undo" : undefined}
                       onClick={() => operation.mutate({ action: "undo", key: field.key })}
                     >
                       Undo
@@ -261,22 +303,61 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                     }}
                   >
                     <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        autoFocus
-                        aria-label={`New ${label}`}
-                        className="h-8 min-w-40 flex-1"
-                        value={draft}
-                        onChange={(event) => setDraft(event.target.value)}
+                      {["model", "defaultModel"].includes(field.key) ? (
+                        nativeHarness ? (
+                          <SettingsOwner
+                            entry={HARNESS_DETAIL_ENTRIES.entry(nativeHarness)}
+                            part="refreshModel"
+                          >
+                            <CatalogModelField
+                              hostId={host.host_id}
+                              harness={harness}
+                              value={draft || null}
+                              label={`New ${label}`}
+                              modelValue="model"
+                              settingsRowField="value"
+                              onChange={(model) => setDraft(model ?? "")}
+                              disabled={locked}
+                            />
+                          </SettingsOwner>
+                        ) : (
+                          <SettingsOwner entry={HARNESS_DETAIL_OTHER_ENTRY} part="refreshModel">
+                            <CatalogModelField
+                              hostId={host.host_id}
+                              harness={harness}
+                              value={draft || null}
+                              label={`New ${label}`}
+                              modelValue="model"
+                              settingsRowField="value"
+                              onChange={(model) => setDraft(model ?? "")}
+                              disabled={locked}
+                            />
+                          </SettingsOwner>
+                        )
+                      ) : (
+                        <Input
+                          autoFocus
+                          aria-label={`New ${label}`}
+                          data-settings-row-field={owner ? "value" : undefined}
+                          className="h-8 min-w-40 flex-1"
+                          value={draft}
+                          onChange={(event) => setDraft(event.target.value)}
+                          disabled={locked}
+                        />
+                      )}
+                      <Button
+                        size="sm"
+                        type="submit"
                         disabled={locked}
-                        list={field.key === "model" ? listId : undefined}
-                      />
-                      <Button size="sm" type="submit" disabled={locked}>
+                        data-settings-row-action={owner && !busy ? "save" : undefined}
+                      >
                         {busy ? "Saving…" : "Save"}
                       </Button>
                       <Button
                         size="sm"
                         variant="ghost"
                         type="button"
+                        data-settings-row-action={owner ? "cancel" : undefined}
                         disabled={busy}
                         onClick={() => setEditing(null)}
                       >
@@ -288,25 +369,13 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       {view.family !== "codex" && " Spacing may change."}
                       {view.family === "agy" && " A running Antigravity may overwrite this."}
                     </p>
-                    {field.key === "model" && models.isError && (
-                      <p className="text-xs text-warning">
-                        Couldn't load model choices. Enter a model by name.
-                      </p>
-                    )}
                   </form>
                 )}
               </div>
             );
           })}
-        </div>
+        </SettingsDataRegion>
       )}
-      <datalist id={listId}>
-        {models.data?.map((model) => (
-          <option key={model.id} value={model.model ?? model.id}>
-            {model.displayName ?? model.id}
-          </option>
-        ))}
-      </datalist>
       {notice && (
         <p
           role={notice.error ? "alert" : "status"}

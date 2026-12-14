@@ -54,6 +54,7 @@ from omnigent.tools.builtins import (
     SysSessionListTool,
     SysSessionOpenTool,
     SysSessionRenameTool,
+    SysSessionSearchTool,
     SysSessionSendTool,
     SysSessionShareTool,
     SysSessionUnarchiveTool,
@@ -221,12 +222,8 @@ class ToolManager:
         # registration only cares about the gate — no
         # construction-time wiring.
         self._register_async_inbox_tools()
-        # Step 10: register sys_timer_set / sys_timer_cancel when
-        # the spec opts in via ``timers: true``. Defaults off
-        # (matches the inner stack's ``AgentDef.timers`` default).
-        # Firings ride the same ``async_work_complete`` drain path
-        # as ``sys_call_async``, but with ``kind="timer"`` so they
-        # don't block end-of-turn auto-collect.
+        # Step 10: register sys_timer_set / sys_timer_cancel unless
+        # the spec turns them off with ``timers: false``.
         self._register_timer_tools()
         # Task lifecycle builtin (sys_cancel_task) is auto-enabled
         # at the end so any AP-created background handle can point
@@ -242,6 +239,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_space_tools()
         self._register_task_board_tools()
         self._register_browser_tools()
         # The artifact-relay panel tool is framework-owned too: always
@@ -280,11 +278,22 @@ class ToolManager:
         for tool in (SysInstructionLayersReadTool(), SysInstructionLayerUpdateTool()):
             self._tools[tool.name()] = tool
         from omnigent.tools.builtins.project_settings import (
+            SysCallingDefaultsReadTool,
+            SysCallingDefaultsUpdateTool,
+            SysModelOverridesClearTool,
+            SysModelOverridesReadTool,
             SysProjectSettingsReadTool,
             SysProjectSettingsUpdateTool,
         )
 
-        for tool in (SysProjectSettingsReadTool(), SysProjectSettingsUpdateTool()):
+        for tool in (
+            SysProjectSettingsReadTool(),
+            SysProjectSettingsUpdateTool(),
+            SysCallingDefaultsReadTool(),
+            SysCallingDefaultsUpdateTool(),
+            SysModelOverridesReadTool(),
+            SysModelOverridesClearTool(),
+        ):
             self._tools[tool.name()] = tool
         from omnigent.tools.builtins.session_choice import (
             SysQuotaFloorTool,
@@ -318,6 +327,22 @@ class ToolManager:
         from omnigent.tools.builtins.host_restart import SysHostRestartTool
 
         self._tools[SysHostRestartTool.name()] = SysHostRestartTool()
+        from omnigent.tools.builtins.mcp_services import (
+            SysMcpServiceDeleteTool,
+            SysMcpServiceGetTool,
+            SysMcpServiceListTool,
+            SysMcpServiceTestTool,
+            SysMcpServiceUpsertTool,
+        )
+
+        for tool in (
+            SysMcpServiceListTool(),
+            SysMcpServiceGetTool(),
+            SysMcpServiceTestTool(),
+            SysMcpServiceUpsertTool(),
+            SysMcpServiceDeleteTool(),
+        ):
+            self._tools[tool.name()] = tool
 
     def _register_scheduled_task_tools(self) -> None:
         """
@@ -353,6 +378,15 @@ class ToolManager:
         from omnigent.tools.builtins.journal import JOURNAL_TOOLS
 
         for tool_class in JOURNAL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_space_tools(self) -> None:
+        """Register the runner-dispatched space tools when enabled."""
+        if not self._spec.tool_groups.spaces:
+            return
+        from omnigent.tools.builtins.spaces import SPACE_TOOLS
+
+        for tool_class in SPACE_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:
@@ -471,16 +505,21 @@ class ToolManager:
         Registers ``read_skill_file`` only when at least one skill
         has bundled resource files.
         """
+        from omnigent.spec.skill_sources import framework_skills
+
         if self._skill_registry is not None:
             load_tool = LoadSkillTool(self._skill_registry, discover_host=False)
         else:
+            # The same registry the runner's execution uses, so a framework skill with
+            # references (e.g. space) gets its reader advertised and granted.
             load_tool = LoadSkillTool(
                 self._spec.skills,
                 agent_root=self._workdir,
                 skills_filter=self._spec.skills_filter,
+                fallback_skills=framework_skills(self._spec),
             )
         self._tools[load_tool.name()] = load_tool
-        # Combine bundled + discovered skills for resource check.
+        # Combine bundled, discovered and framework skills for the resource check.
         all_skills = load_tool.skills
         if any_skill_has_resources(all_skills):
             read_tool = ReadSkillFileTool(all_skills)
@@ -630,6 +669,7 @@ class ToolManager:
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
+        self._tools[SysSessionSearchTool.name()] = SysSessionSearchTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
         self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
         self._tools[SysSessionGetStartupObservationV1Tool.name()] = (

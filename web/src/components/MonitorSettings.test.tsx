@@ -220,8 +220,8 @@ describe("MonitorSettingsDialog", () => {
     const table = await screen.findByTestId("monitor-overhead-table");
     expect(within(table).getByText("Server")).toBeInTheDocument();
     expect(within(table).getByText("Worker")).toBeInTheDocument();
-    expect(within(table).getByText("6.0 MB (estimate)")).toBeInTheDocument();
-    expect(within(table).getByText("18 MB below start")).toBeInTheDocument();
+    expect(within(table).getByText("6.0 MiB (estimate)")).toBeInTheDocument();
+    expect(within(table).getByText("+18 MiB change")).toBeInTheDocument();
     expect(table).not.toHaveTextContent("—");
   });
 

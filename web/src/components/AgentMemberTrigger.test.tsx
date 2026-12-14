@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentMemberTrigger } from "./AgentMemberTrigger";
 
+const { readModelOptions } = vi.hoisted(() => ({ readModelOptions: vi.fn() }));
+
 vi.mock("@/hooks/useHosts", () => ({
-  useHostModelOptions: () => ({ data: undefined, isLoading: false, error: null }),
+  useHostModelOptions: () => ({ data: readModelOptions(), isLoading: false, error: null }),
 }));
 
 const HARNESS_OPTIONS = [
@@ -38,9 +40,34 @@ function openTrigger() {
   }
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  readModelOptions.mockReset();
+});
 
 describe("AgentMemberTrigger", () => {
+  it("shows an inherited Claude effort in the trigger and the menu", () => {
+    readModelOptions.mockReturnValue([
+      { id: "opus", isDefault: true, defaultReasoningEffort: "high" },
+    ]);
+    renderTrigger("claude-native");
+
+    const glyph = screen.getByRole("img", { name: "Effort: Default (High)" });
+    expect(glyph.getElementsByClassName("bg-companion/45")).toHaveLength(3);
+    openTrigger();
+    expect(screen.getByTestId("agent-member-effort")).toHaveTextContent("Default (High)");
+    fireEvent.click(screen.getByTestId("agent-member-effort"));
+    expect(screen.getByTestId("agent-member-efforts")).toHaveTextContent("Effort: Default (High)");
+  });
+
+  it("uses a default marker when the Claude model has no known default", () => {
+    renderTrigger("claude-native");
+
+    const glyph = screen.getByRole("img", { name: "Effort: Default" });
+    expect(glyph.querySelector("svg")).toBeVisible();
+    expect(glyph.querySelectorAll("span")).toHaveLength(0);
+  });
+
   it.each(["claude-sdk", "codex"])(
     "draws the 15px SDK mark before the vendor logo for the %s harness",
     (harness) => {

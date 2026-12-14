@@ -140,7 +140,14 @@ export interface ChoiceCandidatePreview {
   effectiveLimits: Record<string, ChoiceEffectiveField>;
   legacyChecks: { pool: string; limits: ChoiceLimit | null; linkMaxRunning: number | null };
   lines?: ChoiceLine[];
-  check: { state: "passes_checks" | "blocked" | "unknown"; reason: string | null };
+  check: {
+    state: "passes_checks" | "blocked" | "unknown";
+    reason: string | null;
+    pool?: string | null;
+    clearsAt?: number | null;
+    recoveryAccount?: string | null;
+    message?: string | null;
+  };
   admission: false;
   savedRevision: string;
   draftFingerprint: string | null;
@@ -178,7 +185,7 @@ export async function choiceRequest<T>(path = "", init?: RequestInit): Promise<T
   if (!response.ok)
     throw new ChoiceRequestError(
       response.status,
-      data.detail ?? `Session choice request failed (${response.status}).`,
+      data.detail ?? `Session routing request failed (${response.status}).`,
     );
   return data as T;
 }

@@ -1,5 +1,8 @@
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
+import { t as autoRotationText } from "@/lib/autoRotationText";
+import { interfaceText } from "@/lib/interfaceText";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
+import { BUILTIN_SOUNDS, type SoundLevel } from "@/lib/soundAlertPreferences";
 
 import { settingsEntry, settingsEntryFamily } from "./types";
 
@@ -71,6 +74,155 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   label: "Open sub-agents in the Workspace panel",
   description: "Open sub-agent chats beside the main chat. On phones, they still open full screen.",
   keywords: ["sessions", "sub-agents", "subagents", "workspace", "panel", "side by side"],
+  revealedBy: "child-sessions",
+});
+
+export const OPEN_AT_LATEST_ENTRY = settingsEntry({
+  id: "open-session-at-latest",
+  section: "general",
+  label: "Open at latest",
+  description: "Scroll to the newest content when you open a session.",
+  parts: { toggle: "Scroll to the bottom when opening a session" },
+});
+
+export const APPROVAL_TIMEOUT_ENTRY = settingsEntry({
+  id: "approval-timeout",
+  section: "general",
+  label: "Timeout",
+  description:
+    "Set the blocking approval timeout or let agents continue while waiting for approval.",
+  keywords: ["approval timeout", "async approvals", "stop turn"],
+  parts: {
+    minutes: "Timeout",
+    stop: "Stop the turn when the timeout expires",
+    async: "Async Approvals",
+  },
+  partLabels: { stop: "Stop turn on timeout", async: "Async approvals" },
+  focus: "minutes",
+});
+
+export const SOUND_ALERT_LEVEL_LABELS: Record<SoundLevel, string> = {
+  done: "Done (unread dot)",
+  error: "Error",
+  needs_response: "Needs response",
+};
+
+const builtInSoundLabels = BUILTIN_SOUNDS.map(({ label }) => label);
+
+export const SOUND_ALERTS_ENTRY = settingsEntry({
+  id: "sound-alerts",
+  section: "general",
+  label: "Sound alerts",
+  description: "Choose which session events play a sound, its volume and the device that plays it.",
+  parts: {
+    enabled: "Play sounds on this device",
+    volume: "Sound volume",
+    primary: "Make this the primary device",
+    donePlay: `Play sound for ${SOUND_ALERT_LEVEL_LABELS.done}`,
+    doneSound: `${SOUND_ALERT_LEVEL_LABELS.done} sound`,
+    donePreview: "Preview sound",
+    errorPlay: `Play sound for ${SOUND_ALERT_LEVEL_LABELS.error}`,
+    errorSound: `${SOUND_ALERT_LEVEL_LABELS.error} sound`,
+    errorPreview: "Preview sound",
+    needs_responsePlay: `Play sound for ${SOUND_ALERT_LEVEL_LABELS.needs_response}`,
+    needs_responseSound: `${SOUND_ALERT_LEVEL_LABELS.needs_response} sound`,
+    needs_responsePreview: "Preview sound",
+    backgroundDone: "Done sound during background work",
+    quiet: "Quiet hours",
+    quietStart: "Quiet hours start",
+    quietEnd: "Quiet hours end",
+    unmute: "Unmute all",
+  },
+  partLabels: { primary: "Primary device" },
+  presence: {
+    primary: { states: ["secondary device"] },
+    unmute: { states: ["has muted sessions"] },
+  },
+  overlays: {
+    doneSound: { runtimeChoices: { fixed: builtInSoundLabels } },
+    errorSound: { runtimeChoices: { fixed: builtInSoundLabels } },
+    needs_responseSound: { runtimeChoices: { fixed: builtInSoundLabels } },
+  },
+});
+
+export const FILE_LINK_ACCESS_ENTRY = settingsEntry({
+  id: "file-link-access",
+  section: "general",
+  label: "External access",
+  description: "Choose who can open shared file links and whether visitors can comment.",
+  parts: {
+    external: "External access",
+    code: "Share code",
+    save: "Save code",
+    comments: "Visitor comments",
+    retry: "Retry",
+    clear: "Clear code",
+  },
+  presence: {
+    external: { states: ["loaded"] },
+    code: { states: ["loaded"] },
+    save: { states: ["loaded"] },
+    comments: { states: ["loaded"] },
+    retry: { states: ["load failed"] },
+    clear: { states: ["code set"] },
+  },
+  focus: "external",
+});
+
+const PARENT_SESSIONS_LABEL = autoRotationText("parentSessionsTitle");
+
+export const GENERAL_JUMP_LINKS_ENTRY = settingsEntry({
+  id: "general-section-links",
+  section: "general",
+  label: "General",
+  description: "Jump to a group of General settings.",
+  regions: {
+    sections: {
+      rowActions: { jump: { dataName: true } },
+    },
+  },
+});
+
+export const PARENT_SESSIONS_ENTRY = settingsEntry({
+  id: "parent-sessions",
+  section: "general",
+  label: PARENT_SESSIONS_LABEL,
+  description: "Configure parent sessions and their rotation.",
+  parts: { open: PARENT_SESSIONS_LABEL },
+});
+
+export const CHILD_SESSIONS_ENTRY = settingsEntry({
+  id: "child-sessions",
+  section: "general",
+  label: "Child sessions",
+  description: "Choose how child sessions open and when idle child sessions stop.",
+  parts: { open: "Child sessions" },
+});
+
+export const KEEP_WARM_ENTRY = settingsEntry({
+  id: "keep-warm",
+  section: "general",
+  label: "Keep-warm",
+  description: "Choose which agents and hosts keep sessions warm.",
+  parts: { open: "Keep-warm" },
+});
+
+export const CONTEXT_LIMITS_ENTRY = settingsEntry({
+  id: "context-usage",
+  section: "general",
+  label: "Context limits",
+  description: "Set context limits and how context use is displayed.",
+  parts: { open: "Context limits", refreshModelCatalog: "Refresh models" },
+  presence: { refreshModelCatalog: { states: ["context limits open"] } },
+});
+
+export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
+  id: "hold-notifications-for-background-work",
+  section: "general",
+  label: "Wait for background work before notifying",
+  description:
+    "Don't notify about a finished turn, or mark the session unread, while its background tasks, sub-agents or MCP tasks are still running. Approvals and questions still notify.",
+  keywords: ["notifications", "unread", "badge", "background tasks", "sub-agents", "mcp", "quiet"],
 });
 
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
@@ -253,9 +405,11 @@ const EDITING_LIMIT_SCOPE = { states: ["editing a limit scope"] } as const;
 export const SESSION_CHOICE_ENTRY = settingsEntry({
   id: "session-choice",
   section: "general",
-  label: "Session choice",
-  description: "Choose agents, permission tiers and running limits for new sessions.",
+  label: "Session routing",
+  description: "Choose agents, permission tiers and running limits for the sessions agents open.",
+  keywords: ["session choice"],
   parts: {
+    open: "Session routing",
     linkPermission: "Link permission tier",
     addGroup: "Add group cap",
     addMember: "+ Add member",
@@ -265,6 +419,8 @@ export const SESSION_CHOICE_ENTRY = settingsEntry({
     scopeAgent: "Limit scope agent",
     scopeHost: "Limit scope host",
     scopeModel: "Limit scope model",
+    refreshModel: "Refresh models",
+    refreshModels: "Refresh models",
   },
   partChoices: { linkPermission: LINK_PERMISSION_CHOICES.map((choice) => choice.label) },
   nameTemplates: {
@@ -272,6 +428,7 @@ export const SESSION_CHOICE_ENTRY = settingsEntry({
     scopeAgent: { before: "", after: " agent" },
     scopeHost: { before: "", after: " host" },
     scopeModel: { before: "", after: " model" },
+    refreshModels: { before: "Refresh models for " },
   },
   overlays: {
     scopeAgent: { runtimeChoices: {} },
@@ -288,6 +445,8 @@ export const SESSION_CHOICE_ENTRY = settingsEntry({
     scopeAgent: EDITING_LIMIT_SCOPE,
     scopeHost: EDITING_LIMIT_SCOPE,
     scopeModel: EDITING_LIMIT_SCOPE,
+    refreshModel: { states: ["agent model field has host"] },
+    refreshModels: { states: ["agent with harness"] },
   },
 });
 
@@ -298,17 +457,207 @@ export const AUTO_REVIEWER_ENTRY = settingsEntry({
   description:
     "Configure the central auto-permission reviewer used by Omnigent auto (provider, model, fallback, reasoning effort, and review rules).",
   keywords: ["auto reviewer", "permission reviewer", "approvals", "omni auto", "pi", "自动审查员"],
+  parts: {
+    open: interfaceText("reviewerTitle"),
+    enabled: interfaceText("reviewerEnableLabel"),
+    provider: interfaceText("reviewerProviderLabel"),
+    manageProviders: interfaceText("reviewerManageProviders"),
+    model: interfaceText("reviewerModelLabel"),
+    fallback: interfaceText("reviewerFallbackLabel"),
+    effort: interfaceText("reviewerEffortLabel"),
+    rules: interfaceText("reviewerRulesLabel"),
+    restore: interfaceText("reviewerRulesRestore"),
+    test: interfaceText("reviewerTestButton"),
+    save: interfaceText("reviewerSaveButton"),
+  },
+  partChoices: {
+    effort: [
+      interfaceText("reviewerEffortDefault"),
+      interfaceText("reviewerEffortOff"),
+      interfaceText("reviewerEffortLow"),
+      interfaceText("reviewerEffortMedium"),
+      interfaceText("reviewerEffortHigh"),
+    ],
+  },
+  presence: { manageProviders: { states: ["no providers"] } },
+  nameAlternatives: {
+    test: { busy: interfaceText("reviewerTesting") },
+    save: { busy: interfaceText("reviewerSaving") },
+  },
+  overlays: {
+    provider: { runtimeChoices: {} },
+    model: { runtimeChoices: {} },
+    fallback: { runtimeChoices: {} },
+  },
+});
+
+const THIRD_PARTY_SPEECH = { states: ["third-party speech"] } as const;
+const SEPARATE_CLEANUP = { states: ["separate cleanup"] } as const;
+
+export const VOICE_INPUT_ENTRY = settingsEntry({
+  id: "voice-input",
+  section: "general",
+  label: interfaceText("voiceInput"),
+  description: "Choose speech-to-text and cleanup providers, instructions and a word list.",
+  parts: {
+    source: "Speech source",
+    speechProvider: "Speech provider",
+    speechModel: "Speech model",
+    speechMethod: "Speech method",
+    speechTest: "Test",
+    oneStep: "Also clean up in the same request",
+    transcriptInstructions: "Transcription instructions",
+    transcriptRestore: "Restore transcription default",
+    words: "Voice word list",
+    cleanup: "Voice cleanup mode",
+    cleanupProvider: "Cleanup provider",
+    cleanupModel: "Voice cleanup model",
+    cleanupTest: "Test",
+    timeout: "Voice cleanup timeout",
+    instructions: "Voice cleanup instructions",
+    restore: "Restore default",
+    save: "Save voice settings",
+  },
+  partChoices: {
+    source: ["Built-in · server first", "Built-in · browser first", "Third-party provider"],
+    speechMethod: ["Audio transcription", "Audio chat + cleanup"],
+    cleanup: ["On", "Off"],
+  },
+  presence: {
+    speechProvider: THIRD_PARTY_SPEECH,
+    speechModel: THIRD_PARTY_SPEECH,
+    speechMethod: THIRD_PARTY_SPEECH,
+    speechTest: THIRD_PARTY_SPEECH,
+    oneStep: { states: ["speech supports audio chat"] },
+    transcriptInstructions: THIRD_PARTY_SPEECH,
+    transcriptRestore: THIRD_PARTY_SPEECH,
+    cleanupProvider: SEPARATE_CLEANUP,
+    cleanupModel: SEPARATE_CLEANUP,
+    cleanupTest: SEPARATE_CLEANUP,
+  },
+  nameAlternatives: {
+    speechTest: { busy: "Testing…" },
+    cleanupTest: { busy: "Testing…" },
+    save: { busy: "Saving…" },
+  },
+  overlays: {
+    source: {},
+    speechProvider: { runtimeChoices: {} },
+    speechModel: { runtimeChoices: {} },
+    speechMethod: {},
+    cleanup: {},
+    cleanupProvider: { runtimeChoices: {} },
+    cleanupModel: { runtimeChoices: {} },
+  },
+  focus: "source",
+});
+
+export const TASK_BOARD_ATTENTION_ENTRY = settingsEntry({
+  id: "task-board-attention",
+  section: "general",
+  available: (availability) => availability.taskBoardAttention,
+  label: "Reminders and digests",
+  description: "Time zone, wake caps, quiet hours, auto-watch, and digest schedules.",
+  keywords: [
+    "task board",
+    "attention",
+    "reminders",
+    "digests",
+    "quiet hours",
+    "timezone",
+    "auto-watch",
+  ],
+  parts: {
+    timezone: "Time zone",
+    useBrowserTz: "Use browser time zone",
+    windowMinutes: "Merge window",
+    capHour: "Max wakes per session per hour",
+    capDay: "Max wakes per session per day",
+    quietHours: "Quiet hours",
+    quietStart: "Quiet hours start",
+    quietEnd: "Quiet hours end",
+    autoWatchCreated: "Created",
+    autoWatchDispatched: "Assigned",
+    autoWatchReplied: "Commented",
+    addMorningDigest: "Add morning digest",
+    addCustomDigest: "Add custom digest",
+    previewDigest: "Preview digest",
+    editDigest: "Edit digest",
+    deleteDigest: "Delete digest",
+    digestName: "Digest name",
+    digestRrule: "Schedule (RRULE)",
+    digestTarget: "Deliver to",
+    loadMoreSessions: "Load more sessions",
+    digestSessionKind: "Sessions counted",
+    digestScopeProject: "Scope project",
+    digestScopeSources: "Sources (comma-separated, empty = all)",
+    digestReason: "Digest category",
+    digestUnseenOnly: "Only changes since last run",
+    digestSkipEmpty: "Skip when empty",
+    previewEditingDigest: "Preview",
+    cancelDigest: "Cancel",
+    saveDigest: "Save",
+  },
+  nameTemplates: {
+    previewDigest: { before: "Preview " },
+    editDigest: { before: "Edit " },
+    deleteDigest: { before: "Delete " },
+    digestScopeProject: { before: "Include project " },
+    digestReason: { before: "Digest category: " },
+  },
+  presence: {
+    useBrowserTz: { states: ["different timezone"] },
+    quietStart: { states: ["quiet hours enabled"] },
+    quietEnd: { states: ["quiet hours enabled"] },
+    previewDigest: { states: ["has digests"] },
+    editDigest: { states: ["has digests"] },
+    deleteDigest: { states: ["has digests"] },
+    digestName: { states: ["editing digest"] },
+    digestRrule: { states: ["editing digest"] },
+    digestTarget: { states: ["editing digest"] },
+    loadMoreSessions: { states: ["more sessions"] },
+    digestSessionKind: { states: ["editing digest"] },
+    digestScopeProject: { states: ["editing digest"] },
+    digestScopeSources: { states: ["editing digest"] },
+    digestReason: { states: ["editing digest"] },
+    digestUnseenOnly: { states: ["editing digest"] },
+    digestSkipEmpty: { states: ["editing digest"] },
+    previewEditingDigest: { states: ["editing digest"] },
+    cancelDigest: { states: ["editing digest"] },
+    saveDigest: { states: ["editing digest"] },
+  },
+  overlays: {
+    timezone: { runtimeChoices: {} },
+    digestTarget: { runtimeChoices: {} },
+  },
+  partChoices: {
+    windowMinutes: ["15 min", "30 min", "60 min"],
+    capHour: ["1×", "2×", "3×", "5×", "10×"],
+    capDay: ["10×", "20×", "40×", "60×"],
+    digestSessionKind: ["All sessions", "Root sessions only", "Child sessions only"],
+  },
 });
 
 export const GENERAL_SETTINGS = [
   AUTO_REVIEWER_ENTRY,
+  VOICE_INPUT_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
   SEND_VIEWING_MARKER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   SESSION_CHOICE_ENTRY,
+  OPEN_AT_LATEST_ENTRY,
+  APPROVAL_TIMEOUT_ENTRY,
+  SOUND_ALERTS_ENTRY,
+  FILE_LINK_ACCESS_ENTRY,
+  GENERAL_JUMP_LINKS_ENTRY,
+  PARENT_SESSIONS_ENTRY,
+  CHILD_SESSIONS_ENTRY,
+  KEEP_WARM_ENTRY,
+  CONTEXT_LIMITS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   ADMIN_VIEW_ENTRY,
@@ -316,6 +665,7 @@ export const GENERAL_SETTINGS = [
   BROWSER_AGENT_TOOLS_ENTRY,
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
+  TASK_BOARD_ATTENTION_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,
   FLOATING_COMPOSER_SHORTCUT_ENTRY,

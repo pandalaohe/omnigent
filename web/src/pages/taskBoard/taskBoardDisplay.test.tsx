@@ -38,7 +38,6 @@ const cache: SourceCache = {
   display: { version: 1, asOf: stamp, timeZone: "UTC" },
   tasks: [task],
   history: [],
-  counts: [],
 };
 const previous: BoardData = { tasks: [task], sources: [source], sourceCaches: { example: cache } };
 
@@ -80,7 +79,6 @@ it("pins every required part before publishing a new complete source", async () 
     expect(url.searchParams.get("source_generation")).toBe("created-one");
     if (url.pathname.endsWith("display") && !url.searchParams.has("part"))
       return Response.json({ snapshot: second, display: { ...cache.display } });
-    if (url.pathname.endsWith("closed-counts")) return Response.json({ days: [] });
     if (url.pathname === "/v1/me/tasks" && url.searchParams.get("state") === "open")
       return Response.json({ entries: [{ ...task, title: "New" }] });
     return Response.json({ entries: [] });
@@ -259,7 +257,7 @@ it("merges source history in global reverse time and opaque-id order", () => {
   ).toBe("New");
 });
 
-it("pins local closed-count reads and refreshes the cache when the zone changes", async () => {
+it("refreshes a pinned cache when the zone changes without reading closing counts", async () => {
   const zone = vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(-480);
   const paths: URL[] = [];
   fetch.mockImplementation(async (path: string) => {
@@ -267,11 +265,6 @@ it("pins local closed-count reads and refreshes the cache when the zone changes"
     paths.push(url);
     if (url.pathname.endsWith("display") && !url.searchParams.has("part"))
       return Response.json({ snapshot: pin, display: { ...cache.display } });
-    if (url.pathname.endsWith("closed-counts")) {
-      expect(url.searchParams.get("offset")).toBe("480");
-      expect(url.searchParams.get("snapshot")).toBe("first");
-      return Response.json({ days: [] });
-    }
     return Response.json({ entries: [] });
   });
   try {
@@ -279,7 +272,8 @@ it("pins local closed-count reads and refreshes the cache when the zone changes"
       ...previous,
       sourceCaches: { example: { ...cache, timeZone: "different-zone" } },
     });
-    expect(paths.some((url) => url.pathname.endsWith("closed-counts"))).toBe(true);
+    expect(paths.some((url) => url.pathname.endsWith("display"))).toBe(true);
+    expect(paths.some((url) => url.pathname.includes("counts"))).toBe(false);
   } finally {
     zone.mockRestore();
   }

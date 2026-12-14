@@ -11,18 +11,24 @@ legacy writers, history preservation, and guarded rollback.
 
 from __future__ import annotations
 
+import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.config import Config
+from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
 from packaging.version import Version
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -60,9 +66,14 @@ _SHARES_REVISION = "a8be64286ffc"
 _SMART_ROUTING_PREVIOUS = "d3bda6dbade3"
 _SMART_ROUTING_REVISION = "5ab01aaca219"
 _TIMER_KIND_REVISION = "bf30d7cbda61"
+_RUN_SETTINGS_PREVIOUS = "3fd40a1aedd8"
+_RUN_SETTINGS_REVISION = "130b0e8d0e13"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _FORK_SCHEDULED_JOIN = "a78c20261127"
+_NOTIFICATIONS_REVISION = "8e1a06fad781"
+_RUN_PLACEMENT_PREVIOUS = "a82c20261204"
+_RUN_PLACEMENT_REVISION = "a87c20261210"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -175,6 +186,10 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["mcp_services"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
+    assert columns["notifications"]["nullable"] is False
+    for name in ("max_retries", "overlap_mode"):
+        assert columns[name]["nullable"] is False
+    assert columns["run_placement"]["nullable"] is True
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -215,6 +230,10 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "workflow_id",
         "kind",
         "smart_routing",
+        "notifications",
+        "max_retries",
+        "overlap_mode",
+        "run_placement",
     }
 
 
@@ -227,6 +246,8 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         timestamp_type = sa.Integer if db_engine.dialect.name == "cockroachdb" else sa.BigInteger
         assert isinstance(columns[name]["type"], timestamp_type)
         assert columns[name]["nullable"] is (name != "scheduled_at")
+    for name in ("trigger_kind", "prompt_dispatch"):
+        assert columns[name]["nullable"] is True
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -242,6 +263,8 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         "trigger_key",
         "host_id",
         "lease_expires_at",
+        "trigger_kind",
+        "prompt_dispatch",
     }
 
 
@@ -426,6 +449,14 @@ def test_expected_indexes(db_engine: Engine) -> None:
         "status",
         "id",
     ]
+    assert runs_idx_cols["ix_scheduled_task_runs_task_status"] == [
+        "workspace_id",
+        "scheduled_task_id",
+        "status",
+        "trigger_kind",
+        "scheduled_at",
+        "id",
+    ]
     unique_keys = {
         key["name"]: key["column_names"]
         for key in insp.get_unique_constraints("scheduled_task_runs")
@@ -440,12 +471,12 @@ def test_expected_indexes(db_engine: Engine) -> None:
 @pytest.mark.parametrize("db_engine", ["migration", "metadata"], indirect=True)
 def test_state_default_on_omitted_insert(db_engine: Engine) -> None:
     """A raw insert omitting ``state`` / ``workspace_id`` / ``execution_target``
-    / ``session_mode`` / ``kind`` picks up their defaults.
+    / ``session_mode`` / ``kind`` and the retry and overlap settings picks up
+    their defaults.
 
-    Only the integer server_defaults (``state`` / ``workspace_id`` /
-    ``execution_target`` / ``session_mode`` / ``kind``) are exercised here — all are
-    omitted from the insert and must fall back to their defaults, on both the
-    migrated and the model-built schema.
+    Only the integer server_defaults are exercised here — all are omitted from
+    the insert and must fall back to their defaults, on both the migrated and
+    the model-built schema.
     """
     with db_engine.begin() as conn:
         conn.execute(
@@ -463,12 +494,19 @@ def test_state_default_on_omitted_insert(db_engine: Engine) -> None:
                 "FROM scheduled_tasks WHERE id = X'00000000000000000000000000000de1'"
             )
         ).one()
+        run_settings = conn.execute(
+            sa.text(
+                "SELECT max_retries, overlap_mode "
+                "FROM scheduled_tasks WHERE id = X'00000000000000000000000000000de1'"
+            )
+        ).one()
     assert state == 1  # 1 = 'active'
     assert workspace_id == 0
     assert execution_target == 1  # 1 = 'connected_host'
     assert session_mode == 1  # 1 = 'new'
     assert session_id is None
     assert kind == 1  # 1 = 'automation'
+    assert tuple(run_settings) == (0, 1)  # no retries, 1 = 'allow'
 
 
 def test_execution_target_check_rejects_bad_code(db_engine: Engine) -> None:
@@ -548,6 +586,67 @@ def test_smart_routing_check_rejects_bad_code(db_engine: Engine) -> None:
                 created_at=1,
             )
         )
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_overlap_mode_check_rejects_bad_code(db_engine: Engine) -> None:
+    """Migrated and model-built ``overlap_mode`` CHECKs both reject codes outside 1-3."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    # MySQL reports CHECK violations as OperationalError (3819).
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), db_engine.begin() as conn:
+        conn.execute(
+            tasks.insert().values(
+                id=b"o" * 16,
+                name="bad overlap mode",
+                prompt=b"p",
+                rrule="FREQ=DAILY;BYHOUR=9",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                overlap_mode=4,
+                created_at=1,
+            )
+        )
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_max_retries_rejects_non_integers(db_engine: Engine) -> None:
+    """A non-integer ``max_retries`` is rejected, even where SQLite would store it."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    row = {
+        "id": b"n" * 16,
+        "name": "bad retry count",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+        "max_retries": "not-a-number",
+    }
+    with pytest.raises(DBAPIError), db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(**row))
+
+
+@pytest.mark.parametrize(
+    ("column", "codes", "bad_code"),
+    [("trigger_kind", (1, 2, 3), 4), ("prompt_dispatch", (1, 2), 3)],
+)
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_run_code_columns_accept_only_their_codes(
+    db_engine: Engine, column: str, codes: tuple[int, ...], bad_code: int
+) -> None:
+    """A run stores no code, or one of the column's codes; any other value is rejected."""
+    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=db_engine)
+    row = {"scheduled_task_id": b"a" * 16, "status": 1, "scheduled_at": 1}
+    with db_engine.begin() as conn:
+        conn.execute(runs.insert().values(id=b"0" * 16, **row))
+        for code in codes:
+            conn.execute(runs.insert().values(id=bytes([code]) * 16, **row, **{column: code}))
+        stored = conn.execute(sa.select(runs.c[column]).order_by(runs.c.id)).scalars().all()
+        assert stored == [*codes, None]
+    for value in (bad_code, "not-a-number"):
+        # MySQL reports CHECK violations as OperationalError (3819).
+        with pytest.raises(DBAPIError), db_engine.begin() as conn:
+            conn.execute(runs.insert().values(id=b"b" * 16, **row, **{column: value}))
 
 
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
@@ -978,56 +1077,349 @@ def _stamped_revisions(conn: sa.Connection) -> set[str]:
     return set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars())
 
 
+class _RollbackDatabase:
+    """A scratch database that this module's rollback tests take turns using.
+
+    The rollback tests never rewind the shared, head-migrated worker database.
+    Building a separate database at an old revision is slow, though: CockroachDB
+    can only create one at ``head`` and then migrate it down one revision at a
+    time. So the module builds one scratch database when a test first needs it
+    and lends it to each test in turn. Before each test, it is migrated from the
+    revision where the previous test left it to the revision this test starts
+    from, which is usually only a few revisions away, and every table is emptied.
+    A test that fails may leave a schema that no migration can repair, so its
+    database is dropped and the next test builds a new one.
+
+    Only rows are cleared between tests. Autoincrement counters and schema
+    changes made by hand carry over to the next test that borrows the database.
+    Tests must not rely on fresh counters or leave hand-made schema changes behind.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self._sqlite_path = directory / "dispatch.db"
+        root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+        self._admin: Engine | None = None
+        if root_uri:
+            self._admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT")
+        self._database: str | None = None
+        self._uri = ""
+        self._engine: Engine | None = None
+
+    def lend(self, revision: str, *, crdb_target: str | None = None) -> Engine:
+        """Return the database at ``revision`` with no rows in any table."""
+        try:
+            if self._engine is None:
+                self.drop()
+                self._engine = self._build(revision, crdb_target=crdb_target)
+            else:
+                try:
+                    with self._engine.begin() as conn:
+                        preparer = conn.dialect.identifier_preparer
+                        for table in sa.inspect(conn).get_table_names():
+                            if table != "alembic_version":
+                                conn.execute(sa.text(f"DELETE FROM {preparer.quote(table)}"))
+                    self._migrate_to(revision, crdb_target=crdb_target)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not reuse the rollback database at revision %s; rebuilding it",
+                        revision,
+                        exc_info=True,
+                    )
+                    self.drop()
+                    self._engine = self._build(revision, crdb_target=crdb_target)
+        except BaseException:
+            self.drop()
+            raise
+        return self._engine
+
+    def take_back(self, *, reusable: bool) -> None:
+        """Close the test's connections, and drop the database unless it can be lent again."""
+        if not reusable:
+            self.drop()
+        elif self._engine is not None:
+            self._engine.dispose()
+
+    def drop(self) -> None:
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
+        clear_engine_cache()
+        if self._admin is None:
+            self._sqlite_path.unlink(missing_ok=True)
+        elif self._database is not None:
+            quoted = self._admin.dialect.identifier_preparer.quote(self._database)
+            cascade = " CASCADE" if self._admin.dialect.name == "cockroachdb" else ""
+            with self._admin.connect() as conn:
+                conn.execute(sa.text(f"DROP DATABASE {quoted}{cascade}"))
+            self._database = None
+
+    def close(self) -> None:
+        try:
+            self.drop()
+        finally:
+            if self._admin is not None:
+                self._admin.dispose()
+
+    def _migrate(self, engine: Engine, config: Config, target: str, *, downgrade: bool) -> None:
+        """Migrate *engine* to *target*, the way startup migrates the live database.
+
+        CockroachDB gets one prepared transaction for the whole run. Per-migration
+        transactions leave its table rebuild (a80c20261202) with a ``DROP TABLE`` job
+        that cannot finish while the same transaction renames the replacement into the
+        dropped name, so the commit never returns below CRDB 24.1, which has no
+        ``autocommit_before_ddl``.
+        """
+        if engine.dialect.name == "cockroachdb":
+            _migrate_on_one_connection(engine, target, downgrade=downgrade)
+            return
+        (command.downgrade if downgrade else command.upgrade)(config, target)
+
+    def _build(self, revision: str, *, crdb_target: str | None = None) -> Engine:
+        if self._admin is None:
+            self._uri = f"sqlite:///{self._sqlite_path}"
+        else:
+            name = f"dispatch_{uuid4().hex}"
+            quoted = self._admin.dialect.identifier_preparer.quote(name)
+            with self._admin.connect() as conn:
+                conn.execute(sa.text(f"CREATE DATABASE {quoted}"))
+            self._database = name
+            self._uri = self._admin.url.set(database=name).render_as_string(hide_password=False)
+        engine = sa.create_engine(self._uri)
+        config = _build_alembic_config(self._uri)
+        if engine.dialect.name != "cockroachdb":
+            command.upgrade(config, revision)
+            return engine
+        if _crdb_server_version(engine) >= Version("24.1"):
+            # Create indexes with their new tables instead of separate schema-change jobs.
+            with engine.connect().execution_options(isolation_level="SERIALIZABLE") as conn:
+                conn.execute(sa.text("SET autocommit_before_ddl = false"))
+                conn.commit()
+                with conn.begin():
+                    OmnigentBase.metadata.create_all(bind=conn)
+                    ConversationBase.metadata.create_all(bind=conn)
+            command.stamp(config, "head")
+        engine.dispose()
+        engine = get_or_create_engine(self._uri).execution_options(isolation_level="SERIALIZABLE")
+        self._migrate(engine, config, crdb_target or revision, downgrade=True)
+        return engine
+
+    def _migrate_to(
+        self, revision: str | tuple[str, ...], *, crdb_target: str | None = None
+    ) -> None:
+        """Downgrade when ``revision`` is below every current head, otherwise upgrade."""
+        assert self._engine is not None
+        engine = self._engine
+        config = _build_alembic_config(self._uri)
+        if engine.dialect.name == "cockroachdb" and crdb_target is not None:
+            self._migrate(engine, config, "head", downgrade=False)
+            self._migrate(engine, config, crdb_target, downgrade=True)
+            return
+        script = ScriptDirectory.from_config(config)
+        with engine.connect() as conn:
+            heads = MigrationContext.configure(conn).get_current_heads()
+        below_every_head = bool(heads) and all(
+            revision in {ancestor.revision for ancestor in script.iterate_revisions(head, "base")}
+            for head in heads
+        )
+        targets = (revision,) if isinstance(revision, str) else tuple(revision)
+        target_revs = {target.split("@", 1)[-1] for target in targets}
+        target_ancestors = {
+            ancestor.revision
+            for target in target_revs
+            for ancestor in script.iterate_revisions(target, "base")
+        }
+        if not heads:
+            self._migrate(engine, config, revision, downgrade=True)
+            return
+        if below_every_head:
+            visited = [rev for head in heads for rev in script.iterate_revisions(head, revision)]
+            visited_ids = {rev.revision for rev in visited}
+            strands_branch = any(
+                parent not in visited_ids and parent not in target_ancestors
+                for rev in visited
+                for parent in (
+                    rev.down_revision
+                    if isinstance(rev.down_revision, tuple)
+                    else (rev.down_revision,)
+                    if rev.down_revision is not None
+                    else ()
+                )
+            )
+            if strands_branch:
+                raise ValueError(
+                    f"Downgrading {heads!r} to {revision!r} would strand a sibling branch"
+                )
+            self._migrate(engine, config, revision, downgrade=True)
+            return
+        if all(head in target_ancestors for head in heads):
+            self._migrate(engine, config, revision, downgrade=False)
+        else:
+            raise ValueError(
+                f"Cannot migrate directly across sibling branches {heads!r} -> {revision!r}"
+            )
+
+
+def test_rollback_database_close_disposes_admin_when_drop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    admin = Mock(spec=Engine)
+    database._admin = admin
+    error = RuntimeError("Database could not be dropped")
+    drop = Mock(side_effect=error)
+    monkeypatch.setattr(database, "drop", drop)
+
+    with pytest.raises(RuntimeError) as caught:
+        database.close()
+
+    assert caught.value is error
+    drop.assert_called_once_with()
+    admin.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_rollback_database_does_not_retry_failed_fresh_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse: bool
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    try:
+        if reuse:
+            engine = database.lend(_COMPLETED_STATE_REVISION)
+            with engine.begin() as conn:
+                conn.execute(sa.text("DELETE FROM alembic_version"))
+            database.take_back(reusable=True)
+        error = RuntimeError("Fresh database could not be built")
+        build = Mock(side_effect=error)
+        monkeypatch.setattr(database, "_build", build)
+
+        with pytest.raises(RuntimeError) as caught:
+            database.lend(_DISPATCH_REVISION)
+
+        assert caught.value is error
+        build.assert_called_once_with(_DISPATCH_REVISION, crdb_target=None)
+        assert database._engine is None
+        assert not database._sqlite_path.exists()
+    finally:
+        database.close()
+
+
+def test_rollback_database_rebuilds_after_unreachable_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    logger = logging.getLogger(__name__)
+    # Alembic replaces the root handlers, so capture this logger directly.
+    logger.addHandler(caplog.handler)
+    try:
+        engine = database.lend(_COMPLETED_STATE_REVISION)
+        with engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM alembic_version"))
+        database.take_back(reusable=True)
+
+        rebuilt = database.lend(_DISPATCH_REVISION)
+
+        warning = next(record for record in caplog.records if record.name == __name__)
+        assert warning.levelno == logging.WARNING
+        assert _DISPATCH_REVISION in warning.getMessage()
+        assert warning.exc_info is not None
+        assert isinstance(warning.exc_info[1], CommandError)
+        assert "not a valid downgrade target" in str(warning.exc_info[1])
+        assert warning.exc_info[2] is not None
+        assert rebuilt is not engine
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=rebuilt)
+        with rebuilt.begin() as conn:
+            assert MigrationContext.configure(conn).get_current_heads() == (_DISPATCH_REVISION,)
+            conn.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="fresh",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    state=1,
+                    created_at=1,
+                )
+            )
+            assert conn.execute(sa.select(sa.func.count()).select_from(tasks)).scalar_one() == 1
+    finally:
+        logger.removeHandler(caplog.handler)
+        database.close()
+
+
+def test_rollback_database_clears_completed_tasks_before_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    try:
+        engine = database.lend(_COMPLETED_STATE_REVISION)
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+        with engine.begin() as conn:
+            conn.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="ended",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY;COUNT=2",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    state=4,
+                    created_at=1,
+                )
+            )
+        database.take_back(reusable=True)
+
+        assert database.lend(_DISPATCH_REVISION) is engine
+        with engine.connect() as conn:
+            assert MigrationContext.configure(conn).get_current_heads() == (_DISPATCH_REVISION,)
+            for table_name in sa.inspect(conn).get_table_names():
+                if table_name != "alembic_version":
+                    table = sa.Table(table_name, sa.MetaData(), autoload_with=conn)
+                    assert (
+                        conn.execute(sa.select(sa.func.count()).select_from(table)).scalar_one()
+                        == 0
+                    )
+    finally:
+        database.close()
+
+
+@pytest.fixture(scope="module")
+def _rollback_database(
+    tmp_path_factory: pytest.TempPathFactory, crdb_schema_lock: AbstractContextManager[object]
+) -> Iterator[_RollbackDatabase]:
+    database = _RollbackDatabase(tmp_path_factory.mktemp("rollback"))
+    try:
+        yield database
+    finally:
+        # The module's last test may not hold the schema lock, so take it to drop the database.
+        with crdb_schema_lock:
+            database.close()
+
+
 @pytest.fixture
-def dispatch_migration_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
-    """Pin rollback tests without rewinding the shared, head-migrated worker DB."""
+def dispatch_migration_engine(
+    _rollback_database: _RollbackDatabase,
+    did_test_pass: Callable[[], bool],
+    request: pytest.FixtureRequest,
+) -> Iterator[Engine]:
+    """Lend the module's scratch database at the test's starting revision, with no rows.
+
+    The starting revision defaults to the dispatch revision; tests choose another
+    one with indirect parametrization.
+    """
     parameter = getattr(request, "param", _DISPATCH_REVISION)
     starting_revision, crdb_target = (
         parameter if isinstance(parameter, tuple) else (parameter, None)
     )
-    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
-    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
-    uri = f"sqlite:///{tmp_path / 'dispatch.db'}"
-    name = f"dispatch_{uuid4().hex}"
-    engine = None
-    database_created = False
+    engine = _rollback_database.lend(starting_revision, crdb_target=crdb_target)
     try:
-        if admin is not None:
-            quoted = admin.dialect.identifier_preparer.quote(name)
-            with admin.connect() as conn:
-                conn.execute(sa.text(f"CREATE DATABASE {quoted}"))
-            database_created = True
-            uri = admin.url.set(database=name).render_as_string(hide_password=False)
-        engine = sa.create_engine(uri)
-        config = _build_alembic_config(uri)
-        if engine.dialect.name == "cockroachdb":
-            if _crdb_server_version(engine) >= Version("24.1"):
-                # Create indexes with their new tables instead of separate schema-change jobs.
-                with engine.connect().execution_options(isolation_level="SERIALIZABLE") as conn:
-                    conn.execute(sa.text("SET autocommit_before_ddl = false"))
-                    conn.commit()
-                    with conn.begin():
-                        OmnigentBase.metadata.create_all(bind=conn)
-                        ConversationBase.metadata.create_all(bind=conn)
-                command.stamp(config, "head")
-            engine.dispose()
-            engine = get_or_create_engine(uri).execution_options(isolation_level="SERIALIZABLE")
-            _migrate_on_one_connection(engine, crdb_target or starting_revision, downgrade=True)
-        else:
-            command.upgrade(config, starting_revision)
         yield engine
     finally:
-        if engine is not None:
-            engine.dispose()
-        clear_engine_cache()
-        if admin is not None:
-            try:
-                if database_created:
-                    cascade = " CASCADE" if admin.dialect.name == "cockroachdb" else ""
-                    with admin.connect() as conn:
-                        conn.execute(sa.text(f"DROP DATABASE {quoted}{cascade}"))
-            finally:
-                admin.dispose()
+        _rollback_database.take_back(reusable=did_test_pass())
 
 
 def test_dispatch_migration_preserves_history_and_round_trips(
@@ -1558,6 +1950,72 @@ def test_smart_routing_migration_leaves_existing_tasks_unset_and_round_trips(
         assert conn.execute(sa.select(tasks.c.smart_routing)).scalars().all() == [None] * 3
 
 
+@pytest.mark.parametrize("dispatch_migration_engine", [_RUN_SETTINGS_PREVIOUS], indirect=True)
+def test_retry_and_overlap_migration_defaults_existing_tasks_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+
+    def run_index_names() -> set[str]:
+        return {index["name"] for index in sa.inspect(engine).get_indexes("scheduled_task_runs")}
+
+    def run_column_names() -> set[str]:
+        return {c["name"] for c in sa.inspect(engine).get_columns("scheduled_task_runs")}
+
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    runs_before = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+        # 4 = 'failed'
+        conn.execute(
+            runs_before.insert().values(
+                id=b"r" * 16, scheduled_task_id=b"a" * 16, status=4, scheduled_at=7
+            )
+        )
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _RUN_SETTINGS_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
+    settings = (tasks.c.max_retries, tasks.c.overlap_mode)
+    history = (runs.c.status, runs.c.scheduled_at, runs.c.trigger_kind, runs.c.prompt_dispatch)
+    with engine.begin() as conn:
+        # A task saved before the migration never retries and starts every occurrence.
+        assert conn.execute(sa.select(*settings)).one() == (0, 1)
+        # Its run keeps its history, with neither marker recorded.
+        assert conn.execute(sa.select(*history)).all() == [(4, 7, None, None)]
+        conn.execute(tasks.insert().values(id=b"b" * 16, max_retries=3, overlap_mode=3, **values))
+        saved = conn.execute(sa.select(*settings).order_by(tasks.c.max_retries)).all()
+        assert saved == [(0, 1), (3, 3)]
+    assert "ix_scheduled_task_runs_task_status" in run_index_names()
+    assert {"trigger_kind", "prompt_dispatch"} <= run_column_names()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _RUN_SETTINGS_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert not columns & {"max_retries", "overlap_mode"}
+    assert "ix_scheduled_task_runs_task_status" not in run_index_names()
+    assert not run_column_names() & {"trigger_kind", "prompt_dispatch"}
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+        assert conn.execute(sa.select(sa.func.count()).select_from(runs_before)).scalar_one() == 1
+        config.attributes["connection"] = conn
+        command.upgrade(config, _RUN_SETTINGS_REVISION)
+    # The downgrade dropped the saved settings, so both rows come back on the defaults.
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(*settings)).all() == [(0, 1)] * 2
+        assert conn.execute(sa.select(*history)).all() == [(4, 7, None, None)]
+
+
 @pytest.mark.parametrize(
     ("dispatch_migration_engine", "start", "crdb_companion"),
     [
@@ -1786,3 +2244,184 @@ def test_timer_kind_downgrade_finds_timers_through_the_kind_index(
             ).all()
         )
     assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_WORKFLOW_ID_REVISION], indirect=True)
+def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        # A task saved before the migration, and one written without the column, keep notifying.
+        conn.execute(tasks.insert().values(id=b"b" * 16, **values))
+        conn.execute(tasks.insert().values(id=b"c" * 16, notifications=False, **values))
+        choices = dict(conn.execute(sa.select(tasks.c.id, tasks.c.notifications)).tuples().all())
+    assert choices == {b"a" * 16: True, b"b" * 16: True, b"c" * 16: False}
+    _migrate_on_one_connection(engine, _WORKFLOW_ID_REVISION, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "notifications" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
+    _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.notifications)).scalars().all() == [True] * 3
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_run_placement_check_rejects_bad_code(db_engine: Engine) -> None:
+    """Migrated and model-built ``run_placement`` CHECKs both reject codes outside 1-2."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    # MySQL reports CHECK violations as OperationalError (3819).
+    with (
+        pytest.raises(
+            (IntegrityError, sa.exc.OperationalError),
+            match=r"ck_scheduled_tasks_run_placement|CHECK constraint",
+        ),
+        db_engine.begin() as conn,
+    ):
+        conn.execute(
+            tasks.insert().values(
+                id=b"p" * 16,
+                name="bad run placement",
+                prompt=b"p",
+                rrule="FREQ=DAILY;BYHOUR=9",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                run_placement=3,
+                created_at=1,
+            )
+        )
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_RUN_PLACEMENT_PREVIOUS], indirect=True)
+def test_run_placement_migration_leaves_existing_tasks_unset_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.run_placement)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, run_placement=1, **values))
+        conn.execute(tasks.insert().values(id=b"c" * 16, run_placement=2, **values))
+        placements = dict(
+            conn.execute(sa.select(tasks.c.id, tasks.c.run_placement)).tuples().all()
+        )
+    assert placements == {b"a" * 16: None, b"b" * 16: 1, b"c" * 16: 2}
+    _migrate_on_one_connection(engine, _RUN_PLACEMENT_PREVIOUS, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "run_placement" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
+    _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.run_placement)).scalars().all() == [None] * 3
+
+
+def test_run_placement_migration_resumes_after_sqlite_interruption_and_partial_ddl(
+    tmp_path: Path,
+) -> None:
+    """SQLite DDL savepoint leaves no temp table on failure, and partial DDL resumes."""
+    uri = f"sqlite:///{tmp_path / 'resume.db'}"
+    engine = sa.create_engine(uri)
+    try:
+        _migrate_on_one_connection(engine, _RUN_PLACEMENT_PREVIOUS)
+
+        def fail_on_rename(_conn, _cursor, statement, _params, _ctx, _many) -> None:
+            if "RENAME TO scheduled_tasks" in statement:
+                raise RuntimeError("boom at rename")
+
+        sa.event.listen(engine, "before_cursor_execute", fail_on_rename)
+        try:
+            with pytest.raises(RuntimeError, match="boom at rename"):
+                _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", fail_on_rename)
+        assert "_alembic_tmp_scheduled_tasks" not in sa.inspect(engine).get_table_names()
+
+        _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+        assert "run_placement" in {
+            c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")
+        }
+        # Partial state: column already added without constraint -> upgrade is resumable.
+        config = _build_alembic_config(uri)
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.downgrade(config, _RUN_PLACEMENT_PREVIOUS)
+            conn.exec_driver_sql("ALTER TABLE scheduled_tasks ADD COLUMN run_placement SMALLINT")
+        _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+        checks = {
+            c["name"]
+            for c in sa.inspect(engine).get_check_constraints("scheduled_tasks")
+            if c.get("name")
+        }
+        assert "ck_scheduled_tasks_run_placement" in checks
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("offline", [False, True], ids=["pending", "offline"])
+def test_run_lead_notice_downgrade_preserves_pending_intent(offline: bool) -> None:
+    from omnigent.db.db_models import SqlScheduledRunLeadNotice
+    from omnigent.db.migrations.versions import (
+        a97c20261213_add_scheduled_run_lead_notices as migration,
+    )
+
+    if offline:
+        context = MigrationContext.configure(dialect_name="sqlite", opts={"as_sql": True})
+        with Operations.context(context), pytest.raises(RuntimeError, match="online"):
+            migration.downgrade()
+        return
+
+    table = SqlScheduledRunLeadNotice.__table__
+    engine = sa.create_engine("sqlite://")
+    try:
+        with (
+            engine.begin() as connection,
+            Operations.context(MigrationContext.configure(connection)),
+        ):
+            migration.upgrade()
+            connection.execute(
+                table.insert().values(
+                    workspace_id=0,
+                    run_id=uuid4().hex,
+                    scheduled_task_id=uuid4().hex,
+                    conversation_id=uuid4().hex,
+                    task_name="Send the run result",
+                    status=3,
+                    queued_at=100,
+                    attempt_after=100,
+                )
+            )
+            with pytest.raises(RuntimeError, match="pending"):
+                migration.downgrade()
+            assert connection.scalar(sa.select(sa.func.count()).select_from(table)) == 1
+            connection.execute(table.delete())
+            migration.downgrade()
+            assert not sa.inspect(connection).has_table(table.name)
+    finally:
+        engine.dispose()

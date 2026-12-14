@@ -17,7 +17,14 @@ from omnigent.tools.manager import ToolManager
 
 
 def test_registered_and_native_relay(tmp_path):
-    names = {"sys_project_settings_read", "sys_project_settings_update"}
+    names = {
+        "sys_project_settings_read",
+        "sys_project_settings_update",
+        "sys_calling_defaults_read",
+        "sys_calling_defaults_update",
+        "sys_model_overrides_read",
+        "sys_model_overrides_clear",
+    }
     schemas = {
         schema["function"]["name"]: schema["function"]
         for schema in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()
@@ -76,6 +83,54 @@ async def test_update_rejects_identity_and_missing_guard_before_server():
     assert json.loads(result) == {"revision": "next"}
     assert requests[0].url.path == "/v1/projects/project-a/settings"
     assert "user_id" not in json.loads(requests[0].content)
+
+
+@pytest.mark.asyncio
+async def test_account_and_bulk_clear_tools_forward_only_revisioned_operations():
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(200, json={"status": "saved"})
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(receive)
+    ) as client:
+        account = {
+            "host_id": "host-a",
+            "harness": "codex",
+            "expected_revision": "revision-a",
+            "fields": {"model": None},
+        }
+        clear = {
+            "targets": [{"project_id": "project-a"}],
+            "expected_revisions": {"project-a": "revision-b"},
+            "confirmation": {"project-a": "Old → new"},
+        }
+        for tool, args in (
+            ("sys_calling_defaults_update", account),
+            ("sys_model_overrides_clear", clear),
+        ):
+            rejected = json.loads(
+                await execute_tool(
+                    tool_name=tool,
+                    arguments=json.dumps({**args, "user_id": "other"}),
+                    server_client=client,
+                )
+            )
+            assert "error" in rejected
+            result = json.loads(
+                await execute_tool(
+                    tool_name=tool,
+                    arguments=json.dumps(args),
+                    server_client=client,
+                )
+            )
+            assert result == {"status": "saved"}
+    assert [request.url.path for request in requests] == [
+        "/v1/me/calling-defaults",
+        "/v1/calling-defaults/model-overrides/clear",
+    ]
 
 
 @pytest.mark.asyncio

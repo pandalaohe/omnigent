@@ -97,6 +97,11 @@ describe("TaskActivityMessage", () => {
     expect(screen.getByText("Waiting for you on")).toHaveClass("text-brand-accent");
   });
 
+  it("says when a task is queued, in amber", () => {
+    renderMarker(taskMarker("queued", { text: "Wait for slot" }));
+    expect(screen.getByText("Queued")).toHaveClass("text-amber-600");
+  });
+
   it("stops linking a task its plan dropped, and says so on hover", async () => {
     renderMarker(taskMarker("done", { text: "Pod 1/1" }), ["verify"]);
     expect(screen.queryByRole("button")).toBeNull();

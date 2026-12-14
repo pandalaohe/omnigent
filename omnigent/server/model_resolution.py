@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from omnigent.calling_defaults import CallingResolution, _catalog_model_ids
+from omnigent.calling_defaults import CallingResolution, _catalog_model_ids, catalog_age_expired
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.member_snapshot import (
     MEMBER_LABEL_PREFIX,
@@ -260,13 +260,21 @@ class ResolutionContext:
                 outcome="mapped",
                 target=note.target,
             )
+        record = self.records.get(harness or "")
         result = resolve_catalog_model(
             saved,
-            usable_catalog(self.records.get(harness or "")),
+            usable_catalog(record),
             self.groups,
             harness,
             agent_controls=self.controls,
         )
+        if (
+            result.target is None
+            and setting.startswith(("project_", "master", "agent_default"))
+            and record
+            and (record.get("stale") or catalog_age_expired(record))
+        ):
+            return ModelResolution(saved, saved, None, "unverified")
         if (
             result.model != saved
             or result.outcome == "missing"
@@ -338,15 +346,14 @@ class ResolutionContext:
     def apply_default(self, resolution: CallingResolution, saved: str | None) -> CallingResolution:
         if resolution.model is None and saved:
             evidence = self.resolve(resolution.harness, saved, "agent_default")
-            if evidence.target is not None or evidence.model != saved:
-                resolution = replace(
-                    resolution,
-                    model=evidence.model,
-                    sources={**resolution.sources, "model": "agent_default"},
-                    model_resolution=evidence,
-                )
-            else:
-                resolution = replace(resolution, model_resolution=evidence)
+            resolution = replace(
+                resolution,
+                model=evidence.model
+                if evidence.target is not None or evidence.model != saved
+                else None,
+                sources={**resolution.sources, "model": "agent_default"},
+                model_resolution=evidence,
+            )
         return replace(resolution, notes=tuple(note.payload() for note in self.notes))
 
     def warnings(self) -> list[str]:

@@ -478,6 +478,11 @@ async def test_probe_codex_model_options_probes_every_launch_shape(
     monkeypatch.setattr(codex_native_app_server, "_wait_for_discovery_listener", _fake_wait)
     monkeypatch.setattr(codex_native_app_server, "CodexAppServerClient", _FakeClient)
 
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "discover_codex_model_options",
+        AsyncMock(return_value=[{"id": "packaged-model"}]),
+    )
     read = {
         "probe": codex_native_app_server.probe_codex_model_options,
         "catalog": codex_native_app_server.codex_launch_catalog,
@@ -528,6 +533,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
     source.mkdir()
     (source / "config.toml").write_text(
         'model_provider = "Databricks"\n'
+        "model_context_window = 1000000\n"
+        "model_auto_compact_token_limit = 500000\n"
         "\n"
         "[model_providers.Databricks]\n"
         'base_url = "https://ws.example/serving-endpoints"\n'
@@ -546,6 +553,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
     assert config["model_providers"] == {
         "Databricks": {"base_url": "https://ws.example/serving-endpoints"}
     }
+    assert config["model_context_window"] == 1000000
+    assert config["model_auto_compact_token_limit"] == 500000
     # The credential the account's catalog is gated on, in either spelling.
     assert (home / ".credentials.json").samefile(source / ".credentials.json")
     # Minimal: no MCPs to boot and no hooks to fire during a probe.
@@ -557,6 +566,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
     source_config = source / "config.toml"
     source_config.write_text(
         picker_config + 'model_provider = "Databricks"\n'
+        "model_context_window = 900000\n"
+        "model_auto_compact_token_limit = 450000\n"
         'openai_base_url = "https://fallback.example/v1"\n'
         '\n[model_providers.Databricks]\nbase_url = "https://two.example"\n'
         '\n[profiles.work]\nmodel_provider = "Databricks"\n'
@@ -566,6 +577,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
         assert codex_native_app_server._probe_codex_home(['model_provider="Databricks"']) == home
         config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
         assert config["model_provider"] == "Databricks"
+        assert config["model_context_window"] == 900000
+        assert config["model_auto_compact_token_limit"] == 450000
         assert config["model_providers"] == {"Databricks": {"base_url": "https://two.example"}}
         assert config["openai_base_url"] == "https://fallback.example/v1"
         assert config["profiles"] == {"work": {"model_provider": "Databricks"}}
@@ -604,6 +617,68 @@ def test_probe_codex_home_applies_current_route_endpoint(
 
     route.write_text('remove = ["openai_base_url"]\n')
     assert probe_config() == {}
+
+
+def test_probe_codex_home_uses_cxrouter_current_route(monkeypatch, tmp_path):
+    from omnigent.harnesses.codex_native import app_server
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    (source / "config.toml").write_text('model = "source"\n')
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    (route_dir / "current.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
+    assert app_server._codex_current_route_identity() is not None
+    home = app_server._probe_codex_home([])
+    assert tomllib.loads((home / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
+def test_routes_toml_changes_invalidate_config_identity_and_probe_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    base_url = "http://127.0.0.1:15731/codex"
+    (source / "config.toml").write_text(f'openai_base_url = "{base_url}"\n')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
+
+    identity_off = app_server._codex_config_identity(source)
+    home_off = app_server._probe_codex_home([])
+    assert tomllib.loads((home_off / "config.toml").read_text())["openai_base_url"] == base_url
+
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    routes_path = route_dir / "routes.toml"
+    routes_path.write_text("port = 15731\n")
+    identity_on = app_server._codex_config_identity(source)
+    home_on = app_server._probe_codex_home([])
+    assert identity_on != identity_off
+    assert home_on != home_off
+    assert (
+        tomllib.loads((home_on / "config.toml").read_text())["openai_base_url"]
+        == f"{base_url}/omnigent"
+    )
+
+    routes_path.write_text("bypass = true\nport = 15731\n")
+    identity_bypass = app_server._codex_config_identity(source)
+    home_bypass = app_server._probe_codex_home([])
+    assert identity_bypass != identity_on
+    assert home_bypass != home_on
+    assert tomllib.loads((home_bypass / "config.toml").read_text())["openai_base_url"] == base_url
+
+    routes_path.write_text("port = 15732\n")
+    identity_other_port = app_server._codex_config_identity(source)
+    home_other_port = app_server._probe_codex_home([])
+    assert identity_other_port not in (identity_off, identity_on)
+    assert home_other_port not in (home_off, home_on)
 
 
 @pytest.mark.parametrize("external_config", [None, 'model = "external-model"\n'])
@@ -647,6 +722,34 @@ def test_probe_codex_home_defers_when_config_changes_during_publication(
         assert target.read_text() == external_config
     codex_native_app_server._probe_codex_home(())
     assert "https://two.example" in target.read_text()
+
+
+def test_probe_refresh_preserves_edit_after_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.util.codex_home_lock import ConfigChanged
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    source_config = source / "config.toml"
+    source_config.write_text('openai_base_url = "https://example.test"\n')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    config_path = app_server._probe_codex_home(()) / "config.toml"
+    source_config.write_text("model_context_window = 900000\n")
+    external_edit = 'model = "external"\n'
+    refresh = app_server._refresh_probe_codex_home
+
+    def edit_before_refresh(home: Path, source_home: Path, route: str | None) -> None:
+        config_path.write_text(external_edit)
+        refresh(home, source_home, route)
+
+    monkeypatch.setattr(app_server, "_refresh_probe_codex_home", edit_before_refresh)
+    with pytest.raises(ConfigChanged):
+        app_server._probe_codex_home(())
+
+    assert config_path.read_text() == external_edit
 
 
 async def test_codex_launch_catalog_defers_when_probe_home_is_busy(
@@ -1890,3 +1993,229 @@ async def test_discovery_stop_unregisters_with_owner_path_and_skips_second_lock(
     assert not owner_marker.exists()
     assert not owner.path.exists()
     assert process_registry._read_registry(reg_path) == []
+
+
+#: The rows a Codex CLI packages, i.e. what ``model/list`` answers when its
+#: configured endpoint's catalog cannot be read.
+_PACKAGED_ROWS = [
+    {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra"},
+    {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol"},
+    {"id": "gpt-5.5", "displayName": "GPT-5.5"},
+]
+
+
+class _CatalogProbeFixture:
+    """Drive ``probe_codex_model_options`` against a scripted Codex app-server."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, home: Path, rows: list[dict]) -> None:
+        from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+        self.app_server = codex_native_app_server
+        self.rows = rows
+        # What the same binary answers with an empty home: its packaged list.
+        self.packaged: list[dict] | None = [dict(row) for row in _PACKAGED_ROWS]
+        self.packaged_error: BaseException | None = None
+        self.discovery_calls = 0
+        monkeypatch.setattr(
+            codex_native_app_server,
+            "resolve_native_codex_launch",
+            lambda *, model: codex_native_app_server.NativeCodexLaunch(
+                config_overrides=['model_provider="openai"'], model=None, profile=None
+            ),
+        )
+        monkeypatch.setattr(codex_native_app_server, "_clean_codex_env", lambda: {"PATH": "/bin"})
+        monkeypatch.setattr(
+            codex_native_app_server, "_probe_codex_home", lambda config_overrides: home
+        )
+
+        class _FakeProcess:
+            pid = None
+            returncode: int | None = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -1
+
+            async def wait(self) -> int:
+                self.returncode = 0 if self.returncode is None else self.returncode
+                return self.returncode
+
+        async def _fake_start(**_: object) -> object:
+            async def _empty_stderr() -> str:
+                return ""
+
+            return codex_native_app_server._CodexModelDiscoveryProcess(
+                process=_FakeProcess(),  # type: ignore[arg-type]
+                stderr_tail=asyncio.create_task(_empty_stderr()),
+            )
+
+        async def _fake_wait(discovery: object, port: int) -> None:
+            del discovery, port
+
+        fixture = self
+
+        class _FakeClient:
+            def __init__(self, *, ws_url: str, client_name: str) -> None:
+                del ws_url, client_name
+
+            async def connect(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def request(self, method: str, params: dict[str, object]) -> dict[str, object]:
+                del params
+                if method == "config/read":
+                    return {"result": {"config": {}}}
+                assert method == "model/list"
+                return {"result": {"data": list(fixture.rows), "nextCursor": None}}
+
+        monkeypatch.setattr(
+            codex_native_app_server, "_start_codex_model_discovery_process", _fake_start
+        )
+        monkeypatch.setattr(codex_native_app_server, "_wait_for_discovery_listener", _fake_wait)
+        monkeypatch.setattr(codex_native_app_server, "CodexAppServerClient", _FakeClient)
+
+        async def _discover(*, codex_path: str | None = None) -> list[dict]:
+            del codex_path
+            fixture.discovery_calls += 1
+            if fixture.packaged_error is not None:
+                raise fixture.packaged_error
+            return list(fixture.packaged or [])
+
+        monkeypatch.setattr(codex_native_app_server, "discover_codex_model_options", _discover)
+
+    async def probe(self, *, overrides: list[str] | None = None) -> list[dict]:
+        launch = (
+            self.app_server.NativeCodexLaunch(overrides, None, None)
+            if overrides is not None
+            else None
+        )
+        return await self.app_server.probe_codex_model_options(
+            codex_path="/test/codex", launch=launch
+        )
+
+
+def _write_probe_home(home: Path, config: str) -> Path:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(config, encoding="utf-8")
+    return home
+
+
+@pytest.mark.parametrize("route_in_override", [False, True], ids=["config", "override"])
+async def test_probe_rejects_the_packaged_catalog_under_a_routed_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    route_in_override: bool,
+) -> None:
+    """An endpoint-routed home that answers only packaged models is a failed read.
+
+    Codex falls back to the models compiled into the CLI when the endpoint's
+    catalog is unreadable, so those ids are not the endpoint's. Publishing them
+    would offer a picker full of ids the launch cannot run.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    config = "" if route_in_override else 'openai_base_url = "http://127.0.0.1:1/v1"\n'
+    home = _write_probe_home(tmp_path / "probe-home", config)
+    fixture = _CatalogProbeFixture(monkeypatch, home, _PACKAGED_ROWS)
+    overrides = (
+        ['model_provider="custom"', 'model_providers.custom={base_url="http://127.0.0.1:1/v1"}']
+        if route_in_override
+        else None
+    )
+
+    with pytest.raises(codex_native_app_server.CodexPackagedCatalogOnly):
+        await fixture.probe(overrides=overrides)
+    assert fixture.discovery_calls == 1
+
+
+async def test_probe_accepts_the_packaged_catalog_without_a_routed_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A CLI with no configured endpoint serves exactly this list: keep it."""
+    home = _write_probe_home(
+        tmp_path / "probe-home",
+        'model = "gpt-6.2-sol"\n[model_providers.unused]\nbase_url = "http://127.0.0.1:1/v1"\n',
+    )
+    fixture = _CatalogProbeFixture(monkeypatch, home, _PACKAGED_ROWS)
+
+    rows = await fixture.probe()
+
+    assert [row["id"] for row in rows] == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.5"]
+    assert fixture.discovery_calls == 0, "no routing override means no comparison probe"
+
+
+async def test_probe_accepts_an_endpoint_catalog_under_a_routed_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A routed home's own catalog is published verbatim."""
+    home = _write_probe_home(
+        tmp_path / "probe-home", 'openai_base_url = "http://127.0.0.1:1/v1"\n'
+    )
+    routed = [
+        {"model": "cxrouter/gpt-6.2-sol", "id": "cxrouter/gpt-6.2-sol"},
+        {"model": "official/gpt-6.2-sol", "id": "official/gpt-6.2-sol"},
+    ]
+    fixture = _CatalogProbeFixture(monkeypatch, home, routed)
+
+    rows = await fixture.probe()
+
+    assert [row["model"] for row in rows] == ["cxrouter/gpt-6.2-sol", "official/gpt-6.2-sol"]
+    assert fixture.discovery_calls == 0, "a namespaced id cannot be a packaged one"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [RuntimeError("discovery unavailable"), ImportError("no codex")],
+    ids=["discovery-failed", "codex-missing"],
+)
+async def test_probe_keeps_packaged_rows_when_the_comparison_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: BaseException,
+) -> None:
+    """An unverifiable answer must not blank the catalog."""
+    home = _write_probe_home(
+        tmp_path / "probe-home", 'openai_base_url = "http://127.0.0.1:1/v1"\n'
+    )
+    fixture = _CatalogProbeFixture(monkeypatch, home, _PACKAGED_ROWS)
+    fixture.packaged_error = failure
+
+    rows = await fixture.probe()
+
+    assert [row["id"] for row in rows] == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.5"]
+
+
+@pytest.mark.parametrize(
+    "home_config",
+    [
+        'openai_base_url = "http://127.0.0.1:1/v1"',
+        'model_provider = "custom"\n[model_providers.custom]\nbase_url = "http://127.0.0.1:1/v1"',
+        (
+            'profile = "routed"\n[profiles.routed]\nmodel_provider = "custom"\n'
+            '[model_providers.custom]\nbase_url = "http://127.0.0.1:1/v1"'
+        ),
+    ],
+    ids=["base-url", "selected-provider", "profile-provider"],
+)
+def test_codex_home_routes_model_catalog_reads_the_config(
+    tmp_path: Path,
+    home_config: str,
+) -> None:
+    """The routing verdict comes from the home's own config, not its caller."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    routed = _write_probe_home(tmp_path / "routed", home_config)
+    plain = _write_probe_home(tmp_path / "plain", 'model = "gpt-6.2-sol"\n')
+    missing = tmp_path / "missing"
+    missing.mkdir()
+
+    assert codex_native_app_server.codex_home_routes_model_catalog(routed)
+    assert not codex_native_app_server.codex_home_routes_model_catalog(plain)
+    assert not codex_native_app_server.codex_home_routes_model_catalog(missing)

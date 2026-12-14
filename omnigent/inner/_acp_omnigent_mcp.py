@@ -82,6 +82,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         (
             "sys_session_send",
             "sys_session_list",
+            "sys_session_search",
             "sys_session_get_info",
             "sys_session_get_history",
             "sys_session_create",
@@ -178,6 +179,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_journal_*",
             "sys_workflow_*",
             "sys_user_inbox_*",
+            "sys_space_*",
             "memory_*",
             "hindsight_*",
             "nimble_*",
@@ -189,7 +191,17 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     # re-inflate a surviving description: the budget is already saturated by
     # required prose (667b9d901b), and any byte a new tool adds comes out of a
     # survivor rather than out of an optional tool.
-    _CatalogTier(("sys_keep_warm_*", "sys_schedule", "sys_digest"), optional=True),
+    _CatalogTier(
+        (
+            "sys_keep_warm_*",
+            "sys_mcp_service_*",
+            "sys_calling_defaults_*",
+            "sys_model_overrides_*",
+            "sys_schedule",
+            "sys_digest",
+        ),
+        optional=True,
+    ),
 )
 _REGISTRY_MCP_TIER_INDEX = next(
     index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*__*" in tier.patterns

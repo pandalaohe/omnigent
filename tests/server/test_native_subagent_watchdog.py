@@ -218,6 +218,7 @@ def test_route_is_observation_only_and_requires_current_runner(
     )
     from omnigent.runner.native.orchestration import _native_forwarder_headers
     from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.native_subagent_watchdog import _watchdogs
     from omnigent.server.routes._sessions.common import (
         _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE,
@@ -247,6 +248,9 @@ def test_route_is_observation_only_and_requires_current_runner(
     permissions.ensure_user("owner@example.com")
     permissions.grant("owner@example.com", parent.id, LEVEL_OWNER)
     app = FastAPI()
+    # The events route checks session scope through the app's feature flags, as
+    # ``create_app`` always sets them; this minimal app states its own (off).
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
 
     @app.exception_handler(OmnigentError)
     async def handle(request: Request, exc: OmnigentError):

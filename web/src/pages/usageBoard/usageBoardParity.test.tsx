@@ -102,9 +102,11 @@ it.each(["std", "mini"] as const)("labels cold source rejection in the %s tile",
       onOpen={() => {}}
     />,
   );
-  expect(
-    screen.getByText("Source rejected · No valid reading · Reset change rejected"),
-  ).toBeVisible();
+  expect(screen.getByText("Source rejected")).toBeVisible();
+  expect(screen.getByText("No valid reading")).toBeVisible();
+  expect(screen.getByText("Reset change rejected")).not.toBeVisible();
+  fireEvent.click(screen.getByText("View details"));
+  expect(screen.getByText("Reset change rejected")).toBeVisible();
 });
 
 it("keeps navigation and the tools outside the matched tile composition", () => {

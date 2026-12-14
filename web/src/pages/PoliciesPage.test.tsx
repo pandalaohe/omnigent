@@ -186,7 +186,7 @@ describe("PoliciesPage gating", () => {
 
       await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
       expect(
-        screen.queryByText("You don't have permission to manage global policies."),
+        screen.queryByText("An administrator can manage global policies."),
       ).not.toBeInTheDocument();
       respond(
         new Response(
@@ -199,7 +199,7 @@ describe("PoliciesPage gating", () => {
         expect(screen.getByRole("button", { name: "Add policy" })).toBeInTheDocument();
       } else {
         expect(
-          await screen.findByText("You don't have permission to manage global policies."),
+          await screen.findByText("An administrator can manage global policies."),
         ).toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "Add policy" })).not.toBeInTheDocument();
       }

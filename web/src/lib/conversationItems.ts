@@ -37,6 +37,8 @@ export interface MessageItem extends BaseItem {
   user_authored?: boolean;
   /** A notice the runtime posted on its own (approval offer, wake); renders as a compact row. */
   runtime_notice?: boolean;
+  /** Message source, e.g. `"loop"`; used for display and pending-input reconciliation. */
+  origin?: string;
   /** Hidden durable context such as injected skill instructions. */
   is_meta?: boolean;
   /** Server-authored session handover note. */
@@ -52,6 +54,7 @@ export interface MessageItem extends BaseItem {
    * The mirror keeps its own id; the server sets this only when the link is exact.
    */
   web_stable_id?: string;
+  workflow_receipt?: { journal_entry_id: string; elicitation_id: string };
 }
 
 /** Codex `MessagePhase`: progress narration vs. (partial or final) answer text. */
@@ -166,6 +169,21 @@ export interface SlashCommandItem extends BaseItem {
   model?: string;
 }
 
+export interface TerminalCommandSubmission {
+  pendingId?: string;
+  stableId?: string;
+}
+
+/** Missing means legacy; an empty object explicitly consumed no web submission. */
+export function terminalCommandSubmission(value: unknown): TerminalCommandSubmission | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  return {
+    ...(typeof record.pending_id === "string" ? { pendingId: record.pending_id } : {}),
+    ...(typeof record.stable_id === "string" ? { stableId: record.stable_id } : {}),
+  };
+}
+
 /**
  * A runner-side terminal command (`!cmd`) observed in a Claude Code
  * embedded TUI transcript. Two items per invocation: one `kind="input"`
@@ -173,6 +191,7 @@ export interface SlashCommandItem extends BaseItem {
  */
 export interface TerminalCommandItem extends BaseItem {
   type: "terminal_command";
+  submission?: { pending_id?: string; stable_id?: string };
   /** `"input"` for the command text; `"output"` for stdout/stderr. */
   kind: "input" | "output";
   /** The raw command string; present when `kind="input"`. */

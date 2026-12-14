@@ -12,6 +12,7 @@ from omnigent.entities.session_journal import (
     PLAN_NAME_MAX_CHARS,
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
+    is_cleared_plan,
     normalize_content,
     normalize_note,
     normalize_plan,
@@ -44,11 +45,15 @@ def test_status_text_is_required_except_for_started() -> None:
         "status": "done",
         "text": "PR #13102 merged",
     }
+    assert normalize_status("queued", text="Waiting for  a child slot") == {
+        "status": "queued",
+        "text": "Waiting for a child slot",
+    }
     assert normalize_status("needs_input", text="Approve the deploy to prod?") == {
         "status": "needs_input",
         "text": "Approve the deploy to prod?",
     }
-    for status in ("done", "needs_input", "failed"):
+    for status in ("queued", "done", "needs_input", "failed"):
         with pytest.raises(InvalidJournalEntryError, match=f"text is required for a {status}"):
             normalize_status(status)
 
@@ -60,6 +65,70 @@ def test_status_rejects_unknown_values_and_extra_fields() -> None:
             normalize_status(status, text="x")
     with pytest.raises(InvalidJournalEntryError, match="unknown status fields: emoji"):
         normalize_content("status", {"status": "done", "text": "ok", "emoji": "✅"})
+
+
+def test_a_wait_names_how_the_user_takes_it_up_and_its_chat_anchor() -> None:
+    wait_id = "a" * 32
+    assert normalize_status(
+        "needs_input",
+        text="Release the deploy in VPS",
+        user_action="manual_receipt",
+        message_id="msg_123",
+    ) == {
+        "status": "needs_input",
+        "text": "Release the deploy in VPS",
+        "user_action": "manual_receipt",
+        "message_id": "msg_123",
+    }
+    assert normalize_content(
+        "status",
+        {
+            "status": "needs_input",
+            "text": "Reply with the ticket ID",
+            "user_action": "reply_only",
+            "recheck_of": wait_id,
+        },
+    ) == {
+        "status": "needs_input",
+        "text": "Reply with the ticket ID",
+        "user_action": "reply_only",
+        "recheck_of": wait_id,
+    }
+    # The plain wait and a form wait keep only their status and text.
+    assert normalize_status("needs_input", text="Approve?") == {
+        "status": "needs_input",
+        "text": "Approve?",
+    }
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"user_action": "confirm"}, "user_action must be one of"),
+        ({"user_action": 7}, "user_action must be one of"),
+        ({"message_id": "msg_123"}, "message_id requires user_action"),
+        (
+            {"user_action": "manual_receipt", "message_id": " "},
+            "message_id must not be empty",
+        ),
+        (
+            {"user_action": "manual_receipt", "message_id": "m" * 129},
+            "message_id must be at most 128 characters",
+        ),
+        ({"recheck_of": "not-a-wait"}, "recheck_of must be a wait entry ID"),
+        ({"recheck_of": "A" * 32}, "recheck_of must be a wait entry ID"),
+        ({"recheck_of": "a" * 31}, "recheck_of must be a wait entry ID"),
+        ({"recheck_of": 7}, "recheck_of must be a string"),
+    ],
+)
+def test_wait_fields_are_checked(kwargs: dict[str, object], message: str) -> None:
+    with pytest.raises(InvalidJournalEntryError, match=message):
+        normalize_status("needs_input", text="Release it", **kwargs)
+
+
+def test_user_action_is_only_for_a_wait() -> None:
+    with pytest.raises(InvalidJournalEntryError, match="only allowed on a needs_input"):
+        normalize_status("done", text="Released", user_action="manual_receipt")
 
 
 def test_status_text_has_no_length_limit_and_stays_on_one_line() -> None:
@@ -186,3 +255,24 @@ def test_contents_only_for_kinds_with_a_writer() -> None:
         normalize_content("dispatch", {})
     with pytest.raises(InvalidJournalEntryError, match="kind must be one of"):
         normalize_content("objective", {})
+
+
+def test_explicit_plan_clear_and_validation() -> None:
+    cleared = normalize_content("plan", {"clear": True})
+    assert cleared == {"name": "", "source": "agent", "steps": [], "cleared": True}
+    assert is_cleared_plan(cleared) is True
+    assert is_cleared_plan(normalize_plan([_step("a")], name="The plan")) is False
+
+    # Normal writes and saved workflows still reject an empty plan.
+    with pytest.raises(InvalidJournalEntryError, match="at least one step"):
+        normalize_content("plan", {"name": "Empty", "steps": [], "clear": False})
+    with pytest.raises(InvalidJournalEntryError, match="only an agent plan can be cleared"):
+        normalize_content("plan", {"clear": True, "source": "workflow"})
+    with pytest.raises(InvalidJournalEntryError, match="takes only clear=true"):
+        normalize_content("plan", {"clear": True, "name": "Nope"})
+    with pytest.raises(InvalidJournalEntryError, match="takes only clear=true"):
+        normalize_content("plan", {"clear": True, "steps": [_step("a")]})
+    with pytest.raises(InvalidJournalEntryError, match="clear must be a boolean"):
+        normalize_content("plan", {"clear": "true"})
+    with pytest.raises(InvalidJournalEntryError, match="use clear=true"):
+        normalize_content("plan", {"cleared": True, "name": "", "steps": []})

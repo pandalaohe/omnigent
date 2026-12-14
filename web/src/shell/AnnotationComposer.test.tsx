@@ -1,11 +1,12 @@
 // The owner-UI composer that collects the note for a picked element: position
 // (below the pick, flipped near the bottom, clamped inside the preview) and the
-// keyboard contract (Enter send, Cmd/Ctrl+Enter stack, Shift+Enter newline,
+// keyboard contract (Enter sends, the configured shortcut stacks, Shift+Enter adds a line,
 // Escape cancel), the narrow-preview dock and the dictation hand-off.
 
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import { AnnotationComposer, type AnnotationComposerProps } from "./AnnotationComposer";
 
 const dictation = vi.hoisted(() => ({
@@ -42,13 +43,14 @@ const PREVIEW_RECT = rect(0, 0, 800, 600);
 const IFRAME_RECT = rect(100, 50, 600, 400);
 const COMPOSER_RECT = rect(0, 0, 320, 120);
 
-let rectSpy: MockInstance;
 let previewRect = PREVIEW_RECT;
 
 beforeEach(() => {
+  localStorage.clear();
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   previewRect = PREVIEW_RECT;
   dictation.props = null;
-  rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
     this: HTMLElement,
   ) {
     if (this.getAttribute("data-testid") === "preview") return previewRect;
@@ -59,7 +61,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rectSpy.mockRestore();
+  vi.restoreAllMocks();
+  localStorage.clear();
 });
 
 function renderComposer(overrides: Partial<AnnotationComposerProps> = {}) {
@@ -127,7 +130,7 @@ describe("AnnotationComposer content and keys", () => {
     expect(textarea).toHaveFocus();
   });
 
-  it("sends on Enter, stacks on Cmd/Ctrl+Enter, keeps Shift+Enter a newline", () => {
+  it("sends on Enter, stacks on Command+Enter, and keeps Shift+Enter a newline", () => {
     const { textarea, onSubmit } = renderComposer();
     fireEvent.change(textarea, { target: { value: "needs work" } });
 
@@ -144,9 +147,43 @@ describe("AnnotationComposer content and keys", () => {
     expect(onSubmit).toHaveBeenLastCalledWith("needs work", "stack");
 
     fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
-    expect(onSubmit).toHaveBeenLastCalledWith("needs work", "stack");
-    expect(onSubmit).toHaveBeenCalledTimes(3);
+    expect(onSubmit).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["Win32", "Linux x86_64"])(
+    "stacks with Alt+Enter and displays the live chord on %s",
+    (platform) => {
+      vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+      const { textarea, onSubmit } = renderComposer();
+      const stack = screen.getByRole("button", { name: "Stack Alt+↵" });
+      expect(stack).toHaveAttribute("aria-keyshortcuts", "Alt+Enter");
+      fireEvent.keyDown(textarea, { key: "Enter", altKey: true });
+      expect(onSubmit).toHaveBeenCalledWith("", "stack");
+      act(() =>
+        writeShortcutPreference("stackComment", {
+          common: [{ code: "KeyJ", modifiers: ["control", "shift"] }],
+        }),
+      );
+      expect(stack).toHaveAttribute("aria-keyshortcuts", "Control+Shift+J");
+      fireEvent.keyDown(textarea, { key: "Enter", altKey: true });
+      fireEvent.keyDown(textarea, {
+        key: "j",
+        code: "KeyJ",
+        ctrlKey: true,
+        shiftKey: true,
+        isComposing: true,
+      });
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(textarea, { key: "j", code: "KeyJ", ctrlKey: true, shiftKey: true });
+      expect(onSubmit).toHaveBeenCalledTimes(2);
+      act(() => writeShortcutPreference("stackComment", { enabled: false }));
+      expect(screen.getByRole("button", { name: "Stack" })).not.toHaveAttribute(
+        "aria-keyshortcuts",
+      );
+      fireEvent.keyDown(textarea, { key: "Enter", altKey: true });
+      expect(onSubmit).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("cancels on Escape without submitting", () => {
     const { textarea, onSubmit, onCancel } = renderComposer();
@@ -155,6 +192,27 @@ describe("AnnotationComposer content and keys", () => {
 
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("hides the Send shortcut while plain Enter belongs to Stack", () => {
+    const { textarea, onSubmit } = renderComposer();
+    act(() =>
+      writeShortcutPreference("stackComment", { common: [{ code: "Enter", modifiers: [] }] }),
+    );
+    expect(screen.getByRole("button", { name: "Stack ↵" })).toHaveAttribute(
+      "aria-keyshortcuts",
+      "Enter",
+    );
+    expect(screen.getByRole("button", { name: /^Send$/ })).not.toHaveAttribute("aria-keyshortcuts");
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSubmit).toHaveBeenLastCalledWith("", "stack");
+    act(() => writeShortcutPreference("stackComment", { enabled: false }));
+    expect(screen.getByRole("button", { name: "Send ↵" })).toHaveAttribute(
+      "aria-keyshortcuts",
+      "Enter",
+    );
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSubmit).toHaveBeenLastCalledWith("", "send");
   });
 
   it("claims Escape from its buttons too, so the panel never closes the tab", () => {

@@ -362,10 +362,8 @@ def default_shell_argv(command: str) -> list[str]:
     return [sh, "-c", command]
 
 
-#: Interactive shells we honor from ``$SHELL`` for a user terminal. Anything
-#: outside this set (or a ``$SHELL`` that doesn't resolve on PATH) falls back to
-#: bash for a predictable pane. Windows shells are deliberately not here: a
-#: name in the normalization allowlist must not become a POSIX login shell.
+#: Interactive shells we honor as a POSIX user's login shell. Unsupported or
+#: unresolved login shells fall back to bash for a predictable pane.
 _POSIX_INTERACTIVE_SHELLS = frozenset({"bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh"})
 
 #: Native Windows shells in offer order. Only these are discovered on Windows;
@@ -389,7 +387,7 @@ _WINDOWS_NATIVE_EXECUTABLE_SUFFIXES = (".exe", ".com")
 _KNOWN_INTERACTIVE_SHELLS = _POSIX_INTERACTIVE_SHELLS | frozenset(_WINDOWS_INTERACTIVE_SHELLS)
 
 #: Mainstream interactive shells we proactively offer as launch choices (the
-#: "New shell" picker), in display order. The user's ``$SHELL`` is always
+#: "New shell" picker), in display order. The user's login shell is
 #: offered first regardless (see :func:`installed_interactive_shells`); this is
 #: the set of well-known alternatives we surface beyond it.
 _OFFERED_INTERACTIVE_SHELLS = ("bash", "zsh", "fish")
@@ -459,10 +457,23 @@ def _resolve_windows_interactive_shell(name: str) -> str | None:
     return resolved
 
 
+def _posix_login_shell() -> str:
+    """Read the host's login shell even when started without ``$SHELL``."""
+    shell = os.environ.get("SHELL", "").strip()
+    if shell:
+        return shell
+
+    import pwd
+
+    with suppress(KeyError, OSError):
+        return pwd.getpwuid(os.getuid()).pw_shell.strip()
+    return ""
+
+
 def _resolve_interactive_shell(name: str) -> str | None:
     """Resolve an interactive-shell basename to an executable, off ``PATH`` too.
 
-    Accepts known basenames only. A matching executable absolute ``$SHELL``
+    Accepts known basenames only. A matching absolute login shell executable
     wins, followed by ``PATH`` and the well-known absolute shell dirs
     (:data:`_INTERACTIVE_SHELL_DIRS`). This survives the host
     daemon's frozen/stripped ``PATH`` — the driver of the "only bash offered"
@@ -486,7 +497,7 @@ def _resolve_interactive_shell(name: str) -> str | None:
         # Windows host's inventory, but they are not POSIX login shells.
         return None
 
-    login_shell = os.environ.get("SHELL", "").strip()
+    login_shell = _posix_login_shell()
     if (
         os.path.isabs(login_shell)
         and os.path.basename(login_shell) == name
@@ -509,12 +520,11 @@ def default_interactive_shell() -> str:
     """
     Basename of the user's login shell for an interactive terminal.
 
-    Reads ``$SHELL`` and keeps its basename when it names a known POSIX shell
-    that resolves — trusting ``$SHELL``'s own absolute path, then ``PATH``, then
-    the standard shell dirs (:func:`_resolve_interactive_shell`); otherwise
-    falls back to ``"bash"``. Returns a basename for the host inventory; the
-    runner on that host resolves the launch path and honors the same
-    ``$SHELL``. On Windows it is the first native shell that resolves (``cmd``
+    Uses ``$SHELL`` or the OS account record and keeps its basename when it
+    names a known POSIX shell that resolves. The runner resolves that basename
+    using the same login shell, then ``PATH``, then the standard shell dirs
+    (:func:`_resolve_interactive_shell`). Without a resolvable login shell the
+    default is ``"bash"``. On Windows it is the first native shell that resolves (``cmd``
     nominally when none do; the inventory itself stays empty then).
 
     :returns: A shell basename such as ``"zsh"``, ``"fish"``, or ``"bash"``.
@@ -525,10 +535,10 @@ def default_interactive_shell() -> str:
         inventory = installed_interactive_shells()
         return inventory[0] if inventory else "cmd"
 
-    shell = os.environ.get("SHELL", "").strip()
+    shell = _posix_login_shell()
     name = os.path.basename(shell)
     if name in _POSIX_INTERACTIVE_SHELLS:
-        # ``$SHELL`` is already an absolute executable path — trust it directly
+        # Honor an absolute executable login shell directly
         # rather than re-resolving its basename against a ``PATH`` that may be
         # stripped, so the login shell is honored even on a frozen-PATH daemon.
         if os.path.isabs(shell) and os.path.isfile(shell) and os.access(shell, os.X_OK):

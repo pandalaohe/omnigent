@@ -311,13 +311,20 @@ class HostLoadQueue:
                         None,
                     )
                 if choice_marker:
-                    await asyncio.to_thread(
+                    admitted_cas = await asyncio.to_thread(
                         self.conversations.compare_and_set_label,
                         session_id,
                         SLOT_LABEL,
                         choice_marker,
                         f"admitted@{host}@{(choice_record(conv) or {}).get('pool')}@{time.time()}",
                     )
+                    if admitted_cas:
+                        from omnigent.server.session_choice_runtime import admit_held_drain_lock
+
+                        admitted_conv = await asyncio.to_thread(
+                            self.conversations.get_conversation, session_id
+                        )
+                        await admit_held_drain_lock(app, admitted_conv or conv, host)
                 await inputs.deliver_session(app, session_id)
                 current = await asyncio.to_thread(self.conversations.get_conversation, session_id)
                 raw = current.labels.get("omnigent.initial_message") if current else None

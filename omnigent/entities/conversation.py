@@ -15,6 +15,7 @@ from omnigent.inner.native_attachments import (
     reject_authored_framework_notices,
 )
 from omnigent.llms.adapters._content import redact_binary_payloads
+from omnigent.session_liveness import Liveness
 
 # Attachment markers the native executors prepend to prompt text
 # ("[Attached: /tmp/.../x.png]" from claude-native's _content_to_text,
@@ -360,6 +361,8 @@ class Conversation:
     # Store snapshot used to fence recovery against concurrently accepted input.
     next_position: int | None = None
     background_work_running: bool | None = None
+    task_board_liveness: Liveness | None = None
+    task_board_shell_count: int = 0
     blocked_on: str | None = None
     project_id: str | None = None
     side_chat_parent_id: str | None = None
@@ -389,10 +392,29 @@ class StartupInputOptions(BaseModel):
     cancel_generation: SkipJsonSchema[int | None] = Field(default=None)
     # Set by the store when it claims a native send; never exposed as request options.
     receipt_deadline: SkipJsonSchema[float | None] = Field(default=None, exclude=True)
+    #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
+    automatic: str | None = None
+    # Server-stamped notice provenance the event route accepted, restored on replay:
+    # the server's own notice, its transcript marker, and its runner notice marker.
+    runtime_notice: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
+    notice_item: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
+    notice_turn: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
 
 
-# Longest harness message phase kept, e.g. Codex ``"partial_answer"``.
-_MAX_MESSAGE_PHASE_LENGTH = 64
+# Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
+_MAX_MESSAGE_LABEL_LENGTH = 64
+
+
+def message_label(label: object) -> str | None:
+    """
+    Return a message phase or origin label, or ``None`` for a malformed one.
+
+    :param label: The candidate label, e.g. ``"loop"``.
+    :returns: *label* when it is a non-empty string within the length bound.
+    """
+    if isinstance(label, str) and 0 < len(label) <= _MAX_MESSAGE_LABEL_LENGTH:
+        return label
+    return None
 
 
 class MessageData(BaseModel):
@@ -421,6 +443,9 @@ class MessageData(BaseModel):
         server-expanded, e.g. skill instructions. Independent of ``is_meta``;
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
+    :param origin: What sent a user message no human typed, e.g. ``"loop"`` for
+        a recurring prompt. Client-settable presentation and acknowledgement
+        metadata, never an authorization signal; ``None`` for ordinary input.
     :param subagent_return_id: Native task id of an explicitly completed child.
     :param runtime_notice: ``True`` for a user-role notice the runtime posted on
         its own (approval offer, wake or status notice), not text a person typed.
@@ -439,6 +464,7 @@ class MessageData(BaseModel):
     is_handover_note: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
     runtime_notice: bool = Field(default=False, exclude_if=lambda value: value is False)
+    origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # Peer inputs remain context after restart, never an executable recovery trigger.
     peer_message_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -448,6 +474,10 @@ class MessageData(BaseModel):
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # The web send proved delivered by this native transcript item.
     web_stable_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Server-authored linkage on a persisted accepted workflow answer.
+    workflow_receipt: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     startup_options: StartupInputOptions | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -458,13 +488,11 @@ class MessageData(BaseModel):
         reject_authored_framework_notices(content)
         return content
 
-    @field_validator("phase", mode="before")
+    @field_validator("phase", "origin", mode="before")
     @classmethod
-    def drop_malformed_phase(cls, phase: object) -> str | None:
-        """Read a malformed phase as unlabelled rather than rejecting the message."""
-        if isinstance(phase, str) and 0 < len(phase) <= _MAX_MESSAGE_PHASE_LENGTH:
-            return phase
-        return None
+    def drop_malformed_label(cls, label: object) -> str | None:
+        """Read a malformed phase or origin as unset rather than rejecting the message."""
+        return message_label(label)
 
     @model_validator(mode="after")
     def check_agent_for_assistant(self) -> MessageData:
@@ -764,6 +792,13 @@ class ResourceEventData(BaseModel):
     resource: dict[str, Any] | None = None
 
 
+class TerminalCommandSubmission(BaseModel):
+    """Server-owned identity of the web submission consumed by a shell input."""
+
+    pending_id: str | None = None
+    stable_id: str | None = None
+
+
 class TerminalCommandData(BaseModel):
     """
     Data payload for a runner-side terminal command (``!cmd``) observed
@@ -788,6 +823,8 @@ class TerminalCommandData(BaseModel):
         ``None`` otherwise.
     """
 
+    # None is legacy; an empty identity explicitly consumed no web submission.
+    submission: TerminalCommandSubmission | None = None
     kind: Literal["input", "output"]
     input: str | None = None
     stdout: str | None = None
@@ -1047,8 +1084,12 @@ class NewConversationItem(BaseModel):
         _validate_type_matches_data(self.type, self.data)
         self.recovery_prompt_echo = None
         # Only the server can establish this link, after matching pending input.
-        if isinstance(self.data, MessageData) and self.data.web_stable_id is not None:
-            self.data = self.data.model_copy(update={"web_stable_id": None})
+        if isinstance(self.data, MessageData) and (
+            self.data.web_stable_id is not None or self.data.workflow_receipt is not None
+        ):
+            self.data = self.data.model_copy(
+                update={"web_stable_id": None, "workflow_receipt": None}
+            )
         if isinstance(self.data, ErrorData) and (
             self.data.delivery_attempt_id is not None or self.data.input_stable_id is not None
         ):

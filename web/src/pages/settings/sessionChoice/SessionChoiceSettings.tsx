@@ -175,10 +175,10 @@ export function SessionChoiceSettings() {
       setSaved(
         result.corrected?.length
           ? `Saved. ${result.corrected.length} edited rows marked Adjusted.`
-          : "Saved session choice.",
+          : "Saved session routing.",
       );
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Could not save session choice.");
+      setError(failure instanceof Error ? failure.message : "Could not save session routing.");
     } finally {
       setSaving(false);
     }
@@ -214,11 +214,11 @@ export function SessionChoiceSettings() {
     }
   }
   if (document.isPending)
-    return <p className="py-3 text-sm text-muted-foreground">Loading session choice…</p>;
+    return <p className="py-3 text-sm text-muted-foreground">Loading session routing…</p>;
   if (!draft)
     return (
       <div role="alert" className="py-3 text-sm">
-        Could not load session choice.{" "}
+        Could not load session routing.{" "}
         <Button variant="outline" size="sm" onClick={() => void document.refetch()}>
           Retry
         </Button>
@@ -228,7 +228,7 @@ export function SessionChoiceSettings() {
     return (
       <div role="alert" className="space-y-2 text-sm">
         <p>
-          Session choice configuration cannot be edited by this client. The saved document is
+          Session routing configuration cannot be edited by this client. The saved document is
           preserved.
         </p>
         <p className="break-words">
@@ -248,11 +248,11 @@ export function SessionChoiceSettings() {
   );
   const availablePoolIds = [...referencedPools].filter((id) => !Object.hasOwn(draft.limits, id));
   return (
-    <section className="space-y-4" aria-label="Session choice settings">
+    <section className="space-y-4" aria-label="Session routing settings">
       <fieldset disabled={saving} className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center gap-4">
           <label className="flex items-center gap-2 text-sm font-medium">
-            Session choice
+            Session routing
             <Switch checked={draft.enabled} onCheckedChange={(enabled) => patch({ enabled })} />
           </label>
           <label className="flex items-center gap-2 text-sm">
@@ -365,7 +365,7 @@ export function SessionChoiceSettings() {
               setConversion({ plan, source: structuredClone(draft), pending: true });
               dirty.current = true;
               setDraft(plan.settings);
-              setSaved("Conversion applied to draft. Save session choice to confirm.");
+              setSaved("Conversion applied to draft. Save session routing to confirm.");
             }}
           />
         )}
@@ -408,7 +408,9 @@ export function SessionChoiceSettings() {
               });
               dirty.current = true;
               setConversion(null);
-              setSaved("Undo applied to draft. Save session choice to restore legacy constraints.");
+              setSaved(
+                "Undo applied to draft. Save session routing to restore legacy constraints.",
+              );
             }}
           >
             {conversion.pending ? "Discard conversion draft" : "Undo last conversion"}
@@ -825,7 +827,7 @@ export function SessionChoiceSettings() {
         </details>
         <div className="flex flex-wrap items-center gap-3">
           <Button onClick={() => void save()} disabled={saving}>
-            {saving ? "Saving…" : "Save session choice"}
+            {saving ? "Saving…" : "Save session routing"}
           </Button>
           <Button
             variant="ghost"

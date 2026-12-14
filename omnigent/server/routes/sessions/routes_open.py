@@ -158,6 +158,8 @@ _F1_CHOICE_REFUSAL_CODES = frozenset(
         "agent_busy",
         "agent_exhausted",
         "agent_paused",
+        "pool_unavailable",
+        "cooldown",
     }
 )
 _CHOICE_REFUSAL_CODES = _F1_CHOICE_REFUSAL_CODES | frozenset(

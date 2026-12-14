@@ -60,6 +60,14 @@ def _open_project_settings(page: Page, project: str) -> None:
     page.get_by_role("tab", name="Code", exact=True).click()
 
 
+def _save_and_close(page: Page) -> None:
+    page.get_by_test_id("project-settings-save").click()
+    dialog = page.get_by_role("dialog", name="Project settings", exact=True)
+    expect(dialog.get_by_text("Saved", exact=True)).to_be_visible()
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(dialog).to_be_hidden()
+
+
 def test_project_settings_worktree_toggle_persists(
     page: Page,
     seeded_session: tuple[str, str],
@@ -85,10 +93,7 @@ def test_project_settings_worktree_toggle_persists(
     # Flip it ON and save.
     toggle.click()
     expect(toggle).to_have_attribute("data-state", "checked")
-    page.get_by_test_id("project-settings-save").click()
-
-    # The dialog closes on a successful save.
-    expect(page.get_by_test_id("project-settings-save")).to_have_count(0)
+    _save_and_close(page)
 
     # Reopen — the stored config seeds the toggle back ON.
     _open_project_settings(page, project)
@@ -121,8 +126,7 @@ def test_project_settings_clears_worktree_toggle(
     # Flip OFF and save → config clears to {}.
     toggle.click()
     expect(toggle).to_have_attribute("data-state", "unchecked")
-    page.get_by_test_id("project-settings-save").click()
-    expect(page.get_by_test_id("project-settings-save")).to_have_count(0)
+    _save_and_close(page)
 
     # Reopen — no stored default, toggle seeds OFF.
     _open_project_settings(page, project)
@@ -147,8 +151,7 @@ def test_project_settings_preserves_icon_on_save(
     expect(page.get_by_test_id("project-settings-worktree")).to_have_attribute(
         "data-state", "checked"
     )
-    page.get_by_test_id("project-settings-save").click()
-    expect(page.get_by_test_id("project-settings-save")).to_have_count(0)
+    _save_and_close(page)
 
     assert _get_project_config(base_url, project_id) == {"icon": "🔥", "use_worktree": True}
 
@@ -181,8 +184,7 @@ def test_project_settings_base_branch_persists(
     base_input = page.get_by_test_id("project-settings-base-branch")
     expect(base_input).to_be_visible()
     base_input.fill("develop")
-    page.get_by_test_id("project-settings-save").click()
-    expect(page.get_by_test_id("project-settings-save")).to_have_count(0)
+    _save_and_close(page)
 
     # Reopen — the stored config seeds the toggle ON and the branch back.
     _open_project_settings(page, project)
@@ -216,8 +218,7 @@ def test_project_settings_drops_base_branch_when_worktree_off(
 
     # Flip the worktree default OFF and save → config clears to {}.
     page.get_by_test_id("project-settings-worktree").click()
-    page.get_by_test_id("project-settings-save").click()
-    expect(page.get_by_test_id("project-settings-save")).to_have_count(0)
+    _save_and_close(page)
 
     # Reopen — toggle seeds OFF; toggling back on shows a blank base branch.
     _open_project_settings(page, project)

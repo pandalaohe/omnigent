@@ -194,6 +194,7 @@ def create_host_tunnel_router(
     *,
     auth_provider: AuthProvider | None = None,
     on_host_connect: Callable[[str, str | None], Awaitable[None]] | None = None,
+    on_model_catalog_refresh: Callable[[HostConnection], Awaitable[None]] | None = None,
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_runner_exited: RunnerExitedCallback | None = None,
@@ -617,6 +618,16 @@ def create_host_tunnel_router(
                     ),
                     name=f"host-receive:{host_id}",
                 )
+
+                async def refresh_models() -> None:
+                    if on_model_catalog_refresh is not None:
+                        await on_model_catalog_refresh(conn)
+
+                model_catalog_task = (
+                    asyncio.create_task(refresh_models(), name=f"host-model-catalog:{host_id}")
+                    if on_model_catalog_refresh is not None and managed_token is None
+                    else None
+                )
                 account_probe_task: asyncio.Task[None] | None = None
                 if CAP_HARNESS_ACCOUNTS in frame.capabilities and harness_install_enabled(
                     harness_install
@@ -664,6 +675,9 @@ def create_host_tunnel_router(
                             cleanup_tasks.append(conn.recovery_task)
                         if account_probe_task is not None:
                             cleanup_tasks.append(account_probe_task)
+                        if model_catalog_task is not None:
+                            cleanup_tasks.append(model_catalog_task)
+                        cleanup_tasks.extend(conn.model_catalog_refreshes.values())
                         for task in cleanup_tasks:
                             task.cancel()
                         with anyio.move_on_after(
@@ -1107,8 +1121,12 @@ async def _receive_loop(
             continue
 
         if isinstance(frame, HostHarnessAdmissionFrame):
-            conn.harness_admission = (
-                (time.monotonic(), frame.admission) if frame.admission else None
+            received_at = time.monotonic()
+            conn.harness_admission = (received_at, frame.admission) if frame.admission else None
+            conn.codex_relay_route = (
+                (received_at, frame.codex_relay_route)
+                if frame.codex_relay_route is not None
+                else None
             )
             continue
 

@@ -624,6 +624,35 @@ describe("KeyboardShortcutEditor", () => {
     expect(within(actionRow("Start a new session")).getByText("P")).toBeTruthy();
   });
 
+  it("records the annotation Stack comment action without a chat composer conflict", () => {
+    renderEditor();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Stack comment" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Record common shortcut for Stack comment" }),
+    );
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", altKey: true });
+    expect(readKeyboardShortcutPreferences().actions.stackComment?.common).toEqual([
+      { code: "Enter", modifiers: ["alt"] },
+    ]);
+  });
+
+  it("keeps shortcut recording active when changing the recording target", () => {
+    renderExpandedEditor("chats");
+    const stack = screen.getByRole("button", { name: "Record common shortcut for Stack comment" });
+    fireEvent.click(stack);
+    expect(isShortcutRecordingActive()).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Record common shortcut for Send message" }),
+    );
+    expect(isShortcutRecordingActive()).toBe(true);
+    fireEvent.keyDown(window, { key: "j", code: "KeyJ", altKey: true });
+    expect(isShortcutRecordingActive()).toBe(false);
+    expect(readKeyboardShortcutPreferences().actions.sendMessage?.common).toEqual([
+      { code: "KeyJ", modifiers: ["alt"] },
+    ]);
+    expect(readKeyboardShortcutPreferences().actions.stackComment).toBeUndefined();
+  });
+
   it("adds, records, and deletes a platform-specific override", () => {
     renderExpandedEditor();
 

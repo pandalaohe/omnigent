@@ -11,7 +11,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, ConversationStore
+from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
+    PENDING_INPUT_RESPONSE_ID,
+    ConversationStore,
+)
 
 if TYPE_CHECKING:
     from omnigent.server.schemas import ErrorDetail
@@ -199,11 +203,21 @@ async def ensure_turn_recovery_input(store: ConversationStore, conversation: Con
         return
     if await asyncio.to_thread(store.get_item, conversation.id, recovery_id) is not None:
         return
+    pending = await asyncio.to_thread(store.list_pending_inputs, conversation.id)
     if any(
         item.status != "failed"
-        for item in await asyncio.to_thread(store.list_pending_inputs, conversation.id)
+        # The server's own notice leaves turn recovery alone, as when it was accepted.
+        and not (
+            isinstance(item.data, MessageData)
+            and item.data.startup_options is not None
+            and item.data.startup_options.runtime_notice
+        )
+        for item in pending
     ):
         await cancel_turn_recovery(store, conversation.id)
+        return
+    if len(pending) >= MAX_PENDING_INPUTS:
+        # A full queue of the server's notices drains first; the checkpoint stays.
         return
     owner = await asyncio.to_thread(store.get_session_owner, conversation.id, owner_only=True)
     if owner is None and conversation.parent_conversation_id is not None:

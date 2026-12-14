@@ -10,7 +10,13 @@ import {
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
-import { Profiler, type ProfilerOnRenderCallback, type ReactNode, type RefObject } from "react";
+import {
+  Profiler,
+  type ProfilerOnRenderCallback,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+} from "react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
@@ -32,6 +38,7 @@ import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import type * as UsePermissionsModule from "@/hooks/usePermissions";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
+import type * as SpaceRailTabsModule from "@/spaces/ui/SpaceRailTabs";
 import { useCreateTerminal, useTerminals } from "@/hooks/useTerminals";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
@@ -43,6 +50,7 @@ import { type FileNavigationGuard, FileViewerContext } from "./FileViewerContext
 import type { ShellCloseCallbacks } from "./WorkspacePanel";
 import type { ChangedSort } from "./FlatFileList";
 import type { RightRailTab } from "./railTabs";
+import { TerminalFirstContextProvider, type TerminalFirstView } from "./TerminalFirstContext";
 import {
   type DefaultWorkspaceTab,
   writeDefaultWorkspaceTab,
@@ -226,6 +234,23 @@ vi.mock("@/hooks/useAgents", () => ({
   useSessionAgent: vi.fn(() => ({ data: undefined })),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+// Tabs the space rail reports, for the cases that keep a space open; null uses the real hook.
+const spaceRailTabs = vi.hoisted(() => ({
+  value: null as { key: string; label: string }[] | null,
+  // More of the rail's state, for cases that pick which space is selected and shown.
+  state: null as Partial<SpaceRailTabsModule.SpaceRailTabState> | null,
+}));
+vi.mock("@/spaces/ui/SpaceRailTabs", async (importOriginal) => {
+  const actual = await importOriginal<typeof SpaceRailTabsModule>();
+  return {
+    ...actual,
+    useSpaceRailTabState: (...args: Parameters<typeof actual.useSpaceRailTabState>) => {
+      const state = actual.useSpaceRailTabState(...args);
+      const tabs = spaceRailTabs.value === null ? state.tabs : spaceRailTabs.value;
+      return { ...state, tabs, ...spaceRailTabs.state };
+    },
+  };
+});
 // A side chat's pane is covered by its own suite; the stub just names its child.
 vi.mock("@/components/chat/SideChatPane", () => ({
   SideChatPane: ({
@@ -365,6 +390,7 @@ function renderWorkspace(
     animateVisibility?: boolean;
     resizing?: boolean;
     inert?: boolean;
+    masked?: boolean;
     mobileSideChatsOpen?: boolean;
     mobileFileTarget?: HTMLElement | null;
     onCommit?: ProfilerOnRenderCallback;
@@ -375,6 +401,8 @@ function renderWorkspace(
     registerNavigationGuard?: (guard: FileNavigationGuard) => () => void;
     permissionLevel?: number | null;
     rootSessionId?: string | null;
+    /** The main session's Chat/Terminal choice; omitted means not terminal-first. */
+    mainView?: TerminalFirstView;
     /** Stands in for the mounted viewer's unsaved-edits check. */
     fileGuard?: FileNavigationGuard;
     reportTabShortcutOnly?: boolean;
@@ -402,64 +430,79 @@ function renderWorkspace(
     initialOverrides.queryClient ??
     new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const panel = () => (
-    <TooltipProvider delayDuration={0}>
-      <WorkspacePanel
-        conversationId={overrides.conversationId ?? "conv_ws"}
-        contained={overrides.contained}
-        keyboardTarget={overrides.keyboardTarget}
-        width={overrides.width ?? 360}
-        open={overrides.open}
-        animateVisibility={overrides.animateVisibility}
-        resizing={overrides.resizing}
-        inert={overrides.inert}
-        handleProps={{
-          tabIndex: 0,
-          role: "separator",
-          "aria-label": "Resize panel",
-          onMouseDown: vi.fn(),
-          onKeyDown: vi.fn(),
-        }}
-        rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
-        onRightRailTabChange={onRightRailTabChange}
-        openPanels={overrides.openPanels ?? []}
-        onClosePanel={onClosePanel}
-        showFilesPanel={overrides.showFilesPanel ?? true}
-        showContentSearch={overrides.showContentSearch}
-        showGithubTab={overrides.showGithubTab ?? false}
-        showBrowserTab={overrides.showBrowserTab ?? false}
-        onBrowserTabOpened={onBrowserTabOpened}
-        onTabShortcut={onTabShortcut}
-        onReveal={onReveal}
-        changedCount={overrides.changedCount ?? 0}
-        subagentsWorking={0}
-        agentCount={1}
-        rootSessionId={overrides.rootSessionId ?? null}
-        selectedFilePath={overrides.selectedFilePath ?? null}
-        mobileFileTarget={overrides.mobileFileTarget}
-        openFiles={overrides.openFiles ?? []}
-        openFileViewer={openFileViewer}
-        onCloseFile={onCloseFile}
-        onShowScopeView={vi.fn()}
-        onCommentsOpenChange={vi.fn()}
-        openTerminalTab={openTerminalTab}
-        openTerminals={overrides.openTerminals ?? []}
-        selectedTerminalKey={overrides.selectedTerminalKey ?? null}
-        onCloseTerminal={onCloseTerminal}
-        onCloseTerminals={onCloseTerminals}
-        maximized={overrides.maximized ?? false}
-        onToggleMaximized={onToggleMaximized}
-        permissionLevel={overrides.permissionLevel ?? null}
-        filesPanelSort={"recent" as ChangedSort}
-        onSortChange={vi.fn()}
-        filesPanelShowHidden={false}
-        onShowHiddenChange={vi.fn()}
-        liveness={overrides.liveness}
-        pending={overrides.pending}
-        mobileSideChatsOpen={overrides.mobileSideChatsOpen}
-        onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
-        onContentChange={overrides.onContentChange}
-      />
-    </TooltipProvider>
+    <TerminalFirstContextProvider
+      value={{
+        isClaudeNative: false,
+        isNativeWrapper: overrides.mainView !== undefined,
+        isTerminalFirst: overrides.mainView !== undefined,
+        isShellView: false,
+        view: overrides.mainView ?? "chat",
+        terminalViewKey: null,
+        setView: vi.fn(),
+        terminalsAvailable: overrides.mainView !== undefined,
+        terminalStartingUp: false,
+      }}
+    >
+      <TooltipProvider delayDuration={0}>
+        <WorkspacePanel
+          conversationId={overrides.conversationId ?? "conv_ws"}
+          contained={overrides.contained}
+          keyboardTarget={overrides.keyboardTarget}
+          width={overrides.width ?? 360}
+          open={overrides.open}
+          animateVisibility={overrides.animateVisibility}
+          resizing={overrides.resizing}
+          inert={overrides.inert}
+          masked={overrides.masked}
+          handleProps={{
+            tabIndex: 0,
+            role: "separator",
+            "aria-label": "Resize panel",
+            onMouseDown: vi.fn(),
+            onKeyDown: vi.fn(),
+          }}
+          rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
+          onRightRailTabChange={onRightRailTabChange}
+          openPanels={overrides.openPanels ?? []}
+          onClosePanel={onClosePanel}
+          showFilesPanel={overrides.showFilesPanel ?? true}
+          showContentSearch={overrides.showContentSearch}
+          showGithubTab={overrides.showGithubTab ?? false}
+          showBrowserTab={overrides.showBrowserTab ?? false}
+          onBrowserTabOpened={onBrowserTabOpened}
+          onTabShortcut={onTabShortcut}
+          onReveal={onReveal}
+          changedCount={overrides.changedCount ?? 0}
+          subagentsWorking={0}
+          agentCount={1}
+          rootSessionId={overrides.rootSessionId ?? null}
+          selectedFilePath={overrides.selectedFilePath ?? null}
+          mobileFileTarget={overrides.mobileFileTarget}
+          openFiles={overrides.openFiles ?? []}
+          openFileViewer={openFileViewer}
+          onCloseFile={onCloseFile}
+          onShowScopeView={vi.fn()}
+          onCommentsOpenChange={vi.fn()}
+          openTerminalTab={openTerminalTab}
+          openTerminals={overrides.openTerminals ?? []}
+          selectedTerminalKey={overrides.selectedTerminalKey ?? null}
+          onCloseTerminal={onCloseTerminal}
+          onCloseTerminals={onCloseTerminals}
+          maximized={overrides.maximized ?? false}
+          onToggleMaximized={onToggleMaximized}
+          permissionLevel={overrides.permissionLevel ?? null}
+          filesPanelSort={"recent" as ChangedSort}
+          onSortChange={vi.fn()}
+          filesPanelShowHidden={false}
+          onShowHiddenChange={vi.fn()}
+          liveness={overrides.liveness}
+          pending={overrides.pending}
+          mobileSideChatsOpen={overrides.mobileSideChatsOpen}
+          onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
+          onContentChange={overrides.onContentChange}
+        />
+      </TooltipProvider>
+    </TerminalFirstContextProvider>
   );
   const tree = () =>
     initialOverrides.onCommit ? (
@@ -593,6 +636,33 @@ describe("WorkspacePanel beside floating panes", () => {
   });
 });
 
+describe("WorkspacePanel warm-switch mask", () => {
+  it("parks rail focus on the placeholder while masked and restores it when the mask lifts", () => {
+    const { rerender } = renderWorkspace({ open: true, rightRailTab: "files" });
+    const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
+    const inner = rail.querySelector<HTMLElement>("[data-workspace-panel-inner]")!;
+    const strip = inner.querySelector<HTMLElement>(".workspace-tab-strip")!;
+    act(() => strip.focus());
+    expect(document.activeElement).toBe(strip);
+    expect(inner).not.toHaveClass("[content-visibility:hidden]");
+
+    rerender({ masked: true });
+
+    expect(inner).toHaveClass("[content-visibility:hidden]");
+    const placeholder = screen.getByText("Loading workspace…").parentElement!;
+    expect(placeholder).toHaveAttribute("role", "status");
+    expect(document.activeElement).toBe(placeholder);
+
+    rerender({ masked: false });
+
+    expect(inner).not.toHaveClass("[content-visibility:hidden]");
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+    // Focus went back into the rail rather than falling to the page body.
+    expect(rail.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});
+
 describe("WorkspacePanel surface presentation", () => {
   it("offers unpinned pages in + without requiring shell or browser support", () => {
     bindWorkspaceTabNumbers();
@@ -709,6 +779,103 @@ describe("WorkspacePanel surface presentation", () => {
     rerender({ openFiles: [], openTerminals: ["terminal:zsh"], selectedFilePath: null });
     rerender({ openFiles: [], openTerminals: [], selectedFilePath: null });
     expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+  });
+
+  it("keeps the rail when the user closes the last file but a space is still open", () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    spaceRailTabs.value = [{ key: "space:g1", label: "Board" }];
+    try {
+      const { rerender } = renderWorkspace({
+        selectedFilePath: "README.md",
+        openFiles: ["README.md"],
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+      rerender({ openFiles: [], selectedFilePath: null });
+    } finally {
+      spaceRailTabs.value = null;
+    }
+  });
+
+  it("closes spaces with Close all tabs, and keeps the rail open when the last space closes", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const close = vi.fn();
+    const tabs = [{ key: "space:g1", label: "Board" }];
+    spaceRailTabs.state = { tabs, canClose: true, close };
+    try {
+      const { rerender, onRightRailTabChange } = renderWorkspace({
+        selectedFilePath: "README.md",
+        openFiles: ["README.md"],
+      });
+      fireEvent.contextMenu(screen.getByTitle("README.md"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+      expect(close).toHaveBeenCalledWith("space:g1");
+      spaceRailTabs.state = { tabs: [], canClose: true, close };
+      rerender({ openFiles: [], selectedFilePath: null });
+      expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+
+      // A lone space closed with its close button keeps the rail and returns to Files too.
+      onRightRailTabChange.mockClear();
+      close.mockClear();
+      spaceRailTabs.state = { tabs, canClose: true, close, selected: "space:g1" };
+      rerender({ rightRailTab: "space" });
+      fireEvent.click(screen.getByRole("button", { name: "Hide from this session" }));
+      expect(close).toHaveBeenCalledWith("space:g1");
+      spaceRailTabs.state = { tabs: [], canClose: true, close, selected: null };
+      rerender({});
+      expect(onRightRailTabChange).toHaveBeenCalledWith("files", {
+        explicit: false,
+        fixed: true,
+      });
+    } finally {
+      spaceRailTabs.state = null;
+    }
+  });
+
+  it("runs a space once: in the rail on a desktop, only in its drawer on a phone", () => {
+    let mounted = 0;
+    function CountedSpace() {
+      useEffect(() => {
+        mounted += 1;
+        return () => {
+          mounted -= 1;
+        };
+      }, []);
+      return <div data-testid="counted-space" />;
+    }
+    const rail = (mobileOpen: boolean) => ({
+      tabs: [{ key: "space:g1", label: "Board" }],
+      selected: "space:g1",
+      loading: false,
+      mobileOpen,
+      render: () => <CountedSpace />,
+    });
+    spaceRailTabs.state = rail(false);
+    try {
+      const { rerender } = renderWorkspace({
+        rightRailTab: "space",
+        openFiles: [],
+        selectedFilePath: null,
+      });
+      expect(mounted).toBe(1);
+
+      // On a phone the hidden rail keeps the selection but not a second runtime.
+      isMobileMock.mockReturnValue(true);
+      rerender({});
+      expect(mounted).toBe(0);
+      spaceRailTabs.state = rail(true);
+      rerender({});
+      expect(mounted).toBe(1);
+      spaceRailTabs.state = rail(false);
+      rerender({});
+      expect(mounted).toBe(0);
+
+      // Back on a desktop, the selected space shows in the rail again.
+      isMobileMock.mockReturnValue(false);
+      rerender({});
+      expect(mounted).toBe(1);
+    } finally {
+      spaceRailTabs.state = null;
+    }
   });
 
   it("keeps the rail open on mixed Close all tabs with a deferred or collapsed-origin browser tab", async () => {
@@ -986,6 +1153,35 @@ describe("WorkspacePanel surface presentation", () => {
 
     expect(screen.getByRole("tab", { name: "Archive Library" })).toBeInTheDocument();
     expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+  });
+
+  it("gives the Archive Library the whole panel, with no Files panel above it", () => {
+    const { rerender } = renderWorkspace({ rightRailTab: "files" });
+    expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+
+    rerender({ rightRailTab: "archive" });
+    expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+    // Only one scope view owns the content slot; the Files tree would
+    // otherwise stack above the archive and halve the column.
+    expect(screen.queryByTestId("files-panel-stub")).toBeNull();
+
+    rerender({ rightRailTab: "files" });
+    expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+    expect(screen.queryByTestId("archive-library-rail-stub")).toBeNull();
+  });
+
+  it("returns to the Archive Library after closing a file opened from it", () => {
+    const { rerender } = renderWorkspace({ rightRailTab: "archive", openFiles: ["notes.md"] });
+    expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+
+    rerender({ rightRailTab: "archive", openFiles: ["notes.md"], selectedFilePath: "notes.md" });
+    expect(screen.getByTestId("file-viewer-stub")).toHaveTextContent("notes.md");
+    expect(screen.queryByTestId("files-panel-stub")).toBeNull();
+    expect(screen.queryByTestId("archive-library-rail-stub")).toBeNull();
+
+    rerender({ rightRailTab: "archive", openFiles: ["notes.md"], selectedFilePath: null });
+    expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+    expect(screen.queryByTestId("files-panel-stub")).toBeNull();
   });
 
   it("presents the fixed pane tabs as compact icon controls with accessible labels", () => {
@@ -2993,6 +3189,58 @@ describe("WorkspacePanel mobile side chats", () => {
 
     expect(screen.queryByTestId("side-chats-panel-drawer")).toBeNull();
     expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_side_b");
+  });
+});
+
+describe("WorkspacePanel side chat view mode", () => {
+  const agentTerminal = {
+    id: "terminal_claude_main",
+    name: "main",
+    session: "claude",
+    running: true,
+  };
+  beforeEach(() => {
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: ["conv_side"],
+      selectedSideChatId: "conv_side",
+    });
+    useTerminalsMock.mockImplementation((sessionId) => ({
+      terminals: sessionId === "conv_side" ? [agentTerminal] : [],
+      isLoading: false,
+      error: null,
+    }));
+  });
+
+  it("shows the side chat's own terminal while the main session is in Terminal view", async () => {
+    const { rerender } = renderWorkspace({ rightRailTab: "sidechat", mainView: "terminal" });
+
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent(
+      "terminal_claude_main",
+    );
+    // The chat stays mounted behind the terminal so its drafts and queue survive.
+    const chat = screen.getByTestId("side-chat-pane-stub").parentElement!;
+    expect(chat).toHaveClass("hidden");
+    expect(chat).toHaveAttribute("inert");
+
+    rerender({ mainView: "chat" });
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.getByTestId("side-chat-pane-stub").parentElement).not.toHaveClass("hidden");
+    expect(screen.getByTestId("side-chat-pane-stub").parentElement).not.toHaveAttribute("inert");
+  });
+
+  it.each([
+    ["the main session is not terminal-first", undefined, "conv_side"],
+    ["the side chat has no agent terminal", "terminal" as const, "conv_other_side"],
+  ])("keeps the chat when %s", (_case, mainView, childId) => {
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: [childId],
+      selectedSideChatId: childId,
+    });
+    renderWorkspace({ rightRailTab: "sidechat", mainView });
+
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent(childId);
+    expect(screen.getByTestId("side-chat-pane-stub").parentElement).not.toHaveClass("hidden");
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
   });
 });
 

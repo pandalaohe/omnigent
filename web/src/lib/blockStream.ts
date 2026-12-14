@@ -719,6 +719,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       adoptResponseIdIfUnset(state, event.responseId);
       yield {
         type: "terminal_command",
+        submission: event.submission,
         ctx: ctx(state, event.itemId || null, event.responseId || null),
         kind: event.kind,
         input: event.input,
@@ -976,6 +977,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         response: null,
         askUserQuestion: event.askUserQuestion,
         ...(event.journalStep ? { journalStep: event.journalStep } : {}),
+        ...(event.journalEntryId ? { journalEntryId: event.journalEntryId } : {}),
         exitPlanMode: event.exitPlanMode,
         fileEdit: event.fileEdit,
         codexCommand: event.codexCommand,

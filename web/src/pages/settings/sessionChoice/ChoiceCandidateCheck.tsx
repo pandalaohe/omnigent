@@ -1,8 +1,9 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
-import { Input } from "@/components/ui/input";
+import { CatalogModelField } from "@/components/CatalogModelField";
 import type { Host } from "@/hooks/useHosts";
+import { formatPoolQuotaRecoveryText } from "@/lib/poolRecoveryText";
 import { CHOICE_SELECT } from "./ChoiceLinkEditor";
 import {
   choiceRequest,
@@ -11,6 +12,8 @@ import {
 } from "./sessionChoiceData";
 import type { ChoiceAgent } from "./sessionChoiceEdits";
 import { choiceMaxRunningErrors, limitRuleErrors } from "./choiceLimitEdits";
+import { SESSION_CHOICE_ENTRY } from "../search/catalog/general";
+import { SettingsOwner } from "../search/settingsOwnership";
 
 const FIELD_LABELS: Record<string, string> = {
   maxRunning: "Max running",
@@ -167,17 +170,22 @@ export function ChoiceCandidateCheck({
               </select>
             )}
           </label>
-          <label className="grid min-w-0 gap-1 text-sm">
-            Preview model
-            <Input
-              value={model}
-              placeholder="Use resolved default"
-              onChange={(e) => {
-                setModel(e.target.value);
-                setError(null);
-              }}
-            />
-          </label>
+          <div className="grid min-w-0 gap-1 text-sm">
+            <span>Preview model</span>
+            <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="refreshModel">
+              <CatalogModelField
+                hostId={targetHost || null}
+                harness={agents.find((item) => item.id === agent)?.harness ?? ""}
+                label="Preview model"
+                value={model || null}
+                defaultLabel="Use resolved default"
+                onChange={(next) => {
+                  setModel(next ?? "");
+                  setError(null);
+                }}
+              />
+            </SettingsOwner>
+          </div>
         </div>
         <Button
           variant="outline"
@@ -203,14 +211,26 @@ export function ChoiceCandidateCheck({
           <div className="space-y-2 text-sm">
             <p role="status" className="break-words">
               {data.candidate.model} ·{" "}
-              {data.check.state === "passes_checks"
-                ? "Passes current checks"
-                : data.check.state === "blocked"
-                  ? "Blocked"
-                  : "Unknown"}
-              {data.check.reason
-                ? ` · ${data.check.reason === "paused" ? "Paused (maxRunning is 0)" : data.check.reason}`
-                : ""}
+              {data.check.state === "blocked" &&
+              (data.check.reason === "pool_unavailable" ||
+                data.check.clearsAt != null ||
+                data.check.message != null)
+                ? formatPoolQuotaRecoveryText({
+                    pool: data.check.pool,
+                    clearsAt: data.check.clearsAt,
+                    recoveryAccount: data.check.recoveryAccount,
+                  })
+                : `${
+                    data.check.state === "passes_checks"
+                      ? "Passes current checks"
+                      : data.check.state === "blocked"
+                        ? "Blocked"
+                        : "Unknown"
+                  }${
+                    data.check.reason
+                      ? ` · ${data.check.reason === "paused" ? "Paused (maxRunning is 0)" : data.check.reason}`
+                      : ""
+                  }`}
             </p>
             <p className="text-muted-foreground">
               {data.policyActive

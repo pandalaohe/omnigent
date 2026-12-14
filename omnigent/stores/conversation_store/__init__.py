@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import (
     Agent,
@@ -29,6 +29,7 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
+STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
@@ -43,6 +44,9 @@ class ConversationSearchHit(ConversationItem):
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
+
+_UsageUpdateResult = TypeVar("_UsageUpdateResult")
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -134,6 +138,44 @@ class LabelGroupChange:
 DeletionClaimResult = Literal["claimed", "locked", "busy", "not_found"]
 ArchiveLockWriteResult = Literal["updated", "busy", "not_found"]
 ArchiveCloseClaimResult = Literal["claimed", "stale", "busy", "not_found"]
+# Why an idle auto-archive attempt left a session alone. ``archived`` is the
+# only success; every other value is the protection that won.
+IdleArchiveOutcome = Literal[
+    "archived",
+    "not_found",
+    "already_archived",
+    "not_idle",
+    "busy",
+    "pending_prompt",
+    "scheduled_or_timer",
+    "keep_warm",
+    "pinned",
+    "active_descendant",
+]
+# Reserved label that opts a session out of idle auto-archive permanently, for
+# a session its owner wants kept although nobody pinned it.
+RETAIN_LABEL_KEY = "omnigent.retain"
+
+
+@dataclass(frozen=True)
+class IdleArchiveCandidate:
+    """One unarchived session old enough for the idle auto-archive sweep."""
+
+    id: str
+    title: str
+    parent_conversation_id: str | None
+    root_conversation_id: str
+    updated_at: int
+    # Whether this row's parent (or, for a root, nothing) is already archived:
+    # the orphans no sidebar view can reach.
+    parent_archived: bool
+
+    @property
+    def tier(self) -> Literal["top_level", "child"]:
+        """Which auto-archive window governs this row."""
+        return "child" if self.parent_conversation_id is not None else "top_level"
+
+
 SubtreeCancelOpState = Literal["active", "completed", "partial"]
 SubtreeCancelTargetState = Literal[
     "pending",
@@ -356,6 +398,16 @@ def muted_label_key(user_id: str | None) -> str:
     return _scoped_pin_key(MUTED_LABEL_KEY + ".", user_id)
 
 
+def muted_labels(user_id: str | None) -> dict[str, str]:
+    """
+    The label that mutes a new session for ``user_id``, valued as the web client writes it.
+
+    :param user_id: The user to mute it for, as in :func:`muted_label_key`.
+    :returns: ``{"omnigent.muted.<suffix>": "1"}``.
+    """
+    return {muted_label_key(user_id): "1"}
+
+
 # Epoch-SECONDS time a session was archived, written on archive and deleted on
 # unarchive. A label rather than a ``conversations`` column, so ageing out old
 # archived sessions needs no schema migration; readers fall back to
@@ -432,6 +484,7 @@ CONTINUED_TO_LABEL_KEY = "omnigent.continued_to"
 # from any create body instead of letting a copy read as a fresh fact.
 SUCCEEDED_BY_LABEL_KEY = "omnigent.succeeded_by"
 SUCCEEDS_LABEL_KEY = "omnigent.succeeds"
+SUCCESSION_PARENT_HISTORY_LABEL_KEY = "omnigent.succession_parent_history"
 HANDOVER_ITEM_LABEL_KEY = "omnigent.handover_item"
 ROTATE_REQUESTED_LABEL_KEY = "omnigent.rotate_requested"
 ROTATION_SUCCESSOR_LABEL_KEY = "omnigent.rotation_successor"
@@ -464,6 +517,7 @@ SUCCESSION_OPERATION_LABEL_KEYS = frozenset(
     {
         SUCCEEDED_BY_LABEL_KEY,
         SUCCEEDS_LABEL_KEY,
+        SUCCESSION_PARENT_HISTORY_LABEL_KEY,
         HANDOVER_ITEM_LABEL_KEY,
         ROTATE_REQUESTED_LABEL_KEY,
         ROTATION_SUCCESSOR_LABEL_KEY,
@@ -603,12 +657,25 @@ def drop_server_secret_labels(labels: dict[str, str]) -> dict[str, str]:
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
+SCHEDULED_TASK_PLACEMENT_LABEL_KEY = "omnigent.scheduled_task_placement"
 SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_source_sha256"
 # Server-owned: the automation run this session serves, set before each run's
 # prompt is sent. Journal entries the session records are attributed to it.
 SCHEDULED_TASK_RUN_LABEL_KEY = "omnigent.scheduled_task_run"
 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
+# Server-owned: the session's current loop, shared by all editors.
+LOOP_TIMER_LABEL_PREFIX = "omnigent.loop_timer."
+LOOP_TIMER_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "current"
+# Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
+# arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
+LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
+
+
+class LoopSessionSupersededError(Exception):
+    """The source no longer accepts a new loop."""
+
+
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
 
@@ -624,6 +691,12 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Server-owned: the project identity a session was started as. Forks don't copy it.
+PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
+# Server-owned: creation has reserved the role but can still roll back.
+PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+# Server-owned approval provenance, inherited independently of identity binding.
+ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -711,6 +784,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
@@ -1127,6 +1201,8 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    project_usage_store: "UsageProjectRollupStore | None" = None
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
@@ -1165,6 +1241,15 @@ class ConversationStore(ABC):
         expected_receipt_deadline: float | Literal["unset"] | None = None,
     ) -> bool:
         """Change delivery state, optionally fencing it by labels or a receipt deadline."""
+        raise NotImplementedError
+
+    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+        """Atomically settle the startup label against current pending rows.
+
+        With *cancel*, delete unsent inputs and retain cancellation for submitted
+        inputs. Serialize with input claims, appends, and other settlement calls.
+        Return the submitted input IDs that remain after settlement.
+        """
         raise NotImplementedError
 
     supports_session_recovery = False
@@ -1340,12 +1425,15 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation, or ``None`` if it does not exist.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -1438,7 +1526,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_conversations(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+    def get_conversations(
+        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, Conversation]:
         """
         Fetch a batch of conversations by id in a single round-trip.
 
@@ -1453,6 +1543,7 @@ class ConversationStore(ABC):
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated. Empty input returns an empty map without
             touching the database.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}``. Ids that
             don't resolve to a row are omitted (the caller decides
             whether a missing id is an error), so the result may be
@@ -1508,7 +1599,7 @@ class ConversationStore(ABC):
         ...
 
     def count_counted_children(self, parent_conversation_id: str) -> int:
-        """Count open, unnamed direct children of one session.
+        """Count open, unnamed direct children outside scheduled extra slots.
 
         This fallback keeps alternate store implementations compatible.
         """
@@ -1516,7 +1607,10 @@ class ConversationStore(ABC):
             parent_conversation_id, []
         )
         return sum(
-            child is not None and not child.archived and child.sub_agent_name is None
+            child is not None
+            and not child.archived
+            and child.sub_agent_name is None
+            and child.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) != "under_lead"
             for child in self.get_conversations(ids).values()
         )
 
@@ -1581,6 +1675,11 @@ class ConversationStore(ABC):
         """
         ...
 
+    def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
+        """The exclusive transcript position after an observed item, or None if absent."""
+        del conversation_id, item_id
+        return None
+
     @abstractmethod
     def list_items(
         self,
@@ -1591,6 +1690,7 @@ class ConversationStore(ABC):
         order: str = "asc",
         type: str | None = None,
         *,
+        before_position: int | None = None,
         response_id: str | None = None,
     ) -> PagedList[ConversationItem]:
         """
@@ -1614,6 +1714,7 @@ class ConversationStore(ABC):
         :param type: Optional item type filter. When provided, only items
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
+        :param before_position: Exclusive transcript position bound captured by a turn event.
         :param response_id: Restrict items to this turn when provided.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
@@ -1748,6 +1849,8 @@ class ConversationStore(ABC):
         title: str | None = None,
         exclude_labels: Mapping[str, Sequence[str]] | None = None,
         touched_label_key: str | None = None,
+        project_id: str | None = None,
+        has_child_history: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1894,6 +1997,9 @@ class ConversationStore(ABC):
             raised when ``accessible_by``/``owned_by`` is set and that user
             has no grant on the cursor conversation, so a cursor can't
             reveal where an ungranted session sorts.
+        :param project_id: Require exact first-class project membership.
+        :param has_child_history: Require a direct child (including archived children)
+            or a predecessor that had children.
         :raises ValueError: If ``touched_label_key`` is set together with
             ``after`` or ``before``.
         """
@@ -2309,6 +2415,106 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def list_workspace_ids_with_unarchived_before(self, *, updated_before: int) -> list[int]:
+        """Return every workspace id holding an unarchived conversation idle before a cutoff.
+
+        Privileged cross-workspace scan for the idle auto-archive sweep, which
+        runs in the lifespan's default workspace and must reach every tenant
+        partition. Served by ``ix_conversations_archived_updated``; ids are
+        ordered so a sweep is deterministic.
+
+        :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
+        :returns: Workspace ids in ascending order.
+        """
+        ...
+
+    @abstractmethod
+    def list_idle_archive_candidates(
+        self,
+        *,
+        updated_before: int,
+        tier: Literal["top_level", "child"],
+        limit: int,
+        after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
+    ) -> list[IdleArchiveCandidate]:
+        """Page unarchived sessions of one tier idle before a cutoff, oldest first.
+
+        The scan seeks ``ix_conversations_archived_updated`` in
+        ``(updated_at, id)`` order, so its cost is proportional to the idle
+        rows it walks and never to the size of the conversations table.
+
+        :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
+        :param tier: ``top_level`` (no parent) or ``child`` rows only.
+        :param limit: Page size.
+        :param after: Keyset cursor ``(updated_at, id)`` of the previous page.
+        :param with_parent_state: Also report whether each row's parent is
+            archived; the preview and dry run ask for it, the sweep does not.
+        :returns: Candidate rows in ascending ``(updated_at, id)`` order.
+        """
+        ...
+
+    @abstractmethod
+    def idle_archive_blockers(
+        self, session_ids: Sequence[str], *, idle_before: int, now: int
+    ) -> dict[str, IdleArchiveOutcome]:
+        """Classify already-scanned candidates by their database-visible protection.
+
+        Read-only bulk form of the checks :meth:`archive_conversation_if_idle`
+        applies under lock, for the preview: a session absent from the result is
+        unclassified (it still needs the descendant check and the in-memory
+        checks).
+
+        :param session_ids: Candidate ids from :meth:`list_idle_archive_candidates`.
+        :param idle_before: Cutoff the rows were scanned with.
+        :param now: Epoch seconds to compare pending wake times against.
+        :returns: Reason per protected session id.
+        """
+        ...
+
+    @abstractmethod
+    def idle_archive_parent_ids(self, session_ids: Sequence[str]) -> set[str]:
+        """Return which of *session_ids* still have a non-archived child.
+
+        Bulk form of the sweep's subtree check for the preview and the dry run:
+        a session listed here is skipped this pass because archiving it would
+        hide a live descendant. :meth:`archive_conversation_if_idle` still
+        rechecks the whole subtree under lock before it writes.
+
+        :param session_ids: Candidate ids.
+        :returns: The subset that has at least one unarchived child.
+        """
+        ...
+
+    @abstractmethod
+    def archive_conversation_if_idle(
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        now: int | None = None,
+        provenance: Mapping[str, str] | None = None,
+    ) -> IdleArchiveOutcome:
+        """Archive one idle session, or return the protection that kept it.
+
+        Rechecks every exclusion inside the write transaction (metadata row
+        first, then the conversation row, in the store's usual lock order), so a
+        message, pin, scheduled-task bind or child starting between the sweep's
+        read and this call wins. The transition matches an ordinary archive:
+        ``archived``/``archived_at``/``archive_revision`` move, the archive
+        timestamp label is written, the artifact link is revoked, and the
+        caller's ``provenance`` labels land in the same commit. No teardown is
+        requested: worktrees, CLIs and pins are never touched.
+
+        :param conversation_id: Session to archive.
+        :param idle_before: Epoch seconds the row's ``updated_at`` must be below.
+        :param now: Archive timestamp, default: the current epoch second.
+        :param provenance: Extra labels to write with the transition.
+        :returns: ``archived``, or the reason it was left alone.
+        """
+        ...
+
+    @abstractmethod
     def claim_archive_close(
         self,
         conversation_id: str,
@@ -2707,6 +2913,26 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        """
+        Read only the named labels of a conversation.
+
+        For callers that check a few fixed keys: the read is bounded by *keys*
+        however many labels the conversation carries. This default loads the
+        conversation; SQL stores override it to select just those rows.
+
+        :param conversation_id: The conversation to read, e.g. ``"conv_abc123"``.
+        :param keys: The exact label keys wanted, e.g.
+            ``("omnigent.scheduled_task_run",)``.
+        :returns: The labels among *keys* that are set, e.g.
+            ``{"omnigent.scheduled_task_run": "run_abc"}``; empty for a missing
+            conversation.
+        """
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            return {}
+        return {key: conversation.labels[key] for key in keys if key in conversation.labels}
+
     def replace_label_if(
         self,
         conversation_id: str,
@@ -2741,6 +2967,14 @@ class ConversationStore(ABC):
             self.set_labels(conversation_id, {key: value})
         return True
 
+    def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
+        """Record a loop and return the previous timer ID. Concurrent stores must serialize
+        this change with supersession and stop on the same source.
+        """
+        if self.get_labels(conversation_id, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)):
+            raise LoopSessionSupersededError
+        return self.swap_label(conversation_id, LOOP_TIMER_LABEL_KEY, timer_id)
+
     def swap_label(self, conversation_id: str, key: str, value: str) -> str | None:
         """
         Set one label and return the value it replaced.
@@ -2755,8 +2989,7 @@ class ConversationStore(ABC):
         :raises RuntimeError: If other writers kept changing the label.
         """
         for _ in range(_LABEL_SWAP_ATTEMPTS):
-            conversation = self.get_conversation(conversation_id)
-            previous = conversation.labels.get(key) if conversation is not None else None
+            previous = self.get_labels(conversation_id, (key,)).get(key)
             if self.replace_label_if(conversation_id, key, expected=previous, value=value):
                 return previous
         raise RuntimeError(f"label {key!r} on {conversation_id!r} kept changing")
@@ -2985,6 +3218,40 @@ class ConversationStore(ABC):
         """
         ...
 
+    def increment_session_usage_with_project(
+        self,
+        conversation_id: str,
+        delta: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """Increment ``session_usage`` and return the conversation's own ``project_id``.
+
+        Row-level transactional atomicity is provided by
+        :class:`SqlAlchemyConversationStore`; this default fallback is for
+        in-memory test doubles only.
+        """
+        updated = self.increment_session_usage(conversation_id, delta)
+        conv = self.get_conversation(conversation_id)
+        return updated, (conv.project_id if conv is not None else None)
+
+    def update_session_usage_atomic(
+        self,
+        conversation_id: str,
+        updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
+    ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+        """Transform ``session_usage`` and return the conversation's own ``project_id``.
+
+        Row-level transactional atomicity (``SELECT ... FOR UPDATE`` /
+        ``BEGIN IMMEDIATE``) is provided by :class:`SqlAlchemyConversationStore`;
+        this default fallback is for in-memory test doubles only.
+        """
+        conv = self.get_conversation(conversation_id)
+        if conv is None:
+            return None
+        current = dict(conv.session_usage) if conv.session_usage else {}
+        updated, extra = updater(current)
+        self.set_session_usage(conversation_id, updated)
+        return updated, conv.project_id, extra
+
     @abstractmethod
     def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:
         """
@@ -3043,12 +3310,16 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def list_daily_costs(self, user_id: str, since_day_utc: str) -> list[tuple[str, float]]:
+    def list_daily_costs(
+        self, user_id: str, since_day_utc: str, through_day_utc: str | None = None
+    ) -> list[tuple[str, float]]:
         """
         Return per-day cost rows for a user from ``since_day_utc`` onward.
 
         :param user_id: The user to read, e.g. ``"alice@example.com"``.
         :param since_day_utc: Inclusive lower-bound UTC day as ``"YYYY-MM-DD"``.
+        :param through_day_utc: Inclusive upper-bound UTC day, or ``None`` for
+            every recorded day at or after the lower bound.
         :returns: List of ``(day_utc, cost_usd)`` tuples, ascending by day.
             Days with no spend are omitted.
         """
@@ -3522,8 +3793,15 @@ class ConversationStore(ABC):
         worktree: str | None = None,
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
+        expected_runner_id: str | None = None,
     ) -> ProfileHostBinding:
-        """Bind host/profile; stale replacement requires the expected binding on the same host."""
+        """
+        Bind host/profile; stale replacement requires the expected binding on the same host.
+
+        :param expected_runner_id: Bind only while the session's runner is still this
+            one (a sandbox launch's claim) and it has no other host, even a deleted one.
+        :raises ValueError: If the binding no longer matches what the caller expected.
+        """
         raise NotImplementedError
 
     def rollback_profiled_host(
@@ -3614,9 +3892,13 @@ class ConversationStore(ABC):
     def list_conversations_by_runner_id(
         self,
         runner_id: str,
+        *,
+        limit: int | None = None,
+        after: str | None = None,
+        label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
         """
-        Return all conversations bound to the given ``runner_id``.
+        Return the conversations bound to the given ``runner_id``.
 
         Used by the runner tunnel's connect/disconnect callbacks to
         find the sessions pinned to a specific runner. Implementations
@@ -3628,6 +3910,10 @@ class ConversationStore(ABC):
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
+        :param limit: The maximum number of conversations to return, taking the first
+            ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+        :param after: Exclusive session-id cursor for bounded recovery scans.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
         """

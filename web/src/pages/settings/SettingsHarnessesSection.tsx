@@ -648,13 +648,9 @@ function HarnessDetail({
   const header = (
     <header className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {detail ? (
-          <SettingsOwner entry={detail} part="back">
-            <BackButton label="Agents" to="/settings/agents" className="mb-0" />
-          </SettingsOwner>
-        ) : (
+        <SettingsOwner entry={detail ?? HARNESS_DETAIL_OTHER_ENTRY} part="back">
           <BackButton label="Agents" to="/settings/agents" className="mb-0" />
-        )}
+        </SettingsOwner>
         {hostSwitcher}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
@@ -799,6 +795,7 @@ function HarnessDetail({
         {header}
         <div className="mt-4 flex flex-col gap-4">
           <HarnessAgentPreferences
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
             harness={entry.harness}
             agentId={entry.agentId}
             name={entry.agentName}
@@ -831,8 +828,16 @@ function HarnessDetail({
           {terminalAccessCard}
         </div>
         <div className="flex min-w-0 flex-col gap-4">
-          <AgentSettingsFolder host={host} harness={entry.harness} />
-          <AgentModelList host={host} harness={entry.harness} />
+          <AgentSettingsFolder
+            host={host}
+            harness={entry.harness}
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
+          />
+          <AgentModelList
+            host={host}
+            harness={entry.harness}
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
+          />
         </div>
       </div>
       {host.status === "online" ? (
@@ -844,34 +849,6 @@ function HarnessDetail({
       )}
     </div>
   );
-  const sectionTriggers = (
-    <>
-      <TabsTrigger
-        value="limits"
-        className="flex-none"
-        data-testid="agent-section-tab-limits"
-        data-settings-choice={HARNESS_SECTION_LABELS.limits}
-      >
-        {interfaceText("agentDetailTabLimits")}
-      </TabsTrigger>
-      <TabsTrigger
-        value="setup"
-        className="flex-none"
-        data-testid="agent-section-tab-setup"
-        data-settings-choice={HARNESS_SECTION_LABELS.setup}
-      >
-        {interfaceText("agentDetailTabSetup")}
-      </TabsTrigger>
-      <TabsTrigger
-        value="connections"
-        className="flex-none"
-        data-testid="agent-section-tab-connections"
-        data-settings-choice={HARNESS_SECTION_LABELS.connections}
-      >
-        {interfaceText("agentDetailTabConnections")}
-      </TabsTrigger>
-    </>
-  );
   const renderTabbedShell = (connectionsBody: ReactNode) => (
     <>
       {header}
@@ -881,13 +858,36 @@ function HarnessDetail({
         className="mt-2 gap-2.5"
       >
         <div ref={tabsListRef} className="min-w-0 max-w-full">
-          {detail ? (
+          {nativeId ? (
             <TabsList
               variant="line"
               className="flex w-full max-w-full justify-start gap-1 overflow-x-auto border-b border-border px-0"
-              {...settingsControlProps(detail, "section")}
+              {...settingsControlProps(HARNESS_DETAIL_ENTRIES.entry(nativeId), "section")}
             >
-              {sectionTriggers}
+              <TabsTrigger
+                value="limits"
+                className="flex-none"
+                data-testid="agent-section-tab-limits"
+                data-settings-choice={HARNESS_SECTION_LABELS.limits}
+              >
+                {interfaceText("agentDetailTabLimits")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="setup"
+                className="flex-none"
+                data-testid="agent-section-tab-setup"
+                data-settings-choice={HARNESS_SECTION_LABELS.setup}
+              >
+                {interfaceText("agentDetailTabSetup")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="connections"
+                className="flex-none"
+                data-testid="agent-section-tab-connections"
+                data-settings-choice={HARNESS_SECTION_LABELS.connections}
+              >
+                {interfaceText("agentDetailTabConnections")}
+              </TabsTrigger>
             </TabsList>
           ) : (
             <TabsList
@@ -895,7 +895,30 @@ function HarnessDetail({
               className="flex w-full max-w-full justify-start gap-1 overflow-x-auto border-b border-border px-0"
               {...settingsControlProps(HARNESS_DETAIL_OTHER_ENTRY, "section")}
             >
-              {sectionTriggers}
+              <TabsTrigger
+                value="limits"
+                className="flex-none"
+                data-testid="agent-section-tab-limits"
+                data-settings-choice={HARNESS_SECTION_LABELS.limits}
+              >
+                {interfaceText("agentDetailTabLimits")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="setup"
+                className="flex-none"
+                data-testid="agent-section-tab-setup"
+                data-settings-choice={HARNESS_SECTION_LABELS.setup}
+              >
+                {interfaceText("agentDetailTabSetup")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="connections"
+                className="flex-none"
+                data-testid="agent-section-tab-connections"
+                data-settings-choice={HARNESS_SECTION_LABELS.connections}
+              >
+                {interfaceText("agentDetailTabConnections")}
+              </TabsTrigger>
             </TabsList>
           )}
         </div>
@@ -906,6 +929,7 @@ function HarnessDetail({
           className="space-y-2.5"
         >
           <HarnessAgentPreferences
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
             harness={entry.harness}
             agentId={entry.agentId}
             name={entry.agentName}
@@ -950,6 +974,7 @@ function HarnessDetail({
   }
   return (
     <SettingsItem entry={detail ?? HARNESS_DETAIL_OTHER_ENTRY}>
+      {!detail && <span className="sr-only">{HARNESS_DETAIL_OTHER_ENTRY.label}</span>}
       {renderTabbedShell(
         !host ? null : status.ready ? (
           <p className="text-ui text-muted-foreground">

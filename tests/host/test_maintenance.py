@@ -73,6 +73,7 @@ def test_host_janitor_covers_global_runner_cleanup() -> None:
         "terminal_orphans",
         "native_bridge_orphans",
         "codex_home_orphans",
+        "skill_staging_orphans",
         "runner_log_retention",
     ]
     assert janitor._stage_skip_reasons == {

@@ -87,6 +87,7 @@ describe("useMessageDeepLink", () => {
       hasMoreHistory: false,
       loadingMoreHistory: false,
       historyGeneration: 0,
+      olderHistoryFailed: false,
     });
     document.body.innerHTML = "";
   });
@@ -194,6 +195,37 @@ describe("useMessageDeepLink", () => {
     expect(releaseScrollLock).toHaveBeenCalled();
     const target = scrollSpy.mock.contexts.at(-1) as Element;
     expect(target.getAttribute("data-message-id")).toBe("old_msg");
+  });
+
+  it("distinguishes a page failure from a missing item", () => {
+    const onTaskJump = vi.fn();
+    useChatStore.setState({ olderHistoryFailed: true });
+    renderHook(() => useMessageDeepLink("conv_1", { onTaskJump }), {
+      wrapper: wrapperFor("/c/conv_1?message=older"),
+    });
+    expect(onTaskJump).toHaveBeenCalledWith("older", null, true);
+  });
+
+  it("retries a failed page on an explicit repeat request", () => {
+    const loadMoreHistory = vi.fn();
+    useChatStore.setState({ olderHistoryFailed: true, loadMoreHistory });
+    renderHook(() => useMessageDeepLink("conv_1"), {
+      wrapper: wrapperFor("/c/conv_1?message=older&message_request=2"),
+    });
+    expect(loadMoreHistory).toHaveBeenCalledWith(undefined, { force: true });
+  });
+
+  it("reports a missing anchor only after exhausting older history", () => {
+    const onTaskJump = vi.fn();
+    const loadMoreHistory = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
+    renderHook(() => useMessageDeepLink("conv_1", { onTaskJump }), {
+      wrapper: wrapperFor("/c/conv_1?message=gone"),
+    });
+    expect(loadMoreHistory).toHaveBeenCalledOnce();
+    expect(onTaskJump).not.toHaveBeenCalled();
+    act(() => useChatStore.setState({ hasMoreHistory: false }));
+    expect(onTaskJump).toHaveBeenCalledWith("gone", null);
   });
 
   it("does nothing when ?message= is absent", () => {

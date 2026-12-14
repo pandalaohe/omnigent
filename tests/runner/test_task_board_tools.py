@@ -677,3 +677,120 @@ async def test_task_and_attention_end_to_end_with_root_and_child_sessions(
         notices = (await client.get("/v1/inbox/items")).json()["data"]
         assert len(notices) == 4
         assert all(notice["origin"] == "system" for notice in notices)
+
+
+def test_sys_task_schema_documents_key_and_series_20_column_limit() -> None:
+    from omnigent.tools.builtins.task_board import SysTaskTool
+
+    props = SysTaskTool().get_schema()["function"]["parameters"]["properties"]
+    assert "key" in props
+    assert "series" in props
+    assert "20" in props["key"]["description"]
+    assert "20" in props["series"]["description"]
+
+
+async def test_sys_task_key_series_and_too_wide_422(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'board-width.db'}"
+    agents = SqlAlchemyAgentStore(uri)
+    agent_id = "f" * 32
+    agents.create(agent_id, "example-agent", f"{agent_id}/{'0' * 64}")
+    conversations = SqlAlchemyConversationStore(uri)
+    projects = SqlAlchemyProjectStore(uri)
+    prefs = SqlAlchemyUserPreferencesStore(uri)
+    project_id = "b" * 32
+    projects.create(project_id, "Beta", None)
+
+    app = create_app(
+        agent_store=agents,
+        file_store=SqlAlchemyFileStore(uri),
+        conversation_store=conversations,
+        artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+        agent_cache=SimpleNamespace(  # type: ignore[arg-type]
+            get_or_extract=lambda *_args, **_kwargs: SimpleNamespace(
+                spec=AgentSpec(spec_version=1)
+            )
+        ),
+        inbox_item_store=SqlAlchemyInboxItemStore(uri),
+        project_store=projects,
+        user_preferences_store=prefs,
+        runner_tunnel_tokens={_TOKEN},
+    )
+    runner_id = token_bound_runner_id(_TOKEN)
+    root = conversations.create_conversation(
+        agent_id=agent_id, runner_id=runner_id, project_id=project_id
+    )
+    spec = AgentSpec(spec_version=1)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
+    ) as client:
+
+        async def call(payload: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(
+                await execute_tool(
+                    tool_name="sys_task",
+                    arguments=json.dumps(payload),
+                    server_client=client,
+                    conversation_id=root.id,
+                    agent_spec=spec,
+                )
+            )
+
+        # Valid create with key + series + project succeeds.
+        created = await call(
+            {
+                "action": "create",
+                "title": "Build width checks",
+                "project": project_id,
+                "key": "WEB-12",
+                "series": "网站改版",
+            }
+        )
+        assert created["omnigent.ai:key"] == "WEB-12"
+        assert created["omnigent.ai:project"] == project_id
+        assert created["omnigent.ai:group"]["name"] == "网站改版"
+        ref = f"native/{created['uid']}"
+
+        # 21-column ASCII key returns 422 too_wide naming the field.
+        wide_ascii = await call(
+            {
+                "action": "create",
+                "title": "Overwide ASCII key",
+                "project": project_id,
+                "key": "a" * 21,
+            }
+        )
+        assert wide_ascii["status_code"] == 422
+        assert wide_ascii["error"]["code"] == "too_wide"
+        assert wide_ascii["error"]["path"] == "omnigent.ai:key"
+        assert "21 display columns" in wide_ascii["error"]["reason"]
+
+        # 22-column CJK series returns 422 too_wide naming the field.
+        wide_series = await call(
+            {
+                "action": "create",
+                "title": "Overwide CJK series",
+                "project": project_id,
+                "series": "任务看板重设计第四步骤",
+            }
+        )
+        assert wide_series["status_code"] == 422
+        assert wide_series["error"]["code"] == "too_wide"
+        assert wide_series["error"]["path"] == "omnigent.ai:group.name"
+
+        # Update key + series, and clear key with null.
+        updated = await call(
+            {"action": "update", "ref": ref, "key": "发布-3", "series": "首页改版"}
+        )
+        assert updated["omnigent.ai:key"] == "发布-3"
+        assert updated["omnigent.ai:group"]["name"] == "首页改版"
+        cleared = await call({"action": "update", "ref": ref, "key": None})
+        assert "omnigent.ai:key" not in cleared
+
+        # Update with overwide key returns 422 too_wide.
+        wide_update = await call({"action": "update", "ref": ref, "key": "🚀" * 11})
+        assert wide_update["status_code"] == 422
+        assert wide_update["error"]["code"] == "too_wide"
+        assert wide_update["error"]["path"] == "omnigent.ai:key"

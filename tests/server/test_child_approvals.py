@@ -10,7 +10,7 @@ from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1980,7 +1980,10 @@ async def test_pi_hook_repark_preserves_queued_by_id_evidence(tree):
 async def test_deferred_clear_cannot_resurrect_a_card_during_handoff(tree, monkeypatch):
     from omnigent.server.routes import sessions as facade
 
-    monkeypatch.setattr(facade, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.03)
+    schedule_clear = orchestration._schedule_deferred_elicitation_clear
+    deferred_clear = Mock()
+    monkeypatch.setattr(orchestration, "_schedule_deferred_elicitation_clear", deferred_clear)
+    monkeypatch.setattr(facade, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0)
     published = asyncio.Event()
     waiter = asyncio.create_task(
         orchestration._publish_and_wait_for_harness_elicitation(
@@ -1996,6 +1999,7 @@ async def test_deferred_clear_cannot_resurrect_a_card_during_handoff(tree, monke
     await asyncio.wait_for(published.wait(), 5)
     waiter.cancel()
     await asyncio.gather(waiter, return_exceptions=True)
+    deferred_clear.assert_called_once()
     entered, release = asyncio.Event(), asyncio.Event()
     receipt = approvals._receipt
 
@@ -2008,13 +2012,28 @@ async def test_deferred_clear_cannot_resurrect_a_card_during_handoff(tree, monke
     answer = asyncio.create_task(
         _answer(tree, "pass_to_user", note="请决定这次调用。", recommend="approve")
     )
-    await asyncio.wait_for(entered.wait(), 5)
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(answer), timeout=0.05)
-    assert _pending(tree) is not None
-    release.set()
-    assert await asyncio.wait_for(answer, 5) == {"status": "passed"}
-    await poll_until_async(lambda: _pending(tree) is None, timeout_s=5)
+    clear_tasks: set[asyncio.Task[None]] = set()
+    try:
+        # Start the real deferred clear while the handoff is holding the card lock.
+        await asyncio.wait_for(entered.wait(), 5)
+        clears_before = set(orchestration._deferred_elicitation_clear_tasks)
+        schedule_clear(*deferred_clear.call_args.args, **deferred_clear.call_args.kwargs)
+        clear_tasks = set(orchestration._deferred_elicitation_clear_tasks) - clears_before
+        (clear,) = clear_tasks
+        lock = approvals.card_lock(tree.child_id, "elicit_pi_dialog")
+        await poll_until_async(lambda: bool(lock._waiters), timeout_s=5)
+        assert not clear.done()
+        assert _pending(tree) is not None
+        release.set()
+        assert await asyncio.wait_for(answer, 5) == {"status": "passed"}
+        await asyncio.wait_for(clear, 5)
+        assert _pending(tree) is None
+    finally:
+        release.set()
+        answer.cancel()
+        for clear in clear_tasks:
+            clear.cancel()
+        await asyncio.gather(answer, *clear_tasks, return_exceptions=True)
 
 
 def test_tool_advertisement_and_actor_cannot_be_an_argument():
@@ -3839,20 +3858,28 @@ async def test_stalled_mirror_still_arms_deadline_and_backstop_restores_card_whi
 
     mirror_entered = threading.Event()
     mirror_release = threading.Event()
+    mirror_finished = threading.Event()
     write_entered = threading.Event()
     write_release = threading.Event()
+    write_finished = threading.Event()
     real_mirror = session_helpers._publish_elicitation_request_to_ancestors
     real_update = tree.store.update_detached_card
 
     def stalled_mirror(store, session_id, event):
         if event.get("params", {}).get("triage", {}).get("state") == "offered":
             mirror_entered.set()
-            assert mirror_release.wait(5)
+            try:
+                assert mirror_release.wait(10)
+            finally:
+                mirror_finished.set()
         return real_mirror(store, session_id, event)
 
     def stalled_update(elicitation_id, **kwargs):
         write_entered.set()
-        assert write_release.wait(5)
+        try:
+            assert write_release.wait(10)
+        finally:
+            write_finished.set()
         return real_update(elicitation_id, **kwargs)
 
     monkeypatch.setattr(
@@ -3871,39 +3898,32 @@ async def test_stalled_mirror_still_arms_deadline_and_backstop_restores_card_whi
         runner_router=None,
     )
     key = (tree.child_id, "elicit_stalled_mirror")
+    task: asyncio.Task[None] | None = None
     try:
         # Card is hidden and deadline is armed immediately even while mirroring is blocked.
-        for _ in range(100):
-            if key in approvals._deadlines and mirror_entered.is_set():
-                break
-            await asyncio.sleep(0)
+        await poll_until_async(mirror_entered.is_set, timeout_s=3)
         assert key in approvals._deadlines
-        assert mirror_entered.is_set()
         task = approvals._deadlines[key]
         await offer_clock.advance(approvals.OFFER_TIMEOUT_S - 60.0, task=task, step=60.0)
+        assert pending_elicitations.display_count(tree.child_id, 1) == 0
         await offer_clock.advance(60.0, step=60.0)
+
         # User gets the card back even while detached storage write and mirroring stall.
-        for _ in range(100):
-            entry = pending_elicitations.lookup(
-                "elicit_stalled_mirror", conversation_id=tree.child_id
-            )
-            if (
-                entry is not None
-                and entry[1]["params"]["triage"]["state"] == "unanswered"
-                and pending_elicitations.display_count(tree.child_id, 1) == 1
-                and not approvals.card_lock(tree.child_id, "elicit_stalled_mirror").locked()
-            ):
-                break
-            await asyncio.sleep(0)
+        await poll_until_async(write_entered.is_set, timeout_s=3)
         entry = pending_elicitations.lookup("elicit_stalled_mirror", conversation_id=tree.child_id)
         assert entry is not None and entry[1]["params"]["triage"]["state"] == "unanswered"
         assert pending_elicitations.display_count(tree.child_id, 1) == 1
         assert not approvals.card_lock(tree.child_id, "elicit_stalled_mirror").locked()
+        assert not mirror_finished.is_set()
+        assert not write_finished.is_set()
     finally:
         mirror_release.set()
         write_release.set()
-        task = approvals._deadlines.get(key)
+        if task is None:
+            task = approvals._deadlines.get(key)
         if task is not None:
+            if not write_entered.is_set():
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
 
@@ -4824,8 +4844,13 @@ async def test_sdk_notice_persistence_survives_transient_store_failure_and_retri
     ) as relay_client:
         await orchestration._relay_runner_stream_once(tree.root_id, relay_client, tree.store)
 
+    # The store can publish the item before the retry coroutine clears its notice.
     await poll_until_async(
-        lambda: tree.store.get_item(tree.root_id, retry_id) is not None, timeout_s=2.0
+        lambda: (
+            tree.store.get_item(tree.root_id, retry_id) is not None
+            and approvals.get_sdk_offer_notice_text(tree.root_id, retry_id) is None
+        ),
+        timeout_s=2.0,
     )
     assert retry_attempts == 7
     assert (tree.root_id, retry_id) not in approvals._sdk_offer_texts

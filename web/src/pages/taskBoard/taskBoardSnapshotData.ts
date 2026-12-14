@@ -1,7 +1,6 @@
 import type { BoardData, BoardTask, TaskSource } from "./taskBoardData";
 import { readBoardJson } from "./taskBoardRead";
-import { readLocalClosedCounts } from "./taskBoardClosedCounts";
-import type { BoardEvent, ClosedDay } from "./taskBoardActivityData";
+import type { BoardEvent } from "./taskBoardActivityData";
 
 export interface SourcePin {
   sourceGeneration: string;
@@ -48,7 +47,6 @@ export interface SourceCache {
   display: SourceDisplay;
   tasks: BoardTask[];
   history: BoardEvent[];
-  counts: ClosedDay[];
 }
 
 async function pages<T>(path: string, params: URLSearchParams, cursorKey = "cursor") {
@@ -121,10 +119,7 @@ export async function readPinnedSources(
           held.push(...(await pages<BoardTask>("/v1/me/tasks", filters, "omnigent.ai:cursor")));
         }
       }
-      const query = new URLSearchParams({ source: source.id });
       const history: BoardEvent[] = [];
-      // eslint-disable-next-line no-await-in-loop
-      const counts = await readLocalClosedCounts(new URLSearchParams(query));
       caches[source.id] = {
         timeZone,
         pin: pin ?? {
@@ -140,7 +135,6 @@ export async function readPinnedSources(
         },
         tasks: held,
         history,
-        counts: counts.days,
       };
       tasks.push(...held);
       publish?.({
@@ -195,12 +189,10 @@ export async function readPinnedSources(
         Object.assign(display, { [part]: await pages<unknown>(path, filters) });
       }
       const history: BoardEvent[] = [];
-      // eslint-disable-next-line no-await-in-loop
-      const counts = await readLocalClosedCounts(new URLSearchParams(query));
       // A generation change between the final two reads invalidates the whole assembly.
       // eslint-disable-next-line no-await-in-loop
       await readBoardJson(`${path}?${query}`);
-      caches[source.id] = { pin, timeZone, display, tasks: held, history, counts: counts.days };
+      caches[source.id] = { pin, timeZone, display, tasks: held, history };
       tasks.push(...held);
       publish?.({
         tasks: [...tasks],

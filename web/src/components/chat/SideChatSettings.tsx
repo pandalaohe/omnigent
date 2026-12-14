@@ -8,6 +8,7 @@ import {
   HarnessPickerConfigPage,
 } from "@/components/composer/HarnessPicker";
 import { ComposerConfigSections } from "@/components/composer/ComposerConfigSections";
+import { defaultLevelLabel } from "@/components/ui/level-meter";
 import {
   compactModelTriggerLabel,
   defaultModelLabel,
@@ -190,7 +191,8 @@ export function SideChatSettings({
     ? {
         level: efforts.findIndex((level) => level === currentEffort) + 1,
         total: efforts.length,
-        title: `Effort: ${formatStatusEffortLabel(effort) ?? "Default"}`,
+        inherited: effort === null,
+        title: `Effort: ${formatStatusEffortLabel(effort) ?? defaultLevelLabel(formatStatusEffortLabel(inheritedEffort) ?? undefined)}`,
       }
     : undefined;
   if (

@@ -94,6 +94,11 @@ class _RunnerRouter:
             raise RuntimeError("runner offline")
         return SimpleNamespace(runner_id=conversation.runner_id, client=self.client)
 
+    # Archive teardown routes control traffic (stop/release) through the
+    # control lookup; the fake serves both from the same client.
+    def client_for_session_control(self, _session_id: str, *, conversation=None):
+        return self.client_for_session_resources(_session_id, conversation=conversation)
+
 
 class _GatedRunnerClient(_RunnerClient):
     """Runner client whose one gated session release parks until released."""
@@ -118,6 +123,9 @@ class _UnconnectedRunnerRouter:
         return False
 
     def client_for_session_resources(self, _session_id: str, *, conversation=None):
+        raise LookupError("no runner connected")
+
+    def client_for_session_control(self, _session_id: str, *, conversation=None):
         raise LookupError("no runner connected")
 
 

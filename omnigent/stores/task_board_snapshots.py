@@ -19,9 +19,11 @@ from omnigent.db.db_models import (
 )
 from omnigent.server.task_board.models import (
     OPEN_PROGRESS,
+    WORKED_BY_DIGEST_KEY,
     Report,
     ReportError,
     WriteOutcome,
+    normalize_task_body,
     task_progress,
     utc_sort_key,
     utc_text,
@@ -47,6 +49,14 @@ def digest(value: Any) -> str:
 
 def is_shadow(source: SqlTaskBoardSource) -> bool:
     return bool((source.snapshot_state or {}).get("shadow"))
+
+
+def is_counter_visible(source: SqlTaskBoardSource) -> bool:
+    """True iff the source's non-gone items are visible to board reads and counters."""
+    if is_shadow(source):
+        return False
+    phase = (source.snapshot_state or {}).get("phase")
+    return not phase or phase == "published"
 
 
 def is_snapshot(source: SqlTaskBoardSource) -> bool:
@@ -141,7 +151,7 @@ def result_document(
         histories.setdefault(row.uid, []).append(row.entry)
     tasks, removed = [], []
     for row in session.scalars(select(SqlTaskBoardItem).where(*_scope(SqlTaskBoardItem, source))):
-        body = dict(row.body)
+        body = {k: v for k, v in row.body.items() if k != WORKED_BY_DIGEST_KEY}
         if row.uid in histories:
             body["omnigent.ai:history"] = sorted(histories[row.uid], key=lambda event: event["id"])
         tasks.append(body)
@@ -182,6 +192,7 @@ def apply_snapshot(
     report: Report,
     apply_delta: Callable[[Report], WriteOutcome],
     *,
+    remove_items: Callable[[list[SqlTaskBoardItem], float], None],
     timestamp: float | None = None,
 ) -> WriteOutcome:
     group = report.group or {}
@@ -265,6 +276,11 @@ def apply_snapshot(
             if "omnigent.ai:shadow" in group
             else bool(state.get("shadow"))
         )
+        prior_follow_pending = (
+            state.get("_follow_pending")
+            if state.get("phase") == "staging" and isinstance(state.get("_follow_pending"), dict)
+            else None
+        )
         state = {
             "phase": "staging",
             "id": header["id"],
@@ -277,6 +293,8 @@ def apply_snapshot(
         }
         if shadow:
             state["shadow"] = True
+        if prior_follow_pending is not None:
+            state["_follow_pending"] = prior_follow_pending
         receipts = {}
         outcome = SnapshotOutcome()
     else:
@@ -289,7 +307,15 @@ def apply_snapshot(
                 "bad_value", "omnigent.ai:sourceDisplay", "Only begin supplies metadata"
             )
         if operation == "append":
-            outcome = _append(session, source, report, header, state, apply_delta)
+            outcome = _append(
+                session,
+                source,
+                report,
+                header,
+                state,
+                apply_delta,
+                remove_items=remove_items,
+            )
         else:
             outcome = _publish(session, source, report, state)
         state = _apply_shadow(state, group)
@@ -313,6 +339,8 @@ def _append(
     header: dict[str, Any],
     state: dict[str, Any],
     apply_delta: Callable[[Report], WriteOutcome],
+    *,
+    remove_items: Callable[[list[SqlTaskBoardItem], float], None],
 ) -> SnapshotOutcome:
     index = header.get("chunkIndex")
     if type(index) is not int or not 0 <= index < header["chunkCount"]:
@@ -323,26 +351,31 @@ def _append(
         raise ReportError("bad_value", "entries", "An append must contain a delta")
     if len(set(uids)) != len(uids) or set(uids).intersection(state["uids"]):
         conflict("chunk_conflict", "entries")
-    rows = {
-        row.uid: row
+    rows: dict[str, SqlTaskBoardItem] = {}
+    for offset in range(0, len(uids), 500):
+        chunk = uids[offset : offset + 500]
         for row in session.scalars(
-            select(SqlTaskBoardItem).where(*_scope(SqlTaskBoardItem, source))
-        )
-    }
+            select(SqlTaskBoardItem).where(
+                *_scope(SqlTaskBoardItem, source),
+                SqlTaskBoardItem.uid.in_(chunk),
+            )
+        ):
+            rows[row.uid] = row
     for task in report.tasks:
         row = rows.get(task["uid"])
         if row is None:
             continue
         incoming = (utc_sort_key(task["updated"]), task.get("sequence", 0))
         stored = (utc_sort_key(row.body["updated"]), row.sequence)
-        body = {key: value for key, value in task.items() if key != "omnigent.ai:history"}
+        body = normalize_task_body(task)
         if incoming < stored or (incoming == stored and body != row.body):
             conflict("held_chunk", f"entries.{task['uid']}")
     if any(uid not in rows for uid in removals):
         conflict("snapshot_conflict", "snapshot.removedUids")
     result = apply_delta(Report(report.tasks))
-    for uid in removals:
-        rows[uid].gone_at = rows[uid].changed_at = utc_timestamp(state["manifest"]["asOf"])
+    as_of = utc_timestamp(state["manifest"]["asOf"])
+    if removals:
+        remove_items([rows[uid] for uid in removals], as_of)
     state["uids"] = [*state["uids"], *uids]
     return SnapshotOutcome(**asdict(result), snapshot={})
 

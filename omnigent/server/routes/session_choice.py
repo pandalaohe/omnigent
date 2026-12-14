@@ -31,6 +31,7 @@ from omnigent.server.session_choice import (
     choice_revision,
     floor_off_active,
     parse_session_choice,
+    peek_state_for,
     revalidate_drain_locks,
     state_for,
     tile_line,
@@ -354,6 +355,8 @@ def create_session_choice_router(
                     running,
                     now,
                     include_running=body.include_running,
+                    pool_override=choice.pool,
+                    raw_pool_override=choice.raw_pool,
                 )
             )
         if not body.include_running:
@@ -372,7 +375,16 @@ def create_session_choice_router(
         request: Request, host_id: str, agent_id: str, model: str | None = None
     ) -> dict[str, Any]:
         from omnigent.entities import Conversation
-        from omnigent.server.session_choice import Link, pool_limits, pool_of_session
+        from omnigent.server.session_choice import (
+            Link,
+            WorkType,
+            _pool_limits_for,
+            evaluate_candidate_limits,
+            pool_limits,
+            pool_of_session,
+            resolve_work_type,
+            resolved_link,
+        )
         from omnigent.server.session_choice_preview import read_preview_settings
         from omnigent.server.session_choice_runtime import context_request, inputs
 
@@ -393,14 +405,17 @@ def create_session_choice_router(
                 ),
                 None,
             )
+            check_message = result["check"].get("message")
             return {
-                "notice": (
+                "notice": check_message
+                or (
                     f"{line['window'] or 'Quota'}: {line['state']} "
                     f"({line['remaining_pct']}% left)."
-                )
-                if line
-                else None,
-                "pool": result["legacyChecks"]["pool"],
+                    if line
+                    else None
+                ),
+                "pool": result["check"].get("pool") or result["legacyChecks"]["pool"],
+                "clears_at": result["check"].get("clearsAt"),
                 "effectiveLimits": result["effectiveLimits"],
                 "legacyChecks": result["legacyChecks"],
                 "lines": result["lines"],
@@ -410,7 +425,19 @@ def create_session_choice_router(
         if not active_on(settings, host_id):
             return {"notice": None}
         context = await context_request(
-            request.app, owner, host_id, settings, None, preview=True, load_controls=True
+            request.app,
+            owner,
+            host_id,
+            settings,
+            None,
+            preview=True,
+            load_controls=True,
+            additional_agents=(agent_id,),
+        )
+        resolved = (
+            resolved_link(settings, Link(agent=agent_id, model=model), context)
+            if model is not None
+            else Link(agent=agent_id, model=None)
         )
         session = Conversation(
             id="",
@@ -418,7 +445,7 @@ def create_session_choice_router(
             updated_at=0,
             root_conversation_id="",
             agent_id=agent_id,
-            model_override=model,
+            model_override=resolved.model,
         )
         pool = await asyncio.to_thread(
             pool_of_session,
@@ -432,15 +459,47 @@ def create_session_choice_router(
             return {"notice": None}
         now = time.time()
         readings, _, floors = await asyncio.to_thread(inputs, request.app, settings, context, now)
+        work, _ = (
+            resolve_work_type(settings, None)
+            if settings.work_types
+            else (WorkType(id="work", label="Work"), ())
+        )
+        _, pool, raw_pool, lines = evaluate_candidate_limits(
+            settings,
+            work,
+            Link(agent=agent_id, model=resolved.model, meter=pool),
+            context,
+            readings,
+            {},
+            floors,
+            now,
+            check_running=False,
+        )
         reading = readings.get(pool)
+        limits, line = (
+            lines[0]
+            if lines
+            else (
+                _pool_limits_for(
+                    settings,
+                    Link(agent=agent_id, model=model, meter=pool),
+                    context.products.get(agent_id),
+                    context.provider_groups,
+                    pool=pool,
+                    raw_pool=raw_pool,
+                ),
+                None,
+            )
+        )
         if reading is None or reading.freshness != "fresh":
             return {"notice": None}
-        limits = pool_limits(
-            settings,
-            Link(agent=agent_id, model=model, meter=pool),
-            context.products.get(agent_id),
-            context.provider_groups,
-        )
+        if limits is None:
+            limits = pool_limits(
+                settings,
+                Link(agent=agent_id, model=model, meter=pool),
+                context.products.get(agent_id),
+                context.provider_groups,
+            )
         reserve = limits.reserve if limits else None
         window = next(
             (
@@ -451,7 +510,8 @@ def create_session_choice_router(
             None,
         )
         if reserve:
-            line = tile_line(limits or TileLimits(), reading, floors.get(pool), now)
+            if line is None:
+                line = tile_line(limits or TileLimits(), reading, floors.get(pool), now)
             if line.state not in {"warn", "stop", "exhausted"}:
                 return {"notice": None}
         elif reading.state != "low":
@@ -507,8 +567,15 @@ def create_session_choice_router(
             result = await asyncio.to_thread(
                 preferences().session_choice, owner, include_runtime=True
             )
+            # A pool a failure cooled is this owner's live state, not part of
+            # the saved document: it clears itself when the selector prunes it.
+            state = peek_state_for(request.app)
+            now = time.time()
+            cooldowns = state.cooldowns_for(owner, now) if state is not None else {}
             return {
                 **result,
+                "cooldowns": cooldowns,
+                "poolAdmission": state.pool_admission.payload(owner, now) if state else [],
                 "capabilities": {
                     "documentVersions": [1, 2],
                     "limitRules": True,

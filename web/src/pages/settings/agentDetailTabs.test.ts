@@ -56,6 +56,44 @@ describe("agentDetailTabFor", () => {
     ).toBe("config");
   });
 
+  it("opens Defaults & limits for its matrix controls despite another selected tab", () => {
+    for (const part of ["defaultsMatrix", "contextMatrix", "contextComputer"]) {
+      expect(
+        agentDetailTabFor(
+          `#harness-codex-native-detail:${part}`,
+          new URLSearchParams("tab=setup"),
+          HARNESS_PAGE,
+        ),
+      ).toBe("limits");
+      expect(
+        agentDetailTabFor(
+          `#custom-agent-detail:${part}`,
+          new URLSearchParams("tab=config"),
+          CUSTOM_PAGE,
+        ),
+      ).toBe("limits");
+    }
+  });
+
+  it("opens Machine setup for its folder and model controls", () => {
+    for (const part of [
+      "folderPath",
+      "changeFolder",
+      "retryFolder",
+      "refreshModels",
+      "connectModels",
+      "copyModelRules",
+    ]) {
+      expect(
+        agentDetailTabFor(
+          `#harness-codex-native-detail:${part}`,
+          new URLSearchParams("tab=limits"),
+          HARNESS_PAGE,
+        ),
+      ).toBe("setup");
+    }
+  });
+
   it("honors explicit ?tab= and legacy ?tab=mcps|skills|plugins", () => {
     expect(agentDetailTabFor("", new URLSearchParams("tab=setup"), HARNESS_PAGE)).toBe("setup");
     expect(agentDetailTabFor("", new URLSearchParams("tab=connections"), HARNESS_PAGE)).toBe(

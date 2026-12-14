@@ -1,5 +1,5 @@
 import type { SentViewingSource } from "./activeViewingTarget";
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { ComposerDraftPart } from "./composerContent";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
@@ -255,6 +255,7 @@ export interface ResponseStartBlock {
  */
 export interface UserMessageBlock {
   type: "user_message";
+  workflowReceipt?: { entryId: string; elicitationId: string };
   ctx: BlockContext;
   /** Same shape as `MessageItem.content` from the items API. */
   content: MessageContentBlock[];
@@ -272,6 +273,8 @@ export interface UserMessageBlock {
   viewingSource?: SentViewingSource;
   /** The server marked this message as a runtime notice (`runtime_notice`). */
   runtimeNotice?: true;
+  /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+  origin?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────
@@ -388,6 +391,7 @@ export interface RoutingDecisionBlock {
 
 export interface TerminalCommandBlock {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   ctx: BlockContext;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
@@ -447,6 +451,11 @@ export interface TextDone {
 export interface ReasoningStartBlock {
   type: "reasoning_start";
   ctx: BlockContext;
+  /**
+   * The persisted item a delta-streamed section turned out to be. Kept out of
+   * `ctx.itemId` so reconnect and dedupe still treat the streamed section as in flight.
+   */
+  streamedItemId?: string;
 }
 
 /**
@@ -490,6 +499,7 @@ export interface SendDraftContent {
   replyDraft?: StoredReplyDraft;
   sentText?: string;
   sentReplyDraft?: StoredReplyDraft;
+  nativePendingId?: string;
   viewingDismissed?: boolean;
 }
 
@@ -792,6 +802,8 @@ export interface ElicitationBlock {
   askUserQuestion?: Record<string, unknown> | null;
   /** For a workflow question, the ID of the plan step it's about. */
   journalStep?: string;
+  /** Exact journal wait, unique across retries of the same step. */
+  journalEntryId?: string;
   /**
    * Full ExitPlanMode tool_input (untruncated) — present when the
    * gated tool is Claude's built-in ExitPlanMode. ApprovalCard
@@ -894,6 +906,22 @@ export type AnyBlock =
   | PermissionReviewBlock
   | ResponseEndBlock;
 
+/** The transcript items a block shows: its own, or the one its streamed reasoning became. */
+export function itemIdsShownBy(block: AnyBlock): string[] {
+  const ids = block.ctx.itemId === null ? [] : [block.ctx.itemId];
+  if (block.type === "reasoning_start" && block.streamedItemId) ids.push(block.streamedItemId);
+  return ids;
+}
+
+// Snapshot item ids include entries the renderer drops; live blocks extend that order.
+export function orderedTranscriptItemIds(loadedItemIds: string[], blocks: AnyBlock[]): string[] {
+  const ids = new Set(loadedItemIds);
+  for (const block of blocks) {
+    for (const id of itemIdsShownBy(block)) ids.add(id);
+  }
+  return [...ids];
+}
+
 /** Whether a block is a pending card that parks the agent's turn until it is answered. */
 export function isPendingBlockingElicitation(block: AnyBlock): boolean {
   return (
@@ -923,7 +951,9 @@ export function pendingWorkflowQuestions(
   sessionId: string | null,
 ): [string, string][] {
   return blocks.flatMap((block): [string, string][] => {
-    if (block.type !== "elicitation" || block.status !== "pending") return [];
+    if (block.type !== "elicitation" || block.status !== "pending" || block.journalEntryId)
+      return [];
+    // Entry-bound questions use the exact wait join, never this legacy step-only fallback.
     const step = workflowQuestionStep(block, sessionId);
     return step === null ? [] : [[step, block.elicitationId]];
   });

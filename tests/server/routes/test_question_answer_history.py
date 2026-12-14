@@ -50,7 +50,13 @@ async def _records(client: httpx.AsyncClient, session_id: str) -> list[dict[str,
             text = block.get("text", "")
             if text.startswith("[System: Question answered]\n"):
                 assert item["role"] == "user"
-                records.append(json.loads(text.split("\n", 1)[1]))
+                record = json.loads(text.split("\n", 1)[1])
+                if record.get("journal_entry_id") and record["action"] == "accept":
+                    assert item["workflow_receipt"] == {
+                        "elicitation_id": record["elicitation_id"],
+                        "journal_entry_id": record["journal_entry_id"],
+                    }
+                records.append(record)
     return records
 
 
@@ -61,6 +67,8 @@ async def _records(client: httpx.AsyncClient, session_id: str) -> list[dict[str,
         (
             {
                 "message": "Claude has questions",
+                "phase": "workflow_request_input",
+                "journal_entry_id": "wait-id",
                 "ask_user_question": {"questions": [{"question": "Which targets?"}]},
             },
             {"Which targets?": ["Phone", "Desktop"]},
@@ -154,7 +162,16 @@ async def test_answer_receipt_is_in_items_before_harness_delivery(
         )
     assert response.status_code == 202, response.text
     assert await _records(client, session_id) == [
-        {"elicitation_id": elicitation_id, "action": "accept", "answers": expected}
+        {
+            "elicitation_id": elicitation_id,
+            "action": "accept",
+            "answers": expected,
+            **(
+                {"journal_entry_id": "wait-id"}
+                if params.get("phase") == "workflow_request_input"
+                else {}
+            ),
+        }
     ]
     from omnigent.runner.tool_dispatch import _session_get_history_via_rest
 

@@ -15,6 +15,7 @@ const BROWSER_TAB: ShortcutCatalogContext = {
   splitTerminal: false,
   siblingSessions: false,
   desktopCommands: false,
+  quickPick: false,
 };
 
 function labelsIn(context: ShortcutCatalogContext, title: string): string[] {

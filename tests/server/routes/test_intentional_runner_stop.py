@@ -29,6 +29,10 @@ def family(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[SqlAlchemyConversationStore, dict[str, str]]]:
     monkeypatch.setattr(orchestration, "_RUNNER_STOP_STATUS_BATCH_SIZE", 2)
+    # Both caches are process-wide; another module that stopped a runner in this
+    # worker must not leak its intent into this file's assertions.
+    sessions._intentional_stop_sessions.clear()
+    sessions._session_status_cache.clear()
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation()
     ids = {"parent": parent.id}

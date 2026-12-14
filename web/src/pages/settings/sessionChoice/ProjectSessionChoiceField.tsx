@@ -19,7 +19,7 @@ export function ProjectSessionChoiceField({
   const pin = value && typeof value === "object" ? value.pin : null;
   return (
     <label className="flex flex-wrap items-center gap-2 text-sm">
-      <span className="text-ui font-medium">Session choice</span>
+      <span className="text-ui font-medium">Session routing</span>
       {presets.length > COMBOBOX_OPTION_THRESHOLD ? (
         <fieldset disabled={disabled} className="contents">
           <Combobox
@@ -41,13 +41,13 @@ export function ProjectSessionChoiceField({
                 next === "inherit" ? undefined : next === "off" ? "off" : { pin: next.slice(4) },
               )
             }
-            aria-label="Project session choice"
+            aria-label="Project session routing"
             className="h-auto w-64 max-w-full rounded-none! bg-transparent p-0"
           />
         </fieldset>
       ) : (
         <select
-          aria-label="Project session choice"
+          aria-label="Project session routing"
           className={CHOICE_SELECT}
           disabled={disabled}
           value={pin ? `pin:${pin}` : value === "off" ? "off" : "inherit"}

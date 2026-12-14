@@ -126,6 +126,7 @@ name: no-guardrails
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -163,6 +164,7 @@ def _required_policy_names(scheduled: str) -> list[str]:
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -229,6 +231,7 @@ def _required_policy_names(scheduled: str) -> list[str]:
             [],
             False,
         ),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
         (
             _CODEX,
             {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
@@ -343,6 +346,7 @@ guardrails: {}
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -405,6 +409,7 @@ guardrails:
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -959,12 +964,13 @@ def test_build_from_programmatic_spec(
     )
     assert engine.ask_timeout == 45
     assert engine.policies[0].spec.name == "taint_web"
-    assert [p.spec.name for p in engine.policies[-9:]] == [
+    assert [p.spec.name for p in engine.policies[-10:]] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -1014,6 +1020,7 @@ def test_default_policies_appended_after_agent_policies(
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -1043,12 +1050,13 @@ def test_default_policies_alone_builds_live_engine(
         default_policies=[admin_policy],
     )
     assert engine.policies[0].spec.name == "admin_audit"
-    assert [p.spec.name for p in engine.policies[-9:]] == [
+    assert [p.spec.name for p in engine.policies[-10:]] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -1084,6 +1092,7 @@ def test_empty_default_policies_preserves_existing_behaviour(
         "__ask_on_terminal_agent_access",
         "__ask_on_host_restart",
         "__ask_on_standing_approval_grant",
+        "__ask_on_mcp_service_sensitive_write",
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
@@ -2357,6 +2366,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A paged tree does not share one read instant, so it cannot vouch for
@@ -2375,9 +2385,15 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.runtime.policies import builder as builder_mod
 
     root = conversation_store.create_conversation(title="paged-root")
-    child = conversation_store.create_conversation(
-        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
-    )
+    # The child must be the first page so deleting it invalidates the next cursor.
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: root.created_at + 1,
+        )
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
     row = conversation_store.get_conversation(child.id)
 
     class _MutateDuringPaging:

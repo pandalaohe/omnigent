@@ -28,7 +28,7 @@ import mimetypes
 import secrets
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
@@ -859,9 +859,11 @@ def create_sessions_router(
     app_state: Any | None = None,
     user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
     pull_request_refresher: PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    register_session_create: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -941,6 +943,9 @@ def create_sessions_router(
         without preferences) makes every hook take the defaults.
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
+    :param register_session_create: Receives the JSON create, for server routes that
+        start a session for the person making their request.
     :returns: A configured :class:`APIRouter` exposing the
         ``/sessions`` endpoints.
     """
@@ -967,6 +972,15 @@ def create_sessions_router(
             raise OmnigentError("Peer messaging is not configured", code=ErrorCode.INTERNAL_ERROR)
         return await peer_routes.send(**kwargs)
 
+    from omnigent.server.routes.sessions.routes_search import register_search_routes
+
+    register_search_routes(
+        router,
+        conversation_store=conversation_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+
     clear_session_into_fresh_session = register_core_routes(
         router,
         conversation_store=conversation_store,
@@ -986,6 +1000,7 @@ def create_sessions_router(
         background_title_coordinator=background_title_coordinator,
         pull_request_refresher=pull_request_refresher,
         peer_send=send_peer_message,
+        register_session_create=register_session_create,
     )
 
     register_hooks_routes(
@@ -1034,6 +1049,7 @@ def create_sessions_router(
         comment_store=comment_store,
         register_initial_file_upload=register_initial_file_upload,
         pull_request_refresher=pull_request_refresher,
+        read_only_code_hosts=read_only_code_hosts,
     )
 
     register_ui_routes(

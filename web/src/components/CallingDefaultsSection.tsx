@@ -8,6 +8,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRightIcon, LayersIcon, PlusIcon } from "lucide-react";
 
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
+import { ModelOverridesPanel } from "@/components/ModelOverridesPanel";
 import { AgentContextTable } from "@/components/AgentContextTable";
 import { AgentNameTag, nonNativeAgentKind } from "@/components/AgentNameTag";
 import { AgentPermissionEditorSheet } from "@/components/AgentPermissionEditorSheet";
@@ -49,8 +50,7 @@ import { customAgentsSettingsEnabled } from "@/lib/capabilities";
 import { Link, useLocation } from "@/lib/routing";
 import {
   callingDefaultHarnesses,
-  patchCallingDefaults,
-  callingDefaultsPatch,
+  saveCallingDefaults,
   useCallingDefaults,
   useCallingLastEnabled,
   writeCallingLastEnabled,
@@ -74,21 +74,18 @@ import { CUSTOM_AGENTS_LIST_ENTRY } from "@/pages/settings/search/catalog/custom
 import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
 import { SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
-import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
+import { readLegacyCallingDefaultsDrafts } from "@/lib/userPreferencesSync";
+import {
+  SettingsControl,
+  SettingsDataRegion,
+  SettingsOwner,
+} from "@/pages/settings/search/settingsOwnership";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 const EMPTY_CATALOGS: CallingDefaultsCatalogRow[] = [];
-
-function catalogFor(
-  catalogs: readonly CallingDefaultsCatalogRow[],
-  hostId: string,
-  harness: string,
-): CallingDefaultsCatalogRow | undefined {
-  return catalogs.find((row) => row.host_id === hostId && row.harness === harness);
-}
 
 function lastSyncLabel(fetchedAt: number | null): string {
   if (fetchedAt === null) return "Not synced yet";
@@ -139,6 +136,7 @@ export function CallingDefaultsSection() {
   const [tiersEditorOpen, setTiersEditorOpen] = useState(false);
   const [resettingUnreadable, setResettingUnreadable] = useState(false);
   const master = useCallingDefaults();
+  const earlierDrafts = readLegacyCallingDefaultsDrafts();
   const carryOver = useCallingLastEnabled();
   const { data: agents } = useAvailableAgents();
   const customCatalog = useCustomAgents();
@@ -152,8 +150,8 @@ export function CallingDefaultsSection() {
   });
   const catalogs = catalogQuery.data ?? EMPTY_CATALOGS;
   const [syncing, setSyncing] = useState(false);
+  const [overridesOpen, setOverridesOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestedPairs = useRef(new Set<string>());
   const alive = useRef(true);
 
   useEffect(() => {
@@ -179,20 +177,6 @@ export function CallingDefaultsSection() {
     } finally {
       if (alive.current) setSyncing(false);
     }
-  };
-
-  const loadCatalog = (hostId: string, harness: string) => {
-    const catalog = catalogFor(catalogs, hostId, harness);
-    if (catalog && !catalog.stale && !catalog.error) return;
-    const key = JSON.stringify([catalogKey, hostId, harness]);
-    if (requestedPairs.current.has(key)) return;
-    requestedPairs.current.add(key);
-    void syncCallingDefaults({ hostId, harness })
-      .then(reloadCatalogs)
-      .catch((err: unknown) => {
-        if (alive.current) setError(errorText(err));
-      })
-      .finally(() => requestedPairs.current.delete(key));
   };
 
   const hostList = hosts ?? [];
@@ -280,9 +264,8 @@ export function CallingDefaultsSection() {
           <Link
             to={`${customAgentSettingsPath(id)}${fromSessions.some((agent) => agent.id === id) ? "?source=session" : ""}`}
             state={{ fromAgentsTable: true }}
-            aria-label={`${name} details`}
+            {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentLink", { runtime: name })}
             aria-description={kind ?? undefined}
-            data-settings-row-action="open"
             componentId="settings.agents.detail"
             className="flex min-h-11 min-w-0 items-center justify-between gap-2 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
@@ -326,6 +309,31 @@ export function CallingDefaultsSection() {
     if (row.fetched_at === null) return newest;
     return newest === null ? row.fetched_at : Math.max(newest, row.fetched_at);
   }, null);
+
+  const hostChoices = (showStatus: boolean) => (
+    <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="hosts">
+      <Segmented
+        settingsRowAction="choose"
+        label="Host"
+        value={host?.host_id ?? ""}
+        onChange={setSelectedHostId}
+        className="flex-wrap"
+        options={hostList.map((candidate) => ({
+          value: candidate.host_id,
+          label: showStatus ? (
+            <span className="min-w-0 truncate">
+              {candidate.name || candidate.host_id}
+              {candidate.status !== "online" ? " (offline)" : ""}
+            </span>
+          ) : (
+            candidate.name || candidate.host_id
+          ),
+          title: showStatus ? candidate.name || candidate.host_id : undefined,
+          testId: showStatus ? `calling-defaults-host-${candidate.host_id}` : undefined,
+        }))}
+      />
+    </SettingsDataRegion>
+  );
 
   return (
     <div className="flex min-w-0 flex-col gap-6" data-testid="calling-defaults-section">
@@ -383,19 +391,24 @@ export function CallingDefaultsSection() {
       </SettingsItem>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Segmented<AgentField | "prompt" | "provider">
+          data-settings-control={`${AGENT_CALLING_DEFAULTS_ENTRY.id}:field`}
           label="Agent setting"
           options={fields}
           value={field}
           onChange={setField}
           className="flex-wrap"
         />
-        <HelpTip label="About agent settings">
+        <HelpTip
+          label="About agent settings"
+          data-settings-control={`${AGENT_CALLING_DEFAULTS_ENTRY.id}:settingsHelp`}
+        >
           Model, thinking, permission and speed set defaults for new sessions. Prompt opens Startup
           prompts. Provider shows the account reported by each host.
         </HelpTip>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         <Button
+          {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "syncModels")}
           type="button"
           variant="outline"
           size="sm"
@@ -465,61 +478,95 @@ export function CallingDefaultsSection() {
         )}
       {(visibleHarnesses.length > 0 || detailRows.length > 0) && (
         <>
-          {mobile && host && hostList.length > 1 && (
-            <Segmented
-              label="Host"
-              options={hostList.map((candidate) => ({
-                value: candidate.host_id,
-                label: candidate.name || candidate.host_id,
-              }))}
-              value={host.host_id}
-              onChange={setSelectedHostId}
-              className="flex-wrap"
+          {mobile && host && hostList.length > 1 && hostChoices(false)}
+          {field === "prompt" || field === "provider" ? (
+            <AgentContextTable
+              field={field}
+              hosts={hostList}
+              visibleHostId={mobile ? host?.host_id : undefined}
+              harnesses={visibleHarnesses}
+              names={names}
+              agentIds={agentIds}
+              capabilities={capabilities}
+              detailRows={detailRows}
+              foldUnavailable
+            />
+          ) : (
+            <AgentDefaultsTable
+              hosts={hostList}
+              visibleHostId={mobile ? host?.host_id : undefined}
+              master={master}
+              catalogs={catalogs}
+              capabilities={capabilities}
+              agentControls={agentControls}
+              field={field}
+              harnesses={visibleHarnesses}
+              names={names}
+              agentIds={agentIds}
+              linkToDetails
+              detailRows={detailRows}
+              foldUnavailable
+              onRefreshCatalog={async (hostId, harness) => {
+                await syncCallingDefaults({ hostId, harness });
+                await reloadCatalogs();
+              }}
+              onEditAgentPermissions={
+                field === "permission" && agentControls
+                  ? (harness) => setEditingPermissionHarness(harness)
+                  : undefined
+              }
+              onEditAgentModels={
+                field === "model" && agentControls
+                  ? (harness) => setEditingModelHarness(harness)
+                  : undefined
+              }
+              onChange={(next, before) => saveCallingDefaults(before, next)}
             />
           )}
-          <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="agents">
-            {field === "prompt" || field === "provider" ? (
-              <AgentContextTable
-                field={field}
-                hosts={hostList}
-                visibleHostId={mobile ? host?.host_id : undefined}
-                harnesses={visibleHarnesses}
-                names={names}
-                agentIds={agentIds}
-                capabilities={capabilities}
-                detailRows={detailRows}
-                foldUnavailable
-              />
-            ) : (
-              <AgentDefaultsTable
-                hosts={hostList}
-                visibleHostId={mobile ? host?.host_id : undefined}
-                master={master}
-                catalogs={catalogs}
-                capabilities={capabilities}
-                agentControls={agentControls}
-                field={field}
-                harnesses={visibleHarnesses}
-                names={names}
-                agentIds={agentIds}
-                linkToDetails
-                detailRows={detailRows}
-                foldUnavailable
-                onLoadCatalog={loadCatalog}
-                onEditAgentPermissions={
-                  field === "permission" && agentControls
-                    ? (harness) => setEditingPermissionHarness(harness)
-                    : undefined
-                }
-                onEditAgentModels={
-                  field === "model" && agentControls
-                    ? (harness) => setEditingModelHarness(harness)
-                    : undefined
-                }
-                onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
-              />
-            )}
-          </SettingsDataRegion>
+        </>
+      )}
+      {field === "model" && (
+        <>
+          {earlierDrafts.length > 0 && (
+            <details className="space-y-2 rounded-lg border p-3 text-sm">
+              <summary
+                {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "legacyDrafts")}
+                className="cursor-pointer"
+              >
+                {interfaceText("overrideLegacyDrafts")}
+              </summary>
+              <p className="text-muted-foreground">{interfaceText("overrideLegacyDraftsHelp")}</p>
+              {earlierDrafts.map((draft) => {
+                if (!draft || typeof draft !== "object") return null;
+                return (
+                  <div key={JSON.stringify(draft)} className="space-y-1">
+                    {Object.entries(draft).flatMap(([hostId, rows]) => {
+                      if (!rows || typeof rows !== "object") return [];
+                      return Object.entries(rows).map(([harness, values]) => {
+                        if (!values || typeof values !== "object") return null;
+                        return (
+                          <p key={`${hostId}/${harness}`} className="break-all">
+                            {hosts?.find((candidate) => candidate.host_id === hostId)?.name ??
+                              hostId}{" "}
+                            · {harness}
+                            {" · "}
+                            {Object.entries(values)
+                              .filter(
+                                ([, value]) =>
+                                  typeof value === "string" || typeof value === "boolean",
+                              )
+                              .map(([key, value]) => `${key}: ${String(value)}`)
+                              .join(" · ")}
+                          </p>
+                        );
+                      });
+                    })}
+                  </div>
+                );
+              })}
+            </details>
+          )}
+          <ModelOverridesPanel open={overridesOpen} onOpenChange={setOverridesOpen} />
         </>
       )}
       {agentControls && editingPermissionHarness !== null && (
@@ -569,11 +616,19 @@ export function CallingDefaultsSection() {
       <SettingsPager label={interfaceText("agentsServerPages")} {...serverPager} />
       <SettingsPager label={interfaceText("agentsYourPages")} {...ownedPager} />
       <details id="calling-defaults" className="border-t border-border pt-4">
-        <summary className="cursor-pointer text-ui font-medium">New session options</summary>
+        <summary
+          data-settings-control={`${AGENT_CALLING_DEFAULTS_ENTRY.id}:sessionOptions`}
+          className="cursor-pointer text-ui font-medium"
+        >
+          New session options
+        </summary>
         <div className="mt-4 flex min-w-0 flex-col gap-4">
           <div className="flex items-start gap-2 text-sm text-muted-foreground">
             <p>Defaults by host and harness. Projects can override them.</p>
-            <HelpTip label="How session defaults are chosen">
+            <HelpTip
+              label="How session defaults are chosen"
+              data-settings-control={`${AGENT_CALLING_DEFAULTS_ENTRY.id}:sessionHelp`}
+            >
               <p>
                 Model, effort, speed and permission are resolved separately: explicit choice →
                 project on this host and harness → this master table → SDK&apos;s Native project and
@@ -599,6 +654,7 @@ export function CallingDefaultsSection() {
               </span>
             </div>
             <Switch
+              {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "carryOver")}
               aria-label="Reuse last session choices"
               checked={carryOver}
               onCheckedChange={writeCallingLastEnabled}
@@ -625,86 +681,86 @@ export function CallingDefaultsSection() {
                   className="h-auto w-full rounded-none! bg-transparent p-0"
                 />
               ) : (
-                <Segmented
-                  label="Host"
-                  value={host?.host_id ?? ""}
-                  onChange={setSelectedHostId}
-                  className="flex-wrap"
-                  options={hostList.map((candidate) => ({
-                    value: candidate.host_id,
-                    label: (
-                      <span className="min-w-0 truncate">
-                        {candidate.name || candidate.host_id}
-                        {candidate.status !== "online" ? " (offline)" : ""}
-                      </span>
-                    ),
-                    title: candidate.name || candidate.host_id,
-                    testId: `calling-defaults-host-${candidate.host_id}`,
-                  }))}
-                />
+                hostChoices(true)
               )}
               {host && (
                 <div className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
                   <span className="text-ui font-medium">New project agent</span>
                   {templateAgents.length > COMBOBOX_OPTION_THRESHOLD ? (
                     <div data-testid="new-project-agent">
-                      <Combobox
-                        mode="select"
-                        options={[
-                          { key: "__none__", label: "No template" },
-                          ...templateAgents.map((agent) => ({
-                            key: agent.id,
-                            label: agent.display_name,
-                            description: agent.name,
-                          })),
-                          ...(templates[host.host_id] &&
-                          !templateAgents.some((agent) => agent.id === templates[host.host_id])
-                            ? [
-                                {
-                                  key: templates[host.host_id]!,
-                                  label: "Unavailable agent",
-                                  disabled: true,
-                                },
-                              ]
-                            : []),
-                        ]}
+                      <SettingsOwner entry={AGENT_CALLING_DEFAULTS_ENTRY} part="projectAgent">
+                        <Combobox
+                          settingsRuntimeName="agent"
+                          mode="select"
+                          options={[
+                            { key: "__none__", label: "No template" },
+                            ...templateAgents.map((agent) => ({
+                              key: agent.id,
+                              label: agent.display_name,
+                              description: agent.name,
+                            })),
+                            ...(templates[host.host_id] &&
+                            !templateAgents.some((agent) => agent.id === templates[host.host_id])
+                              ? [
+                                  {
+                                    key: templates[host.host_id]!,
+                                    label: "Unavailable agent",
+                                    disabled: true,
+                                  },
+                                ]
+                              : []),
+                          ]}
+                          value={templates[host.host_id] ?? "__none__"}
+                          onValueChange={(value) =>
+                            setProjectHostAgent(host.host_id, value === "__none__" ? null : value)
+                          }
+                          aria-label="New project agent"
+                          className="h-auto w-full rounded-none! bg-transparent p-0"
+                        />
+                      </SettingsOwner>
+                    </div>
+                  ) : (
+                    <SettingsControl entry={AGENT_CALLING_DEFAULTS_ENTRY} part="projectAgent">
+                      <Select
                         value={templates[host.host_id] ?? "__none__"}
                         onValueChange={(value) =>
                           setProjectHostAgent(host.host_id, value === "__none__" ? null : value)
                         }
-                        aria-label="New project agent"
-                        className="h-auto w-full rounded-none! bg-transparent p-0"
-                      />
-                    </div>
-                  ) : (
-                    <Select
-                      value={templates[host.host_id] ?? "__none__"}
-                      onValueChange={(value) =>
-                        setProjectHostAgent(host.host_id, value === "__none__" ? null : value)
-                      }
-                    >
-                      <SelectTrigger
-                        id="new-project-agent"
-                        className="w-full min-w-0"
-                        data-testid="new-project-agent"
                       >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent position="popper" className="w-(--radix-select-trigger-width)">
-                        <SelectItem value="__none__">No template</SelectItem>
-                        {templateAgents.map((agent) => (
-                          <SelectItem key={agent.id} value={agent.id}>
-                            {agent.display_name}
-                          </SelectItem>
-                        ))}
-                        {templates[host.host_id] &&
-                          !templateAgents.some((agent) => agent.id === templates[host.host_id]) && (
-                            <SelectItem value={templates[host.host_id]!} disabled>
-                              Unavailable agent
+                        <SelectTrigger
+                          {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "projectAgent")}
+                          id="new-project-agent"
+                          className="w-full min-w-0"
+                          data-testid="new-project-agent"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent
+                          data-settings-overlay-owner={`${AGENT_CALLING_DEFAULTS_ENTRY.id}:projectAgent`}
+                          position="popper"
+                          className="w-(--radix-select-trigger-width)"
+                        >
+                          <SelectItem value="__none__">No template</SelectItem>
+                          {templateAgents.map((agent) => (
+                            <SelectItem
+                              data-settings-runtime-choice={`${AGENT_CALLING_DEFAULTS_ENTRY.id}:projectAgent`}
+                              key={agent.id}
+                              value={agent.id}
+                            >
+                              {agent.display_name}
                             </SelectItem>
-                          )}
-                      </SelectContent>
-                    </Select>
+                          ))}
+                          {templates[host.host_id] &&
+                            !templateAgents.some(
+                              (agent) => agent.id === templates[host.host_id],
+                            ) && (
+                              <SelectItem value={templates[host.host_id]!} disabled>
+                                Unavailable agent
+                              </SelectItem>
+                            )}
+                        </SelectContent>
+                      </Select>
+                    </SettingsControl>
                   )}
                   <p className="text-sm text-muted-foreground">
                     Used for new bindings when the project has no All hosts agent. Existing bindings

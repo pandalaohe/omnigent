@@ -318,6 +318,7 @@ def test_non_posix_skips_emulated_load_and_attaches_telemetry_and_hooks(
                 "label": "Mode",
                 "value": "active",
                 "reason": "keyboard",
+                "presentation": {"label": "Activity", "state": "ok", "metrics": []},
                 "expires_at": datetime.fromtimestamp(clock.wall + 60, UTC).isoformat(),
             }
         ),
@@ -344,6 +345,11 @@ def test_non_posix_skips_emulated_load_and_attaches_telemetry_and_hooks(
     assert len(frame_idle.status_entries) == 1
     assert frame_idle.status_entries[0].writer == "writer-a"
     assert frame_idle.status_entries[0].value == "active"
+    assert frame_idle.status_entries[0].presentation == {
+        "label": "Activity",
+        "state": "ok",
+        "metrics": [],
+    }
 
 
 @pytest.mark.parametrize("load", [1.75, 0.0, None])

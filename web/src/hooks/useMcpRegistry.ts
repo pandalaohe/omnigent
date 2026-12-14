@@ -1,8 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { authorizeRegistryService, registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import { listAdminMcpServices } from "@/lib/mcpRegistryAdmin";
 import { readLastMcpServices, writeLastMcpServices } from "@/lib/mcpPreferences";
 import { SETTINGS_PAGE_SIZE } from "@/lib/settingsPagination";
+
+export function useAdminMcpServices(scope: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["mcp-registry", "admin-services", scope],
+    enabled,
+    refetchOnWindowFocus: false,
+    queryFn: ({ signal }) => listAdminMcpServices(signal),
+  });
+}
+
+export function useAllMemberMcpServices(scope: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["mcp-registry", "all-member-services", scope],
+    enabled,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      const entries: RegistryService[] = [];
+      let after: string | null = null;
+      do {
+        const params = new URLSearchParams({ limit: String(SETTINGS_PAGE_SIZE) });
+        if (after) params.set("after", after);
+        const page: { data: RegistryService[]; next_cursor?: string | null } =
+          // eslint-disable-next-line no-await-in-loop -- Each page needs the previous cursor.
+          await registryRequest(`?${params}`, { signal });
+        entries.push(...page.data);
+        after = page.next_cursor ?? null;
+      } while (after);
+      return entries;
+    },
+  });
+}
 
 export function useMcpRegistryPage(scope: string, enabled: boolean, after?: string) {
   const query = useQuery({
@@ -82,7 +114,9 @@ export function useMcpRegistrySelection(draft: string[] | undefined, enabled: bo
   const [selection, setSelection] = useState(() => draft ?? readLastMcpServices());
   const catalog = useMcpRegistryCatalog(enabled);
   const availableServices = catalog.services.filter(
-    (service) => service.status !== "unavailable" && (service.auth !== "env" || service.connected),
+    (service) =>
+      service.status !== "unavailable" &&
+      ((service.auth !== "env" && service.auth !== "api_key") || service.connected),
   );
   const defaults = availableServices
     .filter((service) => service.default)

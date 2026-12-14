@@ -44,6 +44,7 @@ import { StepGlyph } from "@/shell/TasksPanel";
 const RUN_GLYPHS: Record<WorkflowRunState["kind"], StepState> = {
   running: "running",
   waiting: "needs_input",
+  queued: "queued",
   done: "done",
   failed: "failed",
   stopped: "stopped",

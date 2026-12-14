@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { XIcon } from "lucide-react";
 import { RadioGroup } from "radix-ui";
+import { CatalogModelField } from "@/components/CatalogModelField";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
@@ -19,6 +20,7 @@ import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { splitModelId } from "@/lib/modelReference";
 import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
+import { SettingsOwner } from "../search/settingsOwnership";
 
 export const CHOICE_SELECT =
   "h-8 min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -76,7 +78,6 @@ export function ChoiceLinkEditor({
   const model =
     options.find((m) => m.id === link.model) ?? (variants.length === 1 ? variants[0] : undefined);
   const offered = options.some((item) => item.id === link.model);
-  const displayedModel = offered ? identity.model : (link.model ?? "");
   const efforts =
     model?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? model?.efforts ?? [];
   function changeIdentity(patch: Partial<ChoiceLink>) {
@@ -147,31 +148,19 @@ export function ChoiceLinkEditor({
         )}
       </div>
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(80px,0.55fr)] gap-2">
-        <label className="flex min-w-0 flex-col gap-1 text-xs">
-          Model
-          <Input
-            aria-label="Link model"
-            className="h-8"
-            value={displayedModel}
-            placeholder="Agent default"
-            list={`${listId}-models`}
-            onChange={(e) => {
-              const value = e.target.value;
-              const exact = options.find((item) => item.id === value);
-              const matches = options.filter((item) => splitModelId(item.id).model === value);
-              const chosen =
-                exact ??
-                matches.find((item) => splitModelId(item.id).provider === identity.provider) ??
-                matches[0];
-              changeIdentity({ model: chosen?.id ?? (value || null), effort: null });
-            }}
-          />
-          <datalist id={`${listId}-models`}>
-            {[...new Set(options.map((item) => splitModelId(item.id).model))].map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
-        </label>
+        <div className="flex min-w-0 flex-col gap-1 text-xs">
+          <span>Model</span>
+          <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="refreshModel">
+            <CatalogModelField
+              hostId={host?.host_id ?? null}
+              harness={agent?.harness ?? ""}
+              label="Link model"
+              value={link.model ?? null}
+              defaultLabel="Agent default"
+              onChange={(nextModel) => changeIdentity({ model: nextModel, effort: null })}
+            />
+          </SettingsOwner>
+        </div>
         <label className="flex min-w-0 flex-col gap-1 text-xs">
           Effort
           <Input
@@ -235,11 +224,6 @@ export function ChoiceLinkEditor({
         <p className="text-xs text-muted-foreground">
           Saved provider {identity.provider} is not offered here. Select the model again to use the
           available provider.
-        </p>
-      )}
-      {catalog.isError && (
-        <p className="text-xs text-muted-foreground">
-          Model list unavailable. You can type a model.
         </p>
       )}
       <div className="flex items-end gap-2">

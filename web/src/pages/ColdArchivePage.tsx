@@ -12,9 +12,10 @@ import { Button } from "@/components/ui/button";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
-import { Link } from "@/lib/routing";
+import { Link, useLocation } from "@/lib/routing";
 import {
   formatArchiveBytes,
+  useColdSessionDetail,
   useRestoreSessionArchiveTree,
   useSessionArchive,
   useSessionArchiveMonth,
@@ -62,24 +63,45 @@ export function ColdArchivePage() {
   const isAdmin = useIsAdmin();
   const canManage = isSingleUserMode(info) || isAdmin;
   const archiveEnabled = info !== "loading" && info.session_archive_available === true;
+  const location = useLocation();
+  const searchParams = new URLSearchParams(location.search);
+  const requestedMonth = searchParams.get("month");
+  const requestedRootId = searchParams.get("root");
 
   const {
     data: archive,
     error: archiveError,
     isLoading: archiveLoading,
   } = useSessionArchive({ enabled: canManage && archiveEnabled });
+  const {
+    data: coldDetail,
+    error: coldDetailError,
+    isLoading: coldDetailLoading,
+  } = useColdSessionDetail(requestedRootId, archiveEnabled && Boolean(requestedRootId));
   const months = archive?.months ?? EMPTY_MONTHS;
-  const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
+  const [selectedMonth, setSelectedMonth] = useState<string | null>(requestedMonth);
 
   useEffect(() => {
     if (months.length === 0) {
-      setSelectedMonth(null);
+      setSelectedMonth(requestedMonth);
+      return;
+    }
+    if (
+      requestedMonth &&
+      months.some((m) => m.month === requestedMonth) &&
+      selectedMonth === null
+    ) {
+      setSelectedMonth(requestedMonth);
       return;
     }
     if (selectedMonth === null || !months.some((m) => m.month === selectedMonth)) {
-      setSelectedMonth(months[0].month);
+      setSelectedMonth(
+        requestedMonth && months.some((m) => m.month === requestedMonth)
+          ? requestedMonth
+          : months[0].month,
+      );
     }
-  }, [months, selectedMonth]);
+  }, [months, requestedMonth, selectedMonth]);
 
   const {
     data: monthData,
@@ -139,10 +161,98 @@ export function ColdArchivePage() {
         )}
       </div>
 
+      {requestedRootId && (
+        <div
+          data-testid="cold-archive-session-detail"
+          className="mt-6 space-y-3 rounded-lg border border-border bg-card p-5"
+        >
+          {coldDetailLoading && (
+            <p className="text-ui text-muted-foreground">Loading cold session summary...</p>
+          )}
+          {coldDetailError && (
+            <p role="alert" className="text-ui text-destructive">
+              {coldDetailError.message}
+            </p>
+          )}
+          {coldDetail && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <h2 className="text-base font-medium text-foreground">
+                    {coldDetail.title || `Session ${shortSessionId(coldDetail.root_id)}`}
+                  </h2>
+                  <span className="inline-flex items-center rounded border border-border bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+                    Cold
+                  </span>
+                  {coldDetail.archive_month && (
+                    <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                      {coldDetail.archive_month}
+                    </span>
+                  )}
+                </div>
+                {canManage && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={restoringRootId === coldDetail.root_id || restoreTree.isPending}
+                    onClick={() => handleRestore(coldDetail.root_id)}
+                  >
+                    <ArchiveRestoreIcon className="mr-1.5 h-3.5 w-3.5" />
+                    {restoringRootId === coldDetail.root_id ? "Restoring..." : "Restore tree"}
+                  </Button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <span className="font-mono">Root {coldDetail.root_id}</span>
+                {coldDetail.project && <span>Project {coldDetail.project}</span>}
+                {coldDetail.agent_name && <span>Agent {coldDetail.agent_name}</span>}
+                {coldDetail.git_branch && (
+                  <span className="font-mono">{coldDetail.git_branch}</span>
+                )}
+                {coldDetail.archived_at && (
+                  <span>Archived {formatUtcDate(coldDetail.archived_at)}</span>
+                )}
+              </div>
+              <div className="rounded-md border border-border bg-muted/30 p-3 text-sm whitespace-pre-wrap text-foreground">
+                {coldDetail.digest_text || "No indexed summary recorded."}
+              </div>
+              {restoredByRoot[coldDetail.root_id] && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400"
+                >
+                  <CheckIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Restored {restoredByRoot[coldDetail.root_id].inserted.length}{" "}
+                    {restoredByRoot[coldDetail.root_id].inserted.length === 1
+                      ? "session"
+                      : "sessions"}
+                  </span>
+                  <Link
+                    to={`/c/${encodeURIComponent(coldDetail.root_id)}`}
+                    className="underline underline-offset-2 hover:text-foreground"
+                  >
+                    Open session
+                  </Link>
+                </div>
+              )}
+              {!canManage && (
+                <p className="text-xs text-muted-foreground">
+                  Archived to cold storage — ask a workspace admin to restore full transcript.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {!canManage ? (
-        <p className="mt-6 text-ui text-muted-foreground">
-          You don't have permission to browse or restore cold archives.
-        </p>
+        !requestedRootId && (
+          <p className="mt-6 text-ui text-muted-foreground">
+            You don't have permission to browse or restore cold archives.
+          </p>
+        )
       ) : (
         <div className="mt-6 space-y-5">
           {archiveLoading && <p className="text-ui text-muted-foreground">Loading...</p>}

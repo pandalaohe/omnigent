@@ -3,9 +3,12 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
+import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { landingDraftKey, landingDrafts, ownedLandingDraft } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { NewChatChoiceNotice } from "@/pages/settings/sessionChoice/NewChatChoiceNotice";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useComposerContext } from "@/hooks/useComposerContext";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useMcpRegistrySelection } from "@/hooks/useMcpRegistry";
@@ -32,7 +35,7 @@ import { HostTerminalLink } from "@/components/HostTerminalLink";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation } from "@/canvas/canvasNavigation";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
-import { MobileHeaderControlPortal } from "./MobileHeaderControlsSlot";
+import { MobileHeaderControlPortal, SessionControlPortal } from "./MobileHeaderControlsSlot";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import {
   ComposerWorkspaceBar,
@@ -121,6 +124,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { defaultLevelLabel } from "@/components/ui/level-meter";
 import { Spinner } from "@/components/ui/spinner";
 import { ComposerAgentIcon } from "@/components/composer/ComposerAgentIcon";
 import { showToast } from "@/components/ui/toast";
@@ -243,6 +247,13 @@ import {
   setPendingInitialPrompt,
 } from "@/store/chatStore";
 import { markSessionCreated } from "@/store/interactionTelemetry";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  noteSessionCreationFailed,
+  noteFirstInputAccepted,
+} from "@/lib/sessionCreations";
+import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
@@ -270,6 +281,7 @@ import { HelpTip } from "@/components/HelpTip";
 import { PromptNotSent } from "@/components/PromptNotSent";
 import { listCallingDefaultCatalogs, type CallingDefaultsProblem } from "@/lib/callingDefaultsApi";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
+import { interfaceText } from "@/lib/interfaceText";
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
@@ -385,10 +397,11 @@ import {
   DEVIN_NATIVE_PERMISSION_MODES,
 } from "@/lib/nativeHarnessModes";
 import {
-  fetchHosts,
+  fetchHostsNow,
   refreshHostModelOptions,
   useHostModelOptions,
   useHosts,
+  withoutSandboxHosts,
   type Host,
 } from "@/hooks/useHosts";
 import { defaultSpeedForModel, reconcileSpeed, speedOptionsForModel } from "@/lib/speedTiers";
@@ -1376,7 +1389,6 @@ export function AgentHarnessPicker({
   sandboxSelected,
   allowCreateCustomAgent = true,
   onOpenChange,
-  onConfigOpen,
   open: controlledOpen,
   dropdownModal = false,
   contentClassName,
@@ -1454,8 +1466,6 @@ export function AgentHarnessPicker({
   // `triggerLabelClassName`).
   /** Notified when the picker dropdown opens/closes. */
   onOpenChange?: (open: boolean) => void;
-  /** Refresh the selected host's model catalog when its config menu opens. */
-  onConfigOpen?: () => void;
   /** Controlled visibility; pair with onOpenChange and update open when it fires.
    * Omit open to let the picker manage its own visibility. */
   open?: boolean;
@@ -1479,7 +1489,7 @@ export function AgentHarnessPicker({
   /** Model / effort values joined inside the harness trigger. */
   triggerDetails?: readonly { label: string; value: string }[];
   /** Effort rung shown beside the trigger text, including on narrow screens. */
-  triggerEffortLevel?: { level: number; total: number; title?: string };
+  triggerEffortLevel?: { level: number; total: number; title?: string; inherited?: boolean };
   /** Explicit status for the selected model catalog. `unknown` means there is
    * no known catalog because lookup is disabled or still loading; omit it for
    * consumers without catalog state. */
@@ -1681,15 +1691,6 @@ export function AgentHarnessPicker({
   const [menuPage, setMenuPage] = useState<"custom" | "config" | null>(null);
   const [foldedOpen, setFoldedOpen] = useState(false);
   const [configAgentId, setConfigAgentId] = useState<string | null>(null);
-  const lastRefreshedConfigId = useRef<string | null>(null);
-  useEffect(() => {
-    if (configAgentId === null) {
-      lastRefreshedConfigId.current = null;
-    } else if (lastRefreshedConfigId.current !== configAgentId) {
-      lastRefreshedConfigId.current = configAgentId;
-      onConfigOpen?.();
-    }
-  }, [configAgentId, onConfigOpen]);
   const [focusConfigAgentId, setFocusConfigAgentId] = useState<string | null>(null);
   // Reset to the main list whenever the menu closes so it never reopens on a
   // stale drill-in page or expanded fold.
@@ -2595,9 +2596,14 @@ export function AgentHarnessPicker({
 
 // Drafts survive navigation within this page load, with one slot per source.
 // Successful creation clears only its slot; a page refresh starts clean.
-interface LandingDraft {
+export interface LandingDraft {
   /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
   fromLink?: boolean;
+  /**
+   * The space whose start message a link put in this draft. A link from anywhere else, or a
+   * copied message, replaces the text and clears it.
+   */
+  spaceId?: string;
   mcpRegistryServices?: string[];
   // `?project=` context the draft was composed under ("" = plain visit).
   // A draft restored under a DIFFERENT project only brings back its text and
@@ -2644,24 +2650,10 @@ interface LandingDraft {
 }
 
 const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed";
-interface LandingDraftState {
+export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
-}
-const landingDrafts = new Map<string, LandingDraftState>();
-
-function landingDraftKey(
-  siblingSourceId: string | null,
-  server = getOmnigentServerIdentity(),
-  viewer = getCurrentUserId(),
-): string {
-  return JSON.stringify([server, viewer, siblingSourceId]);
-}
-
-function ownedLandingDraft(state: LandingDraftState | undefined): LandingDraft | null {
-  const draft = state?.draft ?? null;
-  return draft?.fromLink && getCurrentUserId() === null ? null : draft;
 }
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
@@ -2811,11 +2803,13 @@ export function NewChatLandingScreen({
   onCreatingChange,
   projectName,
   onSessionStarted,
+  onClose,
 }: {
   projectName?: string;
   onSessionStarted?: () => void;
   seed?: { project: string; prompt: string };
   onCreatingChange?: (creating: boolean) => void;
+  onClose?: () => void;
 } = {}) {
   const floating = useComposerPresentation().kind === "floating";
   const [params] = useSearchParams();
@@ -2864,6 +2858,7 @@ export function NewChatLandingScreen({
       siblingSource={source.data}
       projectHomeName={projectName}
       onSessionStarted={onSessionStarted}
+      onClose={onClose}
     />
   );
   // The panel is a desktop window narrower than the mobile breakpoint by design.
@@ -2881,6 +2876,7 @@ function NewChatLandingContent({
   siblingSource,
   projectHomeName,
   onSessionStarted,
+  onClose,
 }: {
   composerSeed?: { project: string; prompt: string };
   onCreatingChange?: (creating: boolean) => void;
@@ -2888,6 +2884,7 @@ function NewChatLandingContent({
   siblingSource?: Awaited<ReturnType<typeof getSessionSlim>>;
   projectHomeName?: string;
   onSessionStarted?: () => void;
+  onClose?: () => void;
 }) {
   const harnessCapabilities = useHarnessCapabilities();
   const [draftServer] = useState(getOmnigentServerIdentity);
@@ -2904,6 +2901,8 @@ function NewChatLandingContent({
   const replaceSearchParams = useReplaceSearchParams();
   const [searchParams] = useSearchParams();
   const linkedPrompt = composerSeed?.prompt ?? searchParams.get("prompt");
+  // Text to add after the message already here (a space's later Reply); without one, the prompt.
+  const linkedAppend = searchParams.get(PROMPT_APPEND_PARAM);
   const handoffToken = searchParams.get(NEW_SESSION_HANDOFF_PARAM);
   // A copied message replaces the whole draft, even with no text or files. Read
   // once: the link effect below releases the token.
@@ -3215,33 +3214,65 @@ function NewChatLandingContent({
   // tags that text's tokens pointed at.
   const restoresDraftText =
     !composerSeed && handoff === null && !linkedPrompt?.trim() && !restoresKeptLinkedPrompt;
+  // A link that adds text after the parked message keeps that message, and so its tags.
+  const appendsToRestoredDraft =
+    !composerSeed &&
+    handoff === null &&
+    Boolean(linkedPrompt?.trim()) &&
+    Boolean(linkedAppend?.trim()) &&
+    (restoredDraft?.message ?? "").trim() !== "";
   const [message, setMessage] = useState<string>(() => {
     if (composerSeed) return composerSeed.prompt;
     if (handoff !== null) return handoff.text;
+    // Its tags only survive if the parked text is in the box from the start.
+    if (appendsToRestoredDraft)
+      return `${(restoredDraft?.message ?? "").trimEnd()}\n\n${linkedAppend}`;
     if (linkedPrompt?.trim()) return linkedPrompt;
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
     return restoredDraft?.message ?? "";
   });
+  // The message a link mounting this composer found here, before its prompt took the box: what
+  // the link's added text goes after. Null once used, or when the composer mounted without one.
+  const messageBeforeLinkRef = useRef<string | null>(
+    handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
+  );
   // Filled in once the mention browser below owns the tags.
   const clearTaggedMentionsRef = useRef<() => void>(() => {});
+  // The link last taken: React's development replay of this effect, before the link's query is
+  // removed, must not add its text a second time. Another navigation, even with the same text,
+  // is a new link.
+  const consumedLinkRef = useRef<URLSearchParams | null>(null);
+  // The space whose start message is in the draft; see `LandingDraft.spaceId`.
+  const linkSpaceRef = useRef<string | undefined>(restoredDraft?.spaceId);
   useEffect(() => {
     if (composerSeed || (!searchParams.has("prompt") && handoffToken === null)) return;
+    if (consumedLinkRef.current === searchParams) return;
+    consumedLinkRef.current = searchParams;
     if (linkedPrompt?.trim()) {
       mayRestoreAfterIdentityRef.current = false;
-      setMessage(linkedPrompt);
-      clearTaggedMentionsRef.current();
-      // The link's text is literal, so the parked copy carries none of the old tags.
+      const current = messageBeforeLinkRef.current ?? draftRef.current.message;
+      messageBeforeLinkRef.current = null;
+      const appending = Boolean(linkedAppend?.trim()) && current.trim() !== "";
+      const next = appending ? `${current.trimEnd()}\n\n${linkedAppend}` : linkedPrompt;
+      // Added text keeps the draft's space; a replacing link's text is from its own.
+      if (!appending) linkSpaceRef.current = searchParams.get(SPACE_START_PARAM) ?? undefined;
+      setMessage(next);
+      // Added text keeps the message's tags; a replacing link's text is literal, so the parked
+      // copy carries none of the old tags.
+      if (!appending) clearTaggedMentionsRef.current();
       writeLandingDraft(draftState, {
         ...draftRef.current,
-        message: linkedPrompt,
-        mentions: undefined,
+        message: next,
+        ...(appending ? {} : { mentions: undefined }),
         fromLink: true,
+        spaceId: linkSpaceRef.current,
       });
       syncsParkedDraftRef.current = true;
-      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, linkedPrompt);
-      delayedLinkRef.current = getCurrentUserId() === null ? linkedPrompt : null;
+      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, next);
+      delayedLinkRef.current = getCurrentUserId() === null ? next : null;
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
+      linkSpaceRef.current = undefined;
       keptLinkedRef.current = null;
       delayedLinkRef.current = null;
       forgetKeptLinkedPrompt(siblingSourceId, null);
@@ -3249,12 +3280,14 @@ function NewChatLandingContent({
     // Consume the link once so returning to the composer preserves edits.
     const remaining = new URLSearchParams(searchParams);
     remaining.delete("prompt");
+    remaining.delete(PROMPT_APPEND_PARAM);
     remaining.delete(NEW_SESSION_HANDOFF_PARAM);
     forgetNewSessionHandoff(handoffToken);
     replaceSearchParams(remaining);
   }, [
     composerSeed,
     linkedPrompt,
+    linkedAppend,
     handoffToken,
     handoff,
     searchParams,
@@ -3299,11 +3332,21 @@ function NewChatLandingContent({
       (siblingSourceId && draftState.nestedProvisional !== nestedProvisionalRef.current)
     )
       return;
-    writeLandingDraft(draftState, { ...draftRef.current, fromLink: true });
+    // The render's snapshot can predate the link that just set the draft's space.
+    writeLandingDraft(draftState, {
+      ...draftRef.current,
+      fromLink: true,
+      spaceId: linkSpaceRef.current,
+    });
   }, [message, draftState, siblingSourceId]);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
   const voiceSnapshotRef = useRef("");
+  // Stable, so typing doesn't re-render the memoized mic button.
+  const handleVoiceStart = useStableCallback(() => {
+    voiceSnapshotRef.current = message;
+  });
+  const handleVoiceDiscard = useStableCallback(() => setMessage(voiceSnapshotRef.current));
   const textareaRef = useRef<ComposerTextTarget | null>(null);
   // Held as state too, so an engine switch that replaces the input re-binds the mention mirror.
   const [textareaNode, setTextareaNode] = useState<ComposerTextTarget | null>(null);
@@ -3346,9 +3389,17 @@ function NewChatLandingContent({
 
   // The chip inserter comes from useMentionBrowser, set up further down.
   const attachPastedFilesRef = useRef<
-    (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[]
-  >(() => []);
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
+  // Track files placed directly as `@filename` chips in CodeMirror so `onAccepted`
+  // doesn't also stamp `[image N]` / `[file N]` tokens over them.
+  const pastedChipFilesRef = useRef<Set<File>>(new Set());
 
   // Attachments for the first message — same affordances as the in-session
   // composer (paperclip + paste); carried to ChatPage via the pending
@@ -3364,7 +3415,6 @@ function NewChatLandingContent({
     addFiles,
     removeFile: removeAttachment,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
   } = useComposerAttachments({
@@ -3376,21 +3426,32 @@ function NewChatLandingContent({
     // visible token at the caret. Runs before the append commits, so `files`
     // is still the prior list the labels count from.
     onAccepted: (accepted) => {
-      assignLabels(accepted, files);
-      const outcome = insertTokenFiles(
-        textareaRef.current,
-        message,
-        accepted,
-        focusedFieldRef.current,
-      );
-      if (!outcome.applied) {
-        setMessage(outcome.text);
-        pendingCaretRef.current = { caret: outcome.caret };
+      const trayAccepted = accepted.filter((file) => !pastedChipFilesRef.current.delete(file));
+      if (trayAccepted.length > 0 && composerEngine !== "codemirror") {
+        assignLabels(trayAccepted, files);
+        const outcome = insertTokenFiles(
+          textareaRef.current,
+          message,
+          trayAccepted,
+          focusedFieldRef.current,
+        );
+        if (!outcome.applied) {
+          setMessage(outcome.text);
+          pendingCaretRef.current = { caret: outcome.caret };
+        }
       }
+    },
+    // A file leaving the tray turns its chips back into plain text.
+    onRemoved: (removed) => {
+      for (const file of removed) dechipFileRef.current(file);
     },
     onPasteChips:
       composerEngine === "codemirror"
-        ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
+        ? (pasted, target, trayFiles) => {
+            const result = attachPastedFilesRef.current(pasted, target, trayFiles);
+            for (const file of result.placed) pastedChipFilesRef.current.add(file);
+            return result;
+          }
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
@@ -3902,6 +3963,7 @@ function NewChatLandingContent({
     speedTouched,
     permissionTouched,
     workspaceFromConfig: workspaceFromConfigRef.current,
+    spaceId: linkSpaceRef.current,
   };
   useLayoutEffect(() => {
     if (
@@ -3947,7 +4009,7 @@ function NewChatLandingContent({
       if (composerSeed) return;
       if (!submittedRef.current) {
         if (!siblingSourceId || draftState.nestedProvisional === nestedProvisionalRef.current) {
-          writeLandingDraft(draftState, draftRef.current);
+          writeLandingDraft(draftState, { ...draftRef.current, spaceId: linkSpaceRef.current });
         }
       } else if (submittedDraftRevisionRef.current === draftState.revision) {
         writeLandingDraft(draftState, null);
@@ -3984,7 +4046,7 @@ function NewChatLandingContent({
   const thisMachineInList =
     thisMachineHostId != null && allHosts.some((h) => h.host_id === thisMachineHostId);
   const canConnectThisMachine = Boolean(desktopHost?.cliInstalled);
-  // The floating panel starts agents only on this Mac or in a new sandbox. In the desktop shell
+  // The floating panel offers online hosts, this Mac and new sandboxes. In the desktop shell
   // only the shell's own answer names this Mac, never the loopback guess, and a missing
   // identity names no host; outside the shell only the loopback rule applies.
   const panel = panelDestinations({
@@ -3997,11 +4059,13 @@ function NewChatLandingContent({
     sandboxesOffered: info === "loading" ? null : managedSandboxesEnabled,
   });
   const panelHostId = panel.thisMac?.hostId ?? null;
+  // The panel labels a host as this Mac only on the shell's word.
+  const thisMachineLabelHostId = floating ? panelHostId : thisMachineHostId;
   const showConnectThisMachine =
     siblingMayUseOtherHosts &&
     canConnectThisMachine &&
     (floating
-      ? // The panel trusts only the shell's identity, and can't start on other hosts.
+      ? // The panel trusts only the shell's identity, and offers this Mac beside other hosts.
         !panel.pending && panel.thisMac === null
       : !thisMachineInList && onlineHosts.length === 0);
 
@@ -4160,16 +4224,17 @@ function NewChatLandingContent({
     if (!prefillSettled) return;
     // The panel waits to learn which host is this Mac before it picks any place.
     if (floating && panel.pending) return;
-    const allowed = (hostId: string) => !floating || hostId === panelHostId;
     if (configProjectId !== null && projectHostRoots?.default_host_reason !== "none") return;
     if (!onboardingHostSettled.current) {
       if (onboardingHost.pending) return;
       onboardingHostSettled.current = true;
+      const onboardingTarget = (hosts ?? []).find((h) => h.host_id === onboardingHost.hostId);
       if (
         onboardingHost.hostId &&
-        allowed(onboardingHost.hostId) &&
         !sandboxSelected &&
-        selectedHostId === null
+        selectedHostId === null &&
+        // The panel takes only a host it offers, like the remembered pick below.
+        (!floating || (onboardingTarget && panelAllowsHost(panelHostId, onboardingTarget)))
       ) {
         writeLastHostChoice(onboardingHost.hostId);
         setSelectedHostId(onboardingHost.hostId);
@@ -4177,14 +4242,6 @@ function NewChatLandingContent({
       }
     }
     if (sandboxSelected) return;
-    if (floating && selectedHostId !== null && !allowed(selectedHostId)) {
-      // A restored draft may name a host the panel can't start on; it takes its default instead.
-      setSelectedHostId(null);
-      setWorkspace("");
-      workspaceFromConfigRef.current = false;
-      seededHostRef.current = null;
-      return;
-    }
     if (selectedHostId !== null) return;
 
     // Read the persisted pick once, as a mount-time seed — deliberately NOT a
@@ -4208,13 +4265,13 @@ function NewChatLandingContent({
       // Wait for the list so a remembered host cannot lose to a default.
       if (hostsLoading) return;
       const stored = (hosts ?? []).find((h) => h.host_id === lastChoice);
-      if (stored && allowed(stored.host_id)) {
+      if (stored && (!floating || panelAllowsHost(panelHostId, stored))) {
         setSelectedHostId(stored.host_id);
         return;
       }
       // A transient host-list gap must not replace the saved VM with the local
       // or sandbox default. Leave the slot empty until it returns or the user picks again.
-      // The panel can't start on that host anyway, so it takes its default.
+      // The panel hides that host, so it takes its default.
       if (!floating) return;
     }
 
@@ -4223,7 +4280,10 @@ function NewChatLandingContent({
       setSandboxProvider(defaultSandboxProvider());
       return;
     }
-    const firstOnline = (hosts ?? []).find((h) => h.status === "online" && allowed(h.host_id));
+    const online = (hosts ?? []).filter((h) => h.status === "online");
+    // Prefer this Mac so the panel's default matches the shell's identity.
+    const firstOnline =
+      (floating ? online.find((h) => h.host_id === panelHostId) : undefined) ?? online[0];
     if (firstOnline) setSelectedHostId(firstOnline.host_id);
   }, [
     hosts,
@@ -5249,14 +5309,14 @@ function NewChatLandingContent({
     setModelRefreshBusy(false);
     setModelRefreshError(null);
   }, [refreshTarget]);
-  const refreshModels = async (mode: "auto" | "force") => {
+  const refreshModels = async () => {
     if (!selectedHostId || !selectionHarness || sandboxSelected || modelRefreshBusy) return;
     const target = refreshTarget;
     const requestId = ++refreshRequestId.current;
     setModelRefreshBusy(true);
     setModelRefreshError(null);
     try {
-      await refreshHostModelOptions(queryClient, selectedHostId, selectionHarness, mode);
+      await refreshHostModelOptions(queryClient, selectedHostId, selectionHarness);
     } catch (error) {
       if (refreshTargetRef.current === target && refreshRequestId.current === requestId) {
         setModelRefreshError(error instanceof Error ? error.message : "Model refresh failed");
@@ -5667,7 +5727,7 @@ function NewChatLandingContent({
                     disabled={modelRefreshBusy || creating}
                     onClick={(event) => {
                       event.stopPropagation();
-                      void refreshModels("force");
+                      void refreshModels();
                     }}
                     className="rounded p-1 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
                   >
@@ -5704,21 +5764,9 @@ function NewChatLandingContent({
                 pickerModelOptions.length === 0 &&
                 !sandboxOffersHarnessDefault && (
                   <div className="whitespace-normal px-2 py-1 text-xs text-muted-foreground">
-                    {pickerModelsError?.message ?? "Models unavailable"}
+                    {(sandboxSelected && pickerModelsError?.message) ||
+                      interfaceText("modelCatalogUnavailable")}
                   </div>
-                )}
-              {!pickerModelsLoading &&
-                pickerModelOptions.length === 0 &&
-                genericModelHarness !== null && (
-                  <Input
-                    aria-label="Model"
-                    placeholder="Agent's default"
-                    value={pickedModel}
-                    onChange={(event) =>
-                      selectPickerModel(event.target.value.trim() || MODEL_SELECT_DEFAULT)
-                    }
-                    onKeyDown={(event) => event.stopPropagation()}
-                  />
                 )}
             </>
           ),
@@ -5823,7 +5871,9 @@ function NewChatLandingContent({
           choices: [
             {
               key: "__default__",
-              label: "Default",
+              label: defaultLevelLabel(
+                pickerInheritedEffort ? normalizeEffortLabel(pickerInheritedEffort) : undefined,
+              ),
               checked: !routingOn && pickedEffort === "",
               disabled: routingOn,
               onSelect: () => selectPickerEffort(EFFORT_SELECT_NONE),
@@ -5847,12 +5897,13 @@ function NewChatLandingContent({
           level:
             pickerEffortOptions.findIndex((option) => option.value === currentPickerEffort) + 1,
           total: pickerEffortOptions.length,
+          inherited: pickedEffort === "",
           title: `${effortHeader}: ${
             pickedEffort
               ? normalizeEffortLabel(pickedEffort)
-              : pickerInheritedEffort
-                ? `Default (${normalizeEffortLabel(pickerInheritedEffort)})`
-                : "Default"
+              : defaultLevelLabel(
+                  pickerInheritedEffort ? normalizeEffortLabel(pickerInheritedEffort) : undefined,
+                )
           }`,
         }
       : undefined;
@@ -6501,6 +6552,33 @@ function NewChatLandingContent({
     selectedAgent?.harness,
     harnessWarningHost,
   );
+  // What Create session in a full screen space's menu sends: the composer's own text, which
+  // full screen hides, however it got there (typed, a prompt link, or the space). The menu
+  // shows it unless that same menu already shows the same text as one its space wrote.
+  const spaceWrittenReview = useSpaceRailRequest((state) => state.createSessionReview);
+  const spaceReviewShownFor = useSpaceRailRequest((state) => state.createSessionReviewShownFor);
+  const spaceCreateDraft = message.trim();
+  const spaceCreateDraftShown =
+    spaceCreateDraft !== "" &&
+    !(
+      spaceWrittenReview !== null &&
+      spaceReviewShownFor === spaceWrittenReview.spaceId &&
+      spaceWrittenReview.prompt.trim() === spaceCreateDraft
+    );
+  // New session only warns about a harness the host can't run (the host re-checks at launch),
+  // but a full screen space's menu hides that warning: there Create session waits for one the
+  // host can run, and says why.
+  const spaceCreateHarnessBlocker =
+    selectedAgentUnconfigured &&
+    harnessWarningHost != null &&
+    !harnessReadinessOnHost(selectedAgent?.harness, harnessWarningHost).selectable
+      ? harnessWarningMessage(
+          selectedAgent?.display_name,
+          harnessWarningHost.name,
+          harnessUnavailableReasonOnHost(selectedAgent?.harness, harnessWarningHost),
+          selectedAgent?.harness,
+        )
+      : null;
   // Smart Routing routes between native Claude Code and Codex, so both wrapper
   // agents must be registered and both CLIs ready on the target host — a router
   // with one arm is just that arm. The Claude wrapper is the placeholder the
@@ -6904,6 +6982,7 @@ function NewChatLandingContent({
     const seedKey = `${seedProjectId}|${seedHostId ?? "sandbox"}|${seedProvider ?? ""}|${agentPickGenerationRef.current}|${projectBlockedKey}|${agentControlsSeedKey}`;
     if (callingSeedAppliedRef.current === seedKey) return;
     let active = true;
+    let settled = false;
     // Claim the key before the fetch: a failure leaves today's generic
     // defaults in place instead of retrying on every render.
     callingSeedAppliedRef.current = seedKey;
@@ -6973,6 +7052,7 @@ function NewChatLandingContent({
       },
     }).then(
       (seed) => {
+        settled = true;
         // A newer seed (host switch or agent pick) claimed the key meanwhile.
         if (!active || callingSeedAppliedRef.current !== seedKey) return;
         setCallingAgentDefault({
@@ -7043,12 +7123,15 @@ function NewChatLandingContent({
         if (seedProjectId && seed.model !== null) setCostControlMode(null);
       },
       () => {
+        settled = true;
         // Resolve failure keeps today's generic / remembered defaults.
       },
     );
     return () => {
       active = false;
-      if (callingSeedAppliedRef.current === seedKey) callingSeedAppliedRef.current = null;
+      if (!settled && callingSeedAppliedRef.current === seedKey) {
+        callingSeedAppliedRef.current = null;
+      }
     };
     // Reads the live picks at resolve time; only host / project / agent picks
     // start a new seed (the applied key guards the rest).
@@ -7350,6 +7433,7 @@ function NewChatLandingContent({
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     ownedChipTokens,
     resetMentions,
@@ -7365,21 +7449,15 @@ function NewChatLandingContent({
     text: message,
     setText: setMessage,
     textareaRef,
-    initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
-    onDemoteChips: appendFiles,
+    initialMentions:
+      restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
-  // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the message.
-  const attachedFiles = [
-    ...files,
-    ...presentMentions(mentionedAttachments, [message]).map((attachment) => attachment.file),
-  ];
-  // The draft a sibling or new session picks up carries live chips as tray files.
-  draftRef.current.files = attachedFiles;
+  dechipFileRef.current = dechipFile;
   const skillCommandNames = useMemo(() => Object.keys(skillCommands), [skillCommands]);
   const taggedMentions = useMemo(
     () =>
@@ -7396,7 +7474,7 @@ function NewChatLandingContent({
   const highlight = useComposerHighlight({
     value: message,
     commandNames: skillCommandNames,
-    enabled: attachedFiles.length === 0,
+    enabled: files.length === 0,
     nativeShell: supportsNativeShellInput(skillsHarness) ? skillsHarness : null,
     classifyValue: sanitizeInitialPrompt(message),
     mentionTokens,
@@ -7543,7 +7621,7 @@ function NewChatLandingContent({
   }, [pickerLoading, pickerSelectionError, pickerEdits]);
 
   const selectedHostDisplayName = selectedHost
-    ? displayNameForHost(selectedHost, thisMachineHostId, navigator.userAgent)
+    ? displayNameForHost(selectedHost, thisMachineLabelHostId, navigator.userAgent)
     : null;
   const projectHostUnavailable =
     configProjectId !== null &&
@@ -7614,13 +7692,6 @@ function NewChatLandingContent({
     }
     if (floating && panel.pending)
       return { field: "other", message: "Finding where this can run…" };
-    if (floating && !sandboxSelected && !panelAllowsHost(panel, selectedHostId)) {
-      const thisMac = localMachineLabel(navigator.userAgent);
-      return {
-        field: "other",
-        message: panel.sandboxes ? `Choose ${thisMac} or a new sandbox` : `Choose ${thisMac}`,
-      };
-    }
     if (sandboxSelected && effectiveAgentId?.startsWith("ca_"))
       return { field: "other", message: "Custom agents require a connected computer" };
     if (sandboxSelected) {
@@ -7662,7 +7733,7 @@ function NewChatLandingContent({
         message: "This project's configured agent is unavailable — pick an agent to continue",
       };
     }
-    if (message.trim().length === 0 && attachedFiles.length === 0) {
+    if (message.trim().length === 0 && files.length === 0) {
       return { field: "other", message: "Enter a message to get started" };
     }
     if (selectedAgent == null || creating) return { field: "other", message: null };
@@ -8005,11 +8076,7 @@ function NewChatLandingContent({
       /* oxlint-disable no-await-in-loop */
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
-        const hostList = await queryClient.fetchQuery({
-          queryKey: ["hosts", { includeSandbox: false }],
-          queryFn: () => fetchHosts(false),
-          staleTime: 0,
-        });
+        const hostList = withoutSandboxHosts(await fetchHostsNow(queryClient));
         const fresh = hostList.find((h) => h.status === "online" && !onlineBefore.has(h.host_id));
         if (fresh) {
           // Remember which host is the Arca instance so the picker can tag it.
@@ -8054,7 +8121,6 @@ function NewChatLandingContent({
       addNestedSessionDraft(queryClient, provisional.id, siblingSource, clearNestedDraft);
       if (onScreenRef.current) setNestedProvisional(provisional);
     }
-    // The relinquished message's pasted chips go with its tray files: the temporary draft holds the same Files.
     const originalDraft =
       temporaryConversationId && !hasPendingLocalMessage(temporaryConversationId)
         ? { ...draftRef.current, message: "", files: [] }
@@ -8126,6 +8192,10 @@ function NewChatLandingContent({
       createToken: string;
     } | null = null;
     let createdSessionId: string | undefined;
+    // A page waiting on this create (a space's New session) learns of the session only once
+    // it took its first message; any other end of this call reports the attempt failed.
+    const creationAttempt = beginSessionCreation();
+    let creationNoted = false;
     let undeliveredPrompt: PendingInitialPrompt | null = null;
     // Single teardown for EVERY create-failure exit (the `catch` and the
     // `"error" in created` early return): drop the client-only conversation and,
@@ -8138,8 +8208,10 @@ function NewChatLandingContent({
       const wasViewing = removeLocalConversation(localConv.tempConvId);
       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
       if (wasViewing && stillOnTempRoute) {
+        // Back where the create started, keeping a space's New session (and full screen):
+        // a failed create is not the viewer leaving the space behind.
         navigate(
-          returnToCanvas || siblingSourceId
+          returnToCanvas || siblingSourceId || searchParams.has(SPACE_START_PARAM)
             ? { pathname: "/", search: `?${searchParams.toString()}` }
             : "/",
         );
@@ -8259,7 +8331,7 @@ function NewChatLandingContent({
       // from the marker; no upload happens. Folders carry a trailing "/".
       // Computed BEFORE the create so `smart_routing_message` classifies the
       // prompt the agent actually receives, not the raw textarea value.
-      const bound = bindDraft({ quotes: [], text: message }, attachedFiles, (d) => d.text, {
+      const bound = bindDraft({ quotes: [], text: message }, files, (d) => d.text, {
         transformText: (text) => expandMentionTokens(text, taggedMentions),
       });
       const submittedFiles = bound.files;
@@ -8441,7 +8513,7 @@ function NewChatLandingContent({
         const bundled = await createBundledSession(
           bundle,
           metadata,
-          serverOwnsInitialInput ? attachedFiles : [],
+          serverOwnsInitialInput ? files : [],
         );
         for (const warning of bundled.warnings ?? []) showToast(warning);
         data = { id: bundled.id };
@@ -8455,6 +8527,12 @@ function NewChatLandingContent({
         if (!siblingSourceId && !sandboxSelected && selectedHostId && workspaceValue) {
           await launchRunner(selectedHostId, data.id, workspaceValue, bundledGitOptions);
         }
+        // Only now does the session exist for this create: a runner that failed to launch
+        // leaves the draft with the viewer, and nothing counts it delivered.
+        noteSessionCreatedHere(data.id, initialPrompt, creationAttempt);
+        creationNoted = true;
+        // A create that carried the first message is its acceptance; otherwise the first send is.
+        if (serverOwnsInitialInput) noteFirstInputAccepted(data.id, initialPrompt);
         // Clear pending agent after successful creation.
         setPendingAgent(null);
       } else {
@@ -8720,6 +8798,9 @@ function NewChatLandingContent({
         // New Chat is the only create path that can produce a managed sandbox;
         // interactionTelemetry completes/settles the span once the session runs.
         markSessionCreated(created.id, sandboxSelected ? "sandbox" : "computer");
+        noteSessionCreatedHere(created.id, initialPrompt, creationAttempt);
+        creationNoted = true;
+        if (serverOwnsInitialInput) noteFirstInputAccepted(created.id, initialPrompt);
         if (sandboxSelected) {
           const launchedRow = sandboxCatalog?.find((row) => row.id === normalizedModelOverride);
           markSandboxLaunch(created.id, {
@@ -8977,6 +9058,7 @@ function NewChatLandingContent({
       if (localConv !== null) showToast(msg);
       else setCreateError(msg);
     } finally {
+      if (!creationNoted) noteSessionCreationFailed(creationAttempt);
       if (createAttemptRef.current === createAttempt) {
         createAttemptRef.current = null;
         setCreating(false);
@@ -9009,8 +9091,11 @@ function NewChatLandingContent({
     !!host.sandbox_provider || host.name.toLowerCase().includes("cloud");
   const isReconnectRow = (host: Host) =>
     host.status === "offline" && host.host_id === thisMachineHostId && canConnectThisMachine;
-  // The panel can launch only on this Mac, so other hosts aren't offered.
-  const pickable = (host: Host) => !floating || panelAllowsHost(panel, host.host_id);
+  // The panel hides offline hosts other than this Mac; the main window offers them.
+  // The selected host stays listed (disabled while offline) so the chip's choice is visible.
+  const pickable = (host: Host) =>
+    !floating || host.host_id === selectedHostId || panelAllowsHost(panelHostId, host);
+  const hidesOfflineHosts = offlineHosts.some((host) => !pickable(host));
   // Keep the selected host and this machine's reconnect action above the fold.
   const listedHosts = [
     ...onlineHosts,
@@ -9051,12 +9136,12 @@ function NewChatLandingContent({
           }
           data-active={!sandboxSelected && host.host_id === selectedHostId ? "true" : undefined}
           title={`${host.name} — ${host.status}`}
-          className={cn("min-w-0 flex-1", reconnect && "group")}
+          className={cn("mobile-touch-target min-w-0 flex-1", reconnect && "group")}
         >
           <HostOption
             host={host}
             cloud={isCloudHostEntry(host)}
-            displayName={displayNameForHost(host, thisMachineHostId, navigator.userAgent)}
+            displayName={displayNameForHost(host, thisMachineLabelHostId, navigator.userAgent)}
             subtitle={host.host_id === arcaHostId ? "Arca instance" : undefined}
             action={
               reconnect ? (
@@ -9126,6 +9211,28 @@ function NewChatLandingContent({
     />
   );
 
+  const workspaceTrailingContent = (
+    <>
+      {mcpRegistryPicker}
+      {onClose && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="ml-auto shrink-0 text-muted-foreground"
+              aria-label="Close new session composer"
+              onClick={onClose}
+            >
+              <XIcon />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Close</TooltipContent>
+        </Tooltip>
+      )}
+    </>
+  );
   const workspaceControls = (
     <NewChatWorkspaceControls disabled={creating}>
       {/* Keep the tray mounted while the execution target changes. */}
@@ -9140,7 +9247,7 @@ function NewChatLandingContent({
           key="workspace-controls"
           className="px-2 py-0.5 mobile-app:[--composer-context-padding-block:2px] md:h-[37px] md:px-3 md:py-1.5"
           data-testid="new-chat-landing-workspace-controls"
-          trailingContent={mcpRegistryPicker}
+          trailingContent={workspaceTrailingContent}
         >
           {/* Sandbox repository chip — the sandbox counterpart of the
               working-directory chip. There is no filesystem to browse
@@ -9244,7 +9351,7 @@ function NewChatLandingContent({
           key="workspace-controls"
           className="px-2 py-0.5 md:h-[37px] md:px-3 md:py-1.5"
           data-testid="new-chat-landing-workspace-controls"
-          trailingContent={mcpRegistryPicker}
+          trailingContent={workspaceTrailingContent}
         >
           {workspaceLoading && cachedWorkspace === null && (
             <NewChatPickerLoading
@@ -9619,7 +9726,7 @@ function NewChatLandingContent({
               onActiveInputChange={bindTextarea}
               appearance={composerAppearance}
               hasContent={
-                attachedFiles.length > 0 ||
+                files.length > 0 ||
                 mentionedItems.length > 0 ||
                 mentionedSessions.length > 0 ||
                 attachmentError !== null
@@ -9899,7 +10006,7 @@ function NewChatLandingContent({
                       )}
                     </div>
                     {/* Host chip */}
-                    <MobileHeaderControlPortal sessionId={null}>
+                    <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
                       <DropdownMenu
                         onOpenChange={(open) => {
                           setHostMenuOpen(open);
@@ -10119,6 +10226,17 @@ function NewChatLandingContent({
                               )}
                             </>
                           )}
+                          {hidesOfflineHosts && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <div
+                                className="px-2 py-1 text-xs leading-[18px] text-muted-foreground/75"
+                                data-testid="new-chat-landing-offline-hosts-hint"
+                              >
+                                Offline hosts: open the main window to use them
+                              </div>
+                            </>
+                          )}
                           {siblingMayUseOtherHosts && (
                             <>
                               <DropdownMenuSeparator />
@@ -10139,57 +10257,59 @@ function NewChatLandingContent({
                       </DropdownMenu>
                     </MobileHeaderControlPortal>
 
-                    {noExecutionTargetSelected ? (
-                      <ComposerPermissionPicker
-                        label="Permission mode"
-                        value="No host selected"
-                        harness={selectedNativeHarness}
-                        disabled
-                        iconOnly
-                        options={directModeOptions}
-                        onSelect={selectDirectMode}
-                        onEditTiers={() => navigate("/settings/agents?tab=permission")}
-                        testIdPrefix="new-chat-landing"
-                      />
-                    ) : pickerLoading && !interactiveWhileLoading && cachedPermission === null ? (
-                      <NewChatPickerLoading
-                        label="Loading permissions"
-                        testId="new-chat-landing-permission-loading"
-                      />
-                    ) : visiblePermissionRow ? (
-                      <ComposerPermissionPicker
-                        label={visiblePermissionRow.label}
-                        value={visiblePermissionRow.value}
-                        harness={selectionHarness}
-                        selectedValue={
-                          sdkHarness === "claude-sdk"
-                            ? permissionMode
-                            : sdkHarness === "codex"
-                              ? approvalMode
-                              : selectedNativeHarness === "claude-native"
-                                ? permissionMode
-                                : selectedNativeHarness === "codex-native"
-                                  ? bypassSandbox
-                                    ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-                                    : approvalMode
-                                  : selectedNativeHarness === "cursor-native"
-                                    ? cursorExecMode
-                                    : supportsAgyPermissionTier
-                                      ? agySkipMode
-                                      : selectedNativeHarness === "devin-native"
-                                        ? devinPermissionMode
-                                        : hasGenericPermissionMode
-                                          ? permissionMode
-                                          : undefined
-                        }
-                        loading={pickerLoading}
-                        interactiveWhileLoading={interactiveWhileLoading}
-                        options={directModeOptions}
-                        onSelect={selectDirectMode}
-                        onEditTiers={() => navigate("/settings/agents?tab=permission")}
-                        testIdPrefix="new-chat-landing"
-                      />
-                    ) : null}
+                    <SessionControlPortal sessionId={null} slot="permission">
+                      {noExecutionTargetSelected ? (
+                        <ComposerPermissionPicker
+                          label="Permission mode"
+                          value="No host selected"
+                          harness={selectedNativeHarness}
+                          disabled
+                          iconOnly
+                          options={directModeOptions}
+                          onSelect={selectDirectMode}
+                          onEditTiers={() => navigate("/settings/agents?tab=permission")}
+                          testIdPrefix="new-chat-landing"
+                        />
+                      ) : pickerLoading && !interactiveWhileLoading && cachedPermission === null ? (
+                        <NewChatPickerLoading
+                          label="Loading permissions"
+                          testId="new-chat-landing-permission-loading"
+                        />
+                      ) : visiblePermissionRow ? (
+                        <ComposerPermissionPicker
+                          label={visiblePermissionRow.label}
+                          value={visiblePermissionRow.value}
+                          harness={selectionHarness}
+                          selectedValue={
+                            sdkHarness === "claude-sdk"
+                              ? permissionMode
+                              : sdkHarness === "codex"
+                                ? approvalMode
+                                : selectedNativeHarness === "claude-native"
+                                  ? permissionMode
+                                  : selectedNativeHarness === "codex-native"
+                                    ? bypassSandbox
+                                      ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+                                      : approvalMode
+                                    : selectedNativeHarness === "cursor-native"
+                                      ? cursorExecMode
+                                      : supportsAgyPermissionTier
+                                        ? agySkipMode
+                                        : selectedNativeHarness === "devin-native"
+                                          ? devinPermissionMode
+                                          : hasGenericPermissionMode
+                                            ? permissionMode
+                                            : undefined
+                          }
+                          loading={pickerLoading}
+                          interactiveWhileLoading={interactiveWhileLoading}
+                          options={directModeOptions}
+                          onSelect={selectDirectMode}
+                          onEditTiers={() => navigate("/settings/agents?tab=permission")}
+                          testIdPrefix="new-chat-landing"
+                        />
+                      ) : null}
+                    </SessionControlPortal>
                     {codexPlanModeSelectable && codexPlanMode && (
                       <span
                         data-testid="new-chat-landing-plan-mode"
@@ -10207,13 +10327,77 @@ function NewChatLandingContent({
                 ),
                 trailing: (
                   <>
-                    <MobileHeaderControlPortal sessionId={null}>
+                    {/* Create session, in the full screen space's menu: starts this session
+                    as the Start button does, while the space stays full screen. */}
+                    <SessionControlPortal sessionId={null} slot="create" inPlace={false}>
+                      <div className="flex flex-col gap-2">
+                        {createError && (
+                          <p role="alert" className="text-xs text-destructive">
+                            {createError}
+                          </p>
+                        )}
+                        {spaceCreateDraftShown && (
+                          <div
+                            data-testid="space-create-session-draft"
+                            data-space-draft-review
+                            className="max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
+                          >
+                            <p className="mb-1 text-xs text-muted-foreground">
+                              Create session sends this to your agent.
+                            </p>
+                            <p className="max-h-48 overflow-y-auto break-words whitespace-pre-wrap">
+                              {message}
+                            </p>
+                          </div>
+                        )}
+                        {submitDisabledReason !== null && !creating && (
+                          <p className="text-xs text-muted-foreground">{submitDisabledReason}</p>
+                        )}
+                        {submitDisabledReason === null &&
+                          spaceCreateHarnessBlocker !== null &&
+                          !creating && (
+                            <p
+                              className="text-xs text-muted-foreground"
+                              data-testid="space-create-session-harness"
+                            >
+                              {spaceCreateHarnessBlocker} Pick another harness to start here.
+                            </p>
+                          )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="w-full"
+                          disabled={
+                            creating ||
+                            submitDisabledReason !== null ||
+                            spaceCreateHarnessBlocker !== null
+                          }
+                          loading={creating}
+                          data-testid="space-create-session"
+                          onClick={() => void handleCreate()}
+                        >
+                          <PlusIcon className="size-4" aria-hidden />
+                          Create session
+                        </Button>
+                      </div>
+                    </SessionControlPortal>
+                    {/* The harness New session will start, on the full screen space's Open
+                    session button. */}
+                    {selectedAgent && (
+                      <SessionControlPortal sessionId={null} slot="icon" inPlace={false}>
+                        {smartRoutingHarnessSelected ? (
+                          <WandSparklesIcon aria-hidden="true" />
+                        ) : (
+                          <ComposerAgentIcon agent={selectedAgent} />
+                        )}
+                      </SessionControlPortal>
+                    )}
+                    <MobileHeaderControlPortal sessionId={null} popoverSlot="harness">
                       <div className="flex min-w-0 items-center rounded-lg">
                         {/* One trigger combines the harness glyph with model / effort;
                     the selected entry's submenu owns run configuration. */}
                         <AgentHarnessPicker
                           appearance={isMobileViewport ? "header" : "composer"}
-                          onConfigOpen={() => void refreshModels("auto")}
                           openNonce={modelPickerOpenNonce}
                           shortcutKeys={MODEL_PICKER_KEYS}
                           cyclePreview={
@@ -10335,12 +10519,12 @@ function NewChatLandingContent({
                       enableHotkey
                       disabled={creating}
                       onVoiceStart={() => {
-                        voiceSnapshotRef.current = message;
+                        handleVoiceStart();
                         dictation.beginTake();
                       }}
                       onVoiceDiscard={() => {
                         if (dictation.ownsDraft() || message === voiceSnapshotRef.current) {
-                          setMessage(voiceSnapshotRef.current);
+                          handleVoiceDiscard();
                         }
                       }}
                       inputRef={textareaRef}
@@ -10722,6 +10906,7 @@ function NewChatLandingContent({
       <CreateAgentDialog
         open={createAgentOpen}
         onOpenChange={setCreateAgentOpen}
+        catalogHostId={selectedHostId ?? cachedPickerOptions?.hostId ?? undefined}
         onCreate={(input) => {
           setPendingAgent(input);
           handleSelectPending();

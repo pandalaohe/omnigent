@@ -1032,3 +1032,160 @@ async def test_sys_session_send_peer_forwards_delivery_mode() -> None:
     assert "delivery" not in seen[0]
     assert seen[1]["delivery"] == "queue"
     assert seen[2]["delivery"] == "steer"
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_idle_child_honors_queued_and_missing_outcomes() -> None:
+    """Child sends honor queued/started outcomes and avoid launching text when unconfirmed."""
+    import asyncio as _asyncio
+
+    from omnigent.runner import subagent_work
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+    mode_response: dict[str, tuple[int, dict[str, Any]]] = {
+        "buffered_default": (
+            202,
+            {"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+        ),
+        "started_default": (
+            202,
+            {"queued": True, "forwarded": True, "delivery_outcome": "started"},
+        ),
+        "missing_outcome": (202, {"queued": True, "forwarded": True}),
+    }
+    current_case = "buffered_default"
+    target_status = "idle"
+    target_parent = _CALLER
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            return httpx.Response(
+                200,
+                json={
+                    **_snapshot(parent=target_parent),
+                    "status": target_status,
+                    "runner_online": True,
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "labels": {}})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{target_parent}":
+            return httpx.Response(
+                200,
+                json={**_snapshot(parent=_CALLER), "status": "running"},
+            )
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{_TARGET}/events":
+            code, payload = mode_response[current_case]
+            return httpx.Response(code, json=payload)
+        return httpx.Response(404)
+
+    spec = AgentSpec(spec_version=1)
+    try:
+        async with _client(handler) as client:
+            current_case = "buffered_default"
+            buffered_default = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "plain follow-up"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            current_case = "started_default"
+            started_default = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "started follow-up"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            current_case = "missing_outcome"
+            default_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "plain unconfirmed"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            queue_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "explicit queue", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            target_status = "running"
+            inflight_queue_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "inflight queue", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            target_parent = "conv_mid_child"
+            descendant_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "descendant unconfirmed"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+    finally:
+        subagent_work.unregister_subagent_work(_TARGET)
+        subagent_work._session_inboxes_ref.pop(_CALLER, None)
+
+    assert buffered_default["status"] == "queued"
+    assert buffered_default["delivery_outcome"] == "queued"
+    assert "queued" in buffered_default["message"].lower()
+    assert "launching" not in buffered_default["message"].lower()
+
+    assert started_default["status"] == "launching"
+    assert started_default["delivery_outcome"] == "started"
+    assert "accepted" in started_default["message"].lower()
+    assert "start a turn" in started_default["message"].lower()
+
+    assert default_missing["delivery_outcome"] == "unconfirmed"
+    assert default_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in default_missing["message"].lower()
+    assert "launching" not in default_missing["message"].lower()
+
+    assert queue_missing["delivery"] == "queue"
+    assert queue_missing["delivery_outcome"] == "unconfirmed"
+    assert queue_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in queue_missing["message"].lower()
+    assert "launching" not in queue_missing["message"].lower()
+
+    assert inflight_queue_missing["delivery"] == "queue"
+    assert inflight_queue_missing["delivery_outcome"] == "unconfirmed"
+    assert inflight_queue_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in inflight_queue_missing["message"].lower()
+
+    assert descendant_missing["delivery_outcome"] == "unconfirmed"
+    assert descendant_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in descendant_missing["message"].lower()

@@ -389,6 +389,93 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
     }
 
 
+def ask_on_mcp_service_sensitive_write(event: PolicyEvent) -> PolicyResponse:
+    """ASK for user approval before deleting an MCP service or writing/clearing a secret.
+
+    Non-secret MCP service updates (e.g. ``auth=none`` or ``auth=env``, editing
+    title/tools/timeout without touching a secret) are allowed without an extra
+    approval prompt (they still enforce deployment admin authz on the server).
+    Secret values are NEVER included in the approval reason.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    data = event.get("data")
+    name = event.get("target") or (data.get("name") if isinstance(data, dict) else None)
+    if name not in {"sys_mcp_service_upsert", "sys_mcp_service_delete"}:
+        return _ALLOW
+    args = data.get("arguments") if isinstance(data, dict) else None
+    if not isinstance(args, dict):
+        return {
+            "result": "DENY",
+            "reason": f"Invalid {name} call: arguments must be an object",
+        }
+    service_id = args.get("service_id")
+    if not isinstance(service_id, str) or not service_id.strip():
+        return {
+            "result": "DENY",
+            "reason": f"Invalid {name} call: service_id must be a non-empty string",
+        }
+    service_id = service_id.strip()
+    if name == "sys_mcp_service_delete":
+        return {
+            "result": "ASK",
+            "reason": f"Agent wants to remove MCP service {service_id!r}. Approve?",
+        }
+    actions: list[str] = []
+    if "secret" in args:
+        return {
+            "result": "DENY",
+            "reason": (
+                "Raw secrets cannot be passed to sys_mcp_service_upsert; "
+                "ask the user to enter the secret directly in Settings -> MCP."
+            ),
+        }
+    if "clear_secret" in args and not isinstance(args["clear_secret"], bool):
+        return {
+            "result": "DENY",
+            "reason": "Invalid sys_mcp_service_upsert call: clear_secret must be a boolean",
+        }
+    if args.get("clear_secret") is True:
+        actions.append("clear saved API key/token")
+    oauth = args.get("oauth")
+    if isinstance(oauth, dict):
+        if "client_secret" in oauth:
+            return {
+                "result": "DENY",
+                "reason": (
+                    "Raw OAuth client secrets cannot be passed to sys_mcp_service_upsert; "
+                    "ask the user to enter the secret directly in Settings -> MCP."
+                ),
+            }
+        if "clear_client_secret" in oauth and not isinstance(oauth["clear_client_secret"], bool):
+            return {
+                "result": "DENY",
+                "reason": (
+                    "Invalid sys_mcp_service_upsert call: "
+                    "oauth.clear_client_secret must be a boolean"
+                ),
+            }
+        if oauth.get("clear_client_secret") is True:
+            actions.append("clear saved OAuth client secret")
+        if "dynamic_registration" in oauth and not isinstance(oauth["dynamic_registration"], bool):
+            return {
+                "result": "DENY",
+                "reason": (
+                    "Invalid sys_mcp_service_upsert call: "
+                    "oauth.dynamic_registration must be a boolean"
+                ),
+            }
+        if oauth.get("dynamic_registration") is True:
+            actions.append("register OAuth client dynamically")
+    if not actions:
+        return _ALLOW
+    summary = ", ".join(actions)
+    return {
+        "result": "ASK",
+        "reason": f"Agent wants to {summary} for MCP service {service_id!r}. Approve?",
+    }
+
+
 def ask_on_instruction_layer_update(event: PolicyEvent) -> PolicyResponse:
     """Ask before changing instructions delivered to future sessions."""
     if event.get("type") != "tool_call" or event.get("target") != "sys_instruction_layer_update":
@@ -524,6 +611,45 @@ def ask_on_standing_pass_grant(event: PolicyEvent) -> PolicyResponse:
 
 def ask_on_project_settings_update(event: PolicyEvent) -> PolicyResponse:
     """Ask before an agent changes project defaults for future sessions."""
+    if event.get("type") == "tool_call" and event.get("target") == "sys_model_overrides_clear":
+        from pydantic import ValidationError
+
+        from omnigent.server.routes.model_overrides import ModelOverrideClear
+
+        data = event.get("data")
+        args = data.get("arguments") if isinstance(data, dict) else None
+        try:
+            patch = ModelOverrideClear.model_validate(args)
+        except ValidationError:
+            return {"result": "DENY", "reason": "Invalid project model override selection"}
+        projects = sorted({target.project_id for target in patch.targets})
+        return {
+            "result": "ASK",
+            "reason": (
+                f"Clear {len(patch.targets)} model overrides in {len(projects)} projects "
+                "using the reviewed inherited models. Approve?\n"
+                + "\n".join(patch.confirmation.values())
+            ),
+        }
+    if event.get("type") == "tool_call" and event.get("target") == "sys_calling_defaults_update":
+        from pydantic import ValidationError
+
+        from omnigent.server.routes.account_calling_defaults import AccountDefaultsPatch
+
+        data = event.get("data")
+        args = data.get("arguments") if isinstance(data, dict) else None
+        try:
+            patch = AccountDefaultsPatch.model_validate(args)
+        except ValidationError:
+            return {"result": "DENY", "reason": "Invalid account calling defaults update"}
+        return {
+            "result": "ASK",
+            "reason": (
+                f"Change account calling defaults on host {patch.host_id!r}, "
+                f"harness {patch.harness!r}: "
+                f"{patch.fields.model_dump(exclude_unset=True)}. Approve?"
+            ),
+        }
     if event.get("type") != "tool_call" or event.get("target") != "sys_project_settings_update":
         return _ALLOW
     data = event.get("data")
@@ -643,6 +769,8 @@ _SCHEDULED_TASK_SETTINGS = (
     "session_id",
     "permission_mode",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "model_override",
     "reasoning_effort",
     "workflow_id",
@@ -1391,8 +1519,17 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "handler": "omnigent.policies.builtins.safety.ask_on_project_settings_update",
         "kind": "callable",
         "name": "Project Settings Update Approval",
-        "description": "Asks before changing future project session defaults. Enabled by default. "
+        "description": "Asks before changing future project or account session defaults. "
+        "Enabled by default. "
         "A deployment admin can disable it in default policy settings.",
+        "params_schema": None,
+    },
+    {
+        "handler": "omnigent.policies.builtins.safety.ask_on_session_choice_update",
+        "kind": "callable",
+        "name": "Session Choice Table Update Approval",
+        "description": "Asks before changing the session choice table or lifting quota lines. "
+        "Enabled by default. A deployment admin can disable it in default policy settings.",
         "params_schema": None,
     },
     {

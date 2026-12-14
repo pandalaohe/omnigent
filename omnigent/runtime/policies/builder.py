@@ -143,6 +143,14 @@ _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
             arguments=None,
         ),
     ),
+    FunctionPolicySpec(
+        name="__ask_on_mcp_service_sensitive_write",
+        on=None,
+        function=FunctionRef(
+            path="omnigent.policies.builtins.safety.ask_on_mcp_service_sensitive_write",
+            arguments=None,
+        ),
+    ),
 )
 
 _INSTRUCTION_UPDATE_APPROVAL_SPEC = FunctionPolicySpec(
@@ -592,6 +600,8 @@ def any_policies_apply(
             "sys_add_policy",
             "sys_instruction_layer_update",
             "sys_project_settings_update",
+            "sys_calling_defaults_update",
+            "sys_model_overrides_clear",
             "sys_session_choice_update",
             "sys_keep_warm_update",
             "sys_quota_floor",
@@ -599,6 +609,8 @@ def any_policies_apply(
             "sys_standing_pass",
             "sys_host_restart",
             "sys_terminal_request_access",
+            "sys_mcp_service_upsert",
+            "sys_mcp_service_delete",
         }
         or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
     ):
@@ -816,7 +828,6 @@ def build_policy_engine(
         )
         or instruction_approval_configured
     )
-
     label_defs = dict((guardrails.labels or {}) if guardrails else {})
     # One conversation read (``conv``, resolved above for policy
     # inheritance) and ONE spawn-tree load feed everything below: labels,

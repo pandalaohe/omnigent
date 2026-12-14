@@ -49,15 +49,19 @@ vi.mock("@/pages/settings/sessionChoice/NewChatChoiceNotice", () => ({
 }));
 import { useConversations as useTestConversations } from "@/hooks/useConversations";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => useTestConversations().data,
+  ),
 }));
 import { useSkills } from "@/hooks/useSkills";
 
 vi.mock("@/hooks/useSkills", () => ({ useSkills: vi.fn() }));
 import type * as IdentityModule from "@/lib/identity";
 import type * as UseConversationsModule from "@/hooks/useConversations";
+import type * as UseHostsModule from "@/hooks/useHosts";
 import type * as UseSkillsModule from "@/hooks/useSkills";
 import type * as AgentRegistryModule from "@/hooks/useAgentRegistry";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
@@ -106,6 +110,7 @@ import {
   NewChatLandingScreen,
   resetLandingDraft,
 } from "./NewChatDialog";
+import { newSessionHoldsSpaceDraft } from "./landingDrafts";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -322,18 +327,25 @@ vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
   getDesktopFeatures: vi.fn(async () => null),
   connectArcaHost: vi.fn(async () => ({ ok: false })),
 }));
-vi.mock("@/hooks/useHosts", () => ({
-  useHosts: vi.fn(),
-  useHostModelOptions: vi.fn(),
-  useNewChatHostId: vi.fn(() => null),
-  fetchHosts: vi.fn(async () => []),
-  // The setup dialog mounts these; default to inert so tests that don't
-  // exercise install / credential-write don't need to wire them up.
-  useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
-  useInstallingHarnesses: vi.fn(() => new Set<string>()),
-  useStoreCredential: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
-  useDetectedCredentials: vi.fn(() => ({ data: [] })),
-}));
+vi.mock("@/hooks/useHosts", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseHostsModule>();
+  const fetchHostsMock = vi.fn(async (_includeSandbox?: boolean): Promise<Host[]> => []);
+  return {
+    useHosts: vi.fn(),
+    useHostModelOptions: vi.fn(),
+    useNewChatHostId: vi.fn(() => null),
+    fetchHosts: fetchHostsMock,
+    // The on-demand refresh reads through the mocked fetch; filtering stays real.
+    fetchHostsNow: vi.fn(() => fetchHostsMock(true)),
+    withoutSandboxHosts: actual.withoutSandboxHosts,
+    // The setup dialog mounts these; default to inert so tests that don't
+    // exercise install / credential-write don't need to wire them up.
+    useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+    useInstallingHarnesses: vi.fn(() => new Set<string>()),
+    useStoreCredential: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+    useDetectedCredentials: vi.fn(() => ({ data: [] })),
+  };
+});
 // The setup dialog's copyable command rows call copyText; stub it so a click
 // can be asserted without touching the real clipboard.
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
@@ -1647,6 +1659,12 @@ function LandingNavigationProbe() {
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
       </button>
+      <button
+        type="button"
+        onClick={() => navigate("?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B")}
+      >
+        Open a prompt link that adds to the message
+      </button>
     </>
   );
 }
@@ -1839,6 +1857,68 @@ describe("prompt URL handoff", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
   });
+
+  it("adds a link's added text after the message the viewer edited, or takes its prompt when empty", () => {
+    renderLanding({}, "/?prompt=Start+note%0A%0A%3E+Card+A");
+    const input = () => screen.getByTestId("new-chat-landing-input");
+    // The viewer removed the first quote and wrote their own words.
+    fireEvent.change(input(), { target: { value: "Start note\n\nMy comment" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\nMy comment\n\n> Card B");
+    expect(screen.getByTestId("landing-location")).not.toHaveTextContent("prompt_append");
+
+    fireEvent.change(input(), { target: { value: "" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\n> Card B");
+  });
+
+  it("remembers which space's link its draft came from, through edits, until another link replaces it", () => {
+    getCurrentUserIdMock.mockReturnValue("viewer@example.test");
+    renderLanding({}, "/?prompt=Start+note&space_start=app-1");
+    // Right away, before any edit: a second Reply then adds to this draft.
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Start note\n\nMy comment" },
+    });
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    expect(newSessionHoldsSpaceDraft("app-2")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(false);
+  });
+
+  it.each([
+    ["with nothing here before", null, "Start note\n\n> Card B"],
+    ["after a parked draft", "My edited message", "My edited message\n\n> Card B"],
+  ])(
+    "adds a fresh mount's added text once under React's development replay, %s",
+    (_case, parkedText, expected) => {
+      if (parkedText !== null) {
+        const parked = renderLanding();
+        fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+          target: { value: parkedText },
+        });
+        parked.unmount();
+      }
+      renderLanding(
+        {},
+        "/?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B",
+        undefined,
+        true,
+      );
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(expected);
+    },
+  );
 
   it("overrides an old draft with a new link, then restores subsequent edits", () => {
     getCurrentUserIdMock.mockReturnValue("viewer@example.test");
@@ -2047,6 +2127,15 @@ function selectAgent(agentId: string): void {
 
 /** Give the open Create-Agent dialog a model so its submit enables. */
 async function chooseCreateAgentModel(): Promise<void> {
+  const resolve = useHostModelOptionsMock.getMockImplementation();
+  useHostModelOptionsMock.mockImplementation((hostId, harness, enabled, options) =>
+    hostId && harness === "claude-sdk" && enabled !== false
+      ? ({ ...SUCCESS_QUERY_STATE, data: [{ id: "opus", displayName: "Opus" }] } as ReturnType<
+          typeof useHostModelOptions
+        >)
+      : (resolve?.(hostId, harness, enabled, options) ??
+        (DISABLED_QUERY_RESULT as ReturnType<typeof useHostModelOptions>)),
+  );
   const trigger = screen.getByTestId("agent-member-trigger");
   if (trigger.getAttribute("data-state") === "closed") {
     fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
@@ -4526,7 +4615,7 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("new-chat-landing-input")).not.toHaveClass("min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass("md:min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass(
-      "max-h-[180px]",
+      "max-h-[min(180px,var(--composer-editor-max-height,180px))]",
       "overflow-y-auto",
       "p-0",
       "text-ui",
@@ -11285,7 +11374,7 @@ describe("NewChatLandingScreen attachments", () => {
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-attachment-error").textContent).toContain(
       "too large",
     );
@@ -11443,7 +11532,7 @@ describe("NewChatLandingScreen attachments", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-error")).toBeTruthy());
     expect(screen.getByText("notes.txt")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-attachment-error")).toBeTruthy();
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
   });
 });
 
@@ -11869,6 +11958,16 @@ describe("NewChatLandingScreen @-file-mention", () => {
       expect(await sentText()).toBe("Ask @Plan");
     });
 
+    it("keeps the parked draft's tags when a link adds text after it on mount", async () => {
+      const parked = renderLanding();
+      tagPlan();
+      parked.unmount();
+      renderLanding({}, "/?prompt=Start+note&prompt_append=%3E+Card+B");
+      expect(input()).toHaveValue("Read @Plan\n\n> Card B");
+      expect(screen.getByTestId("composer-mention-token").textContent).toBe("@Plan");
+      expect(await sentText()).toMatch(/^Read \[Session: "Plan" id=s_parked subagent=no\]/);
+    });
+
     it("drops the tags when a prompt link replaces the text while mounted", async () => {
       renderLanding();
       tagPlan();
@@ -12243,23 +12342,17 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-create-agent"));
     await waitFor(() => expect(screen.getByTestId("create-agent-dialog")).toBeTruthy());
     fireEvent.change(screen.getByTestId("create-agent-name"), { target: { value: "my-agent" } });
-    await chooseCreateAgentModel();
     const trigger = screen.getByTestId("agent-member-trigger");
-    if (trigger.getAttribute("data-state") === "closed") {
-      fireEvent.pointerDown(trigger, { button: 0 });
-    }
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
     fireEvent.click(screen.getByTestId("agent-member-harness"));
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: harnessLabel }));
-    fireEvent.keyDown(screen.getByTestId("agent-member-menu"), { key: "Escape" });
-    fireEvent.pointerDown(screen.getByTestId("agent-member-trigger"), { button: 0 });
     fireEvent.click(screen.getByTestId("agent-member-model"));
-    fireEvent.click(screen.getByTestId("agent-member-model-other"));
-    fireEvent.change(screen.getByTestId("agent-member-model-input"), {
-      target: { value: "databricks-gpt-5-5" },
-    });
-    fireEvent.keyDown(screen.getByTestId("agent-member-model-input"), { key: "Enter" });
+    const model = await screen.findByTestId("agent-member-model-databricks-gpt-5-5");
+    fireEvent.click(model);
+    const submit = screen.getByTestId("create-agent-submit");
+    expect(submit).toBeEnabled();
     fireEvent.keyDown(screen.getByTestId("agent-member-menu"), { key: "Escape" });
-    fireEvent.click(screen.getByTestId("create-agent-submit"));
+    fireEvent.click(submit);
     await waitFor(() => expect(screen.queryByTestId("create-agent-dialog")).toBeNull());
   }
 
@@ -13134,7 +13227,7 @@ describe("NewChatLandingScreen smart routing", () => {
     );
     // The checkbox is the only way out: no model or Default row is offered.
     const models = screen.getByTestId("new-chat-landing-agent-models");
-    expect(within(models).getByText("Models unavailable")).toBeVisible();
+    expect(within(models).getByText("Model catalog unavailable")).toBeVisible();
     expect(within(models).queryByRole("menuitemcheckbox", { name: "Default" })).toBeNull();
 
     fireEvent.click(smartRouting());
@@ -13597,19 +13690,19 @@ describe("NewChatLandingScreen generic model catalog", () => {
     const { body } = await submitAndReadBody();
     expect(body).toMatchObject({ model_override: "model-b", reasoning_effort: "high" });
   });
-  it("accepts a typed model when ACP advertises no list", async () => {
+  it("keeps the agent default and offers refresh when ACP has no catalog", async () => {
     const harness = "acp:neutral";
     mockAgents([testAgent("generic", "Generic agent", { harness, display_name: "Generic agent" })]);
     mockHosts([{ ...host("online"), configured_harnesses: { [harness]: true } }]);
     mockModelQueries(() => ({ ...SUCCESS_QUERY_STATE, data: [] }));
     renderLanding();
     openAgentModels("generic");
-    const input = screen.getByRole("textbox", { name: /^Model$/ });
-    expect(input).toHaveAttribute("placeholder", "Agent's default");
-    fireEvent.change(input, { target: { value: "model-custom" } });
+    expect(screen.getByText("Model catalog unavailable")).toBeVisible();
+    expect(screen.getByTestId("new-chat-model-refresh")).toBeEnabled();
+    expect(screen.queryByRole("textbox", { name: /^Model$/ })).toBeNull();
     closePrimaryPicker();
     const { body } = await submitAndReadBody();
-    expect(body.model_override).toBe("model-custom");
+    expect(body.model_override).toBeUndefined();
   });
 });
 
@@ -13648,7 +13741,7 @@ describe("NewChatLandingScreen Pi RPC model catalog", () => {
       mockHosts([{ ...host("online"), platform, configured_harnesses: { pi: true } }]);
       renderLanding();
       fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
-      expect(screen.queryAllByText("Models unavailable")).toHaveLength(0);
+      expect(screen.queryAllByText("Model catalog unavailable")).toHaveLength(0);
       pickPrimaryOption("model", "Host model A");
       pickPrimaryOption("effort", "High");
       expect(screen.getByTestId("new-chat-landing-agent-efforts")).toHaveTextContent(
@@ -13676,7 +13769,8 @@ describe("NewChatLandingScreen Pi RPC model catalog", () => {
     }));
     renderLanding();
     fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
-    expect(screen.getByText("Host model lookup failed")).toBeVisible();
+    expect(screen.getByText("Model catalog unavailable")).toBeVisible();
+    expect(screen.getByTestId("new-chat-model-refresh")).toBeEnabled();
   });
 
   it.each([false, true])("keeps Pi permissions when declared modes are %s", async (declared) => {

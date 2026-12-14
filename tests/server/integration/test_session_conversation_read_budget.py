@@ -100,6 +100,28 @@ def _conversation_point_reads(statements: list[str]) -> list[str]:
     return matches
 
 
+_LIVENESS_INPUT_READ = (
+    "SELECT conversations.archived, conversations.root_conversation_id, "
+    "conversations.parent_conversation_id, conversations.updated_at, conversations.agent_id "
+    "FROM conversations"
+)
+
+
+def _split_liveness_input_reads(point_reads: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Separate the session-liveness refresh's input read from the route's own reads.
+
+    The create's liveness edge refreshes the stored projection on the background
+    live-state worker, which must read the row as it is then: an archive or reparent
+    can commit between the create and the refresh, so the create's snapshot is stale.
+
+    :param point_reads: Output of :func:`_conversation_point_reads`.
+    :returns: ``(route_reads, liveness_reads)``.
+    """
+    liveness = [read for read in point_reads if read.startswith(_LIVENESS_INPUT_READ)]
+    return [read for read in point_reads if read not in liveness], liveness
+
+
 def _conversation_tree_scans(statements: list[str]) -> list[str]:
     """
     Filter to tree scans — reads of every row under one tree root.
@@ -151,11 +173,14 @@ async def test_create_reuses_inserted_conversation(
 
     assert resp.status_code == 201, resp.text
     assert resp.json()["labels"]["source"] == "create"
-    point_reads = _conversation_point_reads(statements)
+    point_reads, liveness_reads = _split_liveness_input_reads(
+        _conversation_point_reads(statements)
+    )
     assert point_reads == [], (
         "create point-read the row it had just inserted instead of reusing the "
         f"authoritative create result: statements={point_reads}"
     )
+    assert len(liveness_reads) <= 1, f"one liveness refresh per create: {liveness_reads}"
 
 
 async def test_create_rereads_after_initial_items(
@@ -181,12 +206,15 @@ async def test_create_rereads_after_initial_items(
         resp = await client.post("/v1/sessions", json=payload)
 
     assert resp.status_code == 201, resp.text
-    point_reads = _conversation_point_reads(statements)
+    point_reads, liveness_reads = _split_liveness_input_reads(
+        _conversation_point_reads(statements)
+    )
     assert len(point_reads) == 2, (
         "create with initial items should read once while appending and refresh "
         "exactly once after persistence; "
         f"statements={point_reads}"
     )
+    assert len(liveness_reads) <= 1, f"one liveness refresh per create: {liveness_reads}"
 
 
 async def test_snapshot_reads_conversation_once(

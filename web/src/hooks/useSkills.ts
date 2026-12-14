@@ -80,6 +80,11 @@ export async function fetchSkills(
   return allowPending ? withHostRequestTimeout(request, signal) : request(signal);
 }
 
+// Stable empties: callers memoize on these, so a fresh array per render would defeat them.
+const NO_SKILLS: SkillSummary[] = [];
+const NO_WARNINGS: string[] = [];
+const NO_AGENT_COMMANDS: AgentCommandSummary[] = [];
+
 /** Pending errors must not poison consumers that wait for the completed catalog. */
 export function skillsQueryKey(target: SkillsTarget | null, allowPending = false) {
   return ["skills", target?.sessionId, target, allowPending] as const;
@@ -123,9 +128,9 @@ export function useSkills({
         ? "error"
         : "ready";
   return {
-    skills: available ? (query.data?.skills ?? []) : [],
-    skillsWarnings: available ? (query.data?.warnings ?? []) : [],
-    agentCommands: available ? (query.data?.agentCommands ?? []) : [],
+    skills: available ? (query.data?.skills ?? NO_SKILLS) : NO_SKILLS,
+    skillsWarnings: available ? (query.data?.warnings ?? NO_WARNINGS) : NO_WARNINGS,
+    agentCommands: available ? (query.data?.agentCommands ?? NO_AGENT_COMMANDS) : NO_AGENT_COMMANDS,
     skillsStatus,
     refetch: query.refetch,
   };

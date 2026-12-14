@@ -37,6 +37,7 @@ from omnigent.host.frames import (
 from omnigent.host.host_telemetry import (
     HostTelemetrySampler,
     cpu_busy_total,
+    fresh_memory_pressure,
     read_status_hooks,
 )
 from omnigent.host.load_level import load_equiv
@@ -232,6 +233,7 @@ class ResourceSampler:
                         reason=entry.reason,
                         since=entry.since,
                         expires_at=entry.expires_at,
+                        presentation=entry.presentation,
                     )
                     for entry in read_status_hooks(self._data_dir, now=now_wall)
                 ]
@@ -382,6 +384,7 @@ class ResourceSampler:
         cpu_pct_60s: float | None = None
         gpu_frame: ResourceGpu | None = None
         user_idle_s: float | None = None
+        memory_pressure: str | None = None
         if telemetry_snap is not None:
             cpu_pct_10s = telemetry_snap.cpu_pct_10s
             cpu_pct_60s = telemetry_snap.cpu_pct_60s
@@ -402,6 +405,8 @@ class ResourceSampler:
                     vram_total_mb=telemetry_snap.gpu.vram_total_mb,
                 )
             user_idle_s = telemetry_snap.user_idle_s
+            pressure = fresh_memory_pressure(telemetry_snap, time.time())
+            memory_pressure = pressure.grade if pressure is not None else "unknown"
         else:
             cpu_pct = self._machine_cpu_pct()
         try:
@@ -460,6 +465,7 @@ class ResourceSampler:
             cpu_pct_60s=cpu_pct_60s,
             gpu=gpu_frame,
             user_idle_s=user_idle_s,
+            memory_pressure=memory_pressure,
         )
 
     def _sample_swap_memory(self) -> tuple[int | None, int | None]:

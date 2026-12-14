@@ -9,6 +9,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow } from "@/components/SettingsFields";
+import { APPROVAL_TIMEOUT_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 export function ApprovalTimeoutSettings() {
   const preferences = useApprovalTimeoutPreferences();
@@ -38,7 +40,7 @@ export function ApprovalTimeoutSettings() {
       >
         <Input
           id="approval-timeout-minutes"
-          aria-label="Timeout"
+          {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "minutes")}
           type="number"
           inputMode="numeric"
           min={MIN_APPROVAL_TIMEOUT_MINUTES}
@@ -57,7 +59,7 @@ export function ApprovalTimeoutSettings() {
           hint="Stop a turn when its blocking approval request times out."
         >
           <Switch
-            aria-label="Stop the turn when the timeout expires"
+            {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "stop")}
             checked={preferences.stopTurn}
             onCheckedChange={(enabled) =>
               writeApprovalTimeoutPreferences({ ...preferences, stopTurn: enabled })
@@ -72,7 +74,7 @@ export function ApprovalTimeoutSettings() {
           hint="Let the agent continue while a call waits for approval, then retry it once approved. Blocking approval timeouts apply only when this is off."
         >
           <Switch
-            aria-label="Async Approvals"
+            {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "async")}
             checked={preferences.asyncApprovals}
             onCheckedChange={(enabled) =>
               writeApprovalTimeoutPreferences({ ...preferences, asyncApprovals: enabled })

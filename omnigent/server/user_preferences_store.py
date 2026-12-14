@@ -2328,9 +2328,24 @@ class _BoardSavedView(_BoardSavedFilter):
     foldedLanes: list[str] = Field(default_factory=list)
 
 
+class _BoardDocFilter(BaseModel):
+    """A saved documents filter: name text, suffixes, file kind and time range."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: Annotated[str, Field(min_length=1, max_length=64)]
+    name: Annotated[str, Field(min_length=1, max_length=40)]
+    q: Annotated[str, Field(max_length=200)] = ""
+    suffix: Annotated[str, Field(max_length=200)] = ""
+    kind: Literal["all", "html", "md", "image", "pdf", "other"] = "all"
+    time: Literal["today", "7d", "all"] = "7d"
+
+
 @with_config(ConfigDict(extra="forbid", strict=True))
 class _BoardPreferences(TypedDict, total=False):
-    defaultView: Literal["sessions", "routes", "log", "history", "today"]
+    defaultView: Literal[
+        "overview", "sessions", "routes", "timeline", "documents", "history", "log", "today"
+    ]
     defaultMode: _BoardRouteMode
     theme: Literal["system", "light", "dark"]
     palette: Literal["omni", "dracula", "github", "catppuccin", "gruvbox", "solarized", "nord"]
@@ -2343,11 +2358,16 @@ class _BoardPreferences(TypedDict, total=False):
     aliases: dict[str, str]
     hiddenSources: list[str]
     pinnedQuota: list[str]
+    quotaOrder: Annotated[list[str], Field(max_length=64)]
+    askPrefixes: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=80)]], Field(max_length=10)
+    ]
     hostAliases: dict[str, str]
     pins: dict[Literal["groups", "tasks"], list[str]]
     laneOrder: list[str]
     savedViews: list[_BoardSavedView]
     savedFilters: list[_BoardSavedFilter]
+    docFilters: Annotated[list[_BoardDocFilter], Field(max_length=20)]
     doneDays: Annotated[int, Field(ge=0, le=90)]
     doneMin: Annotated[int, Field(ge=0, le=50)]
     maxUnits: Annotated[int, Field(ge=1, le=50)]
@@ -3807,6 +3827,7 @@ class SqlAlchemyUserPreferencesStore:
         *,
         drops: tuple[DrainLock, ...] = (),
         admitted: DrainLock | None = None,
+        replace: DrainLock | None = None,
     ) -> bool:
         def merge(current: SessionChoiceSnapshot) -> Mapping[DrainLockKey, DrainLock]:
             if current.generation != read.generation or current.revision != read.revision:
@@ -3815,8 +3836,16 @@ class SqlAlchemyUserPreferencesStore:
             for lock in drops:
                 if locks.get(lock.key) == lock:
                     del locks[lock.key]
-            if admitted is not None and admitted.key not in locks:
-                locks[admitted.key] = admitted
+            if admitted is not None:
+                if replace is not None:
+                    existing = locks.get(admitted.key)
+                    if existing is not None and (
+                        existing.model_copy(update={"settings_revision": ""})
+                        == replace.model_copy(update={"settings_revision": ""})
+                    ):
+                        locks[admitted.key] = admitted
+                elif admitted.key not in locks:
+                    locks[admitted.key] = admitted
             return locks
 
         return self._merge_drain_locks(user_id, merge)
@@ -3932,7 +3961,7 @@ class SqlAlchemyUserPreferencesStore:
             previous = collab.get("sessionChoice")
             if choice_revision(previous) != expected_revision:
                 raise ChoiceRevisionConflict(
-                    "Session choice changed. Read it again before saving."
+                    "Session routing changed. Read it again before saving."
                 )
             previous_version = (
                 previous.get("schemaVersion", 1) if isinstance(previous, dict) else 1
@@ -3942,7 +3971,7 @@ class SqlAlchemyUserPreferencesStore:
                 or (previous_version != 1 and incoming.schema_version == 1)
             ):
                 raise ChoiceRevisionConflict(
-                    "Session choice version conflict. Reload a compatible settings editor."
+                    "Session routing version conflict. Reload a compatible settings editor."
                 )
             stored = None
             if previous is not None:

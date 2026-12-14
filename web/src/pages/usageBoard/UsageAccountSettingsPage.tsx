@@ -9,6 +9,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 
 import { HelpTip } from "@/components/HelpTip";
 import { Button } from "@/components/ui/button";
+import { Combobox } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
@@ -51,6 +52,7 @@ export function UsageAccountSettingsPage({
   const overview = useUsageOverview(info !== "loading" && info.usage_board_enabled === true);
   const navigate = useNavigate();
   const account = overview.data?.accounts.find((item) => item.id === accountId);
+  const shownModel = preferences.shownModels?.[accountId] ?? "";
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -162,30 +164,30 @@ export function UsageAccountSettingsPage({
               {t("poolGroupSaveError")}
             </p>
           ) : null}
-          <label className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
-            {t("shownModelLabel")}
-            <Input
+          <div className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
+            <span>{t("shownModelLabel")}</span>
+            <Combobox
               aria-label={t("shownModelLabel")}
-              className="h-8 w-52"
-              maxLength={128}
-              value={preferences.shownModels?.[account.id] ?? ""}
-              title={preferences.shownModels?.[account.id] ?? ""}
-              list="shown-model-options"
+              className="w-52 p-0"
+              mode="select"
+              value={shownModel}
+              options={[
+                { key: "", label: t("shownModelNone") },
+                ...(!shownModel || account.models?.some((model) => model.id === shownModel)
+                  ? []
+                  : [{ key: shownModel, label: shownModel, disabled: true }]),
+                ...(account.models ?? []).map((model) => ({ key: model.id, label: model.id })),
+              ]}
               placeholder={t("shownModelNone")}
-              onChange={(event) => {
+              onValueChange={(id) => {
                 const current = readUsageContextPreferences();
                 const shownModels = { ...current.shownModels };
-                if (event.target.value) shownModels[account.id] = event.target.value;
+                if (id) shownModels[account.id] = id;
                 else Reflect.deleteProperty(shownModels, account.id);
                 writeUsageContextPreferences({ ...current, shownModels });
               }}
             />
-            <datalist id="shown-model-options">
-              {account.models?.map((model) => (
-                <option key={model.id} value={model.id} title={model.id} />
-              ))}
-            </datalist>
-          </label>
+          </div>
           <UsagePricingPanel
             accounts={overview.data?.accounts ?? []}
             accountId={account.id}

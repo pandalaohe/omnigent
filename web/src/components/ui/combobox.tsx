@@ -26,6 +26,7 @@ interface ComboboxProps {
   placeholder?: string;
   "aria-label": string;
   settingsRuntimeName?: string;
+  settingsRowField?: string;
   emptyText?: (typed: string) => string;
   maxRendered?: number;
   autoOpen?: boolean;
@@ -60,6 +61,7 @@ export function Combobox({
   placeholder,
   "aria-label": label,
   settingsRuntimeName,
+  settingsRowField,
   emptyText,
   maxRendered = 50,
   autoOpen = false,
@@ -149,6 +151,7 @@ export function Combobox({
                   outside: { "aria-label": label },
                 }))}
             aria-autocomplete="list"
+            data-settings-row-field={settingsRowField}
             aria-expanded={open}
             aria-controls={open ? listId : undefined}
             aria-activedescendant={open ? activeId : undefined}

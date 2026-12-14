@@ -44,6 +44,7 @@ from omnigent.db.account_authority import (
 from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
 from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
+from omnigent.host.cxrouter_live_route import LiveRoute
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
     CAP_KEEP_WARM,
@@ -571,6 +572,7 @@ class HostConnection:
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
     # (monotonic receive time, canonical harness id → launcher admission).
     harness_admission: tuple[float, dict[str, HarnessAdmission]] | None = None
+    codex_relay_route: tuple[float, LiveRoute] | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
     retirement_reason: str | None = None
     sender_end_reason: str | None = None
@@ -584,6 +586,7 @@ class HostConnection:
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
     recovery_task: asyncio.Task[None] | None = None
+    model_catalog_refreshes: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
     )

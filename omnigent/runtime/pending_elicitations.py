@@ -43,6 +43,7 @@ import copy
 import hashlib
 import json
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
@@ -65,6 +66,14 @@ _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScoped
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
 )
+# Per-session pending revision: a value that changes on every park and every
+# resolve, including a resolve followed by a re-park inside one stream tick,
+# where the count alone reads the same. Clients key their snapshot on it.
+_revisions: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+# The last revision handed out, so revisions are strictly increasing in this
+# process. Microseconds keep them below 2**53, so a JavaScript client stores
+# them exactly, and the wall-clock base keeps them unique across restarts.
+_last_revision = 0
 _lock = threading.Lock()
 
 # Optional observer (``subagent_block_notifier``) run synchronously on every
@@ -160,6 +169,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
+            _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count)
         _notify_observer(conversation_id, event)
@@ -232,6 +242,8 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
+        if removed:
+            _bump_revision_locked(conversation_id)
     if removed:
         _notify_count_hook(conversation_id, count)
 
@@ -280,6 +292,24 @@ def _is_parent_owned(event: dict[str, Any]) -> bool:
     )
 
 
+def own_liveness_for(conversation_id: str) -> tuple[bool, bool]:
+    """Return whether this session has its own Inbox or parent-owned prompt."""
+    inbox = parent_wait = False
+    with _lock:
+        for event in _pending.get(conversation_id, {}).values():
+            params = event.get("params")
+            if isinstance(params, dict) and params.get("target_session_id") not in (
+                None,
+                conversation_id,
+            ):
+                continue
+            if _is_parent_owned(event):
+                parent_wait = True
+            else:
+                inbox = True
+    return inbox, parent_wait
+
+
 def quiet_count_for(conversation_id: str) -> int:
     """Count indexed cards awaiting their parent's answer, including ancestor mirrors."""
     with _lock:
@@ -291,6 +321,68 @@ def quiet_count_for(conversation_id: str) -> int:
 def display_count(conversation_id: str, raw: int) -> int:
     """Normalize wire counts only; raw counts still mean the session is blocked."""
     return max(0, raw - quiet_count_for(conversation_id))
+
+
+def _bump_revision_locked(conversation_id: str) -> None:
+    """
+    Give a session a new pending revision. Call with ``_lock`` held.
+
+    :param conversation_id: Session whose outstanding prompts just changed.
+    """
+    global _last_revision
+    _last_revision = max(_last_revision + 1, time.time_ns() // 1000)
+    _revisions[conversation_id] = _last_revision
+
+
+def revision_for(conversation_id: str) -> int:
+    """
+    Return the session's pending revision.
+
+    The value changes on every park and resolve and never repeats within a
+    process. It is kept after the last prompt resolves, so a drop to zero is
+    itself a change a client can see. This is per server process: a session
+    served by another replica has its own revisions.
+
+    :param conversation_id: Conversation/session id to query,
+        e.g. ``"conv_abc123"``.
+    :returns: The revision, or ``0`` when the session has never had a prompt
+        in this process (or its entry aged out of the bounded cache).
+    """
+    with _lock:
+        return _revisions.get(conversation_id, 0)
+
+
+def revisions_for(conversation_ids: list[str]) -> dict[str, int]:
+    """
+    Batch lookup of pending revisions, as :func:`revision_for` for many sessions.
+
+    :param conversation_ids: Conversation/session ids to query,
+        e.g. ``["conv_abc123", "conv_def456"]``.
+    :returns: Mapping from each input id to its revision; ``0`` when unknown.
+    """
+    with _lock:
+        return {conv_id: _revisions.get(conv_id, 0) for conv_id in conversation_ids}
+
+
+def counts_and_revisions_for(
+    conversation_ids: list[str],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """
+    Read pending counts and revisions in one locked pass, so they describe the same moment.
+
+    Reading them separately could pair a count from before a park with the
+    revision from after it, and a client would keep the old count.
+
+    :param conversation_ids: Conversation/session ids to query.
+    :returns: ``(counts, revisions)``, each mapping every input id to its value.
+    """
+    with _lock:
+        counts = {
+            conv_id: len(_pending[conv_id]) if conv_id in _pending else 0
+            for conv_id in conversation_ids
+        }
+        revisions = {conv_id: _revisions.get(conv_id, 0) for conv_id in conversation_ids}
+    return counts, revisions
 
 
 def counts_for(conversation_ids: list[str]) -> dict[str, int]:
@@ -563,4 +655,5 @@ def reset_for_tests() -> None:
     with _lock:
         _pending.clear()
         _native_resolutions.clear()
+        _revisions.clear()
     _observer = None

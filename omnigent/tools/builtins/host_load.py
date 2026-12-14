@@ -17,18 +17,13 @@ class SysHostLoadTool(Tool):
     @classmethod
     def description(cls) -> str:
         return (
-            "Read current load and scheduling advice for every host visible to you. "
-            "Returns host identity, connection state, cores, measured whole-machine CPU % "
-            "(10 s and 60 s rolling means), memory %, load per core (POSIX), load level with "
-            "basis, reason and since-time, effective heavy-work and new-session lines, optional "
-            "GPU utilization/VRAM, user idle seconds, host user-presence state "
-            "(active/away/live_play/unknown with signals), configured active_cpu_share ceiling, "
-            "generic host status hook entries, the busiest Omnigent process (CPU % where 100 is "
-            "one core; saturated at 90, which a whole-machine average hides), queued "
-            "children, and sampling time. Spare hosts have capacity for more work; heavy_hold "
-            "means wait before new heavy work; new_session_hold also means defer new child "
-            "sessions. Unknown levels mean telemetry is unavailable or stale, not confirmed spare "
-            "capacity. Does not change settings."
+            "Read load and scheduling advice for visible hosts: connection, cores, CPU "
+            "(10/60 s averages), memory and pressure, POSIX load/core, load level and "
+            "reason, hold thresholds, GPU/VRAM, presence, idle time, active_cpu_share cap, "
+            "hooks, busiest Omnigent process (100% per core, saturated at 90%), queued children, "
+            "and sample time. Admins can also see server CPU, memory, swap, load, and hooks. "
+            "Spare means capacity; heavy_hold means defer new heavy work; new_session_hold "
+            "also defers new children. Unknown means stale or unavailable telemetry."
         )
 
     def get_schema(self) -> dict[str, Any]:

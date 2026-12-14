@@ -1932,7 +1932,9 @@ def test_host_status_json_reports_daemon_host_and_sessions(
     assert '"runner_online": true' in result.output
     assert '"id": "conv_other"' not in result.output
     assert runner_status_calls == ["runner_abc"]
-    assert session_list_scopes == ["mine"]
+    # ``host status --sessions`` lists every session the host serves, not just the
+    # caller's own; the owner-scoped probe belongs to the ``sessions`` command.
+    assert session_list_scopes == ["all"]
 
 
 def test_host_status_pages_live_sessions_before_bounded_archive(
@@ -1987,7 +1989,7 @@ def test_host_status_reports_unreachable_daemon_without_traceback(
 
     def _fake_http_json(**kwargs: object) -> cli._HostHttpResult:
         """Return the local-failure shape produced by ``_host_http_json``."""
-        assert kwargs["path"] in {"/v1/hosts/host_abc", "/v1/sessions"}
+        assert kwargs["path"] in {"/v1/info", "/v1/me", "/v1/hosts/host_abc", "/v1/sessions"}
         return cli._HostHttpResult(
             status_code=0,
             body="ConnectError: nodename nor servname provided, or not known",
@@ -3034,6 +3036,9 @@ def test_daemon_session_pages_are_host_scoped(
     cursors: list[str | None] = []
 
     def _http(**kwargs: Any) -> cli._HostHttpResult:
+        # The scope probe reads the server's own advertisement first.
+        if kwargs["path"] == "/v1/info":
+            return cli._HostHttpResult(status_code=200, body={})
         assert kwargs["path"] == "/v1/sessions"
         params = kwargs["params"]
         assert params["host_id"] == "host_abc"

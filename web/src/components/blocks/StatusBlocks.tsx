@@ -33,6 +33,7 @@ import { CodeBlock, CodeBlockHeader, CodeBlockTitle } from "@/components/ai-elem
 import { DatabricksIcon } from "@/components/icons/DatabricksIcon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ROUTER_QUOTA_EXHAUSTED_CODE, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -40,10 +41,9 @@ import { shortModelName } from "@/components/CostRoutingControl";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { t } from "@/lib/autoRotationText";
-import { ATTACHMENT_UPLOAD_FAILED } from "@/lib/blocks";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
-import { clearFailedAttachmentSend, requestNativeSendDraft, useChatStore } from "@/store/chatStore";
+import { requestNativeSendDraft, useChatStore } from "@/store/chatStore";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
@@ -107,10 +107,14 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   native_turn_error: "The agent ran into an error during this turn.",
   native_prompt_not_recorded: "Message not delivered. Try sending it again.",
   rate_limit_exceeded: "The model's rate limit was reached. You can retry this turn.",
+  model_endpoint_disabled:
+    "The selected model endpoint is disabled because its configured rate limit is 0.",
   transient_upstream_error:
     "The model service hit a temporary error mid-response; retrying usually continues the turn.",
   budget_exhausted:
     "The AI gateway refused this turn because a spending budget or usage limit is exhausted. Contact an admin to raise it, or use a different budget.",
+  [ROUTER_QUOTA_EXHAUSTED_CODE]:
+    "This pool's quota is used up. Wait for recovery or choose another pool or model.",
   codex_compaction_model_failed:
     "Codex couldn't compact the conversation on the previous model, so this turn didn't run.",
   codex_provider_auth_failed:
@@ -126,10 +130,13 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
 const SESSION_ROTATION_FAILED_CODE = "session_rotation_failed";
 const COMPACTION_MODEL_FAILED_CODE = "codex_compaction_model_failed";
 // A spent budget, and the compaction it blocks, is an account limit rather than a failure.
-const NEUTRAL_TONE_CODES = new Set(["budget_exhausted", COMPACTION_MODEL_FAILED_CODE]);
+const NEUTRAL_TONE_CODES = new Set([
+  "budget_exhausted",
+  ROUTER_QUOTA_EXHAUSTED_CODE,
+  COMPACTION_MODEL_FAILED_CODE,
+]);
 
 const RETRYABLE_ERROR_CODES = new Set([
-  ATTACHMENT_UPLOAD_FAILED,
   "required_terminal_exited",
   "terminal_launch_failed",
   "runner_disconnected",
@@ -178,6 +185,14 @@ function sessionRotationFailedHeadline(rawMessage: string): string {
 }
 
 function errorHeadline(error: RenderErrorDetails): string {
+  const sanitized =
+    sanitizeRouterRefusalMessage(error.message) ??
+    (error.cause ? sanitizeRouterRefusalMessage(error.cause) : null);
+  if (error.code === ROUTER_QUOTA_EXHAUSTED_CODE || sanitized !== null) {
+    return (
+      sanitized ?? FAILURE_CODE_DESCRIPTIONS[ROUTER_QUOTA_EXHAUSTED_CODE] ?? "Something went wrong"
+    );
+  }
   if (error.title) return error.title;
   if (error.code === SESSION_ROTATION_FAILED_CODE) {
     return sessionRotationFailedHeadline(error.message);
@@ -229,10 +244,15 @@ function linkify(text: string): ReactNode[] {
 }
 
 function relatedErrorText(error: RenderErrorDetails): string {
+  const sanitized =
+    sanitizeRouterRefusalMessage(error.message) ??
+    (error.cause ? sanitizeRouterRefusalMessage(error.cause) : null);
+  const cleanCause = sanitized && error.cause ? sanitized : error.cause;
+  const cleanMessage = sanitized ?? error.message ?? error.code;
   const parts = [
-    error.cause,
+    cleanCause,
     error.remediation ? `Try this: ${error.remediation}` : undefined,
-    error.message || error.code,
+    cleanMessage,
   ].filter((part): part is string => Boolean(part));
   return parts.filter((part, index) => parts.indexOf(part) === index).join("\n\n");
 }
@@ -379,11 +399,17 @@ export function ErrorBanner({
       (error) => error.level === "warning" || error.level === "info",
     ) &&
     [{ level }, ...relatedErrors].some((error) => error.level === "warning");
+  const sanitizedRouterMessage = useMemo(
+    () =>
+      sanitizeRouterRefusalMessage(message) ?? (cause ? sanitizeRouterRefusalMessage(cause) : null),
+    [cause, message],
+  );
   const neutral =
     !warning &&
-    [{ code, level }, ...relatedErrors].every(
-      (error) => error.level === "info" || NEUTRAL_TONE_CODES.has(error.code),
-    );
+    (sanitizedRouterMessage !== null ||
+      [{ code, level }, ...relatedErrors].every(
+        (error) => error.level === "info" || NEUTRAL_TONE_CODES.has(error.code),
+      ));
   const tone = warning
     ? "var(--warning)"
     : neutral
@@ -391,7 +417,9 @@ export function ErrorBanner({
       : "var(--destructive)";
   const headline = deliveryUnconfirmed
     ? "Message delivery is unconfirmed"
-    : errorHeadline({ message, source: "", code, title, cause, remediation, level });
+    : !title && (code === ROUTER_QUOTA_EXHAUSTED_CODE || sanitizedRouterMessage !== null)
+      ? (sanitizedRouterMessage ?? FAILURE_CODE_DESCRIPTIONS[ROUTER_QUOTA_EXHAUSTED_CODE])
+      : errorHeadline({ message, source: "", code, title, cause, remediation, level });
   const relatedDetails = useMemo(
     () =>
       relatedErrors.map((error) => ({
@@ -407,14 +435,25 @@ export function ErrorBanner({
     (error) => error.code === COMPACTION_MODEL_FAILED_CODE,
   );
   const messageText = useMemo(() => {
+    const cleanCause = sanitizedRouterMessage && cause ? sanitizedRouterMessage : cause;
+    const cleanBody =
+      sanitizedRouterMessage ?? sanitizeRouterRefusalMessage(parsed.message) ?? parsed.message;
     const parts: string[] = [];
-    if (cause) parts.push(cause);
+    if (cleanCause) parts.push(cleanCause);
     if (remediation) parts.push(`Try this: ${remediation}`);
     if (deliveryUnconfirmed) parts.push("Check the transcript before sending this message again.");
-    if (!cause && parsed.message && parsed.message !== headline) parts.push(parsed.message);
-    if (parts.length === 0) parts.push(parsed.message || code || headline);
+    if (!cleanCause && cleanBody && cleanBody !== headline) parts.push(cleanBody);
+    if (parts.length === 0) parts.push(cleanBody || code || headline);
     return parts.join("\n\n");
-  }, [cause, code, deliveryUnconfirmed, headline, parsed.message, remediation]);
+  }, [
+    cause,
+    code,
+    deliveryUnconfirmed,
+    headline,
+    parsed.message,
+    remediation,
+    sanitizedRouterMessage,
+  ]);
   const signIn = SIGN_IN_PENDING_CODES.has(code);
   const signInComplete = notice && SIGN_IN_COMPLETED_CODES.has(code);
   const diagnostics = useMemo(
@@ -453,9 +492,7 @@ export function ErrorBanner({
   ].find((error) => RETRYABLE_ERROR_CODES.has(error.code));
   const retryable = !workspaceMissing && onRetry !== undefined && actionableError !== undefined;
   const retryLabel =
-    actionableError &&
-    (actionableError.code === ATTACHMENT_UPLOAD_FAILED ||
-      CONTINUE_TURN_ERROR_CODES.has(actionableError.code))
+    actionableError && CONTINUE_TURN_ERROR_CODES.has(actionableError.code)
       ? "Retry"
       : "Resume session";
 
@@ -492,10 +529,7 @@ export function ErrorBanner({
           className="relative z-10 h-auto rounded-xl border-border bg-background px-4 py-2 text-sm font-normal text-muted-foreground shadow-xs"
         >
           <Loader2Icon aria-hidden="true" className="animate-spin" />
-          {actionableError?.code === "rate_limit_exceeded" ||
-          actionableError?.code === ATTACHMENT_UPLOAD_FAILED
-            ? "Retrying"
-            : "Reconnecting"}
+          {actionableError?.code === "rate_limit_exceeded" ? "Retrying" : "Reconnecting"}
         </Badge>
       </div>
     );
@@ -553,8 +587,7 @@ export function ErrorBanner({
     setRetryError(null);
     try {
       await onRetry(actionableError);
-      // Upload cards leave the transcript when the store completes the retry handoff.
-      if (actionableError.code !== ATTACHMENT_UPLOAD_FAILED) setDismissed(true);
+      setDismissed(true);
     } catch (error) {
       setRetryError(
         `${retryLabel} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -622,7 +655,7 @@ export function ErrorBanner({
                 title={headline}
                 className={cn(
                   "min-w-0 leading-6",
-                  code === SESSION_ROTATION_FAILED_CODE
+                  code === SESSION_ROTATION_FAILED_CODE || sendRecovery
                     ? "break-words whitespace-normal"
                     : "truncate whitespace-nowrap",
                   warning ? "text-warning" : neutral ? "text-foreground" : "text-destructive",
@@ -665,9 +698,6 @@ export function ErrorBanner({
               }
               onClick={(event) => {
                 event.stopPropagation();
-                if (code === ATTACHMENT_UPLOAD_FAILED && conversationId && itemId) {
-                  clearFailedAttachmentSend(conversationId, itemId);
-                }
                 setDismissed(true);
               }}
               className="size-6 shrink-0 rounded-[var(--control-radius,var(--radius-lg))] text-muted-foreground hover:bg-muted hover:text-foreground"

@@ -1,10 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { ATTACHMENT_UPLOAD_FAILED, type ErrorBlock } from "@/lib/blocks";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink } from "@/lib/sessionsApi";
-import { retryFailedAttachmentSend, useChatStore } from "@/store/chatStore";
+import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
@@ -137,56 +136,6 @@ describe("ErrorBanner", () => {
       useChatStore.setState({ conversationId: null });
       conversationRegistry.release("restored-session");
       vi.useRealTimers();
-    }
-  });
-
-  it("releases a scoped failed upload's cache protection when its Retry card is dismissed", async () => {
-    conversationRegistry.clear();
-    const conversationId = "conv_failed_upload";
-    const card: ErrorBlock = {
-      type: "error",
-      ctx: {
-        agent: null,
-        depth: 0,
-        turn: 0,
-        timestamp: 0,
-        responseId: "",
-        itemId: "failed_upload",
-      },
-      message: "Upload failed",
-      source: "",
-      code: ATTACHMENT_UPLOAD_FAILED,
-      failedAttachmentSend: {
-        text: "Keep this until I dismiss it",
-        parts: [{ type: "attachment", file: new File(["photo"], "photo.png") }],
-        restoreToComposer: true,
-      },
-    };
-    const entry = conversationRegistry.acquire(conversationId);
-    entry.setState({ blocks: [card] });
-    conversationRegistry.acquire("conv_ordinary");
-    try {
-      render(
-        <ConversationScopeContext.Provider value={conversationId}>
-          <ErrorBanner
-            itemId={card.ctx.itemId}
-            message={card.message}
-            source={card.source}
-            code={card.code}
-            onRetry={(error) => retryFailedAttachmentSend(conversationId, error.itemId)}
-          />
-        </ConversationScopeContext.Provider>,
-      );
-      expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
-      expect(conversationRegistry.evictLruEvictable()).toBe("conv_ordinary");
-      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-      await screen.findByRole("button", { name: "Retry" });
-      expect(entry.getState().failedSendDraft?.text).toBe(card.failedAttachmentSend?.text);
-      fireEvent.click(screen.getByRole("button", { name: "Dismiss error message" }));
-      expect(screen.queryByTestId("error-pill")).toBeNull();
-      expect(conversationRegistry.evictLruEvictable()).toBe(conversationId);
-    } finally {
-      conversationRegistry.clear();
     }
   });
 
@@ -1676,5 +1625,46 @@ describe("ErrorBanner sign-in notice", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reload page" }));
 
     expect(reload).toHaveBeenCalledOnce();
+  });
+});
+
+describe("ErrorBanner — router quota exhausted", () => {
+  it("uses neutral tone and surfaces plain recovery wording instead of raw forbid text", () => {
+    render(
+      <ErrorBanner
+        message="agrouter: no AG account ready (acc-1:forbid:7d acc-2:forbid:7d)"
+        source="execution"
+        code="router_quota_exhausted"
+      />,
+    );
+
+    const headline = screen.getByTestId("error-headline");
+    expect(headline).not.toHaveClass("text-destructive");
+    expect(headline.textContent).not.toContain("forbid:7d");
+    expect(headline.textContent).not.toContain("no AG account ready");
+    expect(headline.textContent?.toLowerCase()).toContain("quota is used up");
+  });
+
+  it("sanitizes raw router forbid text inside relatedErrors", () => {
+    render(
+      <ErrorBanner
+        message="agrouter: no AG account ready (acc-1:forbid:7d)"
+        source="execution"
+        code="router_quota_exhausted"
+        relatedErrors={[
+          {
+            itemId: "rel-router-1",
+            message: "agrouter: no AG account ready (acc-2:forbid:7d)",
+            source: "execution",
+            code: "router_quota_exhausted",
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /quota is used up/i }));
+    const relatedNodes = screen.getAllByTestId("related-error-content");
+    expect(relatedNodes[0]?.textContent).not.toContain("forbid:7d");
+    expect(relatedNodes[0]?.textContent?.toLowerCase()).toContain("quota is used up");
   });
 });

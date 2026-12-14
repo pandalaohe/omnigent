@@ -112,6 +112,39 @@ class _RecordingClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [False, True])
+async def test_run_placement_is_forwarded_only_to_capable_servers(capable) -> None:
+    client = _RecordingClient(info=_Resp(body={"scheduled_task_run_placement": capable}))
+    for action in ("create", "update"):
+        client.calls.clear()
+        result = await execute_tool(
+            tool_name=f"sys_scheduled_task_{action}",
+            arguments=json.dumps(
+                {
+                    **_REVIEW_FIELDS,
+                    "scheduled_task_id": _TASK_ID,
+                    "name": "Nightly",
+                    "prompt": "Summarize the latest changes.",
+                    "rrule": "FREQ=HOURLY",
+                    "agent_id": "ag_1",
+                    "run_placement": "under_lead",
+                }
+            ),
+            server_client=client,
+            conversation_id="conv_source",
+        )
+        if capable:
+            method, _, payload = client.calls[-1]
+            assert method == ("POST" if action == "create" else "PATCH")
+            assert payload is not None and payload["run_placement"] == "under_lead"
+            if action == "create":
+                assert payload["source_session_id"] == "conv_source"
+        else:
+            assert "does not support run_placement" in json.loads(result)["error"]
+            assert [method for method, _, _ in client.calls] == ["GET"]
+
+
+@pytest.mark.asyncio
 async def test_create_posts_payload() -> None:
     client = _RecordingClient(_Resp(body={"id": "t1", "name": "nightly"}))
     out = await execute_tool(
@@ -221,7 +254,8 @@ async def test_create_forwards_cost_cap() -> None:
         server_client=client,
         conversation_id="conv_caller",
     )
-    _, _, body = client.calls[0]
+    method, _, body = client.calls[-1]
+    assert method == "POST" and body is not None
     assert body["max_cost_usd"] == 2.5
     assert body["speed"] == "ultrafast"
 
@@ -525,6 +559,106 @@ async def test_a_create_sends_either_a_prompt_or_a_saved_workflow() -> None:
     )
     assert "Leave out prompt with workflow_id" in json.loads(out)["error"]
     assert client.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advertised", "max_retries", "refusal"),
+    [
+        ({"scheduled_task_retries": True}, 2, None),
+        ({"scheduled_task_retries": True}, 0, None),
+        # Retries turned off: 0 still goes through, to clear a number saved while they were on.
+        ({"scheduled_task_retries": False}, 0, None),
+        ({"scheduled_task_retries": False}, 2, "has automatic retries turned off"),
+        # A server from before retries rejects the field itself, whatever its value.
+        ({}, 0, "does not support max_retries"),
+        ({}, 2, "does not support max_retries"),
+    ],
+    ids=["on-2", "on-0", "off-0", "off-2", "absent-0", "absent-2"],
+)
+@pytest.mark.parametrize(
+    ("tool_name", "target", "verb"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {"name": "n", "rrule": "FREQ=DAILY", "agent_id": "ag_1"},
+            "POST",
+        ),
+        ("sys_scheduled_task_update", {"scheduled_task_id": _TASK_ID}, "PATCH"),
+    ],
+    ids=["create", "update"],
+)
+async def test_max_retries_reaches_only_a_server_that_takes_it(
+    tool_name: str,
+    target: dict[str, str],
+    verb: str,
+    advertised: dict[str, bool],
+    max_retries: int,
+    refusal: str | None,
+) -> None:
+    """A server that wouldn't take the field would reject it with a bare 422."""
+    client = _RecordingClient(_Resp(body={"id": "t1"}), info=_Resp(body=advertised))
+    out = await _execute_scheduled_task_tool(
+        tool_name,
+        json.dumps({**_REVIEW_FIELDS, **target, "max_retries": max_retries}),
+        server_client=client,
+    )
+    if refusal is not None:
+        assert [url for _, url, _ in client.calls] == ["/v1/info"]
+        error = json.loads(out)["error"]
+        assert refusal in error
+        if not advertised:
+            # Leaving the field out of an update doesn't clear retries the task already has.
+            assert "an update keeps the number the task has" in error
+        return
+    sent_verb, _url, body = client.calls[-1]
+    assert sent_verb == verb
+    assert body["max_retries"] == max_retries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advertised", "mode", "refusal"),
+    [
+        (["allow", "skip"], "skip", None),
+        (["allow", "skip", "queue"], "queue", None),
+        (
+            ["allow", "skip"],
+            "queue",
+            "does not support overlap_mode 'queue'; it accepts 'allow', 'skip'",
+        ),
+        (["allow"], "allow", None),
+        (["allow"], "skip", "does not support overlap_mode 'skip'; it accepts 'allow'"),
+        # An older server rejects the field itself, whatever its value.
+        (None, "allow", "does not support overlap_mode; omit it"),
+        (None, "skip", "does not support overlap_mode; omit it"),
+    ],
+    ids=[
+        "skip",
+        "queue",
+        "queue-unsupported",
+        "allow-only",
+        "feature-off",
+        "older-server-default",
+        "older-server",
+    ],
+)
+async def test_an_overlap_mode_reaches_only_a_server_that_accepts_it(
+    advertised: list[str] | None, mode: str, refusal: str | None
+) -> None:
+    info = {} if advertised is None else {"scheduled_task_overlap_modes": advertised}
+    client = _RecordingClient(_Resp(body={"id": "t1"}), info=_Resp(body=info))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_update",
+        json.dumps({**_REVIEW_FIELDS, "scheduled_task_id": _TASK_ID, "overlap_mode": mode}),
+        server_client=client,
+    )
+    if refusal is not None:
+        assert [url for _, url, _ in client.calls] == ["/v1/info"]
+        assert json.loads(out)["error"].endswith(refusal)
+        return
+    verb, _url, body = client.calls[-1]
+    assert (verb, body["overlap_mode"]) == ("PATCH", mode)
 
 
 @pytest.mark.asyncio

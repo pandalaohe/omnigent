@@ -32,15 +32,19 @@ import {
   formatArchiveBytes,
   useInitializeSessionArchive,
   usePreviewSessionArchive,
+  usePreviewSessionAutoArchive,
   useSessionArchive,
-  useUpdateSessionArchiveMonths,
+  useUpdateSessionArchiveDays,
+  useUpdateSessionAutoArchiveDays,
   type SessionArchiveEffectiveState,
   type SessionArchivePreview,
+  type SessionAutoArchivePreview,
 } from "@/lib/sessionArchiveApi";
 import {
   ATTACHMENT_SIZE_LIMIT_ENTRY,
   NESTED_AGENT_DESTINATIONS_ENTRY,
   PROACTIVE_AGENT_WORKSPACE_ENTRY,
+  SESSION_ARCHIVE_AUTO_ENTRY,
   SESSION_ARCHIVE_RETENTION_ENTRY,
 } from "@/pages/settings/search/catalog/admin";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
@@ -49,7 +53,40 @@ import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/Settin
 
 const BYTES_PER_MB = 1024 * 1024;
 const MAX_ATTACHMENT_LIMIT_MB = 102_400;
-const MAX_RETENTION_MONTHS = 120;
+const MAX_RETENTION_DAYS = 3650;
+const MAX_AUTO_ARCHIVE_DAYS = 3650;
+
+/** Short labels for the auto-archive exclusion buckets the preview counts. */
+const AUTO_ARCHIVE_EXCLUSIONS: { key: string; label: string }[] = [
+  { key: "busy", label: "running" },
+  { key: "pending_prompt", label: "awaiting a reply" },
+  { key: "scheduled_or_timer", label: "scheduled" },
+  { key: "keep_warm", label: "kept warm" },
+  { key: "pinned", label: "pinned or retained" },
+  { key: "active_descendant", label: "with live children" },
+];
+
+/** One line describing what a preview would archive, in the row's own words. */
+function describeAutoArchivePreview(preview: SessionAutoArchivePreview): string {
+  const exclusions = AUTO_ARCHIVE_EXCLUSIONS.map(({ key, label }) => ({
+    label,
+    count: preview.excluded_counts[key] ?? 0,
+  })).filter((entry) => entry.count > 0);
+  const skipped = exclusions.length
+    ? ` Saves ${exclusions.map((entry) => `${entry.count} ${entry.label}`).join(", ")}.`
+    : "";
+  const orphans =
+    preview.orphaned_under_archived > 0
+      ? ` ${preview.orphaned_under_archived} of them sit under an already archived parent.`
+      : "";
+  const truncated = preview.truncated ? " Counts cover the first rows scanned." : "";
+  if (preview.total_count === 0) {
+    return `Nothing is idle enough to archive today.${skipped}${orphans}${truncated}`;
+  }
+  return `Would archive ${preview.total_count} ${
+    preview.total_count === 1 ? "session" : "sessions"
+  } (${preview.top_level_count} top-level, ${preview.child_count} child).${skipped}${orphans}${truncated}`;
+}
 
 function archiveStateMeta(state: SessionArchiveEffectiveState): {
   label: string;
@@ -133,17 +170,24 @@ export function AdminGeneralPage() {
     isLoading: sessionArchiveLoading,
   } = useSessionArchive({ enabled: canManage && sessionArchiveAvailable });
   const setSharing = useSetSharing();
-  const updateRetentionMonths = useUpdateSessionArchiveMonths();
+  const updateRetentionDays = useUpdateSessionArchiveDays();
   const initializeArchive = useInitializeSessionArchive();
   const previewArchive = usePreviewSessionArchive();
+  const updateAutoArchiveDays = useUpdateSessionAutoArchiveDays();
+  const previewAutoArchive = usePreviewSessionAutoArchive();
   const [destinationError, setDestinationError] = useState<string | null>(null);
   const [draftLimitMb, setDraftLimitMb] = useState<string | null>(null);
   const [limitError, setLimitError] = useState<string | null>(null);
   const [limitSaved, setLimitSaved] = useState(false);
-  const [draftRetentionMonths, setDraftRetentionMonths] = useState<string | null>(null);
+  const [draftRetentionDays, setDraftRetentionDays] = useState<string | null>(null);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [archiveSaved, setArchiveSaved] = useState(false);
   const [archivePreview, setArchivePreview] = useState<SessionArchivePreview | null>(null);
+  const [draftAutoTopDays, setDraftAutoTopDays] = useState<string | null>(null);
+  const [draftAutoChildDays, setDraftAutoChildDays] = useState<string | null>(null);
+  const [autoError, setAutoError] = useState<string | null>(null);
+  const [autoSaved, setAutoSaved] = useState(false);
+  const [autoPreview, setAutoPreview] = useState<SessionAutoArchivePreview | null>(null);
   const destinations = sharing?.sibling_session_destinations ?? "any_host";
   const destination = AGENT_DESTINATIONS.find((option) => option.id === destinations);
   const serverLimitMb = formatLimitMb(
@@ -160,31 +204,43 @@ export function AdminGeneralPage() {
     attachmentsConfigurable &&
     sharing !== undefined &&
     sharing.attachment_max_file_bytes_editable !== undefined;
-  const serverRetentionMonths =
-    sessionArchive !== undefined ? String(sessionArchive.retention_months) : "0";
-  const retentionValue = draftRetentionMonths ?? serverRetentionMonths;
+  const serverRetentionDays =
+    sessionArchive !== undefined ? String(sessionArchive.retention_days) : "0";
+  const retentionValue = draftRetentionDays ?? serverRetentionDays;
   const isRetentionDirty =
-    draftRetentionMonths !== null && draftRetentionMonths.trim() !== serverRetentionMonths;
-  const maxRetentionMonths = sessionArchive?.retention_months_max ?? MAX_RETENTION_MONTHS;
+    draftRetentionDays !== null && draftRetentionDays.trim() !== serverRetentionDays;
+  const maxRetentionDays = sessionArchive?.retention_days_max ?? MAX_RETENTION_DAYS;
+  const autoArchive = sessionArchive?.auto_archive;
+  const autoTopValue = draftAutoTopDays ?? (autoArchive ? String(autoArchive.days) : "0");
+  const autoChildValue = draftAutoChildDays ?? (autoArchive ? String(autoArchive.child_days) : "0");
+  const isAutoDirty =
+    (draftAutoTopDays !== null &&
+      autoArchive !== undefined &&
+      draftAutoTopDays.trim() !== String(autoArchive.days)) ||
+    (draftAutoChildDays !== null &&
+      autoArchive !== undefined &&
+      draftAutoChildDays.trim() !== String(autoArchive.child_days));
+  const maxAutoDays = autoArchive?.max_days ?? MAX_AUTO_ARCHIVE_DAYS;
+  const autoArchiveAvailable = autoArchive !== undefined && autoArchive.state !== "unavailable";
 
-  function saveRetentionMonths() {
-    if (!sessionArchive || updateRetentionMonths.isPending || !isRetentionDirty) return;
+  function saveRetentionDays() {
+    if (!sessionArchive || updateRetentionDays.isPending || !isRetentionDirty) return;
     const trimmed = retentionValue.trim();
     if (!/^\d+$/.test(trimmed)) {
-      setArchiveError("Enter a whole number of months (0 to disable).");
+      setArchiveError("Enter a whole number of days (0 to disable).");
       return;
     }
-    const months = Number.parseInt(trimmed, 10);
-    if (!Number.isSafeInteger(months) || months < 0 || months > maxRetentionMonths) {
-      setArchiveError(`Enter a window between 0 and ${maxRetentionMonths} months.`);
+    const days = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(days) || days < 0 || days > maxRetentionDays) {
+      setArchiveError(`Enter a window between 0 and ${maxRetentionDays} days.`);
       return;
     }
     setArchiveError(null);
     setArchiveSaved(false);
     setArchivePreview(null);
-    updateRetentionMonths.mutate(months, {
+    updateRetentionDays.mutate(days, {
       onSuccess: () => {
-        setDraftRetentionMonths(null);
+        setDraftRetentionDays(null);
         setArchiveSaved(true);
       },
       onError: (error) => setArchiveError(error.message),
@@ -208,6 +264,53 @@ export function AdminGeneralPage() {
       onSuccess: (result) => setArchivePreview(result),
       onError: (error) => setArchiveError(error.message),
     });
+  }
+
+  function saveAutoArchiveDays() {
+    if (!autoArchive || updateAutoArchiveDays.isPending || !isAutoDirty) return;
+    const top = autoTopValue.trim();
+    const child = autoChildValue.trim();
+    if (!/^\d+$/.test(top) || !/^\d+$/.test(child)) {
+      setAutoError("Enter whole days for both windows (0 turns a tier off).");
+      return;
+    }
+    const days = Number.parseInt(top, 10);
+    const childDays = Number.parseInt(child, 10);
+    if (days > maxAutoDays || childDays > maxAutoDays) {
+      setAutoError(`Enter between 0 and ${maxAutoDays} days.`);
+      return;
+    }
+    // Save only the windows the admin changed, so an untouched tier keeps
+    // following its config default instead of freezing today's value.
+    const update: { days?: number; childDays?: number } = {};
+    if (top !== String(autoArchive.days)) update.days = days;
+    if (child !== String(autoArchive.child_days)) update.childDays = childDays;
+    if (update.days === undefined && update.childDays === undefined) return;
+    setAutoError(null);
+    setAutoSaved(false);
+    setAutoPreview(null);
+    updateAutoArchiveDays.mutate(update, {
+      onSuccess: () => {
+        setDraftAutoTopDays(null);
+        setDraftAutoChildDays(null);
+        setAutoSaved(true);
+      },
+      onError: (error) => setAutoError(error.message),
+    });
+  }
+
+  function handlePreviewAutoArchive() {
+    if (previewAutoArchive.isPending || !autoArchive) return;
+    setAutoError(null);
+    const parsed = (value: string): number | undefined =>
+      /^\d+$/.test(value.trim()) ? Number.parseInt(value.trim(), 10) : undefined;
+    previewAutoArchive.mutate(
+      { days: parsed(autoTopValue), childDays: parsed(autoChildValue), limit: 50 },
+      {
+        onSuccess: (result) => setAutoPreview(result),
+        onError: (error) => setAutoError(error.message),
+      },
+    );
   }
 
   function chooseDestinations(value: SiblingSessionDestinations) {
@@ -396,32 +499,32 @@ export function AdminGeneralPage() {
                       {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY)}
                       type="number"
                       min={0}
-                      max={maxRetentionMonths}
+                      max={maxRetentionDays}
                       step={1}
                       inputMode="numeric"
                       value={retentionValue}
                       onChange={(event) => {
-                        setDraftRetentionMonths(event.target.value);
+                        setDraftRetentionDays(event.target.value);
                         setArchiveError(null);
                         setArchiveSaved(false);
                       }}
                       onKeyDown={(event) => {
                         if (event.key === "Enter") {
                           event.preventDefault();
-                          saveRetentionMonths();
+                          saveRetentionDays();
                         }
                       }}
-                      disabled={updateRetentionMonths.isPending}
+                      disabled={updateRetentionDays.isPending}
                       className="w-24"
                     />
-                    <span className="text-sm text-muted-foreground">months</span>
+                    <span className="text-sm text-muted-foreground">days</span>
                     <Button
                       {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY, "save")}
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={saveRetentionMonths}
-                      disabled={updateRetentionMonths.isPending || !isRetentionDirty}
+                      onClick={saveRetentionDays}
+                      disabled={updateRetentionDays.isPending || !isRetentionDirty}
                     >
                       Save
                     </Button>
@@ -550,6 +653,107 @@ export function AdminGeneralPage() {
                   </div>
                 </div>
               </SettingsItem>
+              {autoArchiveAvailable && (
+                <SettingsItem entry={SESSION_ARCHIVE_AUTO_ENTRY} className="flex flex-col gap-4">
+                  <div className="flex flex-col gap-3 md:flex-row-reverse md:items-start md:gap-6">
+                    <div className="flex flex-col gap-2 md:w-56 md:shrink-0">
+                      <div className="flex items-center gap-2">
+                        <Input
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "top-days")}
+                          type="number"
+                          min={0}
+                          max={maxAutoDays}
+                          step={1}
+                          inputMode="numeric"
+                          value={autoTopValue}
+                          onChange={(event) => {
+                            setDraftAutoTopDays(event.target.value);
+                            setAutoError(null);
+                            setAutoSaved(false);
+                          }}
+                          disabled={updateAutoArchiveDays.isPending}
+                          className="w-20"
+                        />
+                        <span className="text-sm text-muted-foreground">top-level days</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "child-days")}
+                          type="number"
+                          min={0}
+                          max={maxAutoDays}
+                          step={1}
+                          inputMode="numeric"
+                          value={autoChildValue}
+                          onChange={(event) => {
+                            setDraftAutoChildDays(event.target.value);
+                            setAutoError(null);
+                            setAutoSaved(false);
+                          }}
+                          disabled={updateAutoArchiveDays.isPending}
+                          className="w-20"
+                        />
+                        <span className="text-sm text-muted-foreground">child days</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "save")}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={saveAutoArchiveDays}
+                          disabled={updateAutoArchiveDays.isPending || !isAutoDirty}
+                        >
+                          Save idle windows
+                        </Button>
+                        <Button
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "preview")}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={handlePreviewAutoArchive}
+                          disabled={previewAutoArchive.isPending}
+                        >
+                          {previewAutoArchive.isPending ? "Checking..." : "Preview idle archive"}
+                        </Button>
+                        {autoSaved && (
+                          <span
+                            role="status"
+                            className="inline-flex items-center gap-1 text-sm text-muted-foreground"
+                          >
+                            <CheckIcon className="h-3.5 w-3.5" />
+                            Saved
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="min-w-0 flex-1 md:pt-1">
+                      <SettingsEntryLabel entry={SESSION_ARCHIVE_AUTO_ENTRY} />
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {autoArchive.state === "off"
+                          ? "Off: nothing is archived automatically."
+                          : autoArchive.dry_run
+                            ? "Dry run: candidates are logged and counted, nothing is archived."
+                            : "On: idle sessions are archived on the hourly sweep."}
+                      </p>
+                    </div>
+                  </div>
+                  {autoError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {autoError}
+                    </p>
+                  )}
+                  {autoPreview && (
+                    <p
+                      role="status"
+                      data-testid="session-auto-archive-preview-result"
+                      className="text-xs text-foreground"
+                    >
+                      {describeAutoArchivePreview(autoPreview)}
+                    </p>
+                  )}
+                </SettingsItem>
+              )}
             </SettingsGroup>
           )}
           {(limitError ||
@@ -563,8 +767,8 @@ export function AdminGeneralPage() {
             >
               {limitError ??
                 destinationError ??
-                archiveError ??
                 sharingError?.message ??
+                archiveError ??
                 sessionArchiveError?.message}
             </div>
           )}
