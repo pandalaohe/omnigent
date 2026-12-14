@@ -496,13 +496,57 @@ def test_discussion_upgrade_and_downgrade(tmp_path: Path) -> None:
                 config.attributes["connection"] = conn
                 command.downgrade(config, _PREVIOUS)
 
-        # Once open (focus_state=3), downgrade drops all 11 tables cleanly.
+        # Opening focus alone is not enough when populated discussion rows remain (R2-11).
         with engine.begin() as conn:
             conn.execute(
                 sa.update(SqlDiscussionReleaseObligation)
                 .where(SqlDiscussionReleaseObligation.session_id == "aa" * 16)
                 .values(focus_state=3)
             )
+            conn.execute(
+                sa.insert(SqlDiscussion).values(
+                    workspace_id=0,
+                    id="bb" * 16,
+                    starting_session_id="aa" * 16,
+                    owner_id="alice",
+                    question=b"q",
+                    settings_payload=b"{}",
+                    status=6,
+                    round=1,
+                    max_rounds=5,
+                    clock_checkpoint_s=0,
+                    clock_elapsed_ms=0,
+                    last_clock_tick_ms=None,
+                    max_time_s=600,
+                    extensions_payload=b"[]",
+                    hit_limits_mask=0,
+                    deferred_transition=0,
+                    pending_owes_payload=b"{}",
+                    decision_version=0,
+                    decision_payload=b"{}",
+                    consecutive_skipped_syntheses=0,
+                    consecutive_no_change=0,
+                    open_ask_id=None,
+                    summary_payload=None,
+                    auto_assembled=False,
+                    stop_reason="ended",
+                    lease_owner=None,
+                    lease_generation=0,
+                    lease_until=None,
+                    delete_fenced_at=None,
+                    created_at=100,
+                    updated_at=100,
+                    adjourned_at=100,
+                )
+            )
+        with pytest.raises(RuntimeError, match="discussions"):
+            with engine.begin() as conn:
+                config.attributes["connection"] = conn
+                command.downgrade(config, _PREVIOUS)
+
+        # Once discussions rows are purged too, downgrade drops all 11 tables cleanly.
+        with engine.begin() as conn:
+            conn.execute(sa.delete(SqlDiscussion).where(SqlDiscussion.id == "bb" * 16))
             config.attributes["connection"] = conn
             command.downgrade(config, _PREVIOUS)
         assert not (set(_COLUMNS) & set(sa.inspect(engine).get_table_names()))

@@ -281,6 +281,7 @@ def test_db_store_release_obligations_held_inputs_and_delete_fence(
     store = _make_store(db_uri, tmp_path)
     with workspace_scope(5):
         did, _s_a, s_b = _create_basic(store, now_ms=1_000)
+        seat_sids = [s.session_id for s in store.list_seats(did) if s.session_id]
         ob = store.get_release_obligation(s_b)
         assert ob is not None and ob.focus_state == FocusState.ACTIVE
 
@@ -358,9 +359,10 @@ def test_db_store_release_obligations_held_inputs_and_delete_fence(
             s_b, expected_fence_generation=draining.fence_generation, now_ms=2003
         )
 
-        # Starter delete fence removes discussion rows, but NEVER drops held inputs while draining!
-        store.fence_and_purge_discussion(did, batch_limit=2, now_ms=2100)
-        assert store.get_discussion(did) is None
+        # Starter delete fence sets delete_fenced_at, waiting until obligations reach OPEN.
+        assert store.fence_and_purge_discussion(did, batch_limit=2, now_ms=2100) is False
+        fenced_disc = store.get_discussion(did)
+        assert fenced_disc is not None and fenced_disc.delete_fenced_at == 2100
         assert store.list_held_inputs(s_b).items
 
         # Now settle both held inputs in order and open focus atomically.
@@ -392,5 +394,227 @@ def test_db_store_release_obligations_held_inputs_and_delete_fence(
             s_b, expected_fence_generation=draining.fence_generation, now_ms=2203
         )
         assert not store.has_unresolved_focus(s_b)
+        for sid in seat_sids:
+            if sid != s_b:
+                ob_other = store.transition_obligation_draining(
+                    sid, discussion_id=did, now_ms=2203
+                )
+                assert ob_other is not None
+                assert store.atomic_open_obligation_if_empty(
+                    sid, expected_fence_generation=ob_other.fence_generation, now_ms=2203
+                )
+        assert store.fence_and_purge_discussion(did, batch_limit=2, now_ms=2204) is True
+        assert store.get_discussion(did) is None
         assert store.purge_settled_held_inputs(settled_before_ms=2202, batch_limit=10) == 2
         assert store.list_held_inputs(s_b).items == ()
+
+
+def test_evidence_number_never_reused_after_writing_reclaim(db_uri: str, tmp_path: Path) -> None:
+    """Standards #4 / R2-6: crashed WRITING evidence tombstones E<n>, never reusing E1."""
+    from omnigent.db.discussion_models import SqlDiscussionEvidence
+    from omnigent.db.utils import get_or_create_engine
+
+    store = _make_store(db_uri, tmp_path)
+    did, s_a, _s_b = _create_basic(store)
+
+    engine = get_or_create_engine(db_uri)
+    blob1 = f"writing_{_uid()}"
+    assert store._artifact_store is not None
+    store._artifact_store.put(blob1, b"partial-writing")
+    with engine.begin() as conn:
+        conn.execute(
+            SqlDiscussionEvidence.__table__.insert().values(
+                workspace_id=0,
+                discussion_id=did,
+                ev_num=1,
+                starting_session_id=s_a,
+                source_session_id=s_a,
+                kind="read",
+                title=b"stale",
+                excerpt=b"sum",
+                full_artifact_key=blob1,
+                artifact_state=int(ArtifactState.WRITING),
+                full_byte_len=15,
+                redacted=False,
+                source=b"src",
+                host=b"tmb",
+                by_seat="A",
+                round=1,
+                source_item_id="item_w1",
+                source_response_id="resp_w1",
+                created_at=100,
+            )
+        )
+    assert store.list_evidence(did).items == ()
+    assert store.reclaim_stale_writing_artifacts(older_than_ms=200, batch_limit=10) == 1
+    assert not store._artifact_store.exists(blob1)
+    assert store.list_evidence(did).items == ()
+
+    ev2 = store.save_evidence(
+        discussion_id=did,
+        starting_session_id=s_a,
+        source_session_id=s_a,
+        kind="read",
+        title="Second committed evidence",
+        excerpt="clean excerpt",
+        full_text_bytes=b"committed full body",
+        redacted=False,
+        source="/opt/work/omnigent/fork/wt/src.py:1-5",
+        host="fn",
+        by_seat="A",
+        round_num=1,
+        source_item_id="item_2",
+        source_response_id="resp_2",
+        now_ms=300,
+    )
+    assert ev2.ev_num == 2 and ev2.evidence_id == "E2"
+    assert store.read_evidence_full_for_record(ev2) == b"committed full body"
+
+
+def test_keyset_purge_settled_held_inputs_multi_session_cursor(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Standards #5: purge_settled_held_inputs paginates cleanly with BINARY(16) keyset_after."""
+    store = _make_store(db_uri, tmp_path)
+    sids = [_uid(), _uid(), _uid()]
+    did = _uid()
+    seats = [
+        {
+            "letter": "A",
+            "session_id": sids[0],
+            "role": "moderator",
+            "origin": "reused",
+            "state": "ready",
+        },
+        {
+            "letter": "B",
+            "session_id": sids[1],
+            "role": "member",
+            "origin": "reused",
+            "state": "ready",
+        },
+        {
+            "letter": "C",
+            "session_id": sids[2],
+            "role": "member",
+            "origin": "reused",
+            "state": "ready",
+        },
+    ]
+    store.create_discussion(
+        discussion_id=did,
+        starting_session_id=sids[0],
+        owner_id="alice",
+        question="Q",
+        settings=DiscussionSettings(),
+        seats=seats,
+        now_ms=100,
+    )
+    gen = store.claim_or_renew_lease(did, owner="coord", ttl_s=60, now_ms=101)
+    assert gen is not None
+    store.apply_coordinator_transition(
+        did,
+        expected_lease_generation=gen,
+        now_ms=102,
+        discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 102},
+        ensure_obligations=True,
+        release_active_guards=True,
+    )
+    for idx, sid in enumerate(sids):
+        store.enqueue_held_input(
+            session_id=sid,
+            input_id=f"in_keyset_{idx}",
+            discussion_id=did,
+            producer_kind=HeldProducerKind.COMPOSER,
+            acting_user_id="alice",
+            event_type="message",
+            payload_bytes=b'{"text":"hello"}',
+            producer_context={},
+            cancel_generation=None,
+            now_ms=200,
+        )
+        draining = store.transition_obligation_draining(sid, discussion_id=did, now_ms=201)
+        assert draining is not None
+        att = _uid()
+        claimed = store.claim_next_held_input(
+            sid, attempt_id=att, expected_fence_generation=draining.fence_generation, now_ms=202
+        )
+        assert claimed is not None
+        assert store.settle_held_input(
+            sid,
+            seq=claimed.seq,
+            attempt_id=att,
+            new_state=HeldReplayState.DELIVERED,
+            advance_cursor=True,
+            now_ms=203,
+        )
+        assert store.atomic_open_obligation_if_empty(
+            sid, expected_fence_generation=draining.fence_generation, now_ms=204
+        )
+
+    assert store.purge_settled_held_inputs(settled_before_ms=203, batch_limit=1) == 3
+    for sid in sids:
+        assert store.list_held_inputs(sid).items == ()
+
+
+def test_reclaim_stale_writing_artifacts_all_tables(db_uri: str, tmp_path: Path) -> None:
+    """R2-6: reclaim stranded WRITING and DELETING rows across held inputs and contributions."""
+    from omnigent.db.discussion_models import SqlDiscussionContribution, SqlDiscussionHeldInput
+    from omnigent.db.utils import get_or_create_engine
+
+    store = _make_store(db_uri, tmp_path)
+    did, s_a, s_b = _create_basic(store)
+    assert store._artifact_store is not None
+    k_contrib = f"c_{_uid()}"
+    k_held = f"h_{_uid()}"
+    store._artifact_store.put(k_contrib, b"contrib-blob")
+    store._artifact_store.put(k_held, b"held-blob")
+
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as conn:
+        conn.execute(
+            SqlDiscussionContribution.__table__.insert().values(
+                workspace_id=0,
+                id=_uid(),
+                discussion_id=did,
+                starting_session_id=s_a,
+                seat_letter="B",
+                round=1,
+                wake_id=_uid(),
+                turn_token=_uid(),
+                stance=int(Stance.PROPOSE),
+                text_payload=b"stub",
+                text_artifact_key=k_contrib,
+                artifact_state=int(ArtifactState.WRITING),
+                cites_payload=b"[]",
+                ops_payload=b"[]",
+                tool_call_refs_payload=b"[]",
+                created_at=100,
+            )
+        )
+        conn.execute(
+            SqlDiscussionHeldInput.__table__.insert().values(
+                workspace_id=0,
+                session_id=s_b,
+                seq=99,
+                input_id="in_stale_del",
+                discussion_id=did,
+                producer_kind=int(HeldProducerKind.COMPOSER),
+                acting_user_id="alice",
+                event_type="message",
+                inline_payload=None,
+                payload_artifact_key=k_held,
+                artifact_state=int(ArtifactState.DELETING),
+                producer_context=b"{}",
+                cancel_generation=None,
+                replay_state=int(HeldReplayState.DELIVERED),
+                replay_attempt_id=None,
+                created_at=100,
+                settled_at=100,
+            )
+        )
+
+    reclaimed = store.reclaim_stale_writing_artifacts(older_than_ms=200, batch_limit=10)
+    assert reclaimed == 2
+    assert not store._artifact_store.exists(k_contrib)
+    assert not store._artifact_store.exists(k_held)
