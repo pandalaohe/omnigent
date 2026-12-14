@@ -2,8 +2,6 @@ import {
   closestCenter,
   DndContext,
   KeyboardSensor,
-  MouseSensor,
-  TouchSensor,
   useSensor,
   useSensors,
   type Announcements,
@@ -18,8 +16,17 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { ArrowDownIcon, ArrowUpIcon, GripVerticalIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { DRAG_MOUSE_SENSOR_OPTIONS, DRAG_TOUCH_SENSOR_OPTIONS } from "@/lib/dragSensorOptions";
+import { ChoiceMouseSensor, ChoiceTouchSensor } from "@/pages/settings/sessionChoice/choiceSensors";
 import type { UsageAccountView, UsageWindowView } from "@/pages/usageBoard/usageBoardData";
 import { quotaSourceRejectionLabel } from "@/pages/usageBoard/usageBoardFormat";
 import { QUOTA_ORDER_LIMIT } from "./taskBoardPreferences";
@@ -123,33 +130,56 @@ export function QuotaSortableList({
   onReorder: (fromId: string, toId: string) => void;
   children: ReactNode;
 }) {
+  const active = !disabled && ids.length > 1;
+  const [dragging, setDragging] = useState(false);
+  const cancelPointer = useRef<(() => void) | null>(null);
+  const sensorReady = useCallback((cancel: (() => void) | null) => {
+    cancelPointer.current = cancel;
+  }, []);
   const sensors = useSensors(
-    useSensor(MouseSensor, DRAG_MOUSE_SENSOR_OPTIONS),
-    useSensor(TouchSensor, DRAG_TOUCH_SENSOR_OPTIONS),
+    useSensor(ChoiceMouseSensor, { ...DRAG_MOUSE_SENSOR_OPTIONS, onReady: sensorReady }),
+    useSensor(ChoiceTouchSensor, { ...DRAG_TOUCH_SENSOR_OPTIONS, onReady: sensorReady }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
+  const activeRef = useRef(active);
+  const idsRef = useRef(ids);
   const namesRef = useRef(names);
   useEffect(() => {
+    activeRef.current = active;
+    idsRef.current = ids;
     namesRef.current = names;
-  }, [names]);
+  }, [active, ids, names]);
+  useEffect(() => {
+    if (!active) cancelPointer.current?.();
+  }, [active]);
+  useEffect(() => () => cancelPointer.current?.(), []);
+  useEffect(() => {
+    if (!active || !dragging) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancelPointer.current?.();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [active, dragging]);
   const announcements = useMemo<Announcements>(() => {
     const labelOf = (id: string | number) => namesRef.current.get(String(id)) ?? String(id);
     return {
-      onDragStart: ({ active }) => t("quota.dragStart", { name: labelOf(active.id) }),
+      onDragStart: ({ active: dragged }) => t("quota.dragStart", { name: labelOf(dragged.id) }),
       onDragOver: () => undefined,
-      onDragEnd: ({ active, over }) =>
-        over && active.id !== over.id
-          ? t("quota.dragEnd", { name: labelOf(active.id) })
-          : t("quota.dragCancel", { name: labelOf(active.id) }),
-      onDragCancel: ({ active }) => t("quota.dragCancel", { name: labelOf(active.id) }),
+      onDragEnd: ({ active: dragged, over }) =>
+        over && dragged.id !== over.id
+          ? t("quota.dragEnd", { name: labelOf(dragged.id) })
+          : t("quota.dragCancel", { name: labelOf(dragged.id) }),
+      onDragCancel: ({ active: dragged }) => t("quota.dragCancel", { name: labelOf(dragged.id) }),
     };
   }, []);
-  if (disabled || ids.length <= 1) return children;
-  const handleDragEnd = ({ active, over }: DragEndEvent) => {
-    if (!over || active.id === over.id) return;
-    const fromId = String(active.id);
+  if (!active) return children;
+  const handleDragEnd = ({ active: dragged, over }: DragEndEvent) => {
+    setDragging(false);
+    if (!activeRef.current || !over || dragged.id === over.id) return;
+    const fromId = String(dragged.id);
     const toId = String(over.id);
-    if (!ids.includes(fromId) || !ids.includes(toId)) return;
+    if (!idsRef.current.includes(fromId) || !idsRef.current.includes(toId)) return;
     onReorder(fromId, toId);
   };
   return (
@@ -161,6 +191,8 @@ export function QuotaSortableList({
         announcements,
         container: typeof document !== "undefined" ? document.body : undefined,
       }}
+      onDragStart={() => setDragging(true)}
+      onDragCancel={() => setDragging(false)}
       onDragEnd={handleDragEnd}
     >
       <SortableContext items={ids} strategy={verticalListSortingStrategy}>
@@ -170,7 +202,7 @@ export function QuotaSortableList({
   );
 }
 /** Bind one quota row to `@dnd-kit/sortable` using a dedicated activator handle. */
-export function useQuotaSortable(id: string, enabled: boolean) {
+export function useQuotaSortable(id: string) {
   const {
     attributes,
     listeners,
@@ -179,9 +211,9 @@ export function useQuotaSortable(id: string, enabled: boolean) {
     transform,
     transition,
     isDragging,
-  } = useSortable({ id, disabled: !enabled });
+  } = useSortable({ id });
   const style: CSSProperties | undefined =
-    enabled && (transform || transition)
+    transform || transition
       ? {
           transform: transform ? `translate3d(0, ${Math.round(transform.y)}px, 0)` : undefined,
           transition,
@@ -190,10 +222,10 @@ export function useQuotaSortable(id: string, enabled: boolean) {
   return {
     setNodeRef,
     handleRef: setActivatorNodeRef,
-    attributes: enabled ? attributes : undefined,
-    listeners: enabled ? listeners : undefined,
+    attributes,
+    listeners,
     style,
-    isDragging: enabled && isDragging,
+    isDragging,
   };
 }
 type QuotaSortableResult = ReturnType<typeof useQuotaSortable>;

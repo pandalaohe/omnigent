@@ -481,12 +481,6 @@ function mockVerticalQuotaGeometry(list: HTMLElement) {
   vi.spyOn(list, "getBoundingClientRect").mockReturnValue(rect(0, rows.length * 48, 280));
   return { rows, handles };
 }
-// dnd-kit keeps a capturing document click guard for 50ms after pointer/touch drag end.
-function waitForDragClickGuard() {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, 70);
-  });
-}
 it("reorders quota order across multiple slots while preserving unread slots and limit", () => {
   expect(reorderQuotaOrder(["gone", "a1"], ["a1", "a0", "a2", "a3"], "a3", "a1")).toEqual([
     "gone",
@@ -510,117 +504,146 @@ it("reorders quota order across multiple slots while preserving unread slots and
   expect(full.slice(0, 61)).toEqual(unread.slice(0, 61));
 });
 it("supports mouse, touch long-press, swipe cancel, and keyboard drag in the rail reorder mode", async () => {
-  try {
-    const update = vi.fn(() => true);
-    render(
-      <Rail
-        hosts={[railHost("alpha", "spare")]}
-        accounts={railAccounts(4)}
-        preferences={{ ...boardDefaults, quotaOrder: ["a3", "a2", "a1", "a0"] }}
-        update={update}
-      />,
-    );
-    const usage = screen.getByRole("region", { name: "Usage" });
-    expect(within(usage).queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
-    fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
-    const list = within(usage).getByRole("list");
-    const { handles } = mockVerticalQuotaGeometry(list);
-    expect(handles).toHaveLength(4);
+  const update = vi.fn(() => true);
+  render(
+    <Rail
+      hosts={[railHost("alpha", "spare")]}
+      accounts={railAccounts(4)}
+      preferences={{ ...boardDefaults, quotaOrder: ["a3", "a2", "a1", "a0"] }}
+      update={update}
+    />,
+  );
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
+  fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
+  const list = within(usage).getByRole("list");
+  const { handles } = mockVerticalQuotaGeometry(list);
+  expect(handles).toHaveLength(4);
 
-    // Mouse drag row 3 (a0) to row 0 (a3).
-    fireEvent.mouseDown(handles[3]!, { button: 0, buttons: 1, clientX: 14, clientY: 164 });
-    fireEvent.mouseMove(document, { clientX: 14, clientY: 158 });
-    fireEvent.mouseMove(document, { clientX: 14, clientY: 20 });
-    fireEvent.mouseUp(document, { clientX: 14, clientY: 20 });
-    await waitFor(() =>
-      expect(update).toHaveBeenCalledWith({ quotaOrder: ["a0", "a3", "a2", "a1"] }),
-    );
-    update.mockClear();
+  // Mouse drag row 3 (a0) to row 0 (a3).
+  fireEvent.mouseDown(handles[3]!, { button: 0, buttons: 1, clientX: 14, clientY: 164 });
+  fireEvent.mouseMove(document, { clientX: 14, clientY: 158 });
+  fireEvent.mouseMove(document, { clientX: 14, clientY: 20 });
+  fireEvent.mouseUp(document, { clientX: 14, clientY: 20 });
+  await waitFor(() =>
+    expect(update).toHaveBeenCalledWith({ quotaOrder: ["a0", "a3", "a2", "a1"] }),
+  );
+  update.mockClear();
 
-    // Touch long-press drag: TouchSensor binds move/end on the activator handle itself.
-    const touch = (y: number) => ({ identifier: 1, clientX: 14, clientY: y });
-    fireEvent.touchStart(handles[2]!, { touches: [touch(116)], changedTouches: [touch(116)] });
-    await waitFor(() => expect(handles[2]).toHaveAttribute("aria-pressed", "true"), {
-      timeout: 1000,
-    });
-    fireEvent.touchMove(handles[2]!, { touches: [touch(68)], changedTouches: [touch(68)] });
-    fireEvent.touchMove(handles[2]!, { touches: [touch(20)], changedTouches: [touch(20)] });
-    fireEvent.touchEnd(handles[2]!, { changedTouches: [touch(20)], touches: [] });
-    await waitFor(() =>
-      expect(update).toHaveBeenCalledWith({ quotaOrder: ["a1", "a3", "a2", "a0"] }),
-    );
-    update.mockClear();
+  // Touch long-press drag: TouchSensor binds move/end on the activator handle itself.
+  const touch = (y: number) => ({ identifier: 1, clientX: 14, clientY: y });
+  fireEvent.touchStart(handles[2]!, { touches: [touch(116)], changedTouches: [touch(116)] });
+  await waitFor(() => expect(handles[2]).toHaveAttribute("aria-pressed", "true"), {
+    timeout: 1000,
+  });
+  fireEvent.touchMove(handles[2]!, { touches: [touch(68)], changedTouches: [touch(68)] });
+  fireEvent.touchMove(handles[2]!, { touches: [touch(20)], changedTouches: [touch(20)] });
+  fireEvent.touchEnd(handles[2]!, { changedTouches: [touch(20)], touches: [] });
+  await waitFor(() =>
+    expect(update).toHaveBeenCalledWith({ quotaOrder: ["a1", "a3", "a2", "a0"] }),
+  );
+  update.mockClear();
 
-    // Quick touch swipe (>8px before 250ms) cancels instead of reordering.
-    fireEvent.touchStart(handles[1]!, { touches: [touch(68)], changedTouches: [touch(68)] });
-    fireEvent.touchMove(handles[1]!, { touches: [touch(48)], changedTouches: [touch(48)] });
-    fireEvent.touchEnd(handles[1]!, { changedTouches: [touch(48)], touches: [] });
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 280);
-    });
-    expect(update).not.toHaveBeenCalled();
+  // Quick touch swipe (>8px before 250ms) cancels instead of reordering.
+  fireEvent.touchStart(handles[1]!, { touches: [touch(68)], changedTouches: [touch(68)] });
+  fireEvent.touchMove(handles[1]!, { touches: [touch(48)], changedTouches: [touch(48)] });
+  fireEvent.touchEnd(handles[1]!, { changedTouches: [touch(48)], touches: [] });
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 280);
+  });
+  expect(update).not.toHaveBeenCalled();
 
-    // Keyboard drag on the handle moves the item and persists on drop.
-    handles[0]!.focus();
-    fireEvent.keyDown(handles[0]!, { key: " ", code: "Space" });
-    await waitFor(() => expect(handles[0]).toHaveAttribute("aria-pressed", "true"));
-    fireEvent.keyDown(handles[0]!, { key: "ArrowDown", code: "ArrowDown" });
-    fireEvent.keyDown(handles[0]!, { key: " ", code: "Space" });
-    await waitFor(() =>
-      expect(update).toHaveBeenCalledWith({ quotaOrder: ["a2", "a3", "a1", "a0"] }),
-    );
+  // Keyboard drag on the handle moves the item and persists on drop.
+  handles[0]!.focus();
+  fireEvent.keyDown(handles[0]!, { key: " ", code: "Space" });
+  await waitFor(() => expect(handles[0]).toHaveAttribute("aria-pressed", "true"));
+  fireEvent.keyDown(handles[0]!, { key: "ArrowDown", code: "ArrowDown" });
+  fireEvent.keyDown(handles[0]!, { key: " ", code: "Space" });
+  await waitFor(() =>
+    expect(update).toHaveBeenCalledWith({ quotaOrder: ["a2", "a3", "a1", "a0"] }),
+  );
 
-    fireEvent.click(within(usage).getByRole("button", { name: "Done" }));
-    expect(within(usage).queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
-  } finally {
-    await waitForDragClickGuard();
-  }
+  fireEvent.click(within(usage).getByRole("button", { name: "Done" }));
+  expect(within(usage).queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
 });
 it("supports mouse and touch drag in display settings account order and omits dead handles", async () => {
-  try {
-    const update = vi.fn(() => true);
-    const { rerender } = render(
-      <TaskBoardDisplaySettings
-        preferences={{ ...boardDefaults, quotaOrder: ["a2", "a1", "a0"] }}
-        update={update}
-        storage="local"
-        sources={[]}
-        accounts={railAccounts(3)}
-      />,
+  const update = vi.fn(() => true);
+  const { rerender } = render(
+    <TaskBoardDisplaySettings
+      preferences={{ ...boardDefaults, quotaOrder: ["a2", "a1", "a0"] }}
+      update={update}
+      storage="local"
+      sources={[]}
+      accounts={railAccounts(3)}
+    />,
+  );
+  const orderList = screen.getByRole("list", { name: "Account order" });
+  const { handles } = mockVerticalQuotaGeometry(orderList);
+  expect(handles).toHaveLength(3);
+
+  fireEvent.mouseDown(handles[2]!, { button: 0, buttons: 1, clientX: 14, clientY: 116 });
+  fireEvent.mouseMove(document, { clientX: 14, clientY: 110 });
+  fireEvent.mouseMove(document, { clientX: 14, clientY: 20 });
+  fireEvent.mouseUp(document, { clientX: 14, clientY: 20 });
+  await waitFor(() => expect(update).toHaveBeenCalledWith({ quotaOrder: ["a0", "a2", "a1"] }));
+  update.mockClear();
+
+  const touch = (y: number) => ({ identifier: 2, clientX: 14, clientY: y });
+  fireEvent.touchStart(handles[1]!, { touches: [touch(68)], changedTouches: [touch(68)] });
+  await waitFor(() => expect(handles[1]).toHaveAttribute("aria-pressed", "true"), {
+    timeout: 1000,
+  });
+  fireEvent.touchMove(handles[1]!, { touches: [touch(20)], changedTouches: [touch(20)] });
+  fireEvent.touchEnd(handles[1]!, { changedTouches: [touch(20)], touches: [] });
+  await waitFor(() => expect(update).toHaveBeenCalledWith({ quotaOrder: ["a1", "a2", "a0"] }));
+
+  rerender(
+    <TaskBoardDisplaySettings
+      preferences={boardDefaults}
+      update={update}
+      storage="local"
+      sources={[]}
+      accounts={railAccounts(1)}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
+});
+it("cancels an active drag when visible accounts drop to one without writing stale order or swallowing clicks", async () => {
+  const update = vi.fn(() => true);
+  const unrelatedClick = vi.fn();
+  function Harness({ count }: { count: number }) {
+    return (
+      <div>
+        <TaskBoardDisplaySettings
+          preferences={{ ...boardDefaults, quotaOrder: ["a2", "a1", "a0"] }}
+          update={update}
+          storage="local"
+          sources={[]}
+          accounts={railAccounts(count)}
+        />
+        <button type="button" onClick={unrelatedClick}>
+          Unrelated action
+        </button>
+      </div>
     );
-    const orderList = screen.getByRole("list", { name: "Account order" });
-    const { handles } = mockVerticalQuotaGeometry(orderList);
-    expect(handles).toHaveLength(3);
-
-    fireEvent.mouseDown(handles[2]!, { button: 0, buttons: 1, clientX: 14, clientY: 116 });
-    fireEvent.mouseMove(document, { clientX: 14, clientY: 110 });
-    fireEvent.mouseMove(document, { clientX: 14, clientY: 20 });
-    fireEvent.mouseUp(document, { clientX: 14, clientY: 20 });
-    await waitFor(() => expect(update).toHaveBeenCalledWith({ quotaOrder: ["a0", "a2", "a1"] }));
-    update.mockClear();
-
-    const touch = (y: number) => ({ identifier: 2, clientX: 14, clientY: y });
-    fireEvent.touchStart(handles[1]!, { touches: [touch(68)], changedTouches: [touch(68)] });
-    await waitFor(() => expect(handles[1]).toHaveAttribute("aria-pressed", "true"), {
-      timeout: 1000,
-    });
-    fireEvent.touchMove(handles[1]!, { touches: [touch(20)], changedTouches: [touch(20)] });
-    fireEvent.touchEnd(handles[1]!, { changedTouches: [touch(20)], touches: [] });
-    await waitFor(() => expect(update).toHaveBeenCalledWith({ quotaOrder: ["a1", "a2", "a0"] }));
-
-    rerender(
-      <TaskBoardDisplaySettings
-        preferences={boardDefaults}
-        update={update}
-        storage="local"
-        sources={[]}
-        accounts={railAccounts(1)}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
-  } finally {
-    await waitForDragClickGuard();
   }
+  const { rerender } = render(<Harness count={3} />);
+  const orderList = screen.getByRole("list", { name: "Account order" });
+  const { handles } = mockVerticalQuotaGeometry(orderList);
+  expect(handles).toHaveLength(3);
+
+  fireEvent.mouseDown(handles[2]!, { button: 0, buttons: 1, clientX: 14, clientY: 116 });
+  fireEvent.mouseMove(document, { buttons: 1, clientX: 14, clientY: 110 });
+  fireEvent.mouseMove(document, { buttons: 1, clientX: 14, clientY: 20 });
+  await waitFor(() => expect(handles[2]).toHaveAttribute("aria-pressed", "true"));
+
+  rerender(<Harness count={1} />);
+  expect(screen.queryByRole("button", { name: /^Drag .* to reorder$/ })).toBeNull();
+
+  fireEvent.mouseUp(document, { clientX: 14, clientY: 20 });
+  fireEvent.click(screen.getByRole("button", { name: "Unrelated action" }));
+  expect(update).not.toHaveBeenCalled();
+  expect(unrelatedClick).toHaveBeenCalledOnce();
 });
 it("ranks host load against its own threshold and keeps all short names in the host pane", () => {
   localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ hostAliases: { h9: "bench" } }));

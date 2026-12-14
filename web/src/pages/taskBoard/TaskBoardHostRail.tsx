@@ -285,7 +285,6 @@ function SortableUsageItem({
 }) {
   const { setNodeRef, handleRef, attributes, listeners, style, isDragging } = useQuotaSortable(
     account.id,
-    true,
   );
   return (
     <UsageItem

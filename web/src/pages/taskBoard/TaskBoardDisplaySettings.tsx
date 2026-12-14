@@ -186,7 +186,6 @@ function SortableQuotaOrderRow({
 }) {
   const { setNodeRef, handleRef, attributes, listeners, style, isDragging } = useQuotaSortable(
     account.id,
-    true,
   );
   return (
     <QuotaOrderRow
