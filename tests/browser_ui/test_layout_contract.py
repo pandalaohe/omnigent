@@ -1662,6 +1662,19 @@ def test_layout_probe_checks_text_on_an_intentional_hit_area(page: Page, output_
     assert 'button "More actions" ↔ text "Open a session"' in str(outcome.value)
 
 
+def _inside_card(control: Any, card: dict[str, float]) -> bool:
+    """Whether *control* sits horizontally inside *card* (no phone overflow)."""
+    return bool(
+        control.evaluate(
+            """(element, box) => {
+                const row = element.getBoundingClientRect();
+                return row.left >= box.x - 1 && row.right <= box.x + box.width + 1;
+            }""",
+            card,
+        )
+    )
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 @pytest.mark.parametrize("section", _SETTINGS)
 def test_settings_layout(
@@ -1777,6 +1790,22 @@ def test_settings_layout(
             "cutoff": 1790812800,
             "cutoff_iso": "2026-10-01T00:00:00Z",
             "last_run": {"mode": "dry-run", "trees_packed": 0, "sessions_deleted": 0, "errors": 0},
+            "auto_archive": {
+                "days": 7,
+                "days_config_default": 7,
+                "days_override": None,
+                "child_days": 7,
+                "child_days_config_default": 7,
+                "child_days_override": None,
+                "max_days": 3650,
+                "dry_run": True,
+                "state": "dry-run",
+                "last_run": {
+                    "mode": "dry-run",
+                    "would_archive": 12,
+                    "excluded_counts": {"busy": 2, "pinned": 1},
+                },
+            },
             "months": [
                 {
                     "month": "2026-09",
@@ -1787,6 +1816,27 @@ def test_settings_layout(
                     "restored_tree_count": 0,
                 }
             ],
+        },
+    )
+    browser_contract.json(
+        "/v1/session-archive/auto-archive-preview",
+        method="POST",
+        body={
+            "object": "session_auto_archive_preview",
+            "days": 7,
+            "child_days": 7,
+            "total_count": 12,
+            "top_level_count": 2,
+            "child_count": 10,
+            "scanned_count": 44,
+            "truncated": False,
+            "excluded_counts": {"busy": 3, "scheduled_or_timer": 1},
+            "refreshed_count": 0,
+            "orphaned_under_archived": 4,
+            "candidates": [],
+            "dry_run": True,
+            "state": "dry-run",
+            "ran_at": 1790604800,
         },
     )
     browser_contract.json(
@@ -1926,6 +1976,33 @@ def test_settings_layout(
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
+    if section == "admin":
+        # The idle auto-archive row sits beside the cold-archive row: its two day
+        # inputs and both buttons must stay inside the card horizontally at phone
+        # width, and a control below the fold must not fail a viewport check.
+        auto = main.get_by_test_id("settings-group-admin-session-archive")
+        card = auto.bounding_box()
+        assert card is not None
+        for name in ("Top-level idle days", "Child idle days"):
+            control = auto.get_by_role("spinbutton", name=name)
+            control.scroll_into_view_if_needed()
+            box = control.bounding_box()
+            assert box is not None
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
+        for name in ("Save idle windows", "Preview idle archive"):
+            control = auto.get_by_role("button", name=name)
+            control.scroll_into_view_if_needed()
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
+        # A real preview answer, so the screenshot carries the rendered summary.
+        preview = auto.get_by_role("button", name="Preview idle archive")
+        preview.scroll_into_view_if_needed()
+        preview.click()
+        result = page.get_by_test_id("session-auto-archive-preview-result")
+        result.scroll_into_view_if_needed()
+        expect(result).to_contain_text("Would archive 12 sessions (2 top-level, 10 child).")
+        assert _inside_card(result, card), "the preview summary leaves the card"
+        auto.scroll_into_view_if_needed()
+        page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "mcp":
         main.get_by_role("button", name="Add service").click()

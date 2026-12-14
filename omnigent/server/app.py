@@ -248,6 +248,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_auto_archive import SessionAutoArchive
 from omnigent.server.session_collab import session_peer_enabled
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.session_retention import SessionRetention
@@ -3475,6 +3476,9 @@ def create_app(
         session_search_refresher = getattr(app_inst.state, "session_search_refresher", None)
         if session_search_refresher is not None:
             await session_search_refresher.start()
+        session_auto_archive = getattr(app_inst.state, "session_auto_archive", None)
+        if session_auto_archive is not None:
+            await session_auto_archive.start()
 
         peer_sweeper = getattr(app_inst.state, "peer_sweeper", None)
         if peer_sweeper is not None:
@@ -3676,6 +3680,8 @@ def create_app(
             session_search_refresher = getattr(app_inst.state, "session_search_refresher", None)
             if session_search_refresher is not None:
                 await session_search_refresher.shutdown()
+            if session_auto_archive is not None:
+                await session_auto_archive.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
@@ -6932,9 +6938,14 @@ def create_app(
         )
         app.state.session_retention = session_retention
         app.state.session_search_refresher = SessionSearchRefresher(conversation_store)
+        # Idle auto-archive shares the cold-archive admin surface: it is the
+        # backstop that moves sessions nobody archived into the archivable set.
+        session_auto_archive = SessionAutoArchive(conversation_store, data_dir=resolve_data_dir)
+        app.state.session_auto_archive = session_auto_archive
         app.include_router(
             create_session_archive_router(
                 session_retention,
+                auto_archive=session_auto_archive,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),

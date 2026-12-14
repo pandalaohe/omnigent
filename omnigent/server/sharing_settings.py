@@ -54,6 +54,8 @@ _PEER_SESSION_MESSAGING_FILE = "peer_session_messaging"
 _SIBLING_SESSION_DESTINATIONS_FILE = "sibling_session_destinations"
 _ATTACHMENT_MAX_FILE_BYTES_FILE = "attachment_max_file_bytes"
 _SESSION_RETENTION_DAYS_FILE = "session_retention_days"
+_SESSION_AUTO_ARCHIVE_DAYS_FILE = "session_auto_archive_days"
+_SESSION_AUTO_ARCHIVE_CHILD_DAYS_FILE = "session_auto_archive_child_days"
 
 
 class _UnsetType:
@@ -489,6 +491,61 @@ def write_session_retention_days_override(days: int) -> None:
     if isinstance(days, bool) or not isinstance(days, int) or days < 0:
         raise ValueError("session_retention_days must be a non-negative integer")
     _write_override_text(resolve_data_dir() / _SESSION_RETENTION_DAYS_FILE, str(days))
+
+
+def _read_auto_archive_days_override(path: Path, label: str) -> int | None:
+    """Read one idle auto-archive day override, or ``None`` when it is unset.
+
+    ``0`` means explicitly disabled (overriding a positive config default).
+    Missing, empty, or malformed files yield ``None`` so the caller falls back
+    to ``config.yaml``.
+    """
+    try:
+        raw = _read_override_text(path, use_cache=False)
+    except UnicodeError:
+        logger.warning("Ignoring non-UTF-8 %s override", label)
+        return None
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid %s override %r", label, raw)
+        return None
+    if value < 0:
+        logger.warning("Ignoring negative %s override %r", label, raw)
+        return None
+    return value
+
+
+def read_session_auto_archive_days_override() -> int | None:
+    """Return the admin top-level idle auto-archive day override, or ``None`` when unset."""
+    return _read_auto_archive_days_override(
+        resolve_data_dir() / _SESSION_AUTO_ARCHIVE_DAYS_FILE,
+        _SESSION_AUTO_ARCHIVE_DAYS_FILE,
+    )
+
+
+def write_session_auto_archive_days_override(days: int) -> None:
+    """Persist the admin top-level idle auto-archive window atomically."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+        raise ValueError("session_auto_archive_days must be a non-negative integer")
+    _write_override_text(resolve_data_dir() / _SESSION_AUTO_ARCHIVE_DAYS_FILE, str(days))
+
+
+def read_session_auto_archive_child_days_override() -> int | None:
+    """Return the admin child idle auto-archive day override, or ``None`` when unset."""
+    return _read_auto_archive_days_override(
+        resolve_data_dir() / _SESSION_AUTO_ARCHIVE_CHILD_DAYS_FILE,
+        _SESSION_AUTO_ARCHIVE_CHILD_DAYS_FILE,
+    )
+
+
+def write_session_auto_archive_child_days_override(days: int) -> None:
+    """Persist the admin child idle auto-archive window atomically."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+        raise ValueError("session_auto_archive_child_days must be a non-negative integer")
+    _write_override_text(resolve_data_dir() / _SESSION_AUTO_ARCHIVE_CHILD_DAYS_FILE, str(days))
 
 
 def default_public_policy(state: Any) -> DefaultPublicSessions:
