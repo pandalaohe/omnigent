@@ -4741,7 +4741,22 @@ def test_tasks_tab_rendering_layout(
     )
     first = panel.get_by_test_id("tasks-row").first
     expect(first).to_have_attribute("data-step-id", "review")
-    first.get_by_test_id("tasks-row-show-in-chat").click()
+    jump = first.get_by_test_id("tasks-row-show-in-chat")
+    if width >= 768:
+        # Approach the pinned row from its progress segment, including the open card.
+        panel.get_by_test_id("tasks-progress-segment").nth(1).hover()
+        progress_card = page.get_by_test_id("tasks-progress-card")
+        expect(progress_card).to_contain_text("Confirm rollout window")
+        progress_card.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+        card_box = progress_card.bounding_box()
+        row_box = first.bounding_box()
+        target = jump.bounding_box()
+        assert card_box and row_box and target
+        page.screenshot(path=str(shots / f"tasks-hover-{width}.png"))
+        page.mouse.move(target["x"] + target["width"] / 2, target["y"] + target["height"] / 2)
+        assert jump.evaluate("el => el.matches(':hover')"), (card_box, row_box)
+        assert 0 <= card_box["y"] < card_box["y"] + card_box["height"] <= row_box["y"]
+    jump.click()
     card = page.locator('[data-elicitation-id="review-card"]')
     expect(card).to_have_attribute("data-task-wait", "Needs your action")
     expect(card).to_be_focused()

@@ -938,6 +938,7 @@ export function ProgressStrip({
   fromPlan,
   onSelect,
   menuActionFor,
+  cardsAbove = false,
 }: {
   progress: readonly StepProgress[];
   /** Whether the tasks are a plan's steps, the only tasks that say what they wait on. */
@@ -945,6 +946,8 @@ export function ProgressStrip({
   onSelect: (stepId: string) => void;
   /** What a task's card offers in its ⋯ menu, as its row's menu does; none when absent. */
   menuActionFor?: (item: StepProgress) => TaskMenuAction | undefined;
+  /** Keep the path from the sticky header to the task rows clear. */
+  cardsAbove?: boolean;
 }) {
   const names = new Map(progress.map((item) => [item.step.id, item.step.name]));
   const done = new Set(
@@ -977,8 +980,11 @@ export function ProgressStrip({
   // is open, which keeps that card up while the pointer is in the menu.
   const [cardStep, setCardStep] = useState<string | null>(null);
   const [menuStep, setMenuStep] = useState<string | null>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const [cardMaxHeight, setCardMaxHeight] = useState<number>();
   return (
     <div
+      ref={strip}
       className={cn(
         "relative flex h-4 items-center",
         // A plan's strip keeps room above it for the hover arcs.
@@ -1028,9 +1034,14 @@ export function ProgressStrip({
           <HoverCard
             key={stepId}
             open={cardStep === stepId || menuStep === stepId}
-            onOpenChange={(open) =>
-              setCardStep((current) => (open ? stepId : current === stepId ? null : current))
-            }
+            onOpenChange={(open) => {
+              // Fit even long details above the strip so Radix won't flip onto the first row.
+              if (open && cardsAbove && strip.current) {
+                // Reserve the 8px side offset and 4px of space at the viewport edge.
+                setCardMaxHeight(Math.max(0, strip.current.getBoundingClientRect().top - 12));
+              }
+              setCardStep((current) => (open ? stepId : current === stepId ? null : current));
+            }}
             // Once one card shows, moving along the strip shows the next at once.
             openDelay={cardStep === null ? 100 : 0}
             closeDelay={100}
@@ -1057,10 +1068,14 @@ export function ProgressStrip({
               </button>
             </HoverCardTrigger>
             <HoverCardContent
-              side="bottom"
+              side={cardsAbove ? "top" : "bottom"}
               sideOffset={8}
+              style={{ maxHeight: cardMaxHeight }}
               // break-words would let a long path or command set the text's width past the card.
-              className="flex w-fit max-w-72 flex-col items-start gap-1 wrap-anywhere px-3 py-2 text-sm"
+              className={cn(
+                "flex w-fit max-w-72 flex-col items-start gap-1 wrap-anywhere px-3 py-2 text-sm",
+                cardsAbove && "overflow-y-auto [&>*]:shrink-0",
+              )}
               data-testid="tasks-progress-card"
             >
               <TaskCardDetails
@@ -1429,6 +1444,7 @@ function TasksHeader({
         </div>
       </div>
       <ProgressStrip
+        cardsAbove
         progress={progress}
         fromPlan={plan !== null}
         onSelect={onSelect}
