@@ -87,6 +87,43 @@ describe("effortLevelsForConv", () => {
     ]);
   });
 
+  it("shows persistent only for codex-native sessions on catalog-supported models", () => {
+    const astraCatalog = [
+      {
+        id: "gpt-6.3-astra",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "persistent" }],
+      },
+      {
+        id: "gpt-6.2-astra",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ];
+    expect(
+      effortLevelsForConv(
+        { labels: { "omnigent.wrapper": "codex-native-ui" } },
+        astraCatalog,
+        "gpt-6.3-astra",
+      ),
+    ).toEqual(["high", "persistent"]);
+    expect(
+      effortLevelsForConv(
+        { labels: { "omnigent.wrapper": "codex-native-ui" } },
+        astraCatalog,
+        "gpt-6.2-astra",
+      ),
+    ).toEqual(["high"]);
+    expect(
+      effortLevelsForConv({ labels: {}, harness: "codex" }, astraCatalog, "gpt-6.3-astra"),
+    ).toEqual(["high"]);
+    expect(
+      effortLevelsForConv(
+        { labels: { "omnigent.wrapper": "codex-native-ui-subagent" }, harness: "codex-native" },
+        astraCatalog,
+        "gpt-6.3-astra",
+      ),
+    ).toEqual(["low", "medium", "high"]);
+  });
+
   it("uses the SDK harness ladder without a wrapper label", () => {
     expect(effortLevelsForConv({ labels: {}, harness: "claude-sdk" })).toEqual([
       "low",

@@ -4803,7 +4803,11 @@ function NewChatLandingContent({
   const sandboxEffortLevels = useCallback(
     (models: readonly NativeModelOption[], model: string | null | undefined): readonly string[] =>
       sandboxSessionCatalog !== undefined
-        ? (nativeEffortOptions(previewHarness, models, model) ?? []).map((option) => option.value)
+        ? (
+            nativeEffortOptions(previewHarness, models, model, {
+              allowPersistent: previewHarness === "codex-native",
+            }) ?? []
+          ).map((option) => option.value)
         : codexEffortLevelsForModel(models, model),
     [sandboxSessionCatalog, previewHarness],
   );
@@ -5516,7 +5520,9 @@ function NewChatLandingContent({
   const pickerEffortOptions = (
     sandboxHasModelCatalog
       ? sandboxEffortLevels(pickerEffortRows, pickerEffortModel)
-      : startEffortLevelsFor(selectionHarness, pickerEffortRows, pickerEffortModel)
+      : startEffortLevelsFor(selectionHarness, pickerEffortRows, pickerEffortModel, {
+          allowPersistent: selectionHarness === "codex-native",
+        })
   ).map((value) => ({ value, label: normalizeEffortLabel(value) }));
   const pickerStartOnlyEffort =
     acpHarness !== null &&
@@ -5621,6 +5627,7 @@ function NewChatLandingContent({
           pickerEffortRows,
           effortModel,
           pickedEffort,
+          { allowPersistent: modelSelectionHarness === "codex-native" },
         ) ?? "");
     setPickedModel(picked);
     setPickedEffort(effort);
@@ -6336,9 +6343,11 @@ function NewChatLandingContent({
           !storedRoutingOn &&
             selectedNativeHarness === "codex-native" &&
             stored.effort != null &&
+            stored.effort !== "persistent" &&
             codexEffortLevelsForModel(
               codexModelOptions,
               effectiveOrDefault(codexModelOptions, seededCodexModel) ?? null,
+              { allowPersistent: true },
             ).includes(stored.effort)
             ? stored.effort
             : "",

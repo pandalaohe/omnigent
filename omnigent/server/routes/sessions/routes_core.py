@@ -472,8 +472,10 @@ from omnigent.util.cost_plan import (
     reserved_cost_control_keys,
 )
 from omnigent.util.reasoning_effort import (
+    CODEX_PERSISTENT_EFFORT,
     EFFORT_CLEAR_VALUES,
     EFFORT_VALUES,
+    codex_model_supports_effort,
     validate_effort,
     validate_effort_for_harness,
 )
@@ -4663,6 +4665,7 @@ def register_core_routes(
                 else spec.executor.reasoning_effort
             ),
             harness=spec.executor.harness_kind,
+            allow_codex_persistent="reasoning_effort" in request_fields_set,
         )
         if effort != parsed_metadata.reasoning_effort:
             parsed_metadata = parsed_metadata.model_copy(update={"reasoning_effort": effort})
@@ -5101,6 +5104,21 @@ def register_core_routes(
                         if "model_override" in bundle_updates:
                             inference_model = bundle_updates["model_override"]
                     calling_warnings.extend(bundle_ctx.warnings())
+        if parsed_metadata.reasoning_effort == CODEX_PERSISTENT_EFFORT:
+            from omnigent.server.routes._session_create_validation import (
+                validate_codex_persistent_effort,
+            )
+
+            await validate_codex_persistent_effort(
+                effort=parsed_metadata.reasoning_effort,
+                harness=spec.executor.harness_kind,
+                model=parsed_metadata.model_override,
+                agent_default_model=(
+                    spec.executor.model or (spec.llm.model if spec.llm is not None else None)
+                ),
+                host_id=None if parsed_metadata.host_type == "managed" else bundle_host_id,
+                request=request,
+            )
         from omnigent.models.model_catalog import spec_harness
         from omnigent.server.routes._session_harness_readiness import (
             require_codex_plan_launch_support,
@@ -5420,8 +5438,6 @@ def register_core_routes(
                         result.session_id,
                         user_id=user_id,
                     )
-                from omnigent.models.model_catalog import spec_harness
-
                 await record_profile(
                     request, result.session_id, sandbox_profile, conversation_store
                 )
@@ -8725,6 +8741,7 @@ def register_core_routes(
             )
         effort = body.reasoning_effort
         effort_harness = None
+        effort_conv = None
         dynamic_effort = False
         if "reasoning_effort" in body.model_fields_set:
             from omnigent.harness_capabilities import EffortFamily
@@ -8757,7 +8774,9 @@ def register_core_routes(
                 effort = (
                     validate_effort(effort, "session metadata", None)
                     if dynamic_effort
-                    else validate_effort_for_harness(effort, effort_harness)
+                    else validate_effort_for_harness(
+                        effort, effort_harness, allow_codex_persistent=True
+                    )
                 )
             except ValueError as exc:
                 raise OmnigentError(
@@ -8776,6 +8795,7 @@ def register_core_routes(
         patch_model_harness: str | None = None
         patch_model_owner: str | None = None
         patch_model_host: str | None = None
+        conv_for_model = None
         if model_override is not None and not clear_model:
             # Mirror the create path: the persisted value reaches a native
             # CLI as a ``--model`` argv element and the Codex provider
@@ -8936,6 +8956,69 @@ def register_core_routes(
                     and previous_speed not in offered
                 ):
                     requested_speed = "standard"
+
+        if effort == CODEX_PERSISTENT_EFFORT:
+            from omnigent.server.routes._session_create_validation import (
+                validate_codex_persistent_effort,
+            )
+
+            assert effort_conv is not None and effort_harness is not None
+            persistent_model = (
+                (None if clear_model else model_override)
+                if model_override is not None
+                else effort_conv.model_override
+            )
+            persistent_default_model = None
+            if persistent_model is None:
+                persistent_default_model = await asyncio.to_thread(
+                    _resolve_llm_model,
+                    effort_conv,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    include_executor=True,
+                )
+            persistent_host_id = await asyncio.to_thread(
+                effective_host_id, conversation_store, effort_conv
+            )
+            await validate_codex_persistent_effort(
+                effort=effort,
+                harness=effort_harness,
+                model=persistent_model,
+                agent_default_model=persistent_default_model,
+                host_id=persistent_host_id,
+                session_id=session_id,
+                request=request,
+            )
+        elif (
+            "reasoning_effort" not in body.model_fields_set
+            and model_override is not None
+            and conv_for_model is not None
+            and conv_for_model.reasoning_effort == CODEX_PERSISTENT_EFFORT
+        ):
+            from omnigent.harnesses.codex_native.app_server import clamp_codex_effort_for_model
+            from omnigent.server.routes._session_create_validation import (
+                load_codex_native_catalog_rows,
+            )
+
+            next_model = None if clear_model else model_override
+            patch_host_id = await asyncio.to_thread(
+                effective_host_id, conversation_store, conv_for_model
+            )
+            catalog_rows = await load_codex_native_catalog_rows(
+                request=request, host_id=patch_host_id, session_id=session_id
+            )
+            if not catalog_rows:
+                clear_effort = True
+            elif not codex_model_supports_effort(
+                next_model, catalog_rows, CODEX_PERSISTENT_EFFORT
+            ):
+                clamped_effort = clamp_codex_effort_for_model(
+                    CODEX_PERSISTENT_EFFORT, next_model, catalog_rows
+                )
+                if clamped_effort and clamped_effort != CODEX_PERSISTENT_EFFORT:
+                    effort = clamped_effort
+                else:
+                    clear_effort = True
 
         # Cost-control switch: ``"off"`` is a real stored value here,
         # so the clear signal is an explicit JSON null (field present,
@@ -10877,7 +10960,9 @@ def register_core_routes(
                 clear_override_effort = True
             else:
                 try:
-                    override_effort = validate_effort(raw_effort, "fork", EFFORT_VALUES)
+                    override_effort = validate_effort(
+                        raw_effort, "fork", EFFORT_VALUES | {CODEX_PERSISTENT_EFFORT}
+                    )
                 except ValueError as exc:
                     raise OmnigentError(
                         f"invalid reasoning_effort: {exc}",
@@ -11037,6 +11122,52 @@ def register_core_routes(
             if fork_resolution is not None and fork_resolution.outcome == "mapped":
                 override_model = mapped_model
                 model_override_set = True
+
+        effective_fork_effort = (
+            None
+            if clear_override_effort
+            else (
+                override_effort
+                if effort_set
+                else (source.reasoning_effort if copy_model_settings else None)
+            )
+        )
+        if effective_fork_effort == CODEX_PERSISTENT_EFFORT:
+            from omnigent.server.routes._session_create_validation import (
+                validate_codex_persistent_effort,
+            )
+
+            effective_fork_model = (
+                (None if clear_override_model else override_model)
+                if model_override_set
+                else (
+                    source.model_override
+                    if (keep_source_model or copy_model_settings)
+                    else await asyncio.to_thread(
+                        _resolve_llm_model,
+                        target_conversation,
+                        agent_store=agent_store,
+                        agent_cache=agent_cache,
+                        include_executor=True,
+                    )
+                )
+            )
+            await validate_codex_persistent_effort(
+                effort=CODEX_PERSISTENT_EFFORT,
+                harness=target_harness,
+                model=effective_fork_model,
+                host_id=None if fork_managed else fork_host,
+                session_id=(
+                    source.id
+                    if (
+                        target_harness == "codex-native"
+                        and not fork_managed
+                        and fork_host == source.host_id
+                    )
+                    else None
+                ),
+                request=request,
+            )
 
         from omnigent.server.model_resolution import (
             LAUNCHED_MODEL_LABEL,

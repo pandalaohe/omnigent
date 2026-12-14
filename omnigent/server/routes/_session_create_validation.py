@@ -48,7 +48,12 @@ from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCache
 from omnigent.stores.host_store import HostStore, host_is_live
 from omnigent.stores.project_host_binding_store import ProjectHostBindingStore
 from omnigent.stores.project_store import ProjectStore
-from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
+from omnigent.util.reasoning_effort import (
+    CODEX_PERSISTENT_EFFORT,
+    EFFORT_VALUES,
+    codex_model_supports_effort,
+    validate_effort,
+)
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -1058,6 +1063,7 @@ def validate_session_model_metadata(
     model_override: str | None,
     reasoning_effort: str | None,
     harness: str | None = None,
+    allow_codex_persistent: bool = False,
 ) -> tuple[str | None, str | None]:
     """Validate persisted model metadata shared by sessions and schedules."""
     # The persisted override reaches native CLIs as a ``--model`` argv element
@@ -1081,19 +1087,128 @@ def validate_session_model_metadata(
     validated_effort: str | None = None
     if reasoning_effort is not None:
         from omnigent.acp_cli_harnesses import is_acp_harness
+        from omnigent.harness_aliases import canonicalize_harness
 
+        canonical_harness = canonicalize_harness(harness) if harness is not None else None
+        is_acp = is_acp_harness(harness)
+        if is_acp:
+            allowed: Collection[str] | None = None
+        elif allow_codex_persistent and (canonical_harness or harness) == "codex-native":
+            allowed = EFFORT_VALUES | {CODEX_PERSISTENT_EFFORT}
+        else:
+            allowed = EFFORT_VALUES
         try:
             validated_effort = validate_effort(
                 reasoning_effort,
                 "session metadata",
-                None if is_acp_harness(harness) else EFFORT_VALUES,
+                allowed,
             )
+            if validated_effort == CODEX_PERSISTENT_EFFORT and not (
+                allow_codex_persistent and (canonical_harness or harness) == "codex-native"
+            ):
+                raise ValueError(
+                    "Effort 'persistent' is only supported for codex-native sessions "
+                    "on models whose Codex catalog lists it"
+                )
         except ValueError as exc:
             raise OmnigentError(
                 f"invalid reasoning_effort: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
     return validated_model, validated_effort
+
+
+async def load_codex_native_catalog_rows(
+    *,
+    request: Request | None = None,
+    host_id: str | None = None,
+    session_id: str | None = None,
+    catalog_store: HostModelCatalogCacheStore | None = None,
+) -> list[dict[str, Any]]:
+    """Return loaded Codex model catalog rows for a session or host, if cached/live."""
+    from omnigent.server.routes._sessions.common import (
+        _model_options_cache,
+        _pushed_model_options_cache,
+    )
+    from omnigent.server.routes._sessions.helpers import (
+        _host_model_options_via_registry,
+        _model_options_from_wire,
+    )
+
+    if session_id:
+        for cache in (_model_options_cache, _pushed_model_options_cache):
+            cached = cache.get(session_id)
+            if cached:
+                return [row for row in cached if isinstance(row, dict)]
+    store = catalog_store
+    if store is None and request is not None:
+        store = getattr(getattr(request, "app", None), "state", None)
+        store = getattr(store, "host_model_catalog_cache_store", None)
+    if store is not None and host_id:
+        records = await asyncio.to_thread(store.list, [host_id])
+        raw_rows = next(
+            (
+                record.get("models")
+                for record in records
+                if record.get("harness") == "codex-native"
+            ),
+            None,
+        )
+        if isinstance(raw_rows, list) and raw_rows:
+            return _model_options_from_wire(raw_rows)
+    if host_id:
+        fallback = await _host_model_options_via_registry(host_id, "codex-native")
+        if fallback:
+            return [row for row in fallback if isinstance(row, dict)]
+    return []
+
+
+async def validate_codex_persistent_effort(
+    *,
+    effort: str | None,
+    harness: str | None,
+    model: str | None,
+    host_id: str | None = None,
+    session_id: str | None = None,
+    agent_default_model: str | None = None,
+    request: Request | None = None,
+    catalog_store: HostModelCatalogCacheStore | None = None,
+) -> None:
+    """Enforce that ``persistent`` is used only on codex-native with catalog support."""
+    if effort != CODEX_PERSISTENT_EFFORT:
+        return
+    from omnigent.harness_aliases import canonicalize_harness
+
+    canonical_harness = canonicalize_harness(harness) if harness is not None else None
+    if (canonical_harness or harness) != "codex-native":
+        raise OmnigentError(
+            "reasoning_effort 'persistent' is only supported for codex-native sessions "
+            "on models whose Codex catalog lists it",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    rows = await load_codex_native_catalog_rows(
+        request=request,
+        host_id=host_id,
+        session_id=session_id,
+        catalog_store=catalog_store,
+    )
+    if not rows:
+        raise OmnigentError(
+            "Cannot validate reasoning_effort 'persistent': the host's Codex model catalog "
+            "is not loaded yet. Sync models first.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    effective_model = model if model is not None else agent_default_model
+    if not codex_model_supports_effort(effective_model, rows, CODEX_PERSISTENT_EFFORT):
+        target = (
+            f"Model {effective_model!r}"
+            if effective_model is not None
+            else "The default Codex model"
+        )
+        raise OmnigentError(
+            f"{target} does not support reasoning_effort 'persistent' in the Codex catalog",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
 
 def require_user_agent_visible(agent: Any, user_id: str | None) -> None:

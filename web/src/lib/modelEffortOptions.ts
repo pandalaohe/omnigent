@@ -52,20 +52,25 @@ export function findPiModelRow(
   return matching.length === 1 ? matching[0] : undefined;
 }
 
+export interface EffortLevelsOptions {
+  allowPersistent?: boolean;
+}
+
 export function effortLevelsFor(
   harness: string | null | undefined,
   rows: readonly NativeModelOption[],
   model: string | null | undefined,
+  options?: EffortLevelsOptions,
 ): readonly string[] | null {
   if (isAcpHarness(harness)) {
     const selected = model
       ? (rows.find((row) => row.id === model) ?? rows.find((row) => row.id === "__default__"))
       : rows.find((row) => row.isDefault || row.isActive);
-    return (
+    const acpEfforts =
       selected?.efforts ??
       selected?.supportedReasoningEfforts?.map((option) => option.reasoningEffort) ??
-      []
-    );
+      [];
+    return acpEfforts.filter((effort) => effort !== "persistent");
   }
   switch (harness) {
     case "claude-native":
@@ -78,7 +83,9 @@ export function effortLevelsFor(
       // PER MODEL (swe-2 exposes only medium/high/max; `swe-2-low` is a different
       // Fusion model), so derive it from the selected model's catalog entry —
       // its `supportedReasoningEfforts` — rather than a fixed ladder.
-      return codexEffortLevelsForModel(rows, model);
+      return codexEffortLevelsForModel(rows, model, {
+        allowPersistent: Boolean(options?.allowPersistent) && harness === "codex-native",
+      });
     case "antigravity-native": {
       const selected = findAntigravityModelRow(rows, model);
       const efforts =
@@ -113,13 +120,14 @@ export function startEffortLevelsFor(
   harness: string | null | undefined,
   rows: readonly NativeModelOption[],
   model: string | null | undefined,
+  options?: EffortLevelsOptions,
 ): readonly string[] {
-  const live = effortLevelsFor(harness, rows, model) ?? [];
+  const live = effortLevelsFor(harness, rows, model, options) ?? [];
   if (live.length || !isAcpHarness(harness)) return live;
   const selected = model
     ? (rows.find((row) => row.id === model) ?? rows.find((row) => row.id === "__default__"))
     : rows.find((row) => row.isDefault || row.isActive);
-  return selected?.start_efforts ?? [];
+  return (selected?.start_efforts ?? []).filter((effort) => effort !== "persistent");
 }
 
 export function reconcileEffortOnModelChange(
@@ -127,6 +135,7 @@ export function reconcileEffortOnModelChange(
   rows: readonly NativeModelOption[],
   model: string | null | undefined,
   effort: string | null,
+  options?: EffortLevelsOptions,
 ): string | null {
   // Devin's model switch keeps the selected effort even if the new model omits it.
   if (
@@ -138,7 +147,7 @@ export function reconcileEffortOnModelChange(
       isAcpHarness(harness)) &&
     effort !== null
   ) {
-    return effortLevelsFor(harness, rows, model)?.includes(effort) ? effort : null;
+    return effortLevelsFor(harness, rows, model, options)?.includes(effort) ? effort : null;
   }
   return effort;
 }
@@ -148,11 +157,12 @@ export function reconcileStartEffortOnModelChange(
   rows: readonly NativeModelOption[],
   model: string | null | undefined,
   effort: string | null,
+  options?: EffortLevelsOptions,
 ): string | null {
   if (isAcpHarness(harness)) {
-    return effort !== null && startEffortLevelsFor(harness, rows, model).includes(effort)
+    return effort !== null && startEffortLevelsFor(harness, rows, model, options).includes(effort)
       ? effort
       : null;
   }
-  return reconcileEffortOnModelChange(harness, rows, model, effort);
+  return reconcileEffortOnModelChange(harness, rows, model, effort, options);
 }

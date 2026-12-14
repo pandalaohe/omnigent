@@ -57,6 +57,36 @@ describe("nativeEffortOptions", () => {
     expect(nativeEffortOptions("cursor-native", codexCatalog, null)).toBeNull();
     expect(nativeEffortOptions(null, [], null)).toBeNull();
   });
+
+  it("gates Persistent effort to opt-in codex-native catalogs", () => {
+    const astraCatalog = [
+      {
+        id: "gpt-6.3-astra",
+        isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "persistent" }],
+      },
+      {
+        id: "gpt-6.2-astra",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ];
+    expect(nativeEffortOptions("codex-native", astraCatalog, "gpt-6.3-astra")).toEqual([
+      { value: "high", label: "High" },
+    ]);
+    expect(
+      nativeEffortOptions("codex-native", astraCatalog, "gpt-6.3-astra", {
+        allowPersistent: true,
+      }),
+    ).toEqual([
+      { value: "high", label: "High" },
+      { value: "persistent", label: "Persistent" },
+    ]);
+    expect(
+      nativeEffortOptions("codex-native", astraCatalog, "gpt-6.2-astra", {
+        allowPersistent: true,
+      }),
+    ).toEqual([{ value: "high", label: "High" }]);
+  });
 });
 
 describe("nativeModelLabel", () => {

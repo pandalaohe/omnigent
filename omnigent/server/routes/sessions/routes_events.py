@@ -5956,11 +5956,17 @@ def register_events_routes(
             _persist_external_model_options(session_id, conv, body)
             return {"queued": False}
         if body.type == _EXTERNAL_REASONING_EFFORT_CHANGE_TYPE:
+            catalog_store = getattr(
+                getattr(getattr(request, "app", None), "state", None),
+                "host_model_catalog_cache_store",
+                None,
+            )
             await _persist_external_reasoning_effort_change(
                 session_id,
                 conv,
                 body,
                 conversation_store,
+                catalog_store=catalog_store,
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SPEED_TIER_CHANGE_TYPE:

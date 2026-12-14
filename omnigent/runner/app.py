@@ -11849,10 +11849,16 @@ def create_runner_app(
         # a plugin harness may accept efforts this registry has never heard of.
         _reasoning = _turn_reasoning(conv, msg_body)
         if _reasoning is not None:
-            from omnigent.util.reasoning_effort import efforts_for_harness, format_supported
+            from omnigent.util.reasoning_effort import (
+                CODEX_PERSISTENT_EFFORT,
+                efforts_for_harness,
+                format_supported,
+            )
 
             _effort = _reasoning["effort"]
             _supported = efforts_for_harness(harness_name)
+            if _supported is not None and harness_name == "codex-native":
+                _supported = _supported | {CODEX_PERSISTENT_EFFORT}
             if _supported is None or _effort in _supported:
                 harness_body["reasoning"] = _reasoning
             else:

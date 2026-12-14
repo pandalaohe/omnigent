@@ -4919,6 +4919,9 @@ async def _execute_subagent_tool(
                 create_body["reasoning_effort"] = validate_effort_for_harness(
                     effective_effort,
                     child_harness,
+                    allow_codex_persistent=(
+                        reasoning_effort is not None and effective_effort == reasoning_effort
+                    ),
                 )
             except ValueError as exc:
                 return f"Error: invalid 'reasoning_effort' from {effort_source}: {exc}"
@@ -8138,7 +8141,7 @@ def _config_path_effort_for_harness(bundle_bytes: bytes, effort: str) -> str:
     harness = spec_harness(spec)
     if efforts_for_harness(harness) is None:
         return effort
-    return validate_effort_for_harness(effort, harness)
+    return validate_effort_for_harness(effort, harness, allow_codex_persistent=True)
 
 
 async def _upload_config_bundle(

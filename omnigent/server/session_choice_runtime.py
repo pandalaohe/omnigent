@@ -2802,12 +2802,37 @@ async def admit_create(
                 agent_store=app.state.agent_store,
                 agent_cache=app.state.agent_cache,
             )
+            from omnigent.util.reasoning_effort import (
+                CODEX_PERSISTENT_EFFORT,
+                validate_effort_for_harness,
+            )
+
             supported = efforts_for_harness(harness)
             if supported == frozenset():
                 raise HTTPException(
                     400, f"Harness {harness!r} does not support a reasoning_effort override"
                 )
-            if supported:
+            if effort == CODEX_PERSISTENT_EFFORT:
+                from omnigent.errors import OmnigentError
+                from omnigent.server.routes._session_create_validation import (
+                    validate_codex_persistent_effort,
+                )
+
+                try:
+                    effort = validate_effort_for_harness(
+                        effort, harness or "the selected harness", allow_codex_persistent=True
+                    )
+                    await validate_codex_persistent_effort(
+                        effort=effort,
+                        harness=harness,
+                        model=body.model_override or link.model,
+                        host_id=getattr(request, "host", None),
+                        catalog_store=getattr(app.state, "host_model_catalog_cache_store", None),
+                    )
+                except (ValueError, OmnigentError) as exc:
+                    detail = exc.message if isinstance(exc, OmnigentError) else str(exc)
+                    raise HTTPException(400, detail) from exc
+            elif supported:
                 try:
                     effort = validate_effort(effort, harness or "the selected harness", supported)
                 except ValueError as exc:
