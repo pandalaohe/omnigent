@@ -1554,4 +1554,4 @@ async def test_native_close_and_attention_with_group_only_and_non_uuid_project(
     )
     assert bad_proj.status_code == 404
     assert bad_proj.json()["code"] == "not_found"
-    assert bad_proj.json()["field"] == "project"
+    assert bad_proj.json()["path"] == "project"
