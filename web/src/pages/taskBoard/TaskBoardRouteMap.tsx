@@ -563,8 +563,8 @@ export function TaskBoardRouteMap({
                       >
                         {t(
                           `relation.${link.kind === "parent" ? "childTask" : link.kind === "include" ? "includes" : "dependency"}`,
-                        )}
-                        {" →"}
+                        )}{" "}
+                        {"→"}
                       </button>
                       <button
                         type="button"
