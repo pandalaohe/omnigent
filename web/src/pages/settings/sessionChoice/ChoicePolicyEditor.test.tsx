@@ -10,12 +10,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Host } from "@/hooks/useHosts";
+import type * as UseHostsModule from "@/hooks/useHosts";
 import { ChoicePolicyEditor } from "./ChoicePolicyEditor";
 import { ChoiceChainEditor } from "./ChoiceLinkEditor";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import { EMPTY_CHOICE, type ChoiceLink, type SessionChoiceDocument } from "./sessionChoiceData";
 
-vi.mock("@/hooks/useHosts", () => ({
+vi.mock("@/hooks/useHosts", async (original) => ({
+  ...(await original<typeof UseHostsModule>()),
   useHostModelOptions: () => ({
     data: [
       { id: "model-a", displayName: "Model A", efforts: ["high"] },
@@ -24,6 +26,7 @@ vi.mock("@/hooks/useHosts", () => ({
       })),
     ],
   }),
+  refreshHostModelOptions: async () => [],
 }));
 afterEach(cleanup);
 function render(tree: ReactNode) {

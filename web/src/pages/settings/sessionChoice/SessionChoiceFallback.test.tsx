@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as Identity from "@/lib/identity";
+import type * as UseHostsModule from "@/hooks/useHosts";
 import { SessionChoiceSettings } from "./SessionChoiceSettings";
 import { EMPTY_CHOICE, type ChoiceEnvelope, type SessionChoiceDocument } from "./sessionChoiceData";
 
@@ -14,11 +15,13 @@ vi.mock("@/lib/identity", async (original) => ({
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ usage_board_enabled: false }),
 }));
-vi.mock("@/hooks/useHosts", () => ({
+vi.mock("@/hooks/useHosts", async (original) => ({
+  ...(await original<typeof UseHostsModule>()),
   useHosts: () => ({
     data: [{ host_id: "host-a", name: "Desktop", configured_harnesses: { codex: true } }],
   }),
   useHostModelOptions: () => ({ data: [] }),
+  refreshHostModelOptions: async () => [],
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: () => ({
