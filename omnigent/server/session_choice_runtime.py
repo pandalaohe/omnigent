@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -2985,11 +2986,9 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                 for pool, ids in running.items()
             }
         )
-        cooldowns = {
-            pool: until
-            for (user, pool), until in state_for(app).cooldowns.items()
-            if user == owner
-        }
+        cooldowns = state_for(app).cooldowns_for(
+            owner, now, host=host, groups=request.provider_groups
+        )
         # Re-check the live tier/preset link cap matching this queued pool so a paused link holds.
         expected_pool = (
             canonical_pool(bound_pool, request.provider_groups)
@@ -3080,3 +3079,79 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                 }
             ),
         )
+
+
+def _finite_future(value: Any, now: float) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > now
+    ):
+        return float(value)
+    return None
+
+
+def release_choice_retry_at(
+    app: Any,
+    session: Conversation,
+    host: str,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Return the latest active time-bounded blocker expiry for a held ``SLOT_LABEL`` row."""
+    from omnigent.server.session_collab import collab_owner_for
+
+    check_now = time.time() if now is None else now
+    marker = session.labels.get(SLOT_LABEL, "")
+    if not marker.startswith(("queued@", "releasing@")):
+        return None
+    candidates: list[float] = []
+    if marker.startswith("releasing@"):
+        with_ts = marker.rsplit("@", 1)[-1]
+        try:
+            released_at = float(with_ts)
+        except ValueError:
+            released_at = 0.0
+        if (backoff_until := _finite_future(released_at + 120, check_now)) is not None:
+            candidates.append(backoff_until)
+    record = choice_record(session)
+    if record is None:
+        return max(candidates) if candidates else None
+    reason = str(record.get("reason") or "")
+    if not (reason == "busy" or reason.startswith("busy.")):
+        if (record_clears := _finite_future(record.get("clears_at"), check_now)) is not None:
+            candidates.append(record_clears)
+    state = peek_state_for(app)
+    pool = record.get("pool")
+    if state is None or not isinstance(pool, str) or not pool:
+        return max(candidates) if candidates else None
+    conversations = getattr(app.state, "conversation_store", None)
+    if conversations is None:
+        return max(candidates) if candidates else None
+    owner = collab_owner_for(session, conversations, getattr(app.state, "permission_store", None))
+    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    canon_pool = canonical_pool(pool, groups)
+    for cooldown_pool, until in state.cooldowns_for(
+        owner, check_now, host=host, groups=groups
+    ).items():
+        if canonical_pool(cooldown_pool, groups) == canon_pool:
+            if (ts := _finite_future(until, check_now)) is not None:
+                candidates.append(ts)
+    for (user, exhausted_pool), until in list(state.exhausted.items()):
+        if user == owner and canonical_pool(exhausted_pool, groups) == canon_pool:
+            if (ts := _finite_future(until, check_now)) is not None:
+                candidates.append(ts)
+    refusal = state.active_router_refusals(owner, check_now, host=host, groups=groups).get(
+        canon_pool
+    )
+    if refusal is not None and (ts := _finite_future(refusal.clears_at, check_now)) is not None:
+        candidates.append(ts)
+    for observation in state.pool_admission.active(owner, check_now, host=host):
+        if (
+            observation.admission == "unavailable"
+            and canonical_pool(observation.pool, groups) == canon_pool
+        ):
+            if (ts := _finite_future(observation.valid_until.timestamp(), check_now)) is not None:
+                candidates.append(ts)
+    return max(candidates) if candidates else None

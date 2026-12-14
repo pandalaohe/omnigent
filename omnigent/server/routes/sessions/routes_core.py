@@ -4495,6 +4495,11 @@ def register_core_routes(
         create_presentation(
             request, resp, hold.host_id if hold else (resp.effective_host_id or resp.host_id)
         )
+        if (
+            conv is not None
+            and (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None
+        ):
+            load_queue.schedule_for_conversation(request.app, conv)
         if initial_peer_result is not None:
             return JSONResponse(
                 {**resp.model_dump(mode="json"), "initial_message": initial_peer_result},
@@ -5555,6 +5560,11 @@ def register_core_routes(
                     host_id=parsed_metadata.host_id,
                 )
             create_presentation(request, result, hold.host_id if hold else parsed_metadata.host_id)
+            if (
+                created_conversation is not None
+                and (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None
+            ):
+                load_queue.schedule_for_conversation(request.app, created_conversation)
             result.warnings.extend(calling_warnings)
             if created_conversation is not None:
                 from omnigent.server.model_resolution import (

@@ -8528,6 +8528,10 @@ def create_app(
             connection = host_registry.get(host_id)
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
+            if connection is not None:
+                await app.state.host_load_queue.tick_host(
+                    system_status, app, connection.workspace_id, connection.host_id
+                )
 
         model_refresh_limit = asyncio.Semaphore(4)
 
