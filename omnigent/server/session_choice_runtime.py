@@ -2939,7 +2939,11 @@ async def admit_create(
                             if failure.clears_at is not None
                             else {}
                         ),
-                        **({"pool": failure.pool} if failure.pool is not None else {}),
+                        **(
+                            {"pool": failure.display_pool}
+                            if failure.display_pool is not None
+                            else {}
+                        ),
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
