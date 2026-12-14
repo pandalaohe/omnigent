@@ -955,6 +955,7 @@ def test_read_task_files_resolves_host_id_and_host_path(
                     updated_at=int(now),
                 ),
                 SqlConversation(
+                    workspace_id=ws,
                     id=sid_alias,
                     root_conversation_id=sid_alias,
                     title="Alias worker",
@@ -963,11 +964,13 @@ def test_read_task_files_resolves_host_id_and_host_path(
                     updated_at=int(now),
                 ),
                 SqlConversationMetadata(
+                    workspace_id=ws,
                     id=sid_alias,
                     host_id=host_posix,
                     workspace="/opt/work/project-a",
                 ),
                 SqlConversation(
+                    workspace_id=ws,
                     id=sid_other,
                     root_conversation_id=sid_other,
                     title="Other user worker",
@@ -976,6 +979,7 @@ def test_read_task_files_resolves_host_id_and_host_path(
                     updated_at=int(now),
                 ),
                 SqlConversationMetadata(
+                    workspace_id=ws,
                     id=sid_other,
                     host_id=other_host,
                     workspace="/opt/work/secret",
@@ -993,8 +997,9 @@ def test_read_task_files_resolves_host_id_and_host_path(
                     project_id=project.id,
                     name="repo-win",
                     role="code",
-                    canonical_remote="git@example.test:org/repo.git",
+                    remote_url="git@example.test:org/repo.git",
                     default_branch="main",
+                    revision=1,
                     created_at=int(now),
                 ),
                 SqlProjectHostBinding(

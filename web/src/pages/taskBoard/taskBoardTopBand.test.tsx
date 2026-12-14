@@ -20,7 +20,8 @@ import {
 } from "./taskBoardPreferences";
 import { TaskBoardDisplaySettings } from "./TaskBoardDisplaySettings";
 import { readRouteView } from "./taskBoardRouteView";
-import { moveQuotaOrder, quotaAccounts } from "./TaskBoardQuota";
+import { moveQuotaOrder, quotaAccounts, railEligibleAccounts } from "./TaskBoardQuota";
+import { USAGE_CONTEXT_STORAGE_KEY } from "@/lib/usageContextPreferences";
 import { TaskBoardHostRail } from "./TaskBoardHostRail";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { hostReading, rankedHosts } from "./TaskBoardHosts";
@@ -287,7 +288,12 @@ it("squeezes hosts and usage through one column state", () => {
     railHost("delta", "normal", "offline"),
   ];
   const accounts = railAccounts(7, [
-    { display_name: "Stale account", freshness: "old" } as Partial<UsageAccountView>,
+    {
+      display_name: "Stale account",
+      freshness: "old",
+      state: "stale",
+      windows: [{ ...usageBoardData().accounts[0].windows[0], percent_used: null, state: "stale" }],
+    } as Partial<UsageAccountView>,
   ]);
   render(<Rail hosts={hosts} accounts={accounts} />);
   const hostSection = () => screen.queryByRole("region", { name: "Hosts" });
@@ -315,11 +321,17 @@ it("squeezes hosts and usage through one column state", () => {
   expect(document.activeElement).toBe(foldHosts);
   fireEvent.click(foldHosts);
   expect(usage()).not.toBeNull();
-  // Opening usage removes the hosts entirely; every account and the unreadable line show.
+  // Opening usage removes the hosts entirely; every readable account and the folded unreadable toggle show.
   fireEvent.click(screen.getByRole("button", { name: /2 more accounts/ }));
   expect(hostSection()).toBeNull();
   expect(within(usage()!).getAllByRole("listitem")).toHaveLength(7);
-  expect(within(usage()!).getByText(/Stale account/)).toBeTruthy();
+  expect(within(usage()!).queryByText(/Stale account/)).toBeNull();
+  const unreadableFold = within(usage()!).getByRole("button", { name: "No reading 1" });
+  expect(unreadableFold.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(unreadableFold);
+  expect(unreadableFold.getAttribute("aria-expanded")).toBe("true");
+  expect(within(usage()!).getByText("Stale account")).toBeTruthy();
+  expect(within(usage()!).queryByText(/expired|unavailable|paused/i)).toBeNull();
   const foldUsage = screen.getByRole("button", { name: /Fold usage/ });
   expect(document.activeElement).toBe(foldUsage);
   fireEvent.click(foldUsage);
@@ -335,7 +347,15 @@ it("folds the column back when a refresh removes the fold that opened it", () =>
   view.rerender(
     <Rail
       hosts={hosts}
-      accounts={railAccounts(5, [{ freshness: "old" } as Partial<UsageAccountView>])}
+      accounts={railAccounts(5, [
+        {
+          freshness: "old",
+          state: "stale",
+          windows: [
+            { ...usageBoardData().accounts[0].windows[0], percent_used: null, state: "stale" },
+          ],
+        } as Partial<UsageAccountView>,
+      ])}
     />,
   );
   expect(screen.getByRole("region", { name: "Hosts" })).toBeTruthy();
@@ -841,4 +861,182 @@ it("explains memory-triggered heavy_hold accurately without claiming automatic d
   expect(card.textContent).toContain("Heavy hold");
   expect(card.textContent).not.toContain("wait automatically");
   expect(card.textContent).not.toContain("Heavy work paused");
+});
+
+it("honours Usage board hidden switches, omits windowless/disabled accounts, and folds unreadable names without reasons", () => {
+  localStorage.setItem(
+    USAGE_CONTEXT_STORAGE_KEY,
+    JSON.stringify({
+      version: 6,
+      showProviderUsageLimits: true,
+      overrides: {},
+      lastProviderUsageLimits: {},
+      board: {
+        enabled: true,
+        density: "std",
+        bands: [],
+        windows: {},
+        renewals: {},
+        hidden: ["hidden-fresh", "hidden-stale"],
+      },
+    }),
+  );
+  const base = usageBoardData().accounts[0];
+  const freshWin = [{ ...base.windows[0], percent_used: 45, past_reset: false, state: "ok" }];
+  const staleWin = [{ ...base.windows[0], percent_used: null, past_reset: false, state: "stale" }];
+  const accounts: UsageAccountView[] = [
+    {
+      ...base,
+      id: "live-1",
+      display_name: "Visible Live",
+      freshness: "fresh",
+      state: "ok",
+      windows: freshWin,
+    },
+    {
+      ...base,
+      id: "hidden-fresh",
+      display_name: "Hidden Live",
+      freshness: "fresh",
+      state: "ok",
+      windows: freshWin,
+    },
+    {
+      ...base,
+      id: "hidden-stale",
+      display_name: "Hidden Stale",
+      freshness: "old",
+      state: "stale",
+      windows: staleWin,
+    },
+    {
+      ...base,
+      id: "cost-only",
+      display_name: "Gateway · List cost",
+      freshness: "old",
+      state: "ok",
+      windows: [],
+    },
+    {
+      ...base,
+      id: "disabled-silent",
+      display_name: "Silent Account",
+      freshness: "old",
+      state: "disabled",
+      reason: "silent_account",
+      windows: staleWin,
+    },
+    {
+      ...base,
+      id: "stale-1",
+      display_name: "RollDek",
+      freshness: "old",
+      state: "stale",
+      windows: staleWin,
+    },
+    {
+      ...base,
+      id: "paused-1",
+      display_name: "Cline Pass",
+      freshness: "old",
+      state: "paused",
+      quota_source_rejection: { last_valid_at: null, reason: "Account balance depleted" },
+      windows: staleWin,
+    },
+  ];
+
+  expect(railEligibleAccounts(accounts).map((a) => a.id)).toEqual([
+    "live-1",
+    "hidden-fresh",
+    "hidden-stale",
+    "stale-1",
+    "paused-1",
+  ]);
+
+  render(<Rail hosts={[]} accounts={accounts} />);
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).getAllByRole("listitem")).toHaveLength(1);
+  expect(within(usage).getByText("Visible Live")).toBeTruthy();
+  expect(within(usage).queryByText("Hidden Live")).toBeNull();
+  expect(within(usage).queryByText("Hidden Stale")).toBeNull();
+  expect(within(usage).queryByText("Gateway · List cost")).toBeNull();
+  expect(within(usage).queryByText("Silent Account")).toBeNull();
+
+  const toggle = within(usage).getByRole("button", { name: "No reading 2" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(within(usage).queryByText("RollDek")).toBeNull();
+  expect(within(usage).queryByText("Cline Pass")).toBeNull();
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(within(usage).getByText("RollDek")).toBeTruthy();
+  expect(within(usage).getByText("Cline Pass")).toBeTruthy();
+  expect(within(usage).queryByText(/expired|unavailable|paused|depleted/i)).toBeNull();
+  expect(within(usage).getAllByRole("listitem")).toHaveLength(1);
+
+  cleanup();
+  render(
+    <TaskBoardDisplaySettings
+      preferences={boardDefaults}
+      update={vi.fn()}
+      storage="local"
+      sources={[]}
+      accounts={accounts}
+    />,
+  );
+  const orderList = screen.getByRole("list", { name: "Account order" });
+  expect(within(orderList).getByText("Visible Live")).toBeTruthy();
+  expect(within(orderList).queryByText("Hidden Live")).toBeNull();
+  expect(within(orderList).queryByText("Silent Account")).toBeNull();
+
+  localStorage.setItem(
+    USAGE_CONTEXT_STORAGE_KEY,
+    JSON.stringify({
+      version: 6,
+      showProviderUsageLimits: true,
+      overrides: {},
+      lastProviderUsageLimits: {},
+      board: {
+        enabled: true,
+        density: "std",
+        bands: [],
+        windows: {},
+        renewals: {},
+        hidden: ["hidden-only"],
+      },
+    }),
+  );
+  cleanup();
+  render(
+    <Rail
+      hosts={[]}
+      accounts={[
+        {
+          ...base,
+          id: "hidden-only",
+          display_name: "Hidden Only",
+          freshness: "fresh",
+          state: "ok",
+          windows: freshWin,
+        },
+        {
+          ...base,
+          id: "cost-only-2",
+          display_name: "Cost Only",
+          freshness: "old",
+          state: "ok",
+          windows: [],
+        },
+        {
+          ...base,
+          id: "disabled-2",
+          display_name: "Disabled Only",
+          freshness: "old",
+          state: "disabled",
+          windows: staleWin,
+        },
+      ]}
+    />,
+  );
+  expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
 });

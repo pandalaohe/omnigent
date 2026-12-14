@@ -640,10 +640,54 @@ def test_task_board_documents_rows_chips_overflow_and_alias_live(
         "updated_at": int(time.time()),
     }
 
+    stored_prefs: dict[str, Any] = {"defaultView": "documents"}
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
+    browser_contract.json(
+        "/v1/me",
+        lambda _req: {
+            "user_id": "local",
+            "is_admin": True,
+            "preferences": {"version": 1, "settings": {"task_board": dict(stored_prefs)}},
+        },
+    )
+    browser_contract.json(
+        "/v1/me/preferences",
+        lambda _req: {"version": 1, "settings": {"task_board": dict(stored_prefs)}},
+    )
+    browser_contract.json(
+        "/v1/me/preferences/task_board",
+        lambda _req: {"version": 1, "settings": {"task_board": dict(stored_prefs)}},
+        method="PATCH",
+    )
     browser_contract.json("/v1/me/tasks/overview", overview)
     browser_contract.json("/v1/me/tasks", {"entries": [task_detail], "updated": NOW_ISO})
     browser_contract.json("/v1/me/tasks/item", task_detail)
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
     browser_contract.json("/v1/me/tasks/attention", {"items": [], "clearedSinceYesterday": 0})
+    browser_contract.json("/v1/me/tasks/attention/item", {"checklist": [], "events": []})
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": False, "dispatched": False, "replied": False},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
     browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
