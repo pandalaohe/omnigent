@@ -118,6 +118,7 @@ def test_retention_keeps_hold_while_bound_session_is_present_without_host_report
     db_uri, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.entities import Conversation
+    from omnigent.entities.pagination import PagedList
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.session_choice import state_for
     from omnigent.server.session_choice_runtime import _hydrate_route_holds
@@ -133,10 +134,11 @@ def test_retention_keeps_hold_while_bound_session_is_present_without_host_report
     now = datetime(2026, 1, 20, tzinfo=UTC).timestamp()
     store = UsageSnapshotStore(db_uri)
     archived = [False]
+    multi_page = [False]
 
     def list_conversations(**kwargs):
         if archived[0] or kwargs.get("include_archived"):
-            return SimpleNamespace(items=[], next_cursor=None)
+            return PagedList(data=[], last_id=None, has_more=False)
         conv = Conversation(
             id="conv_bound",
             root_conversation_id="conv_bound",
@@ -147,7 +149,19 @@ def test_retention_keeps_hold_while_bound_session_is_present_without_host_report
             runner_id="runner-1",
             labels={LAUNCHED_ENDPOINT_LABEL: json.dumps(["runner-1", endpoint])},
         )
-        return SimpleNamespace(items=[conv], next_cursor=None)
+        if multi_page[0]:
+            if kwargs.get("after") is None:
+                filler = Conversation(
+                    id="conv_page1",
+                    root_conversation_id="conv_page1",
+                    created_at=0,
+                    updated_at=0,
+                    agent_id=agent,
+                    host_id=host,
+                )
+                return PagedList(data=[filler], last_id=filler.id, has_more=True)
+            assert kwargs.get("after") == "conv_page1"
+        return PagedList(data=[conv], last_id=conv.id, has_more=False)
 
     app = SimpleNamespace(
         state=SimpleNamespace(
@@ -170,11 +184,32 @@ def test_retention_keeps_hold_while_bound_session_is_present_without_host_report
     assert state_for(app).route_holds.get(owner, route) == old_hold
     assert old_hold.storage_key() in store.read(owner)
 
+    multi_page[0] = True
+    state_for(app).route_holds._next_sweep.clear()
+    _hydrate_route_holds(app, state_for(app), owner, now + 0.5, prune=True)
+    assert state_for(app).route_holds.get(owner, route) == old_hold
+    assert old_hold.storage_key() in store.read(owner)
+    multi_page[0] = False
+
     archived[0] = True
     state_for(app).route_holds._next_sweep.clear()
     _hydrate_route_holds(app, state_for(app), owner, now + 1, prune=True)
     assert state_for(app).route_holds.get(owner, route) is None
     assert old_hold.storage_key() not in store.read(owner)
+
+    # A fresh replacement written after expiry preview must survive the next prune.
+    fresh_hold = RouteHold(
+        route=route,
+        state="limited",
+        observed_at=now + 10,
+        until=now + 3600,
+    )
+    store.write(owner, old_hold.storage_key(), old_hold.model_dump())
+    holds_a = state_for(app).route_holds
+    holds_a.hydrate(owner, store, now + 10, prune=False)
+    store.write(owner, fresh_hold.storage_key(), fresh_hold.model_dump())
+    holds_a.hydrate(owner, store, now + 10, prune=True, visible=lambda _r: False)
+    assert store.read(owner)[fresh_hold.storage_key()] == fresh_hold.model_dump()
 
 
 @pytest.mark.asyncio
@@ -438,3 +473,235 @@ async def test_owner_events_quota_isolates_routes_and_persists_across_restart(
     assert persisted_a.blocks(now)
     assert persisted_a.until == now + 7200
     assert restarted_state.route_holds.get(owner, route_b) is None
+
+
+@pytest.mark.asyncio
+async def test_owner_event_applies_with_active_attempt_and_keeps_bound_endpoint(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.child_cap import ChildCapLocks
+    from omnigent.server.session_choice import (
+        CHOICE_LABEL,
+        RunningIdentity,
+        SessionChoice,
+        state_for,
+    )
+    from omnigent.server.session_choice_runtime import (
+        record_provider_recovery,
+        record_quota_exhaustion,
+    )
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    owner = RESERVED_USER_LOCAL
+    now = 2_100_000.0
+    host = "host-a"
+    route_a = json.dumps([host, "codex", "ep-aaaaaaaaaaaa"])
+    route_b = json.dumps([host, "codex", "ep-bbbbbbbbbbbb"])
+    routes_b = {
+        "codex": SimpleNamespace(
+            providers={"primary": "ep-bbbbbbbbbbbb"},
+            default_provider="primary",
+            launcher=False,
+            official=False,
+        )
+    }
+    store = UsageSnapshotStore(db_uri)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            agent_quota_service=SimpleNamespace(snapshot_store=store),
+            conversation_store=SimpleNamespace(),
+            child_cap_locks=ChildCapLocks(),
+            host_registry=SimpleNamespace(
+                get=lambda h: (
+                    SimpleNamespace(owner=owner, hello=SimpleNamespace(routes=routes_b))
+                    if h == host
+                    else None
+                )
+            ),
+        )
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings",
+        lambda _app, _owner: SessionChoice(),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: {}
+    )
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _app, sess: RunningIdentity(sess.id, "codex", sess.host_id, None, product="codex"),
+    )
+    session = Conversation(
+        id="conv_bound_ep_a",
+        root_conversation_id="conv_bound_ep_a",
+        created_at=0,
+        updated_at=0,
+        agent_id="codex",
+        host_id=host,
+        labels={CHOICE_LABEL: json.dumps({"pool": "pool-0", "poolRoute": route_a})},
+    )
+
+    await record_provider_recovery(
+        app, session, from_runner=True, response_id="turn-1", input_generation=1, started=True
+    )
+    await record_quota_exhaustion(
+        app,
+        session,
+        "Individual quota reached. Resets in 2h",
+        actor=owner,
+        from_runner=False,
+        response_id=None,
+    )
+
+    state = state_for(app)
+    assert state.route_holds.get(owner, route_a) is not None
+    assert state.route_holds.get(owner, route_b) is None
+
+
+@pytest.mark.asyncio
+async def test_generation_matched_router_refusal_and_replica_billing_recovery(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.child_cap import ChildCapLocks
+    from omnigent.server.session_choice import (
+        CHOICE_LABEL,
+        RunningIdentity,
+        SessionChoice,
+        state_for,
+    )
+    from omnigent.server.session_choice_runtime import (
+        _hydrate_route_holds,
+        record_provider_recovery,
+        record_quota_exhaustion,
+    )
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+    from omnigent.usage.contract import PoolAdmissionObservation
+
+    owner = RESERVED_USER_LOCAL
+    now = [2_200_000.0]
+    host = "host-a"
+    pool_name = "claude-gpt"
+    route = json.dumps([host, "codex", pool_name])
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now[0])
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings",
+        lambda _app, _owner: SessionChoice(),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: {}
+    )
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _app, sess: RunningIdentity(sess.id, "codex", sess.host_id, None, product="codex"),
+    )
+
+    def make_app(store: UsageSnapshotStore) -> SimpleNamespace:
+        return SimpleNamespace(
+            state=SimpleNamespace(
+                agent_quota_service=SimpleNamespace(snapshot_store=store),
+                conversation_store=SimpleNamespace(),
+                child_cap_locks=ChildCapLocks(),
+                host_registry=SimpleNamespace(get=lambda _h: None),
+            )
+        )
+
+    store_a = UsageSnapshotStore(db_uri)
+    store_b = UsageSnapshotStore(db_uri)
+    app_a = make_app(store_a)
+    app_b = make_app(store_b)
+    sess_a = Conversation(
+        id="conv_a",
+        root_conversation_id="conv_a",
+        created_at=0,
+        updated_at=0,
+        agent_id="codex",
+        host_id=host,
+        labels={CHOICE_LABEL: json.dumps({"pool": pool_name, "poolRoute": route})},
+    )
+    sess_b = Conversation(
+        id="conv_b",
+        root_conversation_id="conv_b",
+        created_at=0,
+        updated_at=0,
+        agent_id="codex",
+        host_id=host,
+        labels={CHOICE_LABEL: json.dumps({"pool": pool_name, "poolRoute": route})},
+    )
+
+    await record_provider_recovery(
+        app_a, sess_a, from_runner=True, response_id="turn-ref", input_generation=1, started=True
+    )
+    clears_iso = datetime.fromtimestamp(now[0] + 600, UTC).isoformat()
+    await record_quota_exhaustion(
+        app_a,
+        sess_a,
+        json.dumps(
+            {
+                "error": {
+                    "refusal": {
+                        "pool": pool_name,
+                        "reason": "quota_exhausted",
+                        "clears_at": clears_iso,
+                    }
+                }
+            }
+        ),
+        actor=owner,
+        from_runner=True,
+        response_id="turn-ref",
+        input_generation=1,
+    )
+    state_a = state_for(app_a)
+    assert state_a.route_holds.get(owner, route) is None
+    assert (owner, host, pool_name, "exhausted") in state_a.router_refusals
+    state_a.observe_pool_admission(
+        owner,
+        (
+            PoolAdmissionObservation(
+                pool=pool_name,
+                host=host,
+                admission="ready",
+                observedAt=datetime.fromtimestamp(now[0] + 1, UTC).isoformat(),
+                validUntil=datetime.fromtimestamp(now[0] + 120, UTC).isoformat(),
+                retryAt=None,
+            ),
+        ),
+        now[0] + 1,
+    )
+    assert (owner, host, pool_name, "exhausted") not in state_a.router_refusals
+
+    await record_provider_recovery(
+        app_a, sess_a, from_runner=True, response_id="turn-bill", input_generation=2, started=True
+    )
+    await record_quota_exhaustion(
+        app_a,
+        sess_a,
+        "402 balance billing is disabled",
+        actor=owner,
+        from_runner=True,
+        response_id="turn-bill",
+        input_generation=2,
+    )
+    assert state_a.route_holds.get(owner, route).status(now[0]) == "stopped"
+    stopped_view = state_a.quota_readings(owner, {}, now[0], {}, routes=(route,))[pool_name]
+    assert stopped_view.state == "stopped"
+
+    now[0] += 10
+    await record_provider_recovery(
+        app_b, sess_b, from_runner=True, response_id="turn-ok", input_generation=1, started=True
+    )
+    now[0] += 1
+    await record_provider_recovery(
+        app_b, sess_b, from_runner=True, response_id="turn-ok", input_generation=1
+    )
+
+    _hydrate_route_holds(app_a, state_a, owner, now[0], prune=False)
+    assert state_a.refusals == {}
+    assert pool_name not in state_a.quota_readings(owner, {}, now[0], {}, routes=(route,))

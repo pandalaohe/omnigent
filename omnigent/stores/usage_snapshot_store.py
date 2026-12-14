@@ -107,6 +107,41 @@ class UsageSnapshotStore:
 
         return run_write_transaction(self._write_session(), "update_usage_snapshot", mutate)
 
+    def delete_if(
+        self,
+        owner: str,
+        key: str,
+        condition: Callable[[dict[str, Any]], bool],
+    ) -> bool:
+        """Delete one snapshot only when the locked row satisfies condition."""
+
+        def remove(session: Session) -> bool:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary))
+                .where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == owner,
+                    SqlPreference.key == key,
+                )
+                .with_for_update()
+            )
+            if raw is None:
+                return False
+            text = decode(raw, max_decoded_bytes=_MAX_DECODED_BYTES)
+            current = json.loads(text or "")
+            if not isinstance(current, dict) or not condition(current):
+                return False
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == owner,
+                    SqlPreference.key == key,
+                )
+            )
+            return True
+
+        return run_write_transaction(self._write_session(), "delete_usage_snapshot_if", remove)
+
     def upsert(
         self,
         owner: str,

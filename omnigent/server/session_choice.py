@@ -1510,20 +1510,8 @@ def candidate_lines(
         else pool_of(settings, link, product, request.provider_groups)
     )
     if isinstance(readings, EffectiveQuotaReadings):
-        default_route = provider_route(
-            request.host,
-            link.agent_id,
-            link.model,
-            route_pools=settings.codex_route_pools,
-            product=product,
-            groups=request.provider_groups,
-            host_routes=request.host_routes,
-            harness=request.harnesses.get(link.agent_id),
-            host_capabilities=request.host_capabilities,
-        )
-        routes = link._bound_routes or tuple(
-            dict.fromkeys((json.dumps([request.host, link.agent_id, pool]), default_route))
-        )
+        default_route = resolved_provider_route(settings, link, request, pool)
+        routes = link._bound_routes or (default_route,)
         readings = readings.for_routes(routes, pool)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
     effective_raw = raw_pool_override if raw_pool_override is not None else link._bound_raw_pool
@@ -2924,21 +2912,7 @@ class ChoicePlan:
 def _drain_lock_route(
     settings: SessionChoice, link: Link, request: ChoiceRequest, pool: str
 ) -> str:
-    product = request.products.get(link.agent_id, link.agent_id)
-    configured_pool = pool_of(settings, link, product, request.provider_groups)
-    if pool != configured_pool:
-        return json.dumps([request.host, link.agent_id, pool])
-    return provider_route(
-        request.host,
-        link.agent_id,
-        link.model,
-        route_pools=settings.codex_route_pools,
-        product=product,
-        groups=request.provider_groups,
-        host_routes=request.host_routes,
-        harness=request.harnesses.get(link.agent_id),
-        host_capabilities=request.host_capabilities,
-    )
+    return resolved_provider_route(settings, link, request, pool)
 
 
 def plan_choice(
@@ -3334,6 +3308,63 @@ class ProviderAttempt:
     provider_groups: ProviderGroups
 
 
+def _host_discovered_provider(
+    model: str | None,
+    *,
+    product: str | None = None,
+    host_routes: Mapping[str, HarnessRoutes] | None = None,
+    harness: str | None = None,
+    host_capabilities: Sequence[str] | None = None,
+) -> str | None:
+    prefix, separator, _name = (model or "").partition("/")
+    route_product = (
+        quota_product_for_harness(harness, host_capabilities=host_capabilities) or product
+    )
+    discovered = host_routes.get(route_product or "") if host_routes else None
+    if discovered is None:
+        return None
+    endpoint = discovered.providers.get(prefix if separator else discovered.default_provider)
+    if endpoint is None and route_product == "claude":
+        endpoint = discovered.providers.get(discovered.default_provider)
+    if endpoint is not None:
+        return endpoint
+    if discovered.launcher:
+        return "launcher"
+    if route_product == "codex" and discovered.official and prefix in {"", "openai"}:
+        return "default"
+    return None
+
+
+def resolved_provider_route(
+    settings: SessionChoice, link: Link, request: ChoiceRequest, pool: str
+) -> str:
+    """Resolve one route key across candidate checks, drain locks, receipts, and probes."""
+    product = request.products.get(link.agent_id, link.agent_id)
+    discovered = _host_discovered_provider(
+        link.model,
+        product=product,
+        host_routes=request.host_routes,
+        harness=request.harnesses.get(link.agent_id),
+        host_capabilities=request.host_capabilities,
+    )
+    if discovered is not None:
+        return json.dumps([request.host, link.agent_id, discovered])
+    configured_pool = pool_of(settings, link, product, request.provider_groups)
+    if pool != configured_pool:
+        return json.dumps([request.host, link.agent_id, pool])
+    return provider_route(
+        request.host,
+        link.agent_id,
+        link.model,
+        route_pools=settings.codex_route_pools,
+        product=product,
+        groups=request.provider_groups,
+        host_routes=request.host_routes,
+        harness=request.harnesses.get(link.agent_id),
+        host_capabilities=request.host_capabilities,
+    )
+
+
 def provider_route(
     host: str | None,
     agent: str | None,
@@ -3350,20 +3381,15 @@ def provider_route(
     prefix, separator, name = (model or "").partition("/")
     pool = route_pools.get(prefix) if route_pools and product == "codex" and name else None
     provider = canonical_pool(pool, groups or {}) if pool else (prefix if separator else "default")
-    route_product = (
-        quota_product_for_harness(harness, host_capabilities=host_capabilities) or product
+    discovered = _host_discovered_provider(
+        model,
+        product=product,
+        host_routes=host_routes,
+        harness=harness,
+        host_capabilities=host_capabilities,
     )
-    discovered = host_routes.get(route_product or "") if host_routes else None
     if discovered is not None:
-        endpoint = discovered.providers.get(prefix if separator else discovered.default_provider)
-        if endpoint is None and route_product == "claude":
-            endpoint = discovered.providers.get(discovered.default_provider)
-        if endpoint is not None:
-            provider = endpoint
-        elif discovered.launcher:
-            provider = "launcher"
-        elif route_product == "codex" and discovered.official and prefix in {"", "openai"}:
-            provider = "default"
+        provider = discovered
     return json.dumps([host, agent, provider])
 
 
@@ -3688,9 +3714,18 @@ class ChoiceState:
         route_keys = {canonical_provider_route(route, groups or {}) for route in routes}
         for (user, pool, route), refusal in tuple(self.refusals.items()):
             pool = canonical_pool(pool, groups or {})
-            if route_keys and canonical_provider_route(route, groups or {}) not in route_keys:
+            canon_route = canonical_provider_route(route, groups or {})
+            if route_keys and canon_route not in route_keys:
                 continue
             if user != owner or (refusal.resets_at is not None and refusal.resets_at <= now):
+                continue
+            hold = self.route_holds.get(user, route)
+            if hold is None and canon_route != route:
+                hold = self.route_holds.get(user, canon_route)
+            if hold is not None and (
+                (hold.last_success_at is not None and hold.last_success_at >= refusal.observed_at)
+                or (hold.state != "stopped" and hold.observed_at >= refusal.observed_at)
+            ):
                 continue
             previous = result.get(pool)
             if previous is not None and previous.state == "disabled":

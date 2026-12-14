@@ -87,7 +87,8 @@ async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch,
     assert denied.status_code == 409
     winner = next(sid for sid, result in zip(sessions, outcomes, strict=True) if result is None)
     registry = first if winner == "conv_a" else second
-    await registry.admit_launch(connection, winner, retry_same_launch=True)
+    with registry.same_launch_retry():
+        await registry.admit_launch(connection, winner)
     with pytest.raises(HTTPException):
         await registry.admit_launch(connection, winner)
 
@@ -156,3 +157,101 @@ async def test_multi_replica_hold_and_recovery_prevent_stale_overwrite(
     assert reloaded.status(now[0]) == "usable"
     readings_b = state_for(app_b).quota_readings(owner, {}, now[0])
     assert "shared" not in readings_b.for_routes((route,), "shared")
+
+
+@pytest.mark.asyncio
+async def test_cold_relaunch_and_launched_endpoint_override_enforce_holds(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL, SessionChoice
+    from omnigent.server.session_choice_runtime import admit_launched_endpoint
+
+    now = 1_900_000_000.0
+    owner = RESERVED_USER_LOCAL
+    host = "example-host"
+    agent = "codex"
+    default_route = json.dumps([host, agent, "ep-default1234"])
+    special_route = json.dumps([host, agent, "ep-special5678"])
+    store = UsageSnapshotStore(db_uri)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now)
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings",
+        lambda _app, _owner: SessionChoice(),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: {}
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _app, sess: RunningIdentity(sess.id, agent, host, None, product="codex"),
+    )
+
+    conv_choice = Conversation(
+        id="conv_choice",
+        root_conversation_id="conv_choice",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        labels={CHOICE_LABEL: json.dumps({"pool": "pool-0", "poolRoute": default_route})},
+    )
+    conv_queued = Conversation(
+        id="conv_queued",
+        root_conversation_id="conv_queued",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        labels={**conv_choice.labels, SLOT_LABEL: "queued@pool-0"},
+    )
+    routes = {
+        "codex": SimpleNamespace(
+            providers={"primary": "ep-default1234"},
+            default_provider="primary",
+            launcher=False,
+            official=False,
+        )
+    }
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            agent_quota_service=SimpleNamespace(snapshot_store=store),
+            conversation_store=SimpleNamespace(),
+            permission_store=None,
+            child_cap_locks=ChildCapLocks(),
+            host_registry=SimpleNamespace(
+                get=lambda h: (
+                    SimpleNamespace(owner=owner, hello=SimpleNamespace(routes=routes))
+                    if h == host
+                    else None
+                )
+            ),
+        )
+    )
+    state = state_for(app)
+    assert state.route_holds.record(
+        owner,
+        RouteHold(route=default_route, state="limited", observed_at=now, until=now + 300),
+        store,
+    )
+    assert state.route_holds.record(
+        owner,
+        RouteHold(route=special_route, state="limited", observed_at=now, until=now + 300),
+        store,
+    )
+
+    await admit_ordinary_route(app, conv_queued, host)
+    with pytest.raises(HTTPException) as blocked:
+        await admit_ordinary_route(app, conv_choice, host)
+    assert blocked.value.status_code == 409
+
+    # Clearing the default hold still blocks a launch-specific Codex endpoint hold.
+    assert state.route_holds.record(
+        owner, RouteHold(route=default_route, observed_at=now + 1, last_success_at=now + 1), store
+    )
+    await admit_launched_endpoint(app, conv_choice, "ep-default1234")
+    with pytest.raises(HTTPException) as endpoint_blocked:
+        await admit_launched_endpoint(app, conv_choice, "ep-special5678")
+    assert endpoint_blocked.value.status_code == 409

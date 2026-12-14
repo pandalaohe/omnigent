@@ -62,3 +62,16 @@ def test_conditional_snapshot_update_has_one_winner(db_uri):
     assert sorted(claimed for _, claimed in results) == [False, True]
     assert all(row == {"available": False} for row, _ in results)
     assert first.update_existing("other@example.test", key, lambda _row: {}) == (None, False)
+
+
+def test_conditional_snapshot_delete_leaves_replaced_rows_intact(db_uri):
+    owner, key = "owner@example.test", "usage.route.stale"
+    store = UsageSnapshotStore(db_uri)
+    store.write(owner, key, {"observed_at": 100})
+
+    assert not store.delete_if(owner, key, lambda row: row.get("observed_at") == 50)
+    assert store.read(owner)[key] == {"observed_at": 100}
+
+    assert store.delete_if(owner, key, lambda row: row.get("observed_at") == 100)
+    assert key not in store.read(owner)
+    assert not store.delete_if(owner, key, lambda _row: True)

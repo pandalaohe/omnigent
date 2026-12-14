@@ -54,6 +54,15 @@ class RouteHold(BaseModel):
         return _route_storage_key(self.route)
 
 
+def _same_expired_hold(payload: dict[str, object], expected: RouteHold) -> bool:
+    return (
+        payload.get("observed_at") == expected.observed_at
+        and payload.get("last_success_at") == expected.last_success_at
+        and payload.get("until") == expected.until
+        and payload.get("state") == expected.state
+    )
+
+
 def _route_storage_key(route: str) -> str:
     return _PREFIX + hashlib.sha256(route.encode()).hexdigest()
 
@@ -63,9 +72,8 @@ class RouteHolds:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._hydrated: set[str] = set()
         self._holds: dict[str, dict[str, RouteHold]] = {}
-        self._expired: dict[str, set[str]] = {}
+        self._expired: dict[str, dict[str, RouteHold]] = {}
         self._next_sweep: dict[str, float] = {}
 
     def hydrate(
@@ -87,14 +95,18 @@ class RouteHolds:
                     owner_holds = self._holds.get(owner, {})
                     for route, hold in tuple(owner_holds.items()):
                         if self._expired_at(hold, now, visible):
-                            self._expired.setdefault(owner, set()).add(hold.storage_key())
+                            self._expired.setdefault(owner, {})[hold.storage_key()] = hold
                             del owner_holds[route]
-                for key in tuple(self._expired.pop(owner, ())):
+                for key, exp_hold in tuple(self._expired.pop(owner, {}).items()):
                     try:
-                        store.delete(owner, key)
+                        store.delete_if(
+                            owner,
+                            key,
+                            lambda row, expected=exp_hold: _same_expired_hold(row, expected),
+                        )
                     except Exception:
                         _logger.warning("Could not prune an expired route hold", exc_info=True)
-                        self._expired.setdefault(owner, set()).add(key)
+                        self._expired.setdefault(owner, {})[key] = exp_hold
 
     @staticmethod
     def _expired_at(hold: RouteHold, now: float, visible: Callable[[str], bool] | None) -> bool:
@@ -128,11 +140,12 @@ class RouteHolds:
             if key != hold.storage_key() or hold.route in loaded:
                 continue
             if self._expired_at(hold, now, visible):
-                self._expired.setdefault(owner, set()).add(key)
+                self._expired.setdefault(owner, {})[key] = hold
                 continue
+            if owner in self._expired:
+                self._expired[owner].pop(key, None)
             loaded[hold.route] = hold
         self._holds[owner] = loaded
-        self._hydrated.add(owner)
 
     def get(self, owner: str, route: str) -> RouteHold | None:
         with self._lock:
@@ -219,8 +232,8 @@ class RouteHolds:
                     owner_holds[hold.route] = RouteHold.model_validate(stored_payload)
                 if not changed:
                     return False
-                if key in (expired := self._expired.get(owner, set())):
-                    expired.discard(key)
+                if key in (expired := self._expired.get(owner, {})):
+                    expired.pop(key, None)
                 return True
             merged = self._merge_hold(
                 owner_holds.get(hold.route), hold, attempt_started_at=attempt_started_at

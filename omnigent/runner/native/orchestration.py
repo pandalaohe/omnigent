@@ -7501,6 +7501,26 @@ async def _auto_create_codex_terminal(
         # for the resume path where an old writer can block correctness.
         reconcile_process_registry=False,
     )
+    endpoint = await asyncio.to_thread(native_codex_launched_endpoint, _codex_launch, codex_home)
+    if endpoint and server_client is not None and callable(getattr(server_client, "patch", None)):
+        from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
+
+        limited_endpoint = False
+        try:
+            response = await server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint}},
+                params={"include_usage": "false"},
+                timeout=2.0,
+            )
+            if response.status_code == 409:
+                limited_endpoint = True
+            else:
+                response.raise_for_status()
+        except (httpx.HTTPError, RuntimeError):
+            _logger.debug("Could not record the launched Codex endpoint for %s", session_id)
+        if limited_endpoint:
+            raise RuntimeError(f"Provider route {endpoint!r} is limited")
     # Generate routing hooks.json (and bypass codex's hook-trust prompt): the
     # app-server reads the endpoint out of its own process env at start, and
     # the server decides per spawn whether to route. Any Smart Routing session,
@@ -7719,20 +7739,6 @@ async def _auto_create_codex_terminal(
                     else None,
                 ),
             )
-        if server_client is not None and callable(getattr(server_client, "patch", None)):
-            from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
-
-            endpoint = native_codex_launched_endpoint(_codex_launch, codex_home)
-            try:
-                response = await server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint or ""}},
-                    params={"include_usage": "false"},
-                    timeout=2.0,
-                )
-                response.raise_for_status()
-            except (httpx.HTTPError, RuntimeError):
-                _logger.debug("Could not record the launched Codex endpoint for %s", session_id)
         launched = await _launch_codex_native_tui(
             session_id,
             resource_registry,

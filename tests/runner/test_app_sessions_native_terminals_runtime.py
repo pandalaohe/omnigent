@@ -1402,9 +1402,15 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
             if json.keys() == {"external_session_id"}:
                 patched_external_ids.append(json["external_session_id"])
             else:
+                from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
+
                 assert json.keys() == {"labels"}
-                assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
-                assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
+                if LAUNCHED_ENDPOINT_LABEL in json["labels"]:
+                    assert json["labels"].keys() == {LAUNCHED_ENDPOINT_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_ENDPOINT_LABEL], str)
+                else:
+                    assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:
@@ -1732,9 +1738,15 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
             if json.keys() == {"external_session_id"}:
                 patched_external_ids.append(json["external_session_id"])
             else:
+                from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
+
                 assert json.keys() == {"labels"}
-                assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
-                assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
+                if LAUNCHED_ENDPOINT_LABEL in json["labels"]:
+                    assert json["labels"].keys() == {LAUNCHED_ENDPOINT_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_ENDPOINT_LABEL], str)
+                else:
+                    assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:

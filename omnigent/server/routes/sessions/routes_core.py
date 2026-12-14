@@ -3502,7 +3502,7 @@ def register_core_routes(
             resolve_launch_timeout_s,
         )
         from omnigent.server.routes._sessions.helpers import retained_runner_ids
-        from omnigent.server.session_choice_runtime import ProviderRouteLimited
+        from omnigent.server.session_choice_runtime import ProviderRouteLimited, choice_record
 
         with creation_stage("create_acl_ms"):
             target = await asyncio.to_thread(
@@ -3522,7 +3522,11 @@ def register_core_routes(
             retained_runner_ids, conversation_store, host_id, session_id
         )
         try:
-            await host_registry.admit_launch(conn, session_id)
+            if choice_record(target.conv) is not None:
+                with host_registry.same_launch_retry():
+                    await host_registry.admit_launch(conn, session_id)
+            else:
+                await host_registry.admit_launch(conn, session_id)
         except ProviderRouteLimited:
             # Create already committed the session and its initial input.
             return None
@@ -8284,6 +8288,10 @@ def register_core_routes(
             ):
                 raise OmnigentError("Invalid launched endpoint", code=ErrorCode.INVALID_INPUT)
             labels_to_set.pop(endpoint_keys[0])
+            if value:
+                from omnigent.server.session_choice_runtime import admit_launched_endpoint
+
+                await admit_launched_endpoint(request.app, conv_for_endpoint, value)
             endpoint_update = (bound, value)
         from omnigent.server.session_collab import (
             AGENT_SESSION_HEADER,

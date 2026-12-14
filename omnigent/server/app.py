@@ -10,6 +10,7 @@ import re
 import tarfile
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -4123,12 +4124,17 @@ def create_app(
 
     host_registry.launch_authorizer = _admit_host_launch
 
+    app_ref = weakref.ref(app)
+
     async def _admit_ordinary_route(host_id: str, session_id: str) -> None:
         from omnigent.server.session_choice_runtime import admit_ordinary_route
 
+        current_app = app_ref()
+        if current_app is None:
+            return
         session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if session is not None:
-            await admit_ordinary_route(app, session, host_id)
+            await admit_ordinary_route(current_app, session, host_id)
 
     host_registry.route_launch_authorizer = _admit_ordinary_route
     app.state.agent_store = agent_store

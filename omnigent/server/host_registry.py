@@ -1181,7 +1181,6 @@ class HostRegistry:
         *,
         allow_unbound: bool = False,
         transfer_from_host_id: str | None = None,
-        retry_same_launch: bool = False,
     ) -> None:
         """Reauthorize immediately before a new runner binding is created."""
         if self.launch_authorizer is not None:
@@ -1194,9 +1193,7 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
-        if self.route_launch_authorizer is not None and not (
-            retry_same_launch or _RETRY_SAME_LAUNCH.get()
-        ):
+        if self.route_launch_authorizer is not None and not _RETRY_SAME_LAUNCH.get():
             await self.route_launch_authorizer(conn.host_id, session_id)
 
     def send_text(self, conn: HostConnection, data: str) -> None:

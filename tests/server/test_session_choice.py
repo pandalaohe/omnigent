@@ -4697,3 +4697,64 @@ def test_router_refusal_display_pool_keeps_evaluated_pool_for_queue_hold() -> No
     assert exhausted_plan.choice.skipped[0].pool == pool
     assert exhausted_plan.choice.skipped[0].payload()["pool"] == "claude-gpt"
     assert "claude-gpt" in (exhausted_plan.choice.skipped[0].message or "")
+
+
+def test_resolved_provider_route_separates_host_endpoint_from_pool_override() -> None:
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.server.session_choice import (
+        ChoiceState,
+        EffectiveQuotaReadings,
+        _drain_lock_route,
+        candidate_lines,
+        resolved_provider_route,
+    )
+    from omnigent.usage.route_holds import RouteHold
+    from omnigent.usage.routes import HarnessRoutes
+
+    settings = parse_session_choice(
+        {
+            "defaultWorkType": "debug",
+            "workTypes": [{"id": "debug", "label": "Debug", "ifFull": "queue"}],
+            "codexRoutePools": {"cxrouter": "krill", "official": "codex-pro"},
+            "hosts": {
+                "host-a": {
+                    "debug": [
+                        [
+                            {
+                                "links": [
+                                    {"agent": "codex-native", "model": "cxrouter/gpt-6.2-sol"},
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    endpoint_route = '["host-a", "codex-native", "ep-1234567890ab"]'
+    req = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"codex-native": "codex"},
+        harnesses={"codex-native": "codex-native"},
+        host_routes={
+            "codex": HarnessRoutes(
+                default_provider="cxrouter",
+                providers={"cxrouter": "ep-1234567890ab"},
+            )
+        },
+        codex_relay_route=LiveRoute("official", ("official", "krill"), NOW),
+    )
+    link = settings.hosts["host-a"]["debug"][0][0].links[0]
+    assert resolved_provider_route(settings, link, req, "codex-pro") == endpoint_route
+    assert _drain_lock_route(settings, link, req, "codex-pro") == endpoint_route
+
+    state = ChoiceState()
+    state.route_holds.record(
+        OWNER,
+        RouteHold(route=endpoint_route, state="limited", observed_at=NOW, until=NOW + 600),
+        None,
+    )
+    readings = EffectiveQuotaReadings({}, state, OWNER, NOW, {})
+    lines = candidate_lines(settings, link, req, readings, {}, NOW, pool_override="codex-pro")
+    assert any(line.state == "stop" for _, line in lines)
