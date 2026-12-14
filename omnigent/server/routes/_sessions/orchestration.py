@@ -14006,6 +14006,7 @@ async def _dispatch_session_event_to_runner_impl(
                 conversation_store, session_id, wait_for_receipt=queues_message
             ):
                 return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
+            evicted_pending_ids: list[str] = []
             pending_id: str | None = (
                 pending_inputs.record(
                     session_id,
@@ -14023,167 +14024,20 @@ async def _dispatch_session_event_to_runner_impl(
                         else None
                     ),
                     origin=message_origin,
+                    evicted_live_ids=evicted_pending_ids,
                 )
                 if queues_message
                 else None
             )
-        input_delivery = (
-            pending_inputs.delivery_attributes_for(session_id, pending_id)
-            if pending_id is not None
-            else {}
-        )
-        if pending_id is not None:
-            log_input_event(
-                _logger, "native_input_enqueued", session_id=session_id, attributes=input_delivery
-            )
-        # ── Server-side routing for native terminal sessions ────────
-        # Same logic as the SDK path in _forward_event_to_runner: if
-        # the toggle is on and no model_override is set, call the
-        # judge and persist the chosen model on the conversation row.
-        # The native CLI reads model_override from the session. A child
-        # routes off its parent's subagent-routing switch.
-        _native_parent_routing_on = False
-        _native_parent_conv: Conversation | None = None
-        if conv.parent_conversation_id is not None:
-            _native_parent_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, conv.parent_conversation_id
-            )
-            _native_parent_routing_on = (
-                _native_parent_conv is not None
-                and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
-            )
-        _native_routing_enabled = (
-            conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
-        ) or _native_parent_routing_on
-        _native_routed_model: str | None = None
-        _native_verdict: dict[str, Any] | None = None
-        # Set when nothing was routed — the call failed, or the family rule
-        # below refused a cross-family spawn. The chip then carries the
-        # "unavailable" placeholder, nothing is pinned or switched, and the
-        # route-once label is left unclaimed.
-        _native_route_failed = False
-        _native_scope = "child_session" if _native_parent_routing_on else "turn"
-        # The routed pick in the spelling this pane accepts, or ``None`` when
-        # it has none. Gates the pin AND the in-band switch below: a model the
-        # pane cannot take must not become ``model_override``, which would
-        # disable routing for every later turn and misattribute usage.
-        _native_applied_model: str | None = None
-        if _native_routing_enabled and (
-            conv.model_override is None or conv.parent_conversation_id is not None
-        ):
-            from omnigent.server.smart_routing import route_turn_or_decline
-
-            _harness = await _native_pane_harness(conv)
-            _user_text = _extract_user_text_for_routing(body)
-            # Cross-family spawns belong to auto-harness sessions: a pinned
-            # session's children stay in its family (the rule the in-harness
-            # spawn gate applies via ``candidate_models(cross_harness=False)``).
-            # This pane already runs another family's CLI, so the parent's
-            # family has no candidate for it and nothing is routed.
-            _native_out_of_family = await asyncio.to_thread(
-                _out_of_family_spawn_notice,
-                conv,
-                _native_parent_conv,
-                _harness,
-            )
-            if _user_text and _native_out_of_family is not None:
-                _native_routed_model, _native_verdict = _unavailable_routing_card(
-                    _native_out_of_family
+            for evicted_id in evicted_pending_ids:
+                session_stream.publish(
+                    session_id,
+                    {"type": "session.input.dismissed", "pending_id": evicted_id},
                 )
-                _native_route_failed = True
-            elif _user_text:
-                _native_runner_client = await _get_runner_client(session_id, runner_router)
-                # This pane's own family decides which router can serve it: off
-                # the gateway the built-in judge routes off the pane's picker
-                # vocabulary, which is the only reachable candidate set anyway.
-                _native_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
-                )
-                # ``_or_decline``: a routing outage must not 500 the message
-                # POST. The pane keeps its own model and the card says why.
-                (
-                    _native_routed_model,
-                    _native_verdict,
-                    _native_route_err,
-                ) = await route_turn_or_decline(
-                    _harness,
-                    _user_text,
-                    session_id=session_id,
-                    runner_client=_native_runner_client,
-                    catalog=await _native_turn_catalog(session_id, conv, _native_runner_client),
-                    gateway_backed=_native_backed,
-                    allow_static_fallback=_native_backed,
-                )
-                if _native_route_err is not None:
-                    _native_routed_model, _native_verdict = _unavailable_routing_card(
-                        _native_route_err
-                    )
-                    _native_route_failed = True
-                if _native_routed_model is not None and not _native_route_failed:
-                    # A pane that already took a routed turn can only be moved
-                    # by ``/model``, so the pick must be in its vocabulary —
-                    # true of every top-level turn (the pane is up before
-                    # routing runs) and of a child from its second spawn on.
-                    # On a pane's first routed turn the launch env carries the
-                    # id, so no spelling exists to require.
-                    _native_pane_routed_before = ROUTING_DECISION_LABEL_KEY in conv.labels
-                    _native_applied_model = (
-                        _routed_turn_model_spelling(session_id, conv, _native_routed_model)
-                        if _native_scope == "turn" or _native_pane_routed_before
-                        else _native_routed_model
-                    )
-                if _native_applied_model is not None:
-                    try:
-                        await asyncio.to_thread(
-                            conversation_store.update_conversation,
-                            session_id,
-                            model_override=_native_routed_model,
-                        )
-                        _publish_routed_model(session_id, _native_applied_model)
-                    except (OSError, ValueError):
-                        _logger.warning(
-                            "smart_routing: persist failed for native session=%s",
-                            session_id,
-                            exc_info=True,
-                            extra={"session_id": session_id},
-                        )
-        # ────────────────────────────────────────────────────────────
-        # Forward the message, carrying any routed model in-band. The
-        # executor applies ``/model`` and injects the message as ONE step
-        # under its pane lock, so the switch can't race the message inject
-        # on the tmux pane (the earlier separate ``model_change`` POST did,
-        # dropping the first message). model_override alone is applied only
-        # at spawn, so the in-band switch is what makes routing take on an
-        # already-running pane.
-        from omnigent.server.attention import ride_along as attention_ride_along
-
-        resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
-        pane_harness = (
-            await _native_pane_harness(conv)
-            if shell_notes.SHELL_NOTE_HARNESSES or resolved_attention_hub is not None
-            else None
-        )
-        note_enabled = bool(shell_notes.SHELL_NOTE_HARNESSES) and (
-            pane_harness in shell_notes.SHELL_NOTE_HARNESSES
-        )
-        taken_notes = (
-            shell_notes.take(session_id)
-            if queues_message
-            and note_enabled
-            and shell_notes.eligible(body.type, body.data, conv.labels)
-            else None
-        )
-        ride_along_enabled = (
-            resolved_attention_hub is not None
-            and pane_harness in attention_ride_along.RIDE_ALONG_NATIVE_HARNESSES
-        )
-        ride_along_should_claim = (
-            queues_message
-            and ride_along_enabled
-            and attention_ride_along.eligible(
-                body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
-            )
-        )
+        live_pending_published = False
+        input_delivery: dict[str, Any] = {}
+        taken_notes = None
+        resolved_attention_hub = None
         ride_along_claim_task: asyncio.Task[Any] | None = None
         claimed_ride_along: Any | None = None
         combined_prefix = ""
@@ -14193,6 +14047,172 @@ async def _dispatch_session_event_to_runner_impl(
         native_forward_started = False
         native_receipt_pending = False
         try:
+            input_delivery = (
+                pending_inputs.delivery_attributes_for(session_id, pending_id)
+                if pending_id is not None
+                else {}
+            )
+            if pending_id is not None:
+                log_input_event(
+                    _logger,
+                    "native_input_enqueued",
+                    session_id=session_id,
+                    attributes=input_delivery,
+                )
+                live_pending_event = pending_inputs.live_event_payload(session_id, pending_id)
+                if live_pending_event is not None:
+                    session_stream.publish(session_id, live_pending_event)
+                    live_pending_published = True
+            # ── Server-side routing for native terminal sessions ────────
+            # Same logic as the SDK path in _forward_event_to_runner: if
+            # the toggle is on and no model_override is set, call the
+            # judge and persist the chosen model on the conversation row.
+            # The native CLI reads model_override from the session. A child
+            # routes off its parent's subagent-routing switch.
+            _native_parent_routing_on = False
+            _native_parent_conv: Conversation | None = None
+            if conv.parent_conversation_id is not None:
+                _native_parent_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, conv.parent_conversation_id
+                )
+                _native_parent_routing_on = (
+                    _native_parent_conv is not None
+                    and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
+                )
+            _native_routing_enabled = (
+                conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
+            ) or _native_parent_routing_on
+            _native_routed_model: str | None = None
+            _native_verdict: dict[str, Any] | None = None
+            # Set when nothing was routed — the call failed, or the family rule
+            # below refused a cross-family spawn. The chip then carries the
+            # "unavailable" placeholder, nothing is pinned or switched, and the
+            # route-once label is left unclaimed.
+            _native_route_failed = False
+            _native_scope = "child_session" if _native_parent_routing_on else "turn"
+            # The routed pick in the spelling this pane accepts, or ``None`` when
+            # it has none. Gates the pin AND the in-band switch below: a model the
+            # pane cannot take must not become ``model_override``, which would
+            # disable routing for every later turn and misattribute usage.
+            _native_applied_model: str | None = None
+            if _native_routing_enabled and (
+                conv.model_override is None or conv.parent_conversation_id is not None
+            ):
+                from omnigent.server.smart_routing import route_turn_or_decline
+
+                _harness = await _native_pane_harness(conv)
+                _user_text = _extract_user_text_for_routing(body)
+                # Cross-family spawns belong to auto-harness sessions: a pinned
+                # session's children stay in its family (the rule the in-harness
+                # spawn gate applies via ``candidate_models(cross_harness=False)``).
+                # This pane already runs another family's CLI, so the parent's
+                # family has no candidate for it and nothing is routed.
+                _native_out_of_family = await asyncio.to_thread(
+                    _out_of_family_spawn_notice,
+                    conv,
+                    _native_parent_conv,
+                    _harness,
+                )
+                if _user_text and _native_out_of_family is not None:
+                    _native_routed_model, _native_verdict = _unavailable_routing_card(
+                        _native_out_of_family
+                    )
+                    _native_route_failed = True
+                elif _user_text:
+                    _native_runner_client = await _get_runner_client(session_id, runner_router)
+                    # This pane's own family decides which router can serve it: off
+                    # the gateway the built-in judge routes off the pane's picker
+                    # vocabulary, which is the only reachable candidate set anyway.
+                    _native_backed = _gateway_backed(
+                        await _session_routing_host(conv, host_store), (_harness or "",)
+                    )
+                    # ``_or_decline``: a routing outage must not 500 the message
+                    # POST. The pane keeps its own model and the card says why.
+                    (
+                        _native_routed_model,
+                        _native_verdict,
+                        _native_route_err,
+                    ) = await route_turn_or_decline(
+                        _harness,
+                        _user_text,
+                        session_id=session_id,
+                        runner_client=_native_runner_client,
+                        catalog=await _native_turn_catalog(
+                            session_id, conv, _native_runner_client
+                        ),
+                        gateway_backed=_native_backed,
+                        allow_static_fallback=_native_backed,
+                    )
+                    if _native_route_err is not None:
+                        _native_routed_model, _native_verdict = _unavailable_routing_card(
+                            _native_route_err
+                        )
+                        _native_route_failed = True
+                    if _native_routed_model is not None and not _native_route_failed:
+                        # A pane that already took a routed turn can only be moved
+                        # by ``/model``, so the pick must be in its vocabulary —
+                        # true of every top-level turn (the pane is up before
+                        # routing runs) and of a child from its second spawn on.
+                        # On a pane's first routed turn the launch env carries the
+                        # id, so no spelling exists to require.
+                        _native_pane_routed_before = ROUTING_DECISION_LABEL_KEY in conv.labels
+                        _native_applied_model = (
+                            _routed_turn_model_spelling(session_id, conv, _native_routed_model)
+                            if _native_scope == "turn" or _native_pane_routed_before
+                            else _native_routed_model
+                        )
+                    if _native_applied_model is not None:
+                        try:
+                            await asyncio.to_thread(
+                                conversation_store.update_conversation,
+                                session_id,
+                                model_override=_native_routed_model,
+                            )
+                            _publish_routed_model(session_id, _native_applied_model)
+                        except (OSError, ValueError):
+                            _logger.warning(
+                                "smart_routing: persist failed for native session=%s",
+                                session_id,
+                                exc_info=True,
+                                extra={"session_id": session_id},
+                            )
+            # ────────────────────────────────────────────────────────────
+            # Forward the message, carrying any routed model in-band. The
+            # executor applies ``/model`` and injects the message as ONE step
+            # under its pane lock, so the switch can't race the message inject
+            # on the tmux pane (the earlier separate ``model_change`` POST did,
+            # dropping the first message). model_override alone is applied only
+            # at spawn, so the in-band switch is what makes routing take on an
+            # already-running pane.
+            from omnigent.server.attention import ride_along as attention_ride_along
+
+            resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
+            pane_harness = (
+                await _native_pane_harness(conv)
+                if shell_notes.SHELL_NOTE_HARNESSES or resolved_attention_hub is not None
+                else None
+            )
+            note_enabled = bool(shell_notes.SHELL_NOTE_HARNESSES) and (
+                pane_harness in shell_notes.SHELL_NOTE_HARNESSES
+            )
+            taken_notes = (
+                shell_notes.take(session_id)
+                if queues_message
+                and note_enabled
+                and shell_notes.eligible(body.type, body.data, conv.labels)
+                else None
+            )
+            ride_along_enabled = (
+                resolved_attention_hub is not None
+                and pane_harness in attention_ride_along.RIDE_ALONG_NATIVE_HARNESSES
+            )
+            ride_along_should_claim = (
+                queues_message
+                and ride_along_enabled
+                and attention_ride_along.eligible(
+                    body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
+                )
+            )
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
@@ -14343,7 +14363,17 @@ async def _dispatch_session_event_to_runner_impl(
         finally:
             if pending_id is not None:
                 if not keep_pending_input:
-                    pending_inputs.resolve(session_id, pending_id)
+                    resolved = pending_inputs.resolve(session_id, pending_id)
+                    evicted_unnotified = (
+                        resolved is None
+                        and live_pending_published
+                        and pending_inputs.consume_evicted_live_dismissal(session_id, pending_id)
+                    )
+                    if live_pending_published and (resolved is not None or evicted_unnotified):
+                        session_stream.publish(
+                            session_id,
+                            {"type": "session.input.dismissed", "pending_id": pending_id},
+                        )
                 elif pending_inputs.runner_lease_remaining(session_id, pending_id) is not None:
                     watcher = asyncio.create_task(
                         _watch_runner_input_lease(conversation_store, session_id, pending_id)
