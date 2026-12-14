@@ -414,7 +414,10 @@ export interface SessionFilterOptions {
   now?: number;
   viewer?: string | null;
   legacy?: boolean;
+  offlineHosts?: ReadonlySet<string>;
 }
+
+const EMPTY_HOST_SET: ReadonlySet<string> = new Set();
 
 export function sessionFamilyView(
   rows: SessionRow[],
@@ -441,12 +444,20 @@ export function sessionFamilyView(
   );
   const belongsToViewer = (row: SessionRow) =>
     row.native?.owner == null || row.native.owner === options.viewer;
+  const offlineHosts = options.offlineHosts ?? EMPTY_HOST_SET;
   const moving = (row: SessionRow) => {
-    if (!belongsToViewer(row)) return false;
-    const state = activity.get(row.session.id);
-    return state
-      ? isMovingState(state)
-      : onlineIds.has(row.session.id) && row.session.status === "running";
+    if (row.native) {
+      return isMovingBoardSession(
+        row.native,
+        nativeById,
+        offlineHosts,
+        options.viewer,
+        options.now,
+      );
+    }
+    return (
+      belongsToViewer(row) && onlineIds.has(row.session.id) && row.session.status === "running"
+    );
   };
   const stopped = (row: SessionRow) =>
     belongsToViewer(row) && isStoppedState(activity.get(row.session.id));

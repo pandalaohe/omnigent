@@ -760,12 +760,12 @@ def test_task_board_documents_rows_chips_overflow_and_alias_live(
 
     # 26 task rows do not compress or overlap
     row_rects = docs_root.locator(".tb-docs-task").evaluate_all(
-        """els => els.slice(0, 12).map(e => {
+        """els => els.map(e => {
             const r = e.getBoundingClientRect();
             return {top: r.top, bottom: r.bottom, height: r.height};
         })"""
     )
-    assert len(row_rects) == 12, row_rects
+    assert len(row_rects) == 26, row_rects
     assert all(r["height"] >= 30 for r in row_rects), row_rects
     for i in range(len(row_rects) - 1):
         assert row_rects[i + 1]["top"] >= row_rects[i]["bottom"] - 1, row_rects

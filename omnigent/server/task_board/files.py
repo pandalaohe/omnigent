@@ -924,7 +924,7 @@ def _task_entry(
     return entry
 
 
-_ABS_OR_TILDE_RE = re.compile(r"^(?:[A-Za-z]:|/|\\\\|~(?:[/\\]|$))")
+_ABS_OR_TILDE_RE = re.compile(r"^(?:[A-Za-z]:|/|\\|~(?:[/\\]|$))")
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 
 
@@ -1032,41 +1032,66 @@ def _resolve_host_ids_via_worked_by(
     )
     remaining_labels = [label for label in unresolved if label.casefold() not in resolved_cf]
     if remaining_labels:
-        lookup_values = sorted(
-            {
-                variant
-                for label in remaining_labels
-                for variant in (label, label.lower(), label.upper(), label.title())
-                if variant
-            }
-        )
         task_ref_set = set(task_refs)
-        matched_refs = [
-            (str(src), str(uid))
-            for src, uid in session.execute(
-                select(SqlTaskBoardItemWorkLabel.source_id, SqlTaskBoardItemWorkLabel.uid)
-                .where(
-                    *_scope(SqlTaskBoardItemWorkLabel, owner),
-                    SqlTaskBoardItemWorkLabel.kind == "host",
-                    SqlTaskBoardItemWorkLabel.value.in_(lookup_values),
-                )
-                .limit(32)
+        seen_label_cf: set[str] = set()
+        for label in remaining_labels:
+            label_cf = label.casefold()
+            if label_cf in seen_label_cf:
+                continue
+            seen_label_cf.add(label_cf)
+            variants = sorted(
+                {v for v in (label, label.lower(), label.upper(), label.title()) if v}
             )
-            if (str(src), str(uid)) not in task_ref_set
-        ]
-        if matched_refs:
-            remaining_cf = {label.casefold() for label in remaining_labels}
-            indexed_items = _read_items(session, owner, matched_refs)
-            resolved_cf.update(
-                _resolve_conv_hosts(
-                    session,
-                    ws,
-                    _extract_worked_candidates(
-                        indexed_items, remaining_cf, normalize_id, priority=0
-                    ),
-                    owned_host_ids,
+            matched_refs = [
+                (str(src), str(uid))
+                for src, uid in session.execute(
+                    select(SqlTaskBoardItemWorkLabel.source_id, SqlTaskBoardItemWorkLabel.uid)
+                    .where(
+                        *_scope(SqlTaskBoardItemWorkLabel, owner),
+                        SqlTaskBoardItemWorkLabel.kind == "host",
+                        SqlTaskBoardItemWorkLabel.value.in_(variants),
+                    )
+                    .limit(16)
                 )
-            )
+                if (str(src), str(uid)) not in task_ref_set
+            ]
+            if matched_refs:
+                indexed_items = _read_items(session, owner, matched_refs)
+                resolved_cf.update(
+                    _resolve_conv_hosts(
+                        session,
+                        ws,
+                        _extract_worked_candidates(
+                            indexed_items, {label_cf}, normalize_id, priority=0
+                        ),
+                        owned_host_ids,
+                    )
+                )
+            if label_cf in resolved_cf:
+                continue
+            ci_refs = [
+                (str(src), str(uid))
+                for src, uid in session.execute(
+                    select(SqlTaskBoardItemWorkLabel.source_id, SqlTaskBoardItemWorkLabel.uid)
+                    .where(
+                        *_scope(SqlTaskBoardItemWorkLabel, owner),
+                        SqlTaskBoardItemWorkLabel.kind == "host",
+                        func.lower(SqlTaskBoardItemWorkLabel.value) == label.lower(),
+                    )
+                    .limit(16)
+                )
+                if (str(src), str(uid)) not in task_ref_set
+            ]
+            if ci_refs:
+                ci_items = _read_items(session, owner, ci_refs)
+                resolved_cf.update(
+                    _resolve_conv_hosts(
+                        session,
+                        ws,
+                        _extract_worked_candidates(ci_items, {label_cf}, normalize_id, priority=0),
+                        owned_host_ids,
+                    )
+                )
     return {label: hid for label in unresolved if (hid := resolved_cf.get(label.casefold()))}
 
 

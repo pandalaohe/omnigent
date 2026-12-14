@@ -30,9 +30,9 @@ export function quotaAccounts(accounts: UsageAccountView[], order: string[]) {
   const live = accounts
     .filter(
       (account) =>
-        isEligibleRailAccount(account) &&
         account.freshness === "fresh" &&
         account.state !== "paused" &&
+        account.state !== "disabled" &&
         quotaReading(account),
     )
     .sort((a, b) => quotaReading(b)!.percent_used! - quotaReading(a)!.percent_used!);
@@ -68,7 +68,7 @@ export function BoardMeter({ value, warm, hot }: { value: number; warm?: boolean
 /** Eligible accounts without a usable reading (not among `readable`). */
 export function quotaUnreadable(accounts: UsageAccountView[], readable: UsageAccountView[]) {
   const ids = new Set(readable.map((account) => account.id));
-  return accounts.filter((account) => !ids.has(account.id) && isEligibleRailAccount(account));
+  return accounts.filter((account) => !ids.has(account.id));
 }
 /** Swap one shown account with its neighbour. Ids not shown now (no reading) keep their saved slots. */
 export function moveQuotaOrder(order: string[], shown: string[], id: string, step: -1 | 1) {

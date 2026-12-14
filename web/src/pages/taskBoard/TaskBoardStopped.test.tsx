@@ -209,7 +209,10 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
     archivePendingId: undefined,
   };
 
-  const scrollIntoViewMock = vi.fn();
+  const scrollObservedText: string[] = [];
+  const scrollIntoViewMock = vi.fn(function (this: Element) {
+    scrollObservedText.push(this.textContent ?? "");
+  });
   const origScrollIntoView = Element.prototype.scrollIntoView;
   Element.prototype.scrollIntoView = scrollIntoViewMock;
   try {
@@ -279,6 +282,7 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
     expect(stoppedCard).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText("Active moving worker")).toBeInTheDocument();
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    expect(scrollObservedText[0]).toContain("Active moving worker");
     fireEvent.click(screen.getByRole("button", { name: "View in Sessions" }));
     expect(onOpenMovingSessions).toHaveBeenCalledTimes(1);
 
@@ -287,11 +291,13 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
     expect(movingCard).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText(/Unattended smoke item/)).toBeInTheDocument();
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
+    expect(scrollObservedText[1]).toContain("Unattended smoke item");
 
     fireEvent.click(stoppedCard);
     expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Stopped task session")).toBeInTheDocument();
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(3);
+    expect(scrollObservedText[2]).toContain("Stopped task session");
   } finally {
     Element.prototype.scrollIntoView = origScrollIntoView;
   }

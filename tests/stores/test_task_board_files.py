@@ -1055,8 +1055,12 @@ def test_read_task_files_resolves_host_id_and_host_path(
                 {"path": "../escape.md", "host": "Workstation Alpha", "modified": _later(8)},
                 {"path": "/opt/work/abs.md", "host": "Workstation Alpha", "modified": _later(7)},
                 {"path": "C:drive_rel.md", "host": "winbox", "modified": _later(6)},
+                {"path": r"\root_rel.md", "host": "winbox", "modified": _later(6)},
                 {"path": "docs/bad\nname.md", "host": "Workstation Alpha", "modified": _later(5)},
                 {"path": "docs/alt:stream.md", "host": "winbox", "modified": _later(4)},
+                {"path": "docs/busy.md", "host": "BUSY-ALIAS", "modified": _later(3)},
+                {"path": "docs/second.md", "host": "SECOND-ALIAS", "modified": _later(3)},
+                {"path": "docs/mixed.md", "host": "wSmIxEd", "modified": _later(3)},
                 {"path": "docs/stolen.md", "host": "ALIEN", "modified": _later(3)},
                 {"path": "docs/other_owner.md", "host": "OTHER-ONLY", "modified": _later(2)},
             ],
@@ -1064,7 +1068,7 @@ def test_read_task_files_resolves_host_id_and_host_path(
     )
     store.assign_source_project(OWNER, "eps", project.id)
 
-    # 70 newer unrelated tasks on another session must never push out WS-A's alias index entry.
+    # 35 tasks on BUSY-ALIAS must not starve SECOND-ALIAS, and mixed case must still resolve.
     _write(
         store,
         "noise-src",
@@ -1077,6 +1081,27 @@ def test_read_task_files_resolves_host_id_and_host_path(
             }
             for idx in range(70)
         ],
+        *[
+            {
+                **_task(f"busy-{idx:02d}", updated=_later(90 + idx)),
+                "omnigent.ai:workedBy": [
+                    {"session": sid_alias, "host": "BUSY-ALIAS", "from": _later(90 + idx)}
+                ],
+            }
+            for idx in range(35)
+        ],
+        {
+            **_task("second-alias", updated=_later(130)),
+            "omnigent.ai:workedBy": [
+                {"session": sid_alias, "host": "SECOND-ALIAS", "from": _later(130)}
+            ],
+        },
+        {
+            **_task("mixed-alias", updated=_later(131)),
+            "omnigent.ai:workedBy": [
+                {"session": sid_alias, "host": "WsMixed", "from": _later(131)}
+            ],
+        },
     )
     # Another owner's workedBy pointing at a caller-owned host must not leak across owners.
     store.write(
@@ -1085,9 +1110,9 @@ def test_read_task_files_resolves_host_id_and_host_path(
         _parse(
             _group(
                 {
-                    **_task("foreign-1", updated=_later(100)),
+                    **_task("foreign-1", updated=_later(140)),
                     "omnigent.ai:workedBy": [
-                        {"session": sid_alias, "host": "OTHER-ONLY", "from": _later(100)}
+                        {"session": sid_alias, "host": "OTHER-ONLY", "from": _later(140)}
                     ],
                 }
             )
@@ -1111,9 +1136,13 @@ def test_read_task_files_resolves_host_id_and_host_path(
     assert "host_path" not in by_name["escape.md"]
     assert by_name["abs.md"]["host_id"] == host_posix
     assert "host_path" not in by_name["abs.md"]
-    assert "host_path" not in by_name["drive_rel.md"]
+    assert "host_path" not in by_name["C:drive_rel.md"]
+    assert "host_path" not in by_name["root_rel.md"]
     assert "host_path" not in by_name["bad\nname.md"]
     assert "host_path" not in by_name["alt:stream.md"]
+    assert by_name["busy.md"]["host_id"] == host_posix
+    assert by_name["second.md"]["host_id"] == host_posix
+    assert by_name["mixed.md"]["host_id"] == host_posix
     assert "host_id" not in by_name["stolen.md"]
     assert "host_path" not in by_name["stolen.md"]
     assert "host_id" not in by_name["other_owner.md"]

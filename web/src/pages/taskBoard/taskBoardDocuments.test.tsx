@@ -972,6 +972,13 @@ describe("S18b TaskBoardDocuments", () => {
         }
         return jsonResponse({ uid });
       }
+      if (url.pathname === "/v1/hosts/host-alpha/file-state") {
+        return jsonResponse({
+          state: "present",
+          bytes: 38,
+          content: "<!doctype html><h1>Back on disk</h1>",
+        });
+      }
       if (/\/filesystem\//.test(url.pathname)) {
         return new Response("resolved live content", {
           headers: { "Content-Type": "text/markdown", "Content-Length": "21" },
@@ -1163,5 +1170,39 @@ describe("S18b TaskBoardDocuments", () => {
     expect(requests.some((p) => p.includes("/file-state") || p.includes("/filesystem/"))).toBe(
       false,
     );
+
+    // 4) Archived HTML present again on online host without live session renders via sandboxed iframe, not /artifacts.
+    requests.length = 0;
+    rerender(
+      <TaskBoardDocumentsViewer
+        file={{
+          id: "f-archived-present-html",
+          source_id: "feed",
+          uid: "u-arch-html",
+          project_key: "proj-1",
+          group_id: "TKB",
+          host: "WS-A",
+          host_id: "host-alpha",
+          name: "restored.html",
+          path: "docs/restored.html",
+          host_path: "/opt/work/project/docs/restored.html",
+          ext: "html",
+          kind: "html",
+          size: 38,
+          modified: "2026-12-10T10:00:00Z",
+          old: true,
+          version: null,
+        }}
+        sessions={[]}
+        hosts={onlineHosts}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />,
+    );
+    const archivedFrame = await screen.findByTitle("restored.html");
+    expect(archivedFrame).toHaveAttribute("sandbox", "");
+    expect(archivedFrame.getAttribute("srcdoc")).toContain("<h1>Back on disk</h1>");
+    expect(requests.some((p) => p.includes("/artifacts"))).toBe(false);
   });
 });

@@ -47,6 +47,7 @@ const NOOP = () => {};
 interface DocTextResult {
   fileContent: FileContentResponse;
   fromGit: boolean;
+  fromHostState?: boolean;
   removedBy: FileCommit | null;
 }
 
@@ -214,6 +215,7 @@ export function TaskBoardDocumentsViewer({
               truncated: state.truncated,
             },
             fromGit: state.state === "removed",
+            fromHostState: state.state === "present",
             removedBy: state.state === "removed" ? state.removed_by : null,
           };
         }
@@ -618,9 +620,11 @@ export function TaskBoardDocumentsViewer({
               </div>
             )}
             <div className="min-h-0 flex-1 overflow-auto">
-              {!binary && textQuery.data?.fromGit && file.kind === "html" ? (
+              {!binary &&
+              (textQuery.data?.fromGit || (!liveSession && textQuery.data?.fromHostState)) &&
+              file.kind === "html" ? (
                 <iframe
-                  title={t("docs.viewer.gitHtmlPreview")}
+                  title={textQuery.data.fromGit ? t("docs.viewer.gitHtmlPreview") : file.name}
                   srcDoc={GIT_HTML_HEAD + textQuery.data.fileContent.content}
                   sandbox=""
                   referrerPolicy="no-referrer"

@@ -1045,3 +1045,34 @@ it("pages up to 20 standalone families per page and 8 children per family", () =
   fireEvent.click(group.getByRole("button", { name: "Next page" }));
   expect(group.getByRole("button", { name: "Session details: child-8" })).toBeTruthy();
 });
+
+it("excludes running sessions without liveness on offline hosts from move scope", () => {
+  const native: BoardSession[] = [
+    {
+      id: "sess-offline-host",
+      title: "On offline host",
+      status: "running",
+      host_id: "h-offline",
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "sess-online-host",
+      title: "On online host",
+      status: "running",
+      host_id: "h-online",
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const rows = boardSessionRows([], native);
+  const view = sessionFamilyView(rows, asOf, {
+    scope: "move",
+    query: "",
+    hostFilter: "",
+    sort: "recent",
+    projectNames: new Map(),
+    hostLabels: new Map(),
+    offlineHosts: new Set(["h-offline"]),
+  });
+  expect(view.counts.move).toBe(1);
+  expect(view.families.map((family) => family.root.session.id)).toEqual(["sess-online-host"]);
+});
