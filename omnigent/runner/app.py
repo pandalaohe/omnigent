@@ -10145,7 +10145,7 @@ def create_runner_app(
                     if isinstance(pending_id := body.get("pending_id"), str)
                 }
                 _publish_turn_status(session_id, "running")
-                if require_idle_native_pane or _session_harness_name(session_id) == "pi-native":
+                if _session_harness_name(session_id) == "pi-native":
                     _awaiting_native_turn_idle.add(session_id)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(
