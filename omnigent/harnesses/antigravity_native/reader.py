@@ -1780,7 +1780,8 @@ async def _commit_step(
             state.turn_error = None
             state.idle_ticks = 0
             state.last_text = ""
-            state.route_response_id = f"agy-route:{cascade_id}:{key[0]}:{key[1]}:{key[2]}"
+            if not state.turn_active:
+                state.route_response_id = f"agy-route:{cascade_id}:{key[0]}:{key[1]}:{key[2]}"
         elif (previous_tail := state.continuation_tail or state.closed_reply) is not None:
             trajectory, index, _ = key
             prior_trajectory, prior_index, _ = previous_tail
@@ -2680,7 +2681,7 @@ async def _emit_step(
     :param turn_active: Whether a turn is currently considered open on entry.
     :returns: The updated ``turn_active`` flag after this step.
     """
-    if _is_user_turn_step(step) and (not turn_active or route_response_id is not None):
+    if _is_user_turn_step(step) and not turn_active:
         turn_active = True
         event = _status_event(_STATUS_RUNNING)
         if route_response_id is not None:
