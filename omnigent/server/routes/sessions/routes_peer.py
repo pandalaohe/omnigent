@@ -2470,6 +2470,13 @@ def register_peer_routes(
             and runner_router.runner_is_online(conv.runner_id)
         )
 
+    def _parent_has_blocking_card(conv: Conversation) -> bool:
+        try:
+            events = pending_elicitations.snapshot_for(conv.id)
+        except Exception:  # fail closed when the card index is unreadable
+            return True
+        return _has_blocking_elicitation(conv, events)
+
     async def _idle_notice_eligible(parent: Conversation | None, claim: str) -> bool:
         return bool(
             parent is not None
@@ -2480,7 +2487,7 @@ def register_peer_routes(
             and _session_status_from_cache(parent.id, parent.live_status) == "idle"
             and _owns_idle_parent(parent)
             and await asyncio.to_thread(child_idle._live_parent, parent) is not None
-            and not has_pending_card(parent)
+            and not _parent_has_blocking_card(parent)
             and batch_claim_valid(parent, claim, int(time.time()))
         )
 
@@ -2544,9 +2551,23 @@ def register_peer_routes(
         ready = await _ready_idle_notice(parent_id, claim)
         if ready is None:
             return "deferred"
-        _fresh, acting_user = ready
+        fresh, acting_user = ready
         # Render protected server summaries only against the freshly resolved owner.
         text = await render_text(acting_user)
+        # A blocking card can land while rendering: re-check before delivering.
+        try:
+            post_render = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
+            eligible = (
+                post_render is not None
+                and post_render.runner_id == fresh.runner_id
+                and post_render.archive_revision == fresh.archive_revision
+                and await _idle_notice_eligible(post_render, claim)
+            )
+        except Exception:
+            _logger.warning("Post-render idle-child check failed; deferring", exc_info=True)
+            return "deferred"
+        if not eligible:
+            return "deferred"
         return await _deliver_idle_notice(parent_id, text, acting_user)
 
     async def _resume_frozen_child(child: Conversation, claim: str) -> NoticeOutcome:
