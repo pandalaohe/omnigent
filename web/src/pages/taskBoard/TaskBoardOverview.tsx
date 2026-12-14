@@ -26,6 +26,12 @@ import type {
 } from "./taskBoardOverviewData";
 import { TaskBoardHostRail } from "./TaskBoardHostRail";
 import { TaskBoardTimeline, type TimelineTarget } from "./TaskBoardTimeline";
+import { Link } from "@/lib/routing";
+import { boardExitProps } from "@/lib/boardFrame";
+import { boardSessionLink } from "./TaskBoardActions";
+import { activityAgentName } from "./taskBoardPresentation";
+import { sessionActivityState } from "./taskBoardLiveness";
+import type { BoardSession } from "./taskBoardNative";
 import { formatNumber, t } from "./taskBoardText";
 import { useBoardTabState } from "./taskBoardTabState";
 import { useRef, useState } from "react";
@@ -53,7 +59,10 @@ export function TaskBoardUnattendedList({
   return (
     <section className="tb-ov-sect tb-stopped-list" aria-label={t("stopped.unattended")}>
       <header className="tb-ov-sect-head">
-        <h2>{t("stopped.unattended")}</h2>
+        <h2>
+          <PauseCircleIcon size={14} aria-hidden="true" />
+          {t("stopped.unattended")} {tasks.length}
+        </h2>
       </header>
       {tasks.length === 0 ? (
         <p className="tb-ov-sect-body tb-ov-empty">{t("stopped.noUnattended")}</p>
@@ -185,6 +194,141 @@ function ProjectRow({
   );
 }
 
+export type OverviewKpiTab = "stopped" | "moving" | "unattended";
+
+export interface MovingListProps {
+  rows: BoardSession[];
+  count: number;
+  loading: boolean;
+  failed: boolean;
+  retry: () => void;
+  now: number;
+  projectNames: ReadonlyMap<string, string>;
+  hostNames: ReadonlyMap<string, string>;
+  onSelectSession: (id: string) => void;
+  onSelectTask: (target: TimelineTarget) => void;
+  onOpenSessions: () => void;
+}
+
+export function TaskBoardMovingList({
+  rows,
+  count,
+  loading,
+  failed,
+  retry,
+  now,
+  projectNames,
+  hostNames,
+  onSelectSession,
+  onSelectTask,
+  onOpenSessions,
+}: MovingListProps) {
+  const groups = new Map<string, BoardSession[]>();
+  for (const row of rows) {
+    const project = row.project_id ?? "";
+    const group = groups.get(project);
+    if (group) group.push(row);
+    else groups.set(project, [row]);
+  }
+  return (
+    <section className="tb-ov-sect tb-stopped-list" aria-label={t("stopped.moving")}>
+      <header className="tb-ov-sect-head">
+        <h2>
+          <PlayIcon size={14} aria-hidden="true" />
+          {t("stopped.moving")} {count}
+        </h2>
+        <button type="button" className="tb-ov-link tb-ov-head-end" onClick={onOpenSessions}>
+          {t("stopped.openSessions")}
+        </button>
+      </header>
+      {failed ? (
+        <div className="tb-ov-sect-body" role="alert">
+          {t("sessions.failed")}{" "}
+          <button type="button" className="tb-ov-link" onClick={retry}>
+            {t("board.retry")}
+          </button>
+        </div>
+      ) : loading ? (
+        <p className="tb-ov-sect-body" role="status">
+          {t("board.loading")}
+        </p>
+      ) : groups.size === 0 ? (
+        <p className="tb-ov-sect-body tb-ov-empty">{t("stopped.movingEmpty")}</p>
+      ) : (
+        [...groups].map(([project, items]) => (
+          <div className="tb-stopped-group" key={project}>
+            <h3>
+              {(project && projectNames.get(project)) ||
+                t(project ? "stopped.project" : "tag.noProject")}{" "}
+              <span>{items.length}</span>
+            </h3>
+            <ul>
+              {items.map((row) => {
+                const host = row.effective_host_id ?? row.host_id;
+                const hostLabel = host ? (hostNames.get(host) ?? host) : undefined;
+                const state = sessionActivityState(row, now) ?? "running";
+                const stateLabel =
+                  state === "running"
+                    ? t("sessions.state.running")
+                    : state === "settling" ||
+                        state === "timer" ||
+                        state === "background" ||
+                        state === "children" ||
+                        state === "parent_wait"
+                      ? t(`sessions.state.${state}`)
+                      : t("sessions.state.running");
+                const title = row.linked_task?.title || row.title || row.id;
+                const meta = [
+                  row.agent_name || (row.agent_id && activityAgentName(row.agent_id)),
+                  hostLabel,
+                  stateLabel,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <li className="tb-stopped-row" key={row.id}>
+                    <PlayIcon size={14} className="tb-stopped-icon tb-moving-icon" aria-hidden />
+                    <div className="tb-stopped-copy">
+                      <div className="tb-stopped-title">
+                        {row.linked_task?.key && (
+                          <button
+                            className="tb-ov-key"
+                            type="button"
+                            onClick={() => onSelectTask(row.linked_task!)}
+                          >
+                            {row.linked_task.key}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="tb-stopped-target"
+                          onClick={() => onSelectSession(row.id)}
+                        >
+                          {title}
+                        </button>
+                      </div>
+                      {meta && <p className="tb-stopped-meta">{meta}</p>}
+                    </div>
+                    <div className="tb-stopped-actions">
+                      <Link
+                        {...boardExitProps()}
+                        className="tb-ov-btn"
+                        to={boardSessionLink(row.id)}
+                      >
+                        {t("stopped.open")}
+                      </Link>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))
+      )}
+    </section>
+  );
+}
+
 export function TaskBoardOverview({
   merged,
   hosts,
@@ -194,8 +338,10 @@ export function TaskBoardOverview({
   hostsFailed,
   onRetryHosts,
   stopped,
+  movingList,
+  unattendedTasks,
+  renderUnattendedActions,
   onOpenMoving,
-  onOpenStalled,
   hiddenUnattended = 0,
   updatePreferences,
   saveFailed,
@@ -212,8 +358,11 @@ export function TaskBoardOverview({
   hostsFailed: boolean;
   onRetryHosts: () => void;
   stopped: StoppedListProps;
-  onOpenMoving: () => void;
-  onOpenStalled: () => void;
+  movingList?: MovingListProps;
+  unattendedTasks?: OverviewTaskItem[];
+  renderUnattendedActions?: (task: OverviewTaskItem) => React.ReactNode;
+  onOpenMoving?: () => void;
+  onOpenStalled?: () => void;
   hiddenUnattended?: number;
   updatePreferences: (change: BoardPreferenceChange) => boolean | void;
   saveFailed?: boolean;
@@ -223,8 +372,9 @@ export function TaskBoardOverview({
   onOpenDocuments?: (target?: DocJumpTarget) => void;
 }) {
   const [quietOpen, setQuietOpen] = useBoardTabState("overview.quietOpen", false);
+  const [activeKpi, setActiveKpi] = useBoardTabState<OverviewKpiTab>("overview.kpiTab", "stopped");
   const { overview, stalledCount, activeProjects, quietProjects } = merged;
-  const stoppedSection = useRef<HTMLDivElement>(null);
+  const kpiPanel = useRef<HTMLDivElement>(null);
   const counts = overview.sessions;
   const moving = counts?.moving ?? {
     running: merged.runningSessionCount,
@@ -232,8 +382,29 @@ export function TaskBoardOverview({
     timer: 0,
     stuck: 0,
   };
+  const resolvedUnattended = unattendedTasks ?? overview.waiting.stalled ?? [];
+  const resolvedMovingList: MovingListProps = movingList ?? {
+    rows: [],
+    count: moving.running + moving.background + moving.timer,
+    loading: false,
+    failed: false,
+    retry: () => {},
+    now: Date.now(),
+    projectNames: stopped.projectNames,
+    hostNames: stopped.hostNames,
+    onSelectSession: stopped.onSelectSession,
+    onSelectTask,
+    onOpenSessions: onOpenMoving ?? stopped.onOpenSessions,
+  };
   const projects = new Map(counts?.by_project.map((item) => [item.project ?? "", item]));
-  const kpis = [
+  const kpis: {
+    id: OverviewKpiTab;
+    label: string;
+    value: number;
+    sub: string;
+    tone: string;
+    Icon: typeof SquareIcon;
+  }[] = [
     {
       id: "stopped",
       label: t("stopped.title"),
@@ -241,10 +412,6 @@ export function TaskBoardOverview({
       sub: t("stopped.tileSub", { count: counts?.failed ?? 0 }),
       tone: "stop",
       Icon: SquareIcon,
-      onClick: () => {
-        stoppedSection.current?.focus({ preventScroll: true });
-        stoppedSection.current?.scrollIntoView?.({ block: "start" });
-      },
     },
     {
       id: "moving",
@@ -253,16 +420,14 @@ export function TaskBoardOverview({
       sub: t("stopped.movingSub", moving),
       tone: "run",
       Icon: PlayIcon,
-      onClick: onOpenMoving,
     },
     {
-      id: "stalled",
+      id: "unattended",
       label: t("stopped.unattended"),
       value: Math.max(0, stalledCount - hiddenUnattended),
       sub: t("stopped.unattendedSub"),
       tone: "stall",
       Icon: PauseCircleIcon,
-      onClick: onOpenStalled,
     },
   ];
 
@@ -270,28 +435,45 @@ export function TaskBoardOverview({
     <section className="tb-ov-layout" aria-label={t("overview.region")}>
       <div className="tb-ov-main">
         <div className="tb-ov-kpis" role="group" aria-label={t("band.status")}>
-          {kpis.map(({ id, label, value, sub, tone, Icon, onClick }) => (
-            <button
-              type="button"
-              key={id}
-              className={`tb-ov-kpi tone-${tone}`}
-              aria-label={`${label} ${formatNumber(value)}. ${sub}`}
-              onClick={onClick}
-            >
-              <span className="tb-ov-kpi-k">
-                <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{label}</span>
-              </span>
-              <strong className="tb-ov-kpi-v">{formatNumber(value)}</strong>
-              <small className="tb-ov-kpi-s" title={sub}>
-                {sub}
-              </small>
-            </button>
-          ))}
+          {kpis.map(({ id, label, value, sub, tone, Icon }) => {
+            const selected = activeKpi === id;
+            return (
+              <button
+                type="button"
+                key={id}
+                className={`tb-ov-kpi tone-${tone}${selected ? " is-active" : ""}`}
+                aria-label={`${label} ${formatNumber(value)}. ${sub}`}
+                aria-pressed={selected}
+                onClick={() => {
+                  setActiveKpi(id);
+                  kpiPanel.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                }}
+              >
+                <span className="tb-ov-kpi-k">
+                  <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>{label}</span>
+                </span>
+                <strong className="tb-ov-kpi-v">{formatNumber(value)}</strong>
+                <small className="tb-ov-kpi-s" title={sub}>
+                  {sub}
+                </small>
+              </button>
+            );
+          })}
         </div>
 
-        <div ref={stoppedSection} tabIndex={-1} className="tb-stopped-anchor">
-          <TaskBoardStoppedList {...stopped} />
+        <div ref={kpiPanel} tabIndex={-1} className="tb-stopped-anchor">
+          {activeKpi === "stopped" ? (
+            <TaskBoardStoppedList {...stopped} />
+          ) : activeKpi === "moving" ? (
+            <TaskBoardMovingList {...resolvedMovingList} />
+          ) : (
+            <TaskBoardUnattendedList
+              tasks={resolvedUnattended}
+              onSelectTask={onSelectTask}
+              renderActions={renderUnattendedActions}
+            />
+          )}
         </div>
 
         <section className="tb-ov-sect" aria-label={t("overview.timeline.title")}>
@@ -300,7 +482,6 @@ export function TaskBoardOverview({
               <ClockIcon className="size-4 shrink-0" aria-hidden="true" />
               {t("overview.timeline.title")}
             </h2>
-            <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.narrowHint")}</span>
             <button type="button" className="tb-ov-btn tb-ov-head-end" onClick={onExpandTimeline}>
               <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
               {t("overview.timeline.expand")}
@@ -321,7 +502,6 @@ export function TaskBoardOverview({
               <FolderTreeIcon className="size-4 shrink-0" aria-hidden="true" />
               {t("overview.projects.title")}
             </h2>
-            <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.projects.subtitle")}</span>
           </header>
           {activeProjects.length > 0 ? (
             <div className="tb-ov-proj-grid">
@@ -580,9 +760,6 @@ export function TaskBoardOverviewWaitDrawer({
             </div>
           );
         })}
-        {filterKind === "all" && (
-          <p className="tb-ov-muted tb-ov-wait-note">{t("overview.waiting.drawerStallNote")}</p>
-        )}
       </div>
     </section>
   );

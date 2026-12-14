@@ -652,7 +652,19 @@ def test_task_board_status_and_detail_layout(
     expect(detail).to_have_count(0)
     expect(stopped_chip).to_be_focused()
 
-    overview_region.get_by_role("button", name=re.compile(r"^Moving 0")).click()
+    unattended_tile = overview_region.get_by_role("button", name=re.compile(r"^Nobody working "))
+    unattended_tile.click()
+    expect(unattended_tile).to_have_attribute("aria-pressed", "true")
+    expect(overview_region.get_by_role("region", name="Nobody working")).to_be_visible()
+    expect(page.get_by_role("complementary", name="Selected item details")).to_have_count(0)
+
+    moving_tile = overview_region.get_by_role("button", name=re.compile(r"^Moving 0"))
+    moving_tile.click()
+    expect(moving_tile).to_have_attribute("aria-pressed", "true")
+    moving_region = overview_region.get_by_role("region", name="Moving")
+    expect(moving_region).to_be_visible()
+    expect(overview_region).to_be_visible()
+    moving_region.get_by_role("button", name="View in Sessions", exact=True).click()
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     scopes = sessions_region.get_by_role("group", name="Session scope")
     expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
@@ -1396,7 +1408,6 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     expect(rail.get_by_role("link")).to_have_count(0)
     host_toggle = rail.get_by_role("button", name=re.compile("3 more hosts"))
     expect(host_toggle).to_have_attribute("aria-expanded", "false")
-    expect(host_toggle).to_contain_text("usage steps aside while open")
     usage_toggle = rail.get_by_role("button", name=re.compile("2 more accounts"))
     expect(usage_toggle).to_contain_text("1 without a reading")
     toggle_box_ok("3 more hosts")

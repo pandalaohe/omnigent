@@ -780,7 +780,6 @@ export function TaskBoardTimelinePage({
           <ClockIcon className="size-4" aria-hidden="true" />
           {heading}
         </h2>
-        <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.wideHint")}</span>
         <select
           className="tb-filter-control"
           aria-label={t("overview.timeline.project")}

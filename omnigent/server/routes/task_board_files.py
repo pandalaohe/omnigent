@@ -109,7 +109,8 @@ def create_task_board_files_router(
         order: Literal["modified", "name"] = "modified",
     ) -> JSONResponse:
         """One task's files (≤ 200); ``within`` keeps those inside that scope's search window."""
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
         payload = await asyncio.to_thread(
             read_task_files,
             store,
@@ -126,6 +127,8 @@ def create_task_board_files_router(
                 since=_since(since),
                 order=order,
             ),
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
         )
         return JSONResponse(payload, headers=_NO_STORE)
 

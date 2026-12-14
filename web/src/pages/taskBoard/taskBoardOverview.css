@@ -175,6 +175,34 @@
   background: var(--card);
   text-align: left;
   overflow: hidden;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.tb-ov-kpi:hover {
+  background: color-mix(in srgb, var(--accent) 45%, var(--card));
+}
+
+.tb-ov-kpi.is-active {
+  box-shadow: 0 1px 0 0 color-mix(in srgb, var(--foreground) 6%, transparent);
+}
+
+.tb-ov-kpi.tone-stop.is-active {
+  border-color: color-mix(in srgb, var(--muted-foreground) 55%, var(--border));
+  background: color-mix(in srgb, var(--secondary) 55%, var(--card));
+}
+
+.tb-ov-kpi.tone-run.is-active {
+  border-color: color-mix(in srgb, var(--tb-line-0, #2563eb) 55%, var(--border));
+  background: color-mix(in srgb, var(--tb-line-0, #2563eb) 9%, var(--card));
+}
+
+.tb-ov-kpi.tone-stall.is-active {
+  border-color: color-mix(in srgb, var(--destructive, #b91c1c) 55%, var(--border));
+  background: color-mix(in srgb, var(--destructive, #b91c1c) 9%, var(--card));
 }
 
 .tb-ov-kpi::before {
@@ -247,6 +275,10 @@
 
 .tb-stopped-icon {
   color: var(--muted-foreground);
+}
+
+.tb-stopped-icon.tb-moving-icon {
+  color: var(--tb-line-0, #2563eb);
 }
 
 .tb-stopped-icon[data-failed="true"] {

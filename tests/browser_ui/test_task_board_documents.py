@@ -546,3 +546,216 @@ def test_task_board_documents_clickthrough_and_jump_in(
     assert patch.value.ok
     expect(dialog).to_have_count(0)
     assert any("Recent HTML specs" in entry for entry in calls["prefs"])
+
+
+@pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
+def test_task_board_documents_rows_chips_overflow_and_alias_live(
+    page: Page,
+    browser_contract: BrowserContract,
+    appearance_url: str,
+    width: int,
+    height: int,
+) -> None:
+    many_tasks = [
+        {
+            "source_id": "feed",
+            "uid": f"u-bulk-{idx:02d}",
+            "key": f"DOC-{100 + idx}",
+            "title": f"Document list spacing item #{idx:02d}",
+            "project_key": "proj-1",
+            "group_id": "TKB",
+            "closed": False,
+            "archived": False,
+            "n": 1,
+            "last": NOW_ISO,
+        }
+        for idx in range(1, 27)
+    ]
+    long_rel_path = (
+        "docs/reports/2026/12/item-01/very-long-verification-acceptance-document-path_report.md"
+    )
+    offline_long_path = (
+        "/opt/work/archive/subproject-alpha/docs/reports/2026/12/"
+        "item-01/offline-very-long-verification-path-summary_notes.md"
+    )
+    alias_files = [
+        {
+            "id": "file-alias-live",
+            "source_id": "feed",
+            "uid": "u-bulk-01",
+            "project_key": "proj-1",
+            "group_id": "TKB",
+            "host": "WS-SHORT",
+            "host_id": "host-alpha",
+            "name": "very-long-verification-acceptance-document-path_report.md",
+            "path": long_rel_path,
+            "host_path": f"/opt/work/project/{long_rel_path}",
+            "ext": "md",
+            "kind": "md",
+            "size": 1024,
+            "modified": NOW_ISO,
+            "old": False,
+            "version": None,
+        },
+        {
+            "id": "file-offline-long",
+            "source_id": "feed",
+            "uid": "u-bulk-01",
+            "project_key": "proj-1",
+            "group_id": "TKB",
+            "host": "workstation-off",
+            "name": "offline-very-long-verification-path-summary_notes.md",
+            "path": offline_long_path,
+            "ext": "md",
+            "kind": "md",
+            "size": 1024,
+            "modified": NOW_ISO,
+            "old": False,
+            "version": None,
+        },
+    ]
+
+    overview = empty_task_board_overview(NOW_ISO)
+    overview["docs_today"] = {
+        "n": 2,
+        "by_kind": {"html": 0, "md": 2, "image": 0, "pdf": 0, "other": 0},
+        "rows": alias_files,
+    }
+    overview["projects"] = [{"key": "proj-1", "name": "Omnigent"}]
+    task_detail = {
+        "uid": "u-bulk-01",
+        "title": "Document list spacing item #01",
+        "omnigent.ai:source": "feed",
+        "omnigent.ai:key": "DOC-101",
+        "omnigent.ai:workedBy": [{"session": "sess-alias", "host": "WS-SHORT", "from": NOW_ISO}],
+    }
+    live_session = {
+        "id": "sess-alias",
+        "title": "Active host session",
+        "status": "running",
+        "host_id": "host-alpha",
+        "host_online": True,
+        "runner_online": True,
+        "hostObservation": {"hostOnline": True, "runnerOnline": True},
+        "updated_at": int(time.time()),
+    }
+
+    browser_contract.json("/v1/me/tasks/overview", overview)
+    browser_contract.json("/v1/me/tasks", {"entries": [task_detail], "updated": NOW_ISO})
+    browser_contract.json("/v1/me/tasks/item", task_detail)
+    browser_contract.json("/v1/me/tasks/attention", {"items": [], "clearedSinceYesterday": 0})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json("/v1/me/sessions", {"items": [live_session], "next_cursor": None})
+    browser_contract.json(
+        "/v1/sessions", {"data": [live_session], "has_more": False, "last_id": None}
+    )
+    browser_contract.json("/v1/sessions/sess-alias", live_session)
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                {"host_id": "host-alpha", "name": "Workstation Registered", "state": "online"},
+                {"host_id": "host-off", "name": "workstation-off", "state": "offline"},
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/files/tree",
+        lambda req: (
+            {
+                "project": "proj-1",
+                "name": "Omnigent",
+                "series": [],
+            }
+            if parse_qs(urlparse(req.url).query).get("project")
+            else {
+                "total": 27,
+                "projects": [
+                    {
+                        "project": "proj-1",
+                        "name": "Omnigent",
+                        "hosts": [{"host": "", "n": 5}, {"host": "WS-SHORT", "n": 22}],
+                        "n": 27,
+                        "last": NOW_ISO,
+                    }
+                ],
+            }
+        ),
+    )
+    browser_contract.json(
+        "/v1/me/tasks/files/tasks",
+        {
+            "tasks": many_tasks,
+            "next_cursor": None,
+            "capped": False,
+            "matched": {"tasks": 26, "files": 26},
+            "closed_matched": {"tasks": 0, "files": 0},
+            "scope_files": 27,
+        },
+    )
+    browser_contract.json("/v1/me/tasks/files", {"files": alias_files, "capped": False})
+    browser_contract.route(
+        f"{browser_contract.base_url}/v1/sessions/sess-alias/resources/environments/default/filesystem/**",
+        lambda route: route.fulfill(
+            content_type="text/markdown",
+            body="# Alias Live Host Loaded\n\nContent opened via online host session.",
+        ),
+    )
+
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board#tab=documents")
+    docs_root = page.get_by_test_id("task-board-documents")
+    expect(docs_root.get_by_role("button", name=re.compile("DOC-101"))).to_be_visible()
+
+    # Empty viewer explanatory hint removed
+    expect(docs_root.get_by_text("Files load only when clicked")).to_have_count(0)
+
+    # 26 task rows do not compress or overlap
+    row_rects = docs_root.locator(".tb-docs-task").evaluate_all(
+        """els => els.slice(0, 12).map(e => {
+            const r = e.getBoundingClientRect();
+            return {top: r.top, bottom: r.bottom, height: r.height};
+        })"""
+    )
+    assert all(r["height"] >= 30 for r in row_rects), row_rects
+    for i in range(len(row_rects) - 1):
+        assert row_rects[i + 1]["top"] >= row_rects[i]["bottom"] - 1, row_rects
+
+    # Empty host string is omitted even if supplied to tree
+    if width < 1180:
+        docs_root.get_by_role("button", name="Projects & series").click()
+    chip_texts = docs_root.locator(".tb-docs-host-chip").all_inner_texts()
+    assert chip_texts == ["WS-SHORT"], chip_texts
+    if width < 1180:
+        docs_root.locator(".tb-docs-drawer-backdrop").click(
+            position={"x": width - 20, "y": height // 2}
+        )
+
+    # File with short host alias + resolved host_id/host_path loads live via active host session
+    docs_root.get_by_role("button", name=re.compile("DOC-101")).click()
+    docs_root.get_by_role("button", name=re.compile("very-long-verification")).click()
+    expect(docs_root.get_by_text("Content opened via online host session.")).to_be_visible()
+
+    if width < 720:
+        docs_root.get_by_role("button", name="Back").click()
+
+    # Offline notice wraps long host path cleanly inside container without horizontal overflow
+    docs_root.get_by_role("button", name=re.compile("offline-very-long")).click()
+    notice_geom = docs_root.locator(".tb-docs-notice-path").first.evaluate(
+        """el => {
+            const box = el.getBoundingClientRect();
+            const host = el.closest('.tb-docs-viewer') || el.parentElement;
+            const viewer = host.getBoundingClientRect();
+            return {
+                scrollWidth: el.scrollWidth,
+                clientWidth: el.clientWidth,
+                rightDiff: box.right - viewer.right,
+            };
+        }"""
+    )
+    assert notice_geom["scrollWidth"] <= notice_geom["clientWidth"] + 1, notice_geom
+    assert notice_geom["rightDiff"] <= 1, notice_geom

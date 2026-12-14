@@ -163,6 +163,56 @@ describe("S18b documents data helpers", () => {
       "s-new-a",
     );
     expect(pickLiveSessionForHost(sessions, "workstation-c", [], hosts).session).toBeNull();
+
+    // Matches case-insensitively, by hostAliases, by explicit hostId, and by workedBy host alias.
+    expect(pickLiveSessionForHost(sessions, "WORKSTATION-A", [], hosts).session?.id).toBe(
+      "s-new-a",
+    );
+    expect(
+      pickLiveSessionForHost(sessions, "WSA", [], hosts, {
+        hostAliases: { "host-a-id": "WSA" },
+      }).session?.id,
+    ).toBe("s-new-a");
+    expect(
+      pickLiveSessionForHost(
+        [
+          {
+            id: "s-custom",
+            host_id: "host-a-id",
+            status: "running",
+            hostObservation: { hostId: "host-a-id", hostOnline: true, runnerOnline: true },
+            updated_at: 400,
+          },
+          {
+            id: "s-runner-down",
+            host_id: "host-a-id",
+            status: "running",
+            hostObservation: { hostId: "host-a-id", hostOnline: true, runnerOnline: false },
+            updated_at: 600,
+          },
+        ],
+        "WSA",
+        [],
+        [{ host_id: "host-a-id", name: "Workstation Pro" }],
+        {
+          workedBy: [{ session: "s-custom", host: "WSA" }],
+        },
+      ),
+    ).toEqual({
+      session: expect.objectContaining({ id: "s-custom" }),
+      hostId: "host-a-id",
+    });
+    expect(pickLiveSessionForHost(sessions, "WSA", [], hosts, { hostId: "host-a-id" }).hostId).toBe(
+      "host-a-id",
+    );
+    expect(
+      pickLiveSessionForHost(
+        sessions,
+        "workstation-a",
+        [],
+        [{ host_id: "host-a-id", name: "workstation-a", state: "offline" }],
+      ).session,
+    ).toBeNull();
   });
 
   it("persists docFilters in board preferences and rejects malformed entries", () => {
@@ -867,5 +917,170 @@ describe("S18b TaskBoardDocuments", () => {
     }
     render(<SessionCard />, { wrapper: Wrapper });
     await waitFor(() => expect(screen.getAllByText("spec.md")).toHaveLength(2));
+  });
+
+  it("omits empty host chips, hides viewer emptyHint, and opens host-resolved files on active host or online file-state", async () => {
+    const requests: string[] = [];
+    mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      requests.push(url.pathname);
+      if (url.pathname === "/v1/me/tasks/files/tree") {
+        return jsonResponse({
+          total: 5,
+          projects: [
+            {
+              project: "proj-1",
+              name: "Omnigent",
+              hosts: [
+                { host: "", n: 2 },
+                { host: "WS-A", n: 3 },
+              ],
+              n: 5,
+              last: "2026-12-10T10:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/v1/me/tasks/files/tasks") {
+        return jsonResponse({
+          tasks: [],
+          next_cursor: NoneOrNull(),
+          capped: false,
+          matched: { tasks: 0, files: 0 },
+          closed_matched: { tasks: 0, files: 0 },
+          scope_files: 5,
+        });
+      }
+      if (url.pathname === "/v1/hosts/host-alpha/file-state") {
+        return jsonResponse({
+          state: "present",
+          bytes: 28,
+          content: "# Online Host Markdown",
+        });
+      }
+      if (/\/filesystem\//.test(url.pathname)) {
+        return new Response("resolved live content", {
+          headers: { "Content-Type": "text/markdown", "Content-Length": "21" },
+        });
+      }
+      return jsonResponse({});
+    });
+    function NoneOrNull() {
+      return null;
+    }
+
+    const { Wrapper } = makeWrapper();
+    render(
+      <TaskBoardDocuments
+        sessions={[]}
+        hosts={[]}
+        preferences={boardDefaults}
+        updatePreferences={vi.fn(() => true)}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />,
+      { wrapper: Wrapper },
+    );
+
+    const nav = await screen.findByRole("navigation", { name: "Documents" });
+    await waitFor(() => expect(nav.querySelectorAll(".tb-docs-host-chip")).toHaveLength(1));
+    expect(nav.querySelector(".tb-docs-host-chip")?.textContent).toBe("WS-A");
+    expect(screen.queryByText(/Files load only when clicked/)).not.toBeInTheDocument();
+
+    // Viewer with server-resolved host_id + host_path loads from active session in another workspace.
+    const { rerender } = render(
+      <TaskBoardDocumentsViewer
+        file={{
+          id: "f-rel",
+          source_id: "feed",
+          uid: "u1",
+          project_key: "proj-1",
+          group_id: "TKB",
+          host: "WS-A",
+          host_id: "host-alpha",
+          name: "report.md",
+          path: "docs/reports/item-01/report.md",
+          host_path: "/opt/work/project/docs/reports/item-01/report.md",
+          ext: "md",
+          kind: "md",
+          size: 21,
+          modified: "2026-12-10T10:00:00Z",
+          old: false,
+          version: null,
+        }}
+        sessions={[
+          {
+            id: "sess-active-tmb",
+            host_id: "host-alpha",
+            status: "running",
+            hostObservation: { hostId: "host-alpha", hostOnline: true, runnerOnline: true },
+            updated_at: 500,
+          },
+        ]}
+        hosts={[
+          {
+            host_id: "host-alpha",
+            name: "Workstation Pro",
+            state: "online",
+            owner: null,
+            since: null,
+            last_snapshot: null,
+            last_runner_count: 1,
+          },
+        ]}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />,
+      { wrapper: Wrapper },
+    );
+    expect(await screen.findByTestId("mock-code-viewer")).toHaveAttribute(
+      "data-content",
+      "resolved live content",
+    );
+
+    // Without any live runner session, online host file-state still renders present text files.
+    rerender(
+      <TaskBoardDocumentsViewer
+        file={{
+          id: "f-rel-2",
+          source_id: "feed",
+          uid: "u1",
+          project_key: "proj-1",
+          group_id: "TKB",
+          host: "WS-A",
+          host_id: "host-alpha",
+          name: "host-read.md",
+          path: "docs/host-read.md",
+          host_path: "/opt/work/project/docs/host-read.md",
+          ext: "md",
+          kind: "md",
+          size: 28,
+          modified: "2026-12-10T10:00:00Z",
+          old: false,
+          version: null,
+        }}
+        sessions={[]}
+        hosts={[
+          {
+            host_id: "host-alpha",
+            name: "Workstation Pro",
+            state: "online",
+            owner: null,
+            since: null,
+            last_snapshot: null,
+            last_runner_count: 0,
+          },
+        ]}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId("mock-code-viewer")).toHaveAttribute(
+      "data-content",
+      "# Online Host Markdown",
+    );
   });
 });

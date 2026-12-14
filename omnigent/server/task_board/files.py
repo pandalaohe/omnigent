@@ -22,11 +22,17 @@ from sqlalchemy import and_, delete, func, insert, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlConversationMetadata,
+    SqlHost,
+    SqlProject,
+    SqlProjectHostBinding,
+    SqlProjectHostEntry,
     SqlTaskBoardFile,
     SqlTaskBoardFileCount,
     SqlTaskBoardFileSeriesCount,
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
+    SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
     current_workspace_id,
 )
@@ -636,6 +642,7 @@ def read_files_tree(
                     "hosts": [
                         {"host": host, "n": n}
                         for host, n in sorted(hosts.items(), key=lambda kv: (-kv[1], kv[0]))
+                        if host.strip()
                     ],
                     "n": sum(hosts.values()),
                     "last": utc_text(last) if last is not None else None,
@@ -917,8 +924,295 @@ def _task_entry(
     return entry
 
 
-def _file_entry(row: Any) -> dict[str, Any]:
-    return {
+_ABS_OR_TILDE_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|/|\\\\|~(?:[/\\]|$))")
+_WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
+
+
+def _safe_relative_parts(path: str) -> list[str] | None:
+    stripped = path.strip()
+    if not stripped or _ABS_OR_TILDE_RE.match(stripped):
+        return None
+    raw_parts = re.split(r"[\\/]+", stripped)
+    if ".." in raw_parts:
+        return None
+    parts = [part for part in raw_parts if part and part != "."]
+    return parts or None
+
+
+def _join_host_path(workspace: str, parts: list[str]) -> str:
+    if _WIN_PATH_RE.match(workspace):
+        base = workspace.rstrip("\\/")
+        return f"{base}\\{'\\'.join(parts)}"
+    base = "/" if workspace == "/" else workspace.rstrip("/")
+    tail = "/".join(parts)
+    return f"/{tail}" if base == "/" else f"{base}/{tail}"
+
+
+def _resolve_host_ids_via_worked_by(
+    session: Session,
+    owner: str,
+    ws: int,
+    unresolved: list[str],
+    task_ref: tuple[str, str],
+    owned_host_ids: set[str],
+    normalize_id: Any,
+) -> dict[str, str]:
+    unresolved_cf = {label.casefold() for label in unresolved}
+    seen_refs: dict[tuple[str, str], float] = {task_ref: float("inf")}
+    for source_id, uid, last_at in session.execute(
+        select(
+            SqlTaskBoardSessionTask.source_id,
+            SqlTaskBoardSessionTask.uid,
+            SqlTaskBoardSessionTask.last_at,
+        )
+        .where(*_scope(SqlTaskBoardSessionTask, owner))
+        .order_by(SqlTaskBoardSessionTask.last_at.desc())
+        .limit(64)
+    ):
+        seen_refs.setdefault((source_id, uid), float(last_at))
+
+    items = _read_items(session, owner, list(seen_refs))
+    span_candidates: list[tuple[float, str, str, str]] = []
+    for ref, rank in seen_refs.items():
+        item = items.get(ref)
+        body = item.body if item is not None and isinstance(item.body, Mapping) else None
+        spans = body.get("omnigent.ai:workedBy") if body is not None else None
+        if not isinstance(spans, list):
+            continue
+        for span in spans:
+            if not isinstance(span, Mapping):
+                continue
+            span_host, span_sid = span.get("host"), span.get("session")
+            if not (isinstance(span_host, str) and isinstance(span_sid, str)):
+                continue
+            span_cf = span_host.strip().casefold()
+            norm_sid = normalize_id(span_sid) if span_cf in unresolved_cf else None
+            if norm_sid is None:
+                continue
+            span_from = span.get("from")
+            span_candidates.append(
+                (rank, span_from if isinstance(span_from, str) else "", span_cf, norm_sid)
+            )
+    if not span_candidates:
+        return {}
+
+    candidate_sids = list(dict.fromkeys(c[3] for c in span_candidates))[:64]
+    conv_hosts = {
+        str(cid): str(hid)
+        for cid, hid in session.execute(
+            select(SqlConversationMetadata.id, SqlConversationMetadata.host_id).where(
+                SqlConversationMetadata.workspace_id == ws,
+                SqlConversationMetadata.id.in_(candidate_sids),
+                SqlConversationMetadata.host_id.is_not(None),
+            )
+        )
+        if hid and str(hid) in owned_host_ids
+    }
+    if not conv_hosts:
+        return {}
+
+    resolved_cf: dict[str, str] = {}
+    for _rank, _from, span_cf, norm_sid in sorted(
+        span_candidates, key=lambda c: (c[0], c[1]), reverse=True
+    ):
+        if span_cf not in resolved_cf and norm_sid in conv_hosts:
+            resolved_cf[span_cf] = conv_hosts[norm_sid]
+    return {label: hid for label in unresolved if (hid := resolved_cf.get(label.casefold()))}
+
+
+def _resolve_project_workspaces(
+    session: Session,
+    ws: int,
+    project_host_pairs: set[tuple[str, str]],
+    *,
+    project_owner: str | None,
+    include_unowned_projects: bool,
+) -> dict[tuple[str, str], str]:
+    if include_unowned_projects:
+        owner_filter: Any = (
+            or_(SqlProject.user_id == project_owner, SqlProject.user_id.is_(None))
+            if project_owner is not None
+            else SqlProject.user_id.is_(None)
+        )
+    elif project_owner is not None:
+        owner_filter = SqlProject.user_id == project_owner
+    else:
+        owner_filter = SqlProject.user_id.is_(None)
+
+    candidate_proj_ids = sorted({proj_id for proj_id, _ in project_host_pairs})
+    verified_proj_ids = {
+        str(pid)
+        for pid in session.scalars(
+            select(SqlProject.id).where(
+                SqlProject.workspace_id == ws,
+                SqlProject.id.in_(candidate_proj_ids),
+                owner_filter,
+            )
+        )
+    }
+    if not verified_proj_ids:
+        return {}
+
+    verified_pairs = {(pid, hid) for pid, hid in project_host_pairs if pid in verified_proj_ids}
+    needed_host_ids = sorted({hid for _, hid in verified_pairs})
+    workspaces: dict[tuple[str, str], str] = {}
+    for pid, hid, workspace in session.execute(
+        select(
+            SqlProjectHostEntry.project_id,
+            SqlProjectHostEntry.host_id,
+            SqlProjectHostEntry.workspace,
+        ).where(
+            SqlProjectHostEntry.workspace_id == ws,
+            SqlProjectHostEntry.project_id.in_(sorted(verified_proj_ids)),
+            SqlProjectHostEntry.host_id.in_(needed_host_ids),
+        )
+    ):
+        if workspace:
+            workspaces[(str(pid), str(hid))] = str(workspace)
+
+    missing_pairs = verified_pairs - set(workspaces)
+    if missing_pairs:
+        for pid, hid, workspace in session.execute(
+            select(
+                SqlProjectHostBinding.project_id,
+                SqlProjectHostBinding.host_id,
+                SqlProjectHostBinding.workspace,
+            )
+            .where(
+                SqlProjectHostBinding.workspace_id == ws,
+                SqlProjectHostBinding.project_id.in_(sorted({p for p, _ in missing_pairs})),
+                SqlProjectHostBinding.host_id.in_(sorted({h for _, h in missing_pairs})),
+                SqlProjectHostBinding.enabled.is_(True),
+            )
+            .order_by(
+                SqlProjectHostBinding.is_primary.desc(),
+                SqlProjectHostBinding.created_at.asc(),
+            )
+        ):
+            if workspace:
+                workspaces.setdefault((str(pid), str(hid)), str(workspace))
+    return workspaces
+
+
+def _resolve_file_hosts_and_paths(
+    session: Session,
+    owner: str,
+    rows: list[Any],
+    *,
+    project_owner: str | None,
+    include_unowned_projects: bool,
+) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """Resolve feed host labels to ``host_id`` and relative file paths to ``host_path``."""
+    host_labels = sorted({row.host.strip() for row in rows if row.host and row.host.strip()})
+    if not host_labels:
+        return {}, {}
+
+    from omnigent.server.task_board.overview import _normalize_session_id
+
+    ws = current_workspace_id()
+    host_rows = list(
+        session.execute(
+            select(SqlHost.host_id, SqlHost.name)
+            .where(
+                SqlHost.workspace_id == ws,
+                SqlHost.user_id == owner,
+                SqlHost.deleted_at.is_(None),
+            )
+            .order_by(SqlHost.updated_at.desc())
+        )
+    )
+    if not host_rows:
+        return {}, {}
+
+    by_id: dict[str, str] = {}
+    by_name: dict[str, str] = {}
+    by_name_cf: dict[str, str] = {}
+    owned_host_ids: set[str] = set()
+    for host_id, name in host_rows:
+        hid = str(host_id)
+        owned_host_ids.add(hid)
+        by_id[hid] = hid
+        if norm := _normalize_session_id(hid):
+            by_id.setdefault(norm, hid)
+        if name:
+            by_name.setdefault(name, hid)
+            by_name_cf.setdefault(name.strip().casefold(), hid)
+
+    host_id_by_label: dict[str, str] = {}
+    unresolved: list[str] = []
+    for label in host_labels:
+        norm_label = _normalize_session_id(label)
+        matched = (
+            by_id.get(label)
+            or (by_id.get(norm_label) if norm_label else None)
+            or by_name.get(label)
+            or by_name_cf.get(label.casefold())
+        )
+        if matched:
+            host_id_by_label[label] = matched
+        else:
+            unresolved.append(label)
+
+    if unresolved:
+        host_id_by_label.update(
+            _resolve_host_ids_via_worked_by(
+                session,
+                owner,
+                ws,
+                unresolved,
+                (rows[0].source_id, rows[0].uid),
+                owned_host_ids,
+                _normalize_session_id,
+            )
+        )
+
+    rel_parts_by_row: dict[str, list[str]] = {}
+    project_host_pairs: set[tuple[str, str]] = set()
+    raw_to_norm_project: dict[str, str] = {}
+    for row in rows:
+        label = row.host.strip() if row.host else ""
+        hid = host_id_by_label.get(label)
+        parts = _safe_relative_parts(row.path) if (hid and row.project_key) else None
+        norm_proj = _normalize_session_id(row.project_key) if parts is not None else None
+        if not (hid and parts and norm_proj):
+            continue
+        raw_to_norm_project[row.project_key] = norm_proj
+        rel_parts_by_row[row.file_id] = parts
+        project_host_pairs.add((norm_proj, hid))
+
+    if not project_host_pairs:
+        return host_id_by_label, {}
+
+    workspaces = _resolve_project_workspaces(
+        session,
+        ws,
+        project_host_pairs,
+        project_owner=project_owner,
+        include_unowned_projects=include_unowned_projects,
+    )
+    if not workspaces:
+        return host_id_by_label, {}
+
+    host_paths_by_key: dict[tuple[str, str], str] = {}
+    for row in rows:
+        parts = rel_parts_by_row.get(row.file_id)
+        label = row.host.strip() if row.host else ""
+        hid = host_id_by_label.get(label)
+        norm_proj = raw_to_norm_project.get(row.project_key)
+        workspace = workspaces.get((norm_proj, hid)) if (parts and hid and norm_proj) else None
+        if workspace and parts and hid:
+            host_paths_by_key[(row.file_id, hid)] = _join_host_path(workspace, parts)
+
+    return host_id_by_label, host_paths_by_key
+
+
+def _file_entry(
+    row: Any,
+    *,
+    host_id: str | None = None,
+    host_path: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
         "id": row.file_id,
         "source_id": row.source_id,
         "uid": row.uid,
@@ -934,9 +1228,21 @@ def _file_entry(row: Any) -> dict[str, Any]:
         "old": bool(row.old),
         "version": row.version,
     }
+    if host_id is not None:
+        entry["host_id"] = host_id
+    if host_path is not None:
+        entry["host_path"] = host_path
+    return entry
 
 
-def read_task_files(store: TaskBoardStore, owner: str, query: FileListQuery) -> dict[str, Any]:
+def read_task_files(
+    store: TaskBoardStore,
+    owner: str,
+    query: FileListQuery,
+    *,
+    project_owner: str | None = None,
+    include_unowned_projects: bool = False,
+) -> dict[str, Any]:
     """One task's files under the filters; ``within`` keeps only those in that scope's window."""
     filters = FileFilters(query.text, query.suffix, query.kind, query.since)
     window_clauses = (
@@ -979,7 +1285,20 @@ def read_task_files(store: TaskBoardStore, owner: str, query: FileListQuery) -> 
             rows.sort(key=lambda r: (r.name.lower(), r.file_id))
         else:
             rows.sort(key=lambda r: (float(r.modified), r.file_id), reverse=True)
-        return {"files": [_file_entry(row) for row in rows], "capped": capped}
+        host_id_by_label, host_paths_by_key = _resolve_file_hosts_and_paths(
+            session,
+            owner,
+            rows,
+            project_owner=project_owner,
+            include_unowned_projects=include_unowned_projects,
+        )
+        files_out: list[dict[str, Any]] = []
+        for row in rows:
+            label = row.host.strip() if row.host else ""
+            hid = host_id_by_label.get(label) if label else None
+            hpath = host_paths_by_key.get((row.file_id, hid)) if hid else None
+            files_out.append(_file_entry(row, host_id=hid, host_path=hpath))
+        return {"files": files_out, "capped": capped}
 
     return store._read("read_task_files", read)
 

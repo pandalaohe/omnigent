@@ -485,8 +485,8 @@ it("opens the former Log view as History on the Query tab without querying tasks
   expect(subTabs[0].getAttribute("aria-checked")).toBe("true");
   expect(subTabs[1].getAttribute("aria-checked")).toBe("false");
   expect(
-    screen.getByText("Nothing is loaded until you search or pick a common query."),
-  ).toBeTruthy();
+    screen.queryByText("Nothing is loaded until you search or pick a common query."),
+  ).toBeNull();
   const paths = () =>
     mocks.tasks.mock.calls.map(([path]) => new URL(path, "https://example.test").pathname);
   expect(paths().filter((p) => p === "/v1/me/tasks/search")).toHaveLength(0);

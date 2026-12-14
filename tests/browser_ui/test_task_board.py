@@ -720,6 +720,9 @@ def test_task_board_display_switch_and_source_list(
     history = page.get_by_role("region", name="History", exact=True)
     expect(
         history.get_by_text("Nothing is loaded until you search or pick a common query.")
+    ).to_have_count(0)
+    expect(
+        history.get_by_role("button", name="Done in the last 24 hours", exact=True)
     ).to_be_visible()
     assert history_searches == []
     history.get_by_role("button", name="Cancelled in the last 30 days", exact=True).click()
@@ -831,10 +834,15 @@ def test_task_board_display_switch_and_source_list(
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
             expect(
+                page.get_by_role("region", name="History", exact=True).get_by_role(
+                    "button", name="Done in the last 24 hours", exact=True
+                )
+            ).to_be_visible()
+            expect(
                 page.get_by_text(
                     "Nothing is loaded until you search or pick a common query.", exact=True
                 )
-            ).to_be_visible()
+            ).to_have_count(0)
             page.get_by_role("region", name="History", exact=True).get_by_role(
                 "radio", name="Summary", exact=True
             ).click()
@@ -1432,7 +1440,7 @@ def test_task_board_history_summary_and_query_fit(
     )
     expect(
         history.get_by_text("Nothing is loaded until you search or pick a common query.")
-    ).to_be_visible()
+    ).to_have_count(0)
     assert page.locator("main").last.evaluate(fits)
     page.screenshot(path=str(output / f"history-query-empty-{width}-{theme}.png"), full_page=True)
     history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()

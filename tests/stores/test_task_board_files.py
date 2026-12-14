@@ -16,11 +16,19 @@ from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlConversation,
+    SqlConversationMetadata,
+    SqlHost,
+    SqlProjectHostBinding,
+    SqlProjectHostEntry,
+    SqlProjectRepository,
     SqlTaskBoardFile,
     SqlTaskBoardFileCount,
     SqlTaskBoardFileSeriesCount,
+    current_workspace_id,
 )
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.enum_codecs import encode_host_status
+from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
@@ -879,3 +887,210 @@ def test_cursor_goes_stale_when_a_file_changes_kind(db_uri: str, store: TaskBoar
             ),
         )
     assert stale.value.status == 409
+
+
+def test_files_tree_omits_empty_host_entries_while_keeping_total(
+    db_uri: str, store: TaskBoardStore, project_store: SqlAlchemyProjectStore
+) -> None:
+    project = project_store.create("d" * 32, "Delta", OWNER)
+    t_with_host = _task("h1", "with-host.md", updated=_later(10))
+    t_without_host = {
+        **_task("h2", updated=_later(20)),
+        "omnigent.ai:sourceDisplay": _display("without-host.md", host=None),
+    }
+    _write(store, "src-h", t_with_host, t_without_host)
+    store.assign_source_project(OWNER, "src-h", project.id)
+
+    tree = read_files_tree(store, OWNER, project_owner=OWNER)
+    assert len(tree["projects"]) == 1
+    entry = tree["projects"][0]
+    assert entry["n"] == 2
+    assert entry["hosts"] == [{"host": "host-a", "n": 1}]
+    assert all(h["host"].strip() for h in entry["hosts"])
+
+
+def test_read_task_files_resolves_host_id_and_host_path(
+    db_uri: str, store: TaskBoardStore, project_store: SqlAlchemyProjectStore
+) -> None:
+    now = now_epoch()
+    ws = current_workspace_id()
+    project = project_store.create("e" * 32, "Epsilon", OWNER)
+    other_project = project_store.create("f" * 32, "OtherProj", "other@example.test")
+    host_posix = "11111111111111111111111111111111"
+    host_win = "22222222222222222222222222222222"
+    other_host = "33333333333333333333333333333333"
+    sid_alias = "44444444444444444444444444444444"
+    sid_other = "55555555555555555555555555555555"
+    repo_id = "66666666666666666666666666666666"
+
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            [
+                SqlHost(
+                    workspace_id=ws,
+                    host_id=host_posix,
+                    user_id=OWNER,
+                    name="Workstation Alpha",
+                    status=encode_host_status("online"),
+                    created_at=int(now),
+                    updated_at=int(now),
+                ),
+                SqlHost(
+                    workspace_id=ws,
+                    host_id=host_win,
+                    user_id=OWNER,
+                    name="WinBox",
+                    status=encode_host_status("online"),
+                    created_at=int(now),
+                    updated_at=int(now),
+                ),
+                SqlHost(
+                    workspace_id=ws,
+                    host_id=other_host,
+                    user_id="other@example.test",
+                    name="AlienHost",
+                    status=encode_host_status("online"),
+                    created_at=int(now),
+                    updated_at=int(now),
+                ),
+                SqlConversation(
+                    id=sid_alias,
+                    root_conversation_id=sid_alias,
+                    title="Alias worker",
+                    agent_id="77777777777777777777777777777777",
+                    created_at=int(now) - 60,
+                    updated_at=int(now),
+                ),
+                SqlConversationMetadata(
+                    id=sid_alias,
+                    host_id=host_posix,
+                    workspace="/opt/work/project-a",
+                ),
+                SqlConversation(
+                    id=sid_other,
+                    root_conversation_id=sid_other,
+                    title="Other user worker",
+                    agent_id="77777777777777777777777777777777",
+                    created_at=int(now) - 60,
+                    updated_at=int(now),
+                ),
+                SqlConversationMetadata(
+                    id=sid_other,
+                    host_id=other_host,
+                    workspace="/opt/work/secret",
+                ),
+                SqlProjectHostEntry(
+                    workspace_id=ws,
+                    project_id=project.id,
+                    host_id=host_posix,
+                    workspace="/opt/work/project-a/",
+                    created_at=int(now),
+                ),
+                SqlProjectRepository(
+                    workspace_id=ws,
+                    id=repo_id,
+                    project_id=project.id,
+                    name="repo-win",
+                    role="code",
+                    canonical_remote="git@example.test:org/repo.git",
+                    default_branch="main",
+                    created_at=int(now),
+                ),
+                SqlProjectHostBinding(
+                    workspace_id=ws,
+                    id="88888888888888888888888888888888",
+                    project_id=project.id,
+                    host_id=host_win,
+                    name="secondary",
+                    is_primary=False,
+                    repository_id=repo_id,
+                    workspace=r"C:\work\wrong-binding",
+                    enabled=True,
+                    revision=1,
+                    created_at=int(now),
+                ),
+                SqlProjectHostBinding(
+                    workspace_id=ws,
+                    id="99999999999999999999999999999999",
+                    project_id=project.id,
+                    host_id=host_win,
+                    name="primary",
+                    is_primary=True,
+                    repository_id=repo_id,
+                    workspace=r"C:\work\project-a",
+                    enabled=True,
+                    revision=1,
+                    created_at=int(now) + 1,
+                ),
+                SqlProjectHostEntry(
+                    workspace_id=ws,
+                    project_id=other_project.id,
+                    host_id=host_posix,
+                    workspace="/opt/work/other-owner",
+                    created_at=int(now),
+                ),
+            ]
+        )
+
+    # Task t-alias ran under short code "WS-A" on sid_alias (another task carries workedBy too).
+    _write(
+        store,
+        "eps",
+        {
+            **_task("t-worked", updated=_later(5)),
+            "omnigent.ai:workedBy": [{"session": sid_alias, "host": "WS-A", "from": _later(5)}],
+        },
+        {
+            **_task("t-files", updated=_later(10)),
+            "omnigent.ai:workedBy": [{"session": sid_other, "host": "ALIEN", "from": _later(10)}],
+            "omnigent.ai:files": [
+                {"path": "docs/report.md", "host": "WS-A", "modified": _later(10)},
+                {"path": "docs/win_notes.md", "host": "winbox", "modified": _later(9)},
+                {"path": "../escape.md", "host": "Workstation Alpha", "modified": _later(8)},
+                {"path": "/opt/work/abs.md", "host": "Workstation Alpha", "modified": _later(7)},
+                {"path": "docs/stolen.md", "host": "ALIEN", "modified": _later(6)},
+            ],
+        },
+    )
+    store.assign_source_project(OWNER, "eps", project.id)
+
+    listed = read_task_files(
+        store,
+        OWNER,
+        FileListQuery(source_id="eps", uid="t-files", order="name"),
+        project_owner=OWNER,
+    )["files"]
+    by_name = {f["name"]: f for f in listed}
+
+    assert by_name["report.md"]["host_id"] == host_posix
+    assert by_name["report.md"]["host_path"] == "/opt/work/project-a/docs/report.md"
+    assert by_name["win_notes.md"]["host_id"] == host_win
+    assert by_name["win_notes.md"]["host_path"] == r"C:\work\project-a\docs\win_notes.md"
+    assert by_name["escape.md"]["host_id"] == host_posix
+    assert "host_path" not in by_name["escape.md"]
+    assert by_name["abs.md"]["host_id"] == host_posix
+    assert "host_path" not in by_name["abs.md"]
+    assert "host_id" not in by_name["stolen.md"]
+    assert "host_path" not in by_name["stolen.md"]
+
+    # Another owner's project workspace must not resolve even if host_id matches.
+    _write(
+        store,
+        "other-src",
+        {
+            **_task("t-other-proj", updated=_later(12)),
+            "omnigent.ai:files": [
+                {"path": "docs/item.md", "host": "Workstation Alpha", "modified": _later(12)}
+            ],
+        },
+    )
+    store.assign_source_project(OWNER, "other-src", other_project.id)
+    other_listed = read_task_files(
+        store,
+        OWNER,
+        FileListQuery(source_id="other-src", uid="t-other-proj"),
+        project_owner=OWNER,
+    )["files"]
+    assert other_listed[0]["host_id"] == host_posix
+    assert "host_path" not in other_listed[0]

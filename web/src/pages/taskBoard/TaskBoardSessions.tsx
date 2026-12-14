@@ -1426,9 +1426,6 @@ export function TaskBoardSessions({
       {details.some((detail) => detail.isError) && (
         <p role="status">{t("sessions.detailsFailed")}</p>
       )}
-      <p className="tb-s2-foot-hint">
-        {t(modern ? "sessions.livenessScopeHint" : "sessions.scopeHint")}
-      </p>
     </section>
   );
 }

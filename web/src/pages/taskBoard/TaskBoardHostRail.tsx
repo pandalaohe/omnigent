@@ -349,15 +349,7 @@ export function TaskBoardHostRail({
               ? t("overview.rail.hostsFold")
               : t("overview.rail.hostsMore", { count: foldedHosts.length })
           }
-          detail={
-            open === "hosts"
-              ? usageShown
-                ? t("overview.rail.usageReturns")
-                : ""
-              : [foldedHostsSummary(foldedHosts), usageShown && t("overview.rail.usageStepsAside")]
-                  .filter(Boolean)
-                  .join(" · ")
-          }
+          detail={open === "hosts" ? "" : foldedHostsSummary(foldedHosts)}
           onToggle={() => toggle("hosts")}
         />
       )}
@@ -380,12 +372,8 @@ export function TaskBoardHostRail({
           </button>
         )}
       </div>
-      {readable.length > 0 && (
-        <p className="tb-ov-usage-hint">
-          {ordering
-            ? t("overview.rail.usageOrderHint")
-            : t("overview.rail.usageHint", { warm: preferences.watch, hot: 90 })}
-        </p>
+      {readable.length > 0 && ordering && (
+        <p className="tb-ov-usage-hint">{t("overview.rail.usageOrderHint")}</p>
       )}
       {shownUsage.length > 0 && (
         <ul className="tb-ov-usage-list">
@@ -433,9 +421,7 @@ export function TaskBoardHostRail({
           }
           detail={
             open === "usage"
-              ? hosts.length
-                ? t("overview.rail.hostsReturn")
-                : ""
+              ? ""
               : [
                   t("overview.rail.usageHighest", {
                     percent: formatNumber(
@@ -447,7 +433,6 @@ export function TaskBoardHostRail({
                   }),
                   unreadable.length &&
                     t("overview.rail.usageNoReading", { count: unreadable.length }),
-                  hosts.length && t("overview.rail.hostsStepAside"),
                 ]
                   .filter(Boolean)
                   .join(" · ")

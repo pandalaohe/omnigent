@@ -26,6 +26,7 @@ import { toast } from "sonner";
 import { useLocation } from "@/lib/routing";
 import { isFramePath } from "@/lib/boardFrame";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { getCurrentUserId } from "@/lib/identity";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
@@ -95,6 +96,7 @@ import {
   TaskBoardOverviewWaitDrawer,
   TaskBoardUnattendedList,
   unattendedTaskRevision,
+  type MovingListProps,
 } from "./TaskBoardOverview";
 import {
   TaskBoardStoppedList,
@@ -102,6 +104,7 @@ import {
   type StoppedListProps,
 } from "./TaskBoardStopped";
 import {
+  isMovingState,
   isStoppedState,
   sessionActivityState,
   useSessionHoldClock,
@@ -370,6 +373,24 @@ function TaskBoardContent({
     return rows;
   }, [sessions, stoppedById]);
   const sessionActions = useBoardSessionActions(actionRows);
+  const viewerId = getCurrentUserId();
+  const movingRows = useMemo(() => {
+    const offlineHosts = new Set(
+      (system.data?.hosts ?? []).filter((h) => h.state === "offline").map((h) => h.host_id),
+    );
+    const items = sessions.filter((row) => {
+      if (row.owner != null && row.owner !== viewerId) return false;
+      const state = sessionActivityState(row, activityNow);
+      if (state) return isMovingState(state);
+      const hid = row.effective_host_id ?? row.host_id;
+      const hostOnline =
+        (row.hostObservation?.hostOnline ?? row.host_online) !== false &&
+        (!hid || !offlineHosts.has(hid));
+      return !row.archived && row.status !== "archived" && row.status === "running" && hostOnline;
+    });
+    items.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
+    return items;
+  }, [sessions, system.data?.hosts, viewerId, activityNow]);
   const scheduledTasks = schedule.data?.scheduled_tasks ?? EMPTY_SCHEDULES;
 
   const sidePanelTasks = useMemo(() => {
@@ -624,6 +645,16 @@ function TaskBoardContent({
     switchTab("sessions");
   }
 
+  const overviewProjectNames = useMemo(
+    () => new Map((overviewQuery.data?.projects ?? []).map(({ key, name }) => [key, name ?? key])),
+    [overviewQuery.data?.projects],
+  );
+  const overviewHostNames = useMemo(
+    () =>
+      new Map((system.data?.hosts ?? []).map(({ host_id, name }) => [host_id, name || host_id])),
+    [system.data?.hosts],
+  );
+
   const stoppedList: StoppedListProps = {
     rows: stoppedRows,
     count: sessionCounts?.stopped ?? 0,
@@ -635,16 +666,44 @@ function TaskBoardContent({
     loadingMore: stoppedQuery.isFetchingNextPage,
     actions: sessionActions,
     askPrefixes: preferences.askPrefixes,
-    projectNames: new Map(
-      (overviewQuery.data?.projects ?? []).map(({ key, name }) => [key, name ?? key]),
-    ),
-    hostNames: new Map(
-      (system.data?.hosts ?? []).map(({ host_id, name }) => [host_id, name || host_id]),
-    ),
+    projectNames: overviewProjectNames,
+    hostNames: overviewHostNames,
     onSelectTask: openTaskRefInPanel,
     onSelectSession: openSessionInPanel,
     onOpenSessions: () => openSessionScope("stop"),
   };
+
+  const movingCounts = sessionCounts?.moving;
+  const movingList: MovingListProps = {
+    rows: movingRows,
+    count: movingCounts
+      ? movingCounts.running + movingCounts.background + movingCounts.timer
+      : (mergedOverview?.runningSessionCount ?? movingRows.length),
+    loading: sessionsQuery.isPending && sessions.length === 0,
+    failed: sessionsQuery.isError && sessions.length === 0,
+    retry: () => void sessionsQuery.refetch(),
+    now: activityNow,
+    projectNames: overviewProjectNames,
+    hostNames: overviewHostNames,
+    onSelectTask: openTaskRefInPanel,
+    onSelectSession: openSessionInPanel,
+    onOpenSessions: () => openSessionScope("move"),
+  };
+
+  const renderUnattendedActions = (task: OverviewTaskItem) => (
+    <>
+      <button className="tb-ov-btn" type="button" onClick={() => void markReportedTask(task, true)}>
+        {t("stopped.shelveTask")}
+      </button>
+      <button
+        className="tb-ov-btn"
+        type="button"
+        onClick={() => void markReportedTask(task, false)}
+      >
+        {t("stopped.closeTask")}
+      </button>
+    </>
+  );
 
   const openTimelinePage = useCallback(
     (project: string | null, series?: string | null) =>
@@ -903,9 +962,11 @@ function TaskBoardContent({
             hostsFailed={system.isError}
             onRetryHosts={() => void system.refetch()}
             stopped={stoppedList}
+            movingList={movingList}
+            unattendedTasks={visibleUnattended}
+            renderUnattendedActions={renderUnattendedActions}
             hiddenUnattended={unattended.length - visibleUnattended.length}
             onOpenMoving={() => openSessionScope("move")}
-            onOpenStalled={() => sidePanel.open("overview:unattended")}
             updatePreferences={updatePreferences}
             saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
@@ -1066,24 +1127,7 @@ function TaskBoardContent({
               onSelectTask={({ source, uid }) =>
                 sidePanel.openNested(JSON.stringify([source, uid]))
               }
-              renderActions={(task) => (
-                <>
-                  <button
-                    className="tb-ov-btn"
-                    type="button"
-                    onClick={() => void markReportedTask(task, true)}
-                  >
-                    {t("stopped.shelveTask")}
-                  </button>
-                  <button
-                    className="tb-ov-btn"
-                    type="button"
-                    onClick={() => void markReportedTask(task, false)}
-                  >
-                    {t("stopped.closeTask")}
-                  </button>
-                </>
-              )}
+              renderActions={renderUnattendedActions}
             />
           ) : overviewWaitKind && mergedOverview ? (
             <TaskBoardOverviewWaitDrawer
