@@ -97,3 +97,24 @@ def test_provider_route_resolves_model_prefix_and_config_default() -> None:
             "agent",
             "ep-0123456789ab",
         ]
+
+
+def test_custom_antigravity_acp_capability_resolves_launcher_route() -> None:
+    from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
+    from omnigent.server.session_choice import provider_route
+    from omnigent.usage.routes import HarnessRoutes, read_host_routes
+
+    host_routes = read_host_routes({"ag-acp": True})
+    assert host_routes == {"antigravity": HarnessRoutes(launcher=True)}
+    caps = (f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}acp:custom-ag",)
+    assert json.loads(
+        provider_route(
+            "host",
+            "agent",
+            None,
+            product="custom-ag",
+            host_routes=host_routes,
+            harness="acp:custom-ag",
+            host_capabilities=caps,
+        )
+    ) == ["host", "agent", "launcher"]

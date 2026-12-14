@@ -251,11 +251,15 @@ def _session_provider_route(
         product=identity.product,
         groups=groups,
         host_routes=reports,
-        harness=_resolve_harness_impl(
-            session,
-            agent_store=getattr(app.state, "agent_store", None),
-            agent_cache=getattr(app.state, "agent_cache", None),
-            preserve_acp_namespace=True,
+        harness=(
+            _resolve_harness_impl(
+                session,
+                agent_store=getattr(app.state, "agent_store", None),
+                agent_cache=getattr(app.state, "agent_cache", None),
+                preserve_acp_namespace=True,
+            )
+            if hasattr(session, "harness_override") and hasattr(session, "agent_id")
+            else None
         ),
         host_capabilities=getattr(connection.hello, "capabilities", ()) if connection else (),
     )
@@ -740,20 +744,58 @@ def _route_snapshot_store(app):
 
 
 def _reported_route(app: Any, owner: str, route: str) -> bool:
+    from omnigent.runner.routing import routing_host_id
     from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_collab import collab_owner_for
 
     try:
-        host, _, provider = json.loads(route)
+        host, agent, provider = json.loads(route)
     except (ValueError, TypeError):
         return False
     registry = getattr(app.state, "host_registry", None)
     connection = registry.get(host) if registry is not None and isinstance(host, str) else None
-    if connection is None or (connection.owner or RESERVED_USER_LOCAL) != owner:
+    if connection is not None and (connection.owner or RESERVED_USER_LOCAL) == owner:
+        if any(
+            provider in report.providers.values() or (provider == "launcher" and report.launcher)
+            for report in getattr(connection.hello, "routes", {}).values()
+        ):
+            return True
+    conversations = getattr(app.state, "conversation_store", None)
+    list_convs = getattr(conversations, "list_conversations", None)
+    if conversations is None or not callable(list_convs) or not isinstance(host, str):
         return False
-    return any(
-        provider in report.providers.values() or (provider == "launcher" and report.launcher)
-        for report in getattr(connection.hello, "routes", {}).values()
-    )
+    permission_store = getattr(app.state, "permission_store", None)
+    cursor: str | None = None
+    while True:
+        page: Any = list_convs(
+            limit=200,
+            after=cursor,
+            kind=None,
+            host_id=host,
+            include_archived=False,
+        )
+        items: Any = getattr(page, "items", None)
+        if items is None:
+            items = page
+        if not isinstance(items, (list, tuple)):
+            break
+        for conv in items:
+            if collab_owner_for(conv, conversations, permission_store) != owner:
+                continue
+            record = choice_record(conv)
+            if record is not None and record.get("poolRoute") == route:
+                return True
+            if (
+                conv.agent_id == agent
+                and _launched_endpoint(conv) == provider
+                and routing_host_id(conv, conversations) == host
+            ):
+                return True
+        next_cursor = getattr(page, "next_cursor", None)
+        if not isinstance(next_cursor, str) or not next_cursor:
+            break
+        cursor = next_cursor
+    return False
 
 
 def _hydrate_route_holds(
@@ -1015,7 +1057,9 @@ async def record_quota_exhaustion(
             ),
             last_success_at=previous.last_success_at if previous else None,
         )
-        if not await asyncio.to_thread(state.route_holds.record, owner, hold, store):
+        if not await asyncio.to_thread(
+            state.route_holds.record, owner, hold, store, attempt_started_at=started_at
+        ):
             return
         if attempt is not None and attempt.pool and reason is not None:
             state.refusals[(owner, attempt.pool, route)] = ProviderRefusal(
@@ -1159,7 +1203,13 @@ async def record_provider_recovery(
         healthy = RouteHold(
             route=attempt.route, observed_at=now, last_success_at=attempt.started_at
         )
-        await asyncio.to_thread(state.route_holds.record, owner, healthy, store)
+        await asyncio.to_thread(
+            state.route_holds.record,
+            owner,
+            healthy,
+            store,
+            attempt_started_at=attempt.started_at,
+        )
         if attempt.pool:
             key = (owner, attempt.pool, attempt.route)
             state.provider_recoveries[key] = attempt.started_at

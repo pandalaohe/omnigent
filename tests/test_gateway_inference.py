@@ -492,6 +492,26 @@ def test_launch_base_url_can_defer_named_provider_to_private_config(
         codex_native_app_server.native_codex_launched_endpoint(inherited, private_home) == expected
     )
 
+    profile_home = tmp_path / "profile-private"
+    profile_home.mkdir()
+    _write_codex_config(
+        profile_home,
+        'model_provider = "top_relay"\n'
+        'profile = "work"\n'
+        '[profiles.work]\nmodel_provider = "profile_relay"\n'
+        '[model_providers.top_relay]\nbase_url = "https://top.example.test/v1"\n'
+        '[model_providers.profile_relay]\nbase_url = "https://profile.example.test/v1"\n',
+    )
+    assert codex_native_app_server.native_codex_launched_endpoint(
+        inherited, profile_home
+    ) == endpoint_id("https://profile.example.test/v1")
+    explicit = NativeCodexLaunch(
+        config_overrides=['model_provider="top_relay"'], model=None, profile=None
+    )
+    assert codex_native_app_server.native_codex_launched_endpoint(
+        explicit, profile_home
+    ) == endpoint_id("https://top.example.test/v1")
+
 
 def test_codex_not_gateway_backed_for_non_codex_gateway_path(
     monkeypatch: pytest.MonkeyPatch,

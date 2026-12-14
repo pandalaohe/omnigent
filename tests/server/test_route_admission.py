@@ -90,3 +90,69 @@ async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch,
     await registry.admit_launch(connection, winner, retry_same_launch=True)
     with pytest.raises(HTTPException):
         await registry.admit_launch(connection, winner)
+
+
+@pytest.mark.asyncio
+async def test_multi_replica_hold_and_recovery_prevent_stale_overwrite(
+    db_uri, monkeypatch
+) -> None:
+    from omnigent.server.session_choice_runtime import (
+        record_provider_recovery,
+        record_quota_exhaustion,
+    )
+
+    now = [1_800_000_000.0]
+    owner = RESERVED_USER_LOCAL
+    host = "example-host"
+    agent = "example-agent"
+    route = provider_route(host, agent, None)
+    store_a = UsageSnapshotStore(db_uri)
+    store_b = UsageSnapshotStore(db_uri)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.time", SimpleNamespace(time=lambda: now[0])
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda app, session: RunningIdentity(session.id, agent, host, None),
+    )
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+
+    def make_app(store: UsageSnapshotStore):
+        return SimpleNamespace(
+            state=SimpleNamespace(
+                agent_quota_service=SimpleNamespace(snapshot_store=store),
+                conversation_store=SimpleNamespace(),
+                permission_store=None,
+                child_cap_locks=ChildCapLocks(),
+            )
+        )
+
+    app_a = make_app(store_a)
+    app_b = make_app(store_b)
+    sess_old = Conversation(
+        id="conv_old", root_conversation_id="conv_old", created_at=0, updated_at=0, agent_id=agent
+    )
+    sess_new = Conversation(
+        id="conv_new", root_conversation_id="conv_new", created_at=0, updated_at=0, agent_id=agent
+    )
+    old_receipt = {"from_runner": True, "response_id": "turn-old", "input_generation": 1}
+    new_receipt = {"from_runner": True, "response_id": "turn-new", "input_generation": 1}
+
+    await record_provider_recovery(app_b, sess_old, started=True, **old_receipt)
+    now[0] += 10
+    await record_provider_recovery(app_a, sess_new, started=True, **new_receipt)
+    # Hydrate replica B before replica A recovers so B holds a stale cache entry.
+    state_for(app_b).route_holds.hydrate(owner, store_b, now[0])
+    now[0] += 10
+    await record_provider_recovery(app_a, sess_new, **new_receipt)
+
+    # Replica B's delayed failure from an older attempt must not overwrite A's recovery.
+    await record_quota_exhaustion(
+        app_b, sess_old, "Error: quota reached, resets in 2h", actor=None, **old_receipt
+    )
+    state_for(app_b).route_holds.hydrate(owner, store_b, now[0])
+    reloaded = state_for(app_b).route_holds.get(owner, route)
+    assert reloaded is not None
+    assert reloaded.status(now[0]) == "usable"
+    readings_b = state_for(app_b).quota_readings(owner, {}, now[0])
+    assert "shared" not in readings_b.for_routes((route,), "shared")

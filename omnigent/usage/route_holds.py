@@ -65,7 +65,7 @@ class RouteHolds:
         self._lock = threading.Lock()
         self._hydrated: set[str] = set()
         self._holds: dict[str, dict[str, RouteHold]] = {}
-        self._expired: dict[str, list[str]] = {}
+        self._expired: dict[str, set[str]] = {}
         self._next_sweep: dict[str, float] = {}
 
     def hydrate(
@@ -80,22 +80,21 @@ class RouteHolds:
         if store is None:
             return
         with self._lock:
-            if owner not in self._hydrated:
-                self._load(owner, store, now, visible)
+            self._load(owner, store, now, visible)
             if prune:
                 if now >= self._next_sweep.get(owner, 0):
                     self._next_sweep[owner] = now + _RETENTION_SWEEP
                     owner_holds = self._holds.get(owner, {})
                     for route, hold in tuple(owner_holds.items()):
                         if self._expired_at(hold, now, visible):
-                            self._expired.setdefault(owner, []).append(hold.storage_key())
+                            self._expired.setdefault(owner, set()).add(hold.storage_key())
                             del owner_holds[route]
-                for key in self._expired.pop(owner, []):
+                for key in tuple(self._expired.pop(owner, ())):
                     try:
                         store.delete(owner, key)
                     except Exception:
                         _logger.warning("Could not prune an expired route hold", exc_info=True)
-                        self._expired.setdefault(owner, []).append(key)
+                        self._expired.setdefault(owner, set()).add(key)
 
     @staticmethod
     def _expired_at(hold: RouteHold, now: float, visible: Callable[[str], bool] | None) -> bool:
@@ -114,11 +113,11 @@ class RouteHolds:
         visible: Callable[[str], bool] | None,
     ) -> None:
         try:
-            rows = store.read(owner)
+            rows = store.read(owner, prefix=_PREFIX)
         except Exception:
             _logger.warning("Could not hydrate usage route holds", exc_info=True)
             return
-        owner_holds = self._holds.setdefault(owner, {})
+        loaded: dict[str, RouteHold] = {}
         for key, payload in rows.items():
             if not key.startswith(_PREFIX):
                 continue
@@ -126,12 +125,13 @@ class RouteHolds:
                 hold = RouteHold.model_validate(payload)
             except ValidationError:
                 continue
-            if key != hold.storage_key() or hold.route in owner_holds:
+            if key != hold.storage_key() or hold.route in loaded:
                 continue
             if self._expired_at(hold, now, visible):
-                self._expired.setdefault(owner, []).append(key)
+                self._expired.setdefault(owner, set()).add(key)
                 continue
-            owner_holds[hold.route] = hold
+            loaded[hold.route] = hold
+        self._holds[owner] = loaded
         self._hydrated.add(owner)
 
     def get(self, owner: str, route: str) -> RouteHold | None:
@@ -142,19 +142,93 @@ class RouteHolds:
         with self._lock:
             return bool(self._holds.get(owner))
 
-    def record(self, owner: str, hold: RouteHold, store: UsageSnapshotStore | None) -> bool:
+    @staticmethod
+    def _merge_hold(
+        previous: RouteHold | None,
+        incoming: RouteHold,
+        *,
+        attempt_started_at: float | None = None,
+    ) -> RouteHold | None:
+        if incoming.state is None and incoming.last_success_at is not None:
+            started = (
+                attempt_started_at if attempt_started_at is not None else incoming.last_success_at
+            )
+            if previous is not None and (
+                (previous.state is not None and started <= previous.observed_at)
+                or (previous.last_success_at is not None and started <= previous.last_success_at)
+            ):
+                return None
+            return incoming
+        if (
+            attempt_started_at is not None
+            and previous is not None
+            and previous.last_success_at is not None
+            and attempt_started_at <= previous.last_success_at
+        ):
+            return None
+        if (
+            previous is not None
+            and previous.active(incoming.observed_at)
+            and previous.state == "stopped"
+            and incoming.state != "stopped"
+        ):
+            return None
+        until = incoming.until
+        if (
+            previous is not None
+            and previous.active(incoming.observed_at)
+            and previous.until is not None
+            and incoming.state != "stopped"
+        ):
+            until = max(previous.until, until or 0)
+        last_success_at = previous.last_success_at if previous else incoming.last_success_at
+        return incoming.model_copy(
+            update={
+                "until": until,
+                "last_success_at": last_success_at,
+            }
+        )
+
+    def record(
+        self,
+        owner: str,
+        hold: RouteHold,
+        store: UsageSnapshotStore | None,
+        *,
+        attempt_started_at: float | None = None,
+    ) -> bool:
+        def merge_payload(existing_payload: dict | None) -> dict | None:
+            existing = (
+                RouteHold.model_validate(existing_payload)
+                if existing_payload is not None
+                else None
+            )
+            merged = self._merge_hold(existing, hold, attempt_started_at=attempt_started_at)
+            return merged.model_dump() if merged is not None else None
+
         with self._lock:
+            owner_holds = self._holds.setdefault(owner, {})
             if store is not None:
                 key = hold.storage_key()
                 try:
-                    store.write(owner, key, hold.model_dump())
+                    stored_payload, changed = store.upsert(owner, key, merge_payload)
                 except Exception:
                     _logger.warning("Could not persist a usage route hold", exc_info=True)
                     return False
-                if key in (expired := self._expired.get(owner, [])):
-                    expired.remove(key)
-            self._holds.setdefault(owner, {})[hold.route] = hold
-        return True
+                if stored_payload is not None:
+                    owner_holds[hold.route] = RouteHold.model_validate(stored_payload)
+                if not changed:
+                    return False
+                if key in (expired := self._expired.get(owner, set())):
+                    expired.discard(key)
+                return True
+            merged = self._merge_hold(
+                owner_holds.get(hold.route), hold, attempt_started_at=attempt_started_at
+            )
+            if merged is None:
+                return False
+            owner_holds[hold.route] = merged
+            return True
 
     def claim_probe(
         self, owner: str, route: str, store: UsageSnapshotStore | None, now: float
