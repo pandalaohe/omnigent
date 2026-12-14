@@ -19,6 +19,7 @@ from sqlalchemy import ColumnElement, Table, and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 # Ensure every model module registers its tables on the declarative bases.
+from omnigent.db import discussion_models as _discussion_models  # noqa: F401
 from omnigent.db import subagent_retry as _subagent_retry  # noqa: F401
 from omnigent.db.db_models import (
     ConversationBase,
@@ -208,6 +209,52 @@ SESSION_TABLES: dict[str, TableRule] = {
         disposition="owned",
         base="omnigent",
     ),
+    # ── OmnigentBase (discussions — starter-owned + focus/release stays) ─
+    "discussions": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_seats": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_wakes": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_contributions": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_evidence": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_asks": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_late_submissions": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_active_starters": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
+    "discussion_active_seats": TableRule(
+        selectors=("session_id",),
+        disposition="owned",
+        base="omnigent",
+    ),
     # ── OmnigentBase (reference — may point at a cold session) ────────────
     "annotation_receivers": TableRule(
         selectors=("session_id",),
@@ -297,6 +344,12 @@ SESSION_TABLES: dict[str, TableRule] = {
     "usage_pricing_defaults": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_pricing_cards": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_quota_closings": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    # Discussion release obligations and held inputs must remain intact across archive
+    # or deletion until focus_state reaches "open" and ordered replay finishes.
+    "discussion_held_inputs": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "discussion_release_obligations": TableRule(
+        selectors=(), disposition="stays", base="omnigent"
+    ),
 }
 
 NOT_SESSION_SCOPED: frozenset[str] = frozenset(
