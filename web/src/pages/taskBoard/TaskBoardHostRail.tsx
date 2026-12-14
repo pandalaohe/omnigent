@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useBoardTabState } from "./taskBoardTabState";
 import { ChevronDownIcon, GaugeIcon, ServerIcon } from "lucide-react";
+import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { hostLabel } from "./boardTags";
@@ -14,6 +15,7 @@ import {
   quotaReading,
   quotaUnreadable,
   quotaWindows,
+  railEligibleAccounts,
   resetLabel,
   windowLabel,
 } from "./TaskBoardQuota";
@@ -277,16 +279,22 @@ export function TaskBoardHostRail({
   onRetryHosts: () => void;
 }) {
   const [column, setColumn] = useBoardTabState<RailColumn>("overview.rail", "none");
+  const [unreadableOpen, setUnreadableOpen] = useBoardTabState(
+    "overview.rail.unreadableOpen",
+    false,
+  );
   const [ordering, setOrdering] = useState(false);
   const hostToggle = useRef<HTMLButtonElement>(null);
   const usageToggle = useRef<HTMLButtonElement>(null);
   const toggled = useRef<RailColumn | null>(null);
-  // No usage service, no account set up, or nothing read yet: no block at all.
-  const usageShown = accounts.length > 0;
+  const usageBoard = useUsageContextPreferences().board;
+  const eligibleAccounts = railEligibleAccounts(accounts, usageBoard);
+  // No usage service, no eligible account set up, or nothing left after Usage board hides: no block at all.
+  const usageShown = eligibleAccounts.length > 0;
   const sorted = railHosts(hosts, preferences.hostAliases);
   const foldedHosts = hostsFailed ? [] : sorted.slice(RAIL_HOSTS);
-  const readable = quotaAccounts(accounts, preferences.quotaOrder);
-  const unreadable = quotaUnreadable(accounts, readable);
+  const readable = quotaAccounts(eligibleAccounts, preferences.quotaOrder);
+  const unreadable = quotaUnreadable(eligibleAccounts, readable);
   const foldedUsage = readable.slice(RAIL_USAGE);
   // A refresh can take away the fold that opened a section; the column then folds back.
   const available =
@@ -349,15 +357,7 @@ export function TaskBoardHostRail({
               ? t("overview.rail.hostsFold")
               : t("overview.rail.hostsMore", { count: foldedHosts.length })
           }
-          detail={
-            open === "hosts"
-              ? usageShown
-                ? t("overview.rail.usageReturns")
-                : ""
-              : [foldedHostsSummary(foldedHosts), usageShown && t("overview.rail.usageStepsAside")]
-                  .filter(Boolean)
-                  .join(" · ")
-          }
+          detail={open === "hosts" ? "" : foldedHostsSummary(foldedHosts)}
           onToggle={() => toggle("hosts")}
         />
       )}
@@ -380,12 +380,8 @@ export function TaskBoardHostRail({
           </button>
         )}
       </div>
-      {readable.length > 0 && (
-        <p className="tb-ov-usage-hint">
-          {ordering
-            ? t("overview.rail.usageOrderHint")
-            : t("overview.rail.usageHint", { warm: preferences.watch, hot: 90 })}
-        </p>
+      {readable.length > 0 && ordering && (
+        <p className="tb-ov-usage-hint">{t("overview.rail.usageOrderHint")}</p>
       )}
       {shownUsage.length > 0 && (
         <ul className="tb-ov-usage-list">
@@ -413,14 +409,25 @@ export function TaskBoardHostRail({
           {t("display.storage.failed")}
         </p>
       )}
-      {unreadable.length > 0 && (allUsage || !foldedUsage.length) && (
-        <p className="tb-ov-usage-off">
-          {t("overview.rail.usageUnreadable", {
-            accounts: unreadable
-              .map(({ account, reason }) => `${account.display_name} (${reason})`)
-              .join(", "),
-          })}
-        </p>
+      {unreadable.length > 0 && (
+        <div className="tb-ov-usage-off">
+          <button
+            type="button"
+            className="tb-ov-usage-off-toggle"
+            aria-expanded={unreadableOpen}
+            onClick={() => setUnreadableOpen((value) => !value)}
+          >
+            <span>{t("overview.rail.usageNoReadingFold", { count: unreadable.length })}</span>
+            <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          </button>
+          {unreadableOpen && (
+            <div className="tb-ov-usage-off-names">
+              {unreadable.map((account) => (
+                <span key={account.id}>{account.display_name}</span>
+              ))}
+            </div>
+          )}
+        </div>
       )}
       {!ordering && foldedUsage.length > 0 && (
         <RailToggle
@@ -433,9 +440,7 @@ export function TaskBoardHostRail({
           }
           detail={
             open === "usage"
-              ? hosts.length
-                ? t("overview.rail.hostsReturn")
-                : ""
+              ? ""
               : [
                   t("overview.rail.usageHighest", {
                     percent: formatNumber(
@@ -447,7 +452,6 @@ export function TaskBoardHostRail({
                   }),
                   unreadable.length &&
                     t("overview.rail.usageNoReading", { count: unreadable.length }),
-                  hosts.length && t("overview.rail.hostsStepAside"),
                 ]
                   .filter(Boolean)
                   .join(" · ")

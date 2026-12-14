@@ -175,6 +175,34 @@
   background: var(--card);
   text-align: left;
   overflow: hidden;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.tb-ov-kpi:hover {
+  background: color-mix(in srgb, var(--accent) 45%, var(--card));
+}
+
+.tb-ov-kpi.is-active {
+  box-shadow: 0 1px 0 0 color-mix(in srgb, var(--foreground) 6%, transparent);
+}
+
+.tb-ov-kpi.tone-stop.is-active {
+  border-color: color-mix(in srgb, var(--muted-foreground) 55%, var(--border));
+  background: color-mix(in srgb, var(--secondary) 55%, var(--card));
+}
+
+.tb-ov-kpi.tone-run.is-active {
+  border-color: color-mix(in srgb, var(--tb-line-0, #2563eb) 55%, var(--border));
+  background: color-mix(in srgb, var(--tb-line-0, #2563eb) 9%, var(--card));
+}
+
+.tb-ov-kpi.tone-stall.is-active {
+  border-color: color-mix(in srgb, var(--destructive, #b91c1c) 55%, var(--border));
+  background: color-mix(in srgb, var(--destructive, #b91c1c) 9%, var(--card));
 }
 
 .tb-ov-kpi::before {
@@ -247,6 +275,10 @@
 
 .tb-stopped-icon {
   color: var(--muted-foreground);
+}
+
+.tb-stopped-icon.tb-moving-icon {
+  color: var(--tb-line-0, #2563eb);
 }
 
 .tb-stopped-icon[data-failed="true"] {
@@ -1265,6 +1297,50 @@
   margin: 8px 0 0;
   font-size: 11.5px;
   color: var(--muted-foreground);
+}
+
+.tb-ov-usage-off-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tb-ov-usage-off-toggle:hover {
+  color: var(--foreground);
+  border-color: color-mix(in srgb, var(--foreground) 25%, var(--border));
+}
+
+.tb-ov-usage-off-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.tb-ov-usage-off-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.tb-ov-usage-off-names > span {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
+  color: var(--foreground);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
 }
 
 .tb-quota-move {

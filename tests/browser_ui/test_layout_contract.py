@@ -657,7 +657,19 @@ def test_task_board_status_and_detail_layout(
     expect(detail).to_have_count(0)
     expect(stopped_chip).to_be_focused()
 
-    overview_region.get_by_role("button", name=re.compile(r"^Moving 0")).click()
+    unattended_tile = overview_region.get_by_role("button", name=re.compile(r"^Nobody working "))
+    unattended_tile.click()
+    expect(unattended_tile).to_have_attribute("aria-pressed", "true")
+    expect(overview_region.get_by_role("region", name="Nobody working")).to_be_visible()
+    expect(page.get_by_role("complementary", name="Selected item details")).to_have_count(0)
+
+    moving_tile = overview_region.get_by_role("button", name=re.compile(r"^Moving 0"))
+    moving_tile.click()
+    expect(moving_tile).to_have_attribute("aria-pressed", "true")
+    moving_region = overview_region.get_by_role("region", name="Moving")
+    expect(moving_region).to_be_visible()
+    expect(overview_region).to_be_visible()
+    moving_region.get_by_role("button", name="View in Sessions", exact=True).click()
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     scopes = sessions_region.get_by_role("group", name="Session scope")
     expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
@@ -1172,7 +1184,13 @@ def test_task_board_sessions_and_hosts_layout(
 
 
 def _rail_usage_account(
-    index: int, name: str, percent: float | None, now_epoch: float
+    index: int,
+    name: str,
+    percent: float | None,
+    now_epoch: float,
+    *,
+    has_windows: bool = True,
+    state: str | None = None,
 ) -> dict[str, Any]:
     def window(window_id: str, used: float | None, minutes: int) -> dict[str, Any]:
         return {
@@ -1186,12 +1204,13 @@ def _rail_usage_account(
             "resets_at": int(now_epoch + 3 * 3600),
             "time_left_s": 3 * 3600,
             "pace_pct": None,
-            "state": "ok",
+            "state": "ok" if used is not None else "stale",
             "ahead_pts": None,
             "used_value": None,
         }
 
-    fresh = percent is not None
+    fresh = percent is not None and (state is None or state == "ok")
+    effective_state = state if state is not None else ("ok" if fresh else "stale")
     return {
         "id": f"account-{index}",
         "kind": "native",
@@ -1201,8 +1220,10 @@ def _rail_usage_account(
         "product": "codex",
         "details_url": None,
         "renews_at": None,
-        "state": "ok" if fresh else "stale",
-        "reason": None if fresh else "stale_report",
+        "state": effective_state,
+        "reason": "silent_account"
+        if effective_state == "disabled"
+        else (None if fresh else "stale_report"),
         "deciding_window": "7d",
         "pace_pct": None,
         "read_at": int(now_epoch - 60),
@@ -1210,7 +1231,13 @@ def _rail_usage_account(
         "freshness": "fresh" if fresh else "old",
         "mark": None,
         "period": None,
-        "windows": [window("7d", percent, 10_080), window("5h", 9.0, 300)] if fresh else [],
+        "windows": (
+            [window("7d", percent, 10_080), window("5h", 9.0, 300)]
+            if fresh
+            else [window("7d", None, 10_080)]
+        )
+        if has_windows
+        else [],
         "hosts": [],
     }
 
@@ -1348,6 +1375,11 @@ def test_task_board_overview_rail_squeeze_and_account_order(
         for index, name in enumerate(names)
     ]
     accounts.append(_rail_usage_account(7, "Stale example", None, now_epoch))
+    accounts.append(_rail_usage_account(8, "Hidden example", 52.0, now_epoch))
+    accounts.append(
+        _rail_usage_account(9, "Cost only gateway", None, now_epoch, has_windows=False)
+    )
+    accounts.append(_rail_usage_account(10, "Silent disabled", None, now_epoch, state="disabled"))
     browser_contract.json(
         "/v1/me/usage",
         {
@@ -1360,12 +1392,29 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     )
     # The account order is stored with the board preferences on the server.
     stored: dict[str, Any] = {"defaultView": "overview"}
+    usage_context: dict[str, Any] = {
+        "version": 6,
+        "showProviderUsageLimits": True,
+        "overrides": {},
+        "lastProviderUsageLimits": {},
+        "board": {
+            "enabled": True,
+            "density": "std",
+            "bands": [],
+            "windows": {},
+            "renewals": {},
+            "hidden": ["account-8"],
+        },
+    }
 
     def me(_request: Any) -> dict[str, Any]:
         return {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+            "preferences": {
+                "version": 1,
+                "settings": {"task_board": dict(stored), "usage_context": usage_context},
+            },
         }
 
     def save(request: Any) -> dict[str, Any]:
@@ -1401,9 +1450,15 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     expect(rail.get_by_role("link")).to_have_count(0)
     host_toggle = rail.get_by_role("button", name=re.compile("3 more hosts"))
     expect(host_toggle).to_have_attribute("aria-expanded", "false")
-    expect(host_toggle).to_contain_text("usage steps aside while open")
     usage_toggle = rail.get_by_role("button", name=re.compile("2 more accounts"))
     expect(usage_toggle).to_contain_text("1 without a reading")
+    no_reading_folded = usage.get_by_role("button", name="No reading 1")
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "false")
+    no_reading_folded.click()
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "true")
+    expect(usage.get_by_text("Stale example", exact=True)).to_be_visible()
+    no_reading_folded.click()
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "false")
     toggle_box_ok("3 more hosts")
     toggle_box_ok("2 more accounts")
     assert_layout(rail, f"task-board-rail-folded-{width}", shots)
@@ -1424,11 +1479,23 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     rail.get_by_role("button", name=re.compile("2 more accounts")).click()
     expect(hosts).to_have_count(0)
     expect(usage.get_by_role("listitem")).to_have_count(7)
-    expect(usage.get_by_text(re.compile("No reading: Stale example"))).to_be_visible()
+    expect(usage.get_by_text("Hidden example")).to_have_count(0)
+    expect(usage.get_by_text("Cost only gateway")).to_have_count(0)
+    expect(usage.get_by_text("Silent disabled")).to_have_count(0)
+    no_reading_toggle = usage.get_by_role("button", name="No reading 1")
+    expect(no_reading_toggle).to_have_attribute("aria-expanded", "false")
+    expect(usage.get_by_text("Stale example")).to_have_count(0)
     fold_usage = rail.get_by_role("button", name=re.compile("Fold usage"))
     expect(fold_usage).to_be_focused()
     assert_layout(rail, f"task-board-rail-usage-open-{width}", shots)
     shoot("usage-open")
+    no_reading_toggle.click()
+    expect(no_reading_toggle).to_have_attribute("aria-expanded", "true")
+    expect(usage.get_by_text("Stale example", exact=True)).to_be_visible()
+    reason_re = re.compile(r"expired|unavailable|paused", re.IGNORECASE)
+    expect(usage.get_by_text(reason_re)).to_have_count(0)
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    assert_layout(rail, f"task-board-rail-usage-unreadable-{width}", shots)
     fold_usage.click()
     expect(hosts).to_be_visible()
 

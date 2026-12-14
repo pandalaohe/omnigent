@@ -1722,7 +1722,6 @@ export function TaskBoardRoutes({
                 <div className="tb-tree-sec-head">
                   <FolderTreeIcon className="size-3.5" aria-hidden="true" />
                   <span>{t("tree.projectsHeading")}</span>
-                  <span className="tb-tree-sec-hint">{t("tree.projectsHint")}</span>
                 </div>
 
                 {projects.length === 0 && <p className="tb-tree-empty">{t("tree.empty")}</p>}

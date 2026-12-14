@@ -1042,7 +1042,7 @@ it("renders the recorded note, opens the stopped session, and links to archived 
     </QueryClientProvider>,
   );
   expect(screen.getByText("Recorded pending note")).toBeTruthy();
-  expect(screen.getByText(/Not counted in any board numbers/i)).toBeTruthy();
+  expect(screen.queryByText(/Not counted in any board numbers/i)).toBeNull();
   expect(screen.getByRole("button", { name: /Handle in new session/i })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Clear note/i })).toBeTruthy();
 });

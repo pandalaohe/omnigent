@@ -1,8 +1,20 @@
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
+import type { UsageBoardPreferences } from "@/lib/usageContextPreferences";
 import type { UsageAccountView, UsageWindowView } from "@/pages/usageBoard/usageBoardData";
-import { quotaSourceRejectionLabel } from "@/pages/usageBoard/usageBoardFormat";
+import { onBoardAccounts } from "@/pages/usageBoard/usageBoardLayout";
 import { QUOTA_ORDER_LIMIT } from "./taskBoardPreferences";
 import { formatDate, formatNumber, t } from "./taskBoardText";
+
+const isEligibleRailAccount = (account: UsageAccountView) =>
+  account.state !== "disabled" && account.windows.length > 0;
+
+/** Accounts shown in the Usage rail/order list: visible on the Usage board, enabled, and carrying windows. */
+export function railEligibleAccounts(
+  accounts: UsageAccountView[],
+  board: UsageBoardPreferences,
+): UsageAccountView[] {
+  return onBoardAccounts(board, accounts).filter(isEligibleRailAccount);
+}
 
 export const quotaWindows = (account: UsageAccountView) =>
   account.windows.filter(
@@ -18,7 +30,10 @@ export function quotaAccounts(accounts: UsageAccountView[], order: string[]) {
   const live = accounts
     .filter(
       (account) =>
-        account.freshness === "fresh" && account.state !== "paused" && quotaReading(account),
+        account.freshness === "fresh" &&
+        account.state !== "paused" &&
+        account.state !== "disabled" &&
+        quotaReading(account),
     )
     .sort((a, b) => quotaReading(b)!.percent_used! - quotaReading(a)!.percent_used!);
   return [
@@ -50,17 +65,10 @@ export function BoardMeter({ value, warm, hot }: { value: number; warm?: boolean
     </i>
   );
 }
-/** Accounts without a usable reading (not among `readable`), each with the reason shown on the board. */
+/** Eligible accounts without a usable reading (not among `readable`). */
 export function quotaUnreadable(accounts: UsageAccountView[], readable: UsageAccountView[]) {
   const ids = new Set(readable.map((account) => account.id));
-  return accounts
-    .filter((account) => !ids.has(account.id))
-    .map((account) => ({
-      account,
-      reason:
-        quotaSourceRejectionLabel(account) ??
-        t(account.state === "paused" ? "quota.paused" : "quota.stale"),
-    }));
+  return accounts.filter((account) => !ids.has(account.id));
 }
 /** Swap one shown account with its neighbour. Ids not shown now (no reading) keep their saved slots. */
 export function moveQuotaOrder(order: string[], shown: string[], id: string, step: -1 | 1) {
