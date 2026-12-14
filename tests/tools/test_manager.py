@@ -129,6 +129,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_startup_observation_v1",
         "sys_session_rename",
         "sys_session_handover",
+        "sys_session_wait",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
@@ -272,6 +273,7 @@ def _non_lifecycle_schemas(
     "tool_name",
     [
         "sys_session_rename",
+        "sys_session_wait",
         "sys_session_message",
         "sys_timer_set",
         "sys_timer_cancel",

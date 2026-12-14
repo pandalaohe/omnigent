@@ -40,6 +40,7 @@ from omnigent._wrapper_labels import (
     ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
 )
 from omnigent.calling_defaults import load_master
+from omnigent.child_checkin import CHECKIN_LABEL_PREFIX
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
     codex_permission_application_receipt,
@@ -430,6 +431,15 @@ from omnigent.session_default_modes import (
     SPEED_TIER_REQUESTED_LABEL_KEY,
     valid_speed_tier,
 )
+from omnigent.session_wait import (
+    WAIT_LABEL_PREFIX,
+    WAIT_META_KEY,
+    decode_wait_meta,
+    decode_wait_state,
+    encode_wait_meta,
+    encode_wait_spec_labels,
+    parse_wait_spec,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -478,6 +488,7 @@ from omnigent.util.reasoning_effort import (
     validate_effort_for_harness,
 )
 from omnigent.util.session_lifecycle import (
+    is_session_closed,
     labels_with_closed_status,
 )
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
@@ -2227,6 +2238,159 @@ def register_core_routes(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Follow-up not found") from exc
         return {"id": fid, "status": "removed"}
+
+    @router.get("/sessions/{session_id}/wait", include_in_schema=False)
+    async def get_session_wait(request: Request, session_id: str) -> dict[str, Any]:
+        conv = await checkin_session(request, session_id, LEVEL_READ)
+        meta = decode_wait_meta(conv.labels)
+        state = decode_wait_state(conv.labels)
+        return {
+            "wait": dataclasses.asdict(meta) if meta else None,
+            "state": dataclasses.asdict(state) if state else None,
+        }
+
+    @router.delete("/sessions/{session_id}/wait", include_in_schema=False)
+    async def clear_session_wait(request: Request, session_id: str) -> dict[str, bool]:
+        from omnigent.stores.conversation_store import LabelGroupChange
+
+        await checkin_session(request, session_id, LEVEL_EDIT)
+
+        def remove_waits(current: dict[str, str]) -> LabelGroupChange:
+            deletes = {key for key in current if key.startswith(WAIT_LABEL_PREFIX)}
+            return LabelGroupChange({}, deletes)
+
+        await complete_child_write(
+            asyncio.to_thread(
+                conversation_store.mutate_label_group,
+                session_id,
+                CHECKIN_LABEL_PREFIX,
+                remove_waits,
+            )
+        )
+        return {"cleared": True}
+
+    @router.put("/sessions/{session_id}/wait", include_in_schema=False)
+    async def set_session_wait(request: Request, session_id: str) -> dict[str, Any]:
+        from omnigent.server.routes._sessions.helpers import _has_runner_tunnel_authority
+
+        conv = await checkin_session(request, session_id, LEVEL_EDIT)
+        if conv.archived or is_session_closed(conv.labels, conv.title):
+            raise HTTPException(
+                status_code=409, detail="Session is archived or closed; clear its wait instead"
+            )
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Wait body must be JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Wait body must be a JSON object")
+        body = dict(payload)
+        kind = body.get("kind")
+        eff_host_id = await asyncio.to_thread(effective_host_id, conversation_store, conv)
+        if kind != "manual" and not _has_runner_tunnel_authority(
+            request, conv, runner_tunnel_tokens
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the session runner may arm process, file or command waits",
+            )
+        if eff_host_id is not None:
+            host_store_inst = getattr(request.app.state, "host_store", None)
+            if host_store_inst is not None:
+                host = await asyncio.to_thread(host_store_inst.get_host, eff_host_id)
+                owner = await asyncio.to_thread(
+                    _get_session_owner_id, session_id, permission_store
+                )
+                if host is None or (auth_provider is not None and host.user_id != owner):
+                    raise HTTPException(
+                        status_code=403, detail="Host is not owned by this session"
+                    )
+        now = int(time.time())
+        # The server mints the wait id: a client-chosen id could alias another
+        # observer's state record or a stale spec from a copied snapshot.
+        body["id"] = uuid.uuid4().hex[:12]
+        body["session_id"] = session_id
+        body["host_id"] = eff_host_id
+        body["created_at"] = now
+        # Declare the fence this arming was authorized under. It is also stored
+        # in the spec so a probe can prove it still observes the same session.
+        body["cancel_gen"] = conv.cancel_generation
+        body["archive_rev"] = conv.archive_revision
+        body["declared_pos"] = conv.next_position
+        body["declared_running_since"] = conv.labels.get(
+            session_live_state.RUNNING_SINCE_LABEL_KEY
+        )
+        if "deadline_minutes" in body:
+            minutes = body.pop("deadline_minutes")
+            if type(minutes) is not int or not 1 <= minutes <= 10080:
+                raise HTTPException(
+                    status_code=400,
+                    detail="deadline_minutes must be an integer between 1 and 10080",
+                )
+            body["deadline_at"] = now + minutes * 60
+        try:
+            spec = parse_wait_spec(body)
+            spec_labels = encode_wait_spec_labels(spec)
+            meta_json = encode_wait_meta(spec)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        armed = await complete_child_write(
+            asyncio.to_thread(
+                conversation_store.arm_wait_labels,
+                session_id,
+                {**spec_labels, WAIT_META_KEY: meta_json},
+                expected_cancel_gen=conv.cancel_generation,
+                expected_archive_rev=conv.archive_revision,
+            )
+        )
+        if not armed:
+            raise HTTPException(
+                status_code=409,
+                detail="Session was archived or superseded while arming the wait; retry",
+            )
+
+        probe_supported = spec.kind == "manual"
+        if not probe_supported:
+            if eff_host_id is not None:
+                eff_host_registry = host_registry or getattr(
+                    request.app.state, "host_registry", None
+                )
+                probe_supported = bool(
+                    eff_host_registry is not None
+                    and eff_host_registry.host_supports_wait_probe(eff_host_id)
+                )
+            else:
+                probe_supported = conv.runner_id is None
+
+        checkin_delivery = "off"
+        parent_id = conv.parent_conversation_id
+        if parent_id:
+            parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
+            if parent is not None and not parent.archived:
+                from omnigent.server.user_preferences_store import read_child_idle_settings
+
+                settings = await asyncio.to_thread(
+                    read_child_idle_settings,
+                    getattr(request.app.state, "user_preferences_store", None),
+                    await asyncio.to_thread(_get_session_owner_id, parent_id, permission_store)
+                    or RESERVED_USER_LOCAL,
+                )
+                if settings.enabled:
+                    checkin_delivery = "on"
+        quiet_turn_recommended = checkin_delivery == "on" and (
+            probe_supported or spec.kind == "manual"
+        )
+        meta = decode_wait_meta(meta_json)
+        return {
+            "id": spec.id,
+            "armed": True,
+            "kind": spec.kind,
+            "probe_supported": probe_supported,
+            "quiet_turn_recommended": quiet_turn_recommended,
+            "checkin_delivery": checkin_delivery,
+            "wait": dataclasses.asdict(meta) if meta else None,
+        }
 
     @router.get("/sessions/{session_id}/model-options")
     async def refresh_session_model_options(

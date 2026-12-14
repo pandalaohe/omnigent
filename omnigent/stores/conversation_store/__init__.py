@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import (
     Agent,
     Conversation,
@@ -21,6 +22,7 @@ from omnigent.entities import (
 )
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
+from omnigent.session_wait import WAIT_SPEC_KEY
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
@@ -588,17 +590,31 @@ def is_touched_label_key(key: str) -> bool:
     )
 
 
+def is_wait_spec_label_key(key: str) -> bool:
+    """Return whether ``key`` names an executable durable-wait spec or a chunk.
+
+    The spec says how to probe a process/file/command, so it must stay on the
+    server. The display metadata and the state record (``WAIT_META_KEY`` /
+    ``WAIT_STATE_KEY``) are inert and remain visible.
+
+    :param key: A label key to test.
+    :returns: ``True`` for ``WAIT_SPEC_KEY`` and every ``WAIT_SPEC_KEY.<n>``.
+    """
+    return key == WAIT_SPEC_KEY or key.startswith(f"{WAIT_SPEC_KEY}.")
+
+
 def is_server_secret_label_key(key: str) -> bool:
     """
     Return whether ``key`` is a server-owned label that must not leave the server.
 
-    The reserved set is the artifact-link secret plus the per-user
-    ``omnigent.touched.<user>`` interaction times (bare prefix and suffixed).
+    The reserved set is the artifact-link secret, the per-user
+    ``omnigent.touched.<user>`` interaction times (bare prefix and suffixed),
+    and executable durable-wait specs (including their chunk siblings).
 
     :param key: A label key to test.
     :returns: ``True`` for every server-secret key.
     """
-    return is_artifact_link_key(key) or is_touched_label_key(key)
+    return is_artifact_link_key(key) or is_touched_label_key(key) or is_wait_spec_label_key(key)
 
 
 def drop_server_secret_labels(labels: dict[str, str]) -> dict[str, str]:
@@ -609,7 +625,9 @@ def drop_server_secret_labels(labels: dict[str, str]) -> dict[str, str]:
     capability URLs: any holder of the value can forge links for the session,
     so it must never leave the server — not in a session payload, a label
     response, a runner init snapshot, or a policy's label view. Per-user
-    ``omnigent.touched.<user>`` interaction times are private the same way.
+    ``omnigent.touched.<user>`` interaction times are private the same way, and
+    an executable wait spec says how to probe a process/file/command, so only
+    its display metadata and state record may cross the boundary.
 
     :param labels: The stored conversation labels.
     :returns: A copy with every server-secret key removed.
@@ -1164,6 +1182,61 @@ class ConversationStore(ABC):
     """
 
     project_usage_store: "UsageProjectRollupStore | None" = None
+
+    def list_active_workspace_ids(self) -> list[int]:
+        """Return the workspaces with at least one non-archived conversation.
+
+        The default single-workspace implementation names only the caller's
+        workspace; multi-workspace stores override it with a real scan.
+        """
+        return [current_workspace_id()]
+
+    def arm_wait_labels(
+        self,
+        conversation_id: str,
+        upserts: Mapping[str, str],
+        *,
+        expected_cancel_gen: int,
+        expected_archive_rev: int,
+    ) -> bool:
+        """Atomically replace a session's durable-wait labels under a fence.
+
+        Stores must implement this transactionally under their write lock so
+        spec updates cannot race with archive or close transitions.
+
+        :param conversation_id: Session the wait is armed on.
+        :param upserts: Spec/meta label values to write.
+        :param expected_cancel_gen: Generation the caller observed.
+        :param expected_archive_rev: Archive revision the caller observed.
+        :returns: ``True`` when the labels were written inside the fence.
+        """
+        raise NotImplementedError
+
+    def mutate_wait_state_fenced(
+        self,
+        conversation_id: str,
+        *,
+        expected_spec_id: str,
+        expected_cancel_gen: int,
+        expected_archive_rev: int,
+        expected_host_id: str | None = None,
+        check_host_id: bool = False,
+        resolved_host_id: str | None = None,
+        expected_settled_pos: int | None = None,
+        expected_state_raw: str | None,
+        new_state_raw: str | None,
+        clear_on_stale: bool = True,
+    ) -> Literal["ok", "replaced", "stale", "conflict"]:
+        """Compare-and-set a session's wait state record against a moving fence.
+
+        Stores must implement this transactionally under their write lock so
+        wait-state updates cannot race with newer specs or turn advancement.
+
+        :returns: ``ok`` after the write, ``replaced`` when another spec won,
+            ``stale`` when the session moved past the fence, ``conflict`` when
+            the state label changed since it was observed.
+        """
+        raise NotImplementedError
 
     def list_pending_inputs_page(
         self,

@@ -26,6 +26,7 @@ import dataclasses
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from omnigent.terminals.registry import TerminalRegistry
 
 import httpx
+import psutil
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.harness_aliases import (
@@ -151,6 +153,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionUpdateTool,
 )
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
+from omnigent.tools.builtins.session_wait import SysSessionWaitTool
 from omnigent.tools.builtins.spawn import (
     # Shared contract values with the in-process sys_session_* tools. Imported
     # (not duplicated) so the runner's REST-backed peek clamps to the same
@@ -395,6 +398,7 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 _CHILD_CAP_TOOLS = frozenset({"sys_child_cap"})
 _CHILD_CHECKIN_TOOLS = frozenset({"sys_child_checkin"})
+_SESSION_WAIT_TOOLS = frozenset({SysSessionWaitTool.name()})
 _SCHEDULE_TOOLS = frozenset({"sys_schedule"})
 _HOST_LOAD_TOOLS = frozenset({"sys_host_load"})
 _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
@@ -837,6 +841,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SESSION_WAIT_TOOLS
     | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
@@ -1041,6 +1046,7 @@ def build_native_relay_tool_schemas(
             SysSessionGetInfoTool,
             SysSessionGetStartupObservationV1Tool,
             SysSessionRenameTool,
+            SysSessionWaitTool,
             SysSessionHandoverTool,
             SysSessionMessageTool,
             SysProjectListTool,
@@ -1470,6 +1476,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SESSION_WAIT_TOOLS
     | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
@@ -12631,6 +12638,64 @@ async def _execute_child_checkin(
         return json.dumps({"error": f"sys_child_checkin failed: {exc}"})
 
 
+async def _execute_session_wait(
+    args: _JsonObject,
+    client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+    *,
+    session_workspace: object = None,
+    runner_workspace: Path | None = None,
+    local_tool_workdir: Path | None = None,
+) -> str:
+    """Arm, read or clear this session's durable wait through the server."""
+    from omnigent.tools.builtins.session_wait import validate_session_wait_arguments
+
+    if client is None or conversation_id is None:
+        return json.dumps({"error": "sys_session_wait requires server access and a session id"})
+    try:
+        action = validate_session_wait_arguments(args)
+        path = f"/v1/sessions/{conversation_id}/wait"
+        if action == "read":
+            response = await client.get(path, timeout=30)
+        elif action == "clear":
+            response = await client.delete(path, timeout=30)
+        else:
+            body = {key: value for key, value in args.items() if key != "action"}
+            if body.get("kind") == "process":
+                pid = cast(int, body["pid"])
+                try:
+                    proc = psutil.Process(pid)
+                    status = proc.status()
+                    create_time = float(proc.create_time())
+                except psutil.NoSuchProcess:
+                    return json.dumps({"error": f"process {pid} does not exist"})
+                except psutil.AccessDenied:
+                    return json.dumps({"error": f"process {pid} cannot be inspected"})
+                if status == psutil.STATUS_ZOMBIE:
+                    return json.dumps({"error": f"process {pid} is already a zombie"})
+                if not math.isfinite(create_time) or create_time <= 0:
+                    return json.dumps({"error": f"process {pid} start time is unavailable"})
+                body["create_time"] = create_time
+            anchors_relative_paths = body.get("kind") in ("file", "command") or (
+                body.get("kind") == "process" and "exit_file" in body
+            )
+            if anchors_relative_paths and not body.get("cwd"):
+                for candidate in (session_workspace, local_tool_workdir, runner_workspace):
+                    if isinstance(candidate, Path):
+                        body["cwd"] = str(candidate)
+                        break
+            response = await client.put(path, json=body, timeout=30)
+        if response.is_error:
+            try:
+                error = response.json()
+            except ValueError:
+                error = response.text
+            return json.dumps({"error": error, "status_code": response.status_code})
+        return json.dumps(response.json())
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_session_wait failed: {exc}"})
+
+
 async def _execute_schedule(
     args: _JsonObject, client: httpx.AsyncClient | None, conversation_id: str | None
 ) -> str:
@@ -14681,6 +14746,36 @@ async def _fetch_peek_meta(
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
 
 
+def _session_has_isolated_os_env(
+    agent_spec: AgentSpec | None,
+    resource_registry: SessionResourceRegistry | None,
+    conversation_id: str | None,
+) -> bool:
+    """Return whether the session runs inside an isolated OS or sandbox boundary."""
+    from omnigent.sandbox.copy_on_write import has_copy_on_write
+
+    os_env = getattr(agent_spec, "os_env", None)
+    if os_env is not None:
+        if (
+            os_env.type != "caller_process"
+            or os_env.fork
+            or os_env.start_in_scratch
+            or has_copy_on_write(os_env)
+            or os_env.sandbox is None
+            or os_env.sandbox.type != "none"
+        ):
+            return True
+    if resource_registry is not None and conversation_id is not None:
+        return bool(
+            resource_registry.uses_copy_on_write(conversation_id)
+            or (
+                hasattr(resource_registry, "uses_isolated_environment")
+                and resource_registry.uses_isolated_environment(conversation_id)
+            )
+        )
+    return False
+
+
 async def execute_tool(
     *,
     tool_name: str,
@@ -14797,11 +14892,33 @@ async def execute_tool(
         tool_name in _SKILL_TOOLS
         or tool_name in {UploadFileTool.name(), "sys_agent_download", "sys_agent_list"}
         or (tool_name == "sys_session_create" and args.get("config_path"))
+        # Host-probed waits (process/file/command) need a stable filesystem the
+        # probe can observe later; a copy-on-write session tears it down. Manual
+        # waits, reads, and clears are still safe.
+        or (
+            tool_name in _SESSION_WAIT_TOOLS
+            and args.get("action") == "set"
+            and args.get("kind") in ("process", "file", "command")
+        )
     ):
         return json.dumps(
             {
                 "error": f"{tool_name} does not yet support copy_on_write environments; "
                 "use sys_os_* tools and an inherited terminal for filesystem operations"
+            }
+        )
+    if (
+        tool_name in _SESSION_WAIT_TOOLS
+        and args.get("action") == "set"
+        and args.get("kind") in ("process", "file", "command")
+        and _session_has_isolated_os_env(agent_spec, resource_registry, conversation_id)
+    ):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name} does not support host-probed waits in isolated or sandboxed "
+                    "environments; use kind='manual' instead"
+                )
             }
         )
     try:
@@ -14913,6 +15030,19 @@ async def execute_tool(
             output = await _execute_child_cap(args, server_client, conversation_id)
         elif tool_name in _CHILD_CHECKIN_TOOLS:
             output = await _execute_child_checkin(args, server_client, conversation_id)
+        elif tool_name in _SESSION_WAIT_TOOLS:
+            output = await _execute_session_wait(
+                args,
+                server_client,
+                conversation_id,
+                session_workspace=session_workspace,
+                runner_workspace=runner_workspace,
+                local_tool_workdir=(
+                    None
+                    if local_tool_workdir is _UNSET_LOCAL_TOOL_WORKDIR
+                    else cast(Path | None, local_tool_workdir)
+                ),
+            )
         elif tool_name in _SCHEDULE_TOOLS:
             output = await _execute_schedule(args, server_client, conversation_id)
         elif tool_name in _HOST_LOAD_TOOLS:

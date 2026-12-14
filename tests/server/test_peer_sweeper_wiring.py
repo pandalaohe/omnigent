@@ -92,6 +92,7 @@ def test_flag_off_still_starts_the_keep_warm_sweeper(
     keep_warm = app.state.child_keep_warm
     idle_reminders = app.state.child_idle
     assert isinstance(keep_warm, ChildKeepWarmSweeper)
+    assert idle_reminders._host_registry is app.state.host_registry
     assert keep_warm._notify_line is None
     assert keep_warm._task is None
     with TestClient(app):

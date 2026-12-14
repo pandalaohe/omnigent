@@ -88,6 +88,7 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
+    HostWaitProbeResultFrame,
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
@@ -1183,6 +1184,12 @@ async def _receive_loop(
                 future = conn.pending_restarts.pop(frame.request_id, None)
                 if future is not None and not future.done():
                     future.set_result(frame)
+            continue
+
+        if isinstance(frame, HostWaitProbeResultFrame):
+            wait_future = conn.pending_wait_probes.pop(frame.request_id, None)
+            if wait_future is not None and not wait_future.done():
+                wait_future.set_result(frame)
             continue
 
         if isinstance(frame, HostStopRunnerResultFrame):

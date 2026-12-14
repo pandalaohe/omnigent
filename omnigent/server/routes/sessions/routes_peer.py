@@ -2545,16 +2545,21 @@ def register_peer_routes(
 
     async def _post_idle_checkin(
         parent_id: str,
-        render_text: Callable[[str | None], Awaitable[str]],
+        render_text: Callable[[str | None], Awaitable[str | None]],
         claim: str,
     ) -> NoticeOutcome:
+        from omnigent.server.session_collab import collab_owner_for
+        from omnigent.server.user_preferences_store import read_child_idle_settings
+
         ready = await _ready_idle_notice(parent_id, claim)
         if ready is None:
             return "deferred"
         fresh, acting_user = ready
         # Render protected server summaries only against the freshly resolved owner.
         text = await render_text(acting_user)
-        # A blocking card can land while rendering: re-check before delivering.
+        if text is None:
+            return "deferred"
+        # A blocking card or settings update can land while rendering: re-check before delivering.
         try:
             post_render = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
             eligible = (
@@ -2563,6 +2568,23 @@ def register_peer_routes(
                 and post_render.archive_revision == fresh.archive_revision
                 and await _idle_notice_eligible(post_render, claim)
             )
+            if post_render is not None and eligible:
+                state_obj = getattr(getattr(child_idle, "_app", None), "state", None)
+                prefs_store = getattr(state_obj, "user_preferences_store", None)
+                if prefs_store is not None:
+                    owner = acting_user or await asyncio.to_thread(
+                        collab_owner_for, post_render, conversation_store, permission_store
+                    )
+                    fresh_settings = await asyncio.to_thread(
+                        read_child_idle_settings, prefs_store, owner
+                    )
+                    freeze_any = fresh_settings.freeze_default.enabled or any(
+                        row.enabled for row in fresh_settings.agents.values()
+                    )
+                    if not fresh_settings.enabled and (
+                        not freeze_any or '"wait_' in text or '"due_minutes_ago"' in text
+                    ):
+                        eligible = False
         except Exception:
             _logger.warning("Post-render idle-child check failed; deferring", exc_info=True)
             return "deferred"
@@ -2667,6 +2689,7 @@ def register_peer_routes(
         post_notice=_post_idle_notice,
         post_checkin=_post_idle_checkin,
         liveness_lookup=liveness_lookup,
+        host_registry=host_registry,
         resume_child=_resume_frozen_child,
     )
     if app_state is not None:

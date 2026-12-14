@@ -3003,7 +3003,10 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
 
     The artifact-link secret (``ARTIFACT_LINK_KEY_LABEL``) is never presented:
     it keys every artifact URL of the session, so a viewer holding it could
-    forge links.
+    forge links. Executable wait specs (``WAIT_SPEC_KEY`` and its
+    ``WAIT_SPEC_KEY.N`` chunks) are stripped by
+    :func:`drop_server_secret_labels`: only their display metadata and state
+    records are safe for clients.
 
     :param labels: The stored conversation labels.
     :param user_id: The requesting viewer, or ``None`` in single-user mode.

@@ -1597,6 +1597,30 @@ class SessionResourceRegistry:
                 getattr(getattr(environment, "sandbox", None), "copy_on_write_roots", None)
             )
 
+    def uses_isolated_environment(self, session_id: str) -> bool:
+        """Report whether a cached session environment enforces OS isolation."""
+        with self._lock:
+            candidates: list[object] = []
+            primary = self._primary_envs.get(session_id)
+            if primary is not None:
+                candidates.append(primary)
+            lease = self._tool_envs.get(session_id)
+            if lease is not None and lease.environment is not None:
+                candidates.append(lease.environment)
+            for environment in candidates:
+                sandbox = getattr(environment, "sandbox", None)
+                spec = getattr(environment, "spec", None)
+                if (
+                    getattr(sandbox, "active", False)
+                    or getattr(sandbox, "copy_on_write_roots", None)
+                    or getattr(spec, "fork", False)
+                    or getattr(spec, "start_in_scratch", False)
+                    or getattr(environment, "_fork_dir", None) is not None
+                    or getattr(environment, "_start_in_scratch", False)
+                ):
+                    return True
+            return False
+
     def _resolve_terminal_environment(self, session_id: str, spec: OSEnvSpec) -> OSEnvironment:
         """Resolve the environment shared by inherited terminals and file tools."""
         return self._resolve_primary(session_id, None, os_env_spec=spec)

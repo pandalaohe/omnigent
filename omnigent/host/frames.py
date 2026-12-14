@@ -160,6 +160,11 @@ CAP_HOST_RESTART = "host_restart"
 # and posts ``external_keep_warm_receipt`` events; the server pings only runners
 # that advertise it (older runners would forward an unknown type to the harness).
 CAP_KEEP_WARM = "keep_warm_v1"
+
+# The host answers batched ``host.wait_probe`` requests, observing durable waits
+# on the machine that owns them; the server only batches waits onto a host that
+# advertises it (an older host ignores the unknown kind silently).
+CAP_WAIT_PROBE_V1 = "wait_probe_v1"
 CAP_WORKTREE_SAFE_ARCHIVE = "worktree_safe_archive_v1"
 CAP_WORKTREE_ARCHIVE_CONTENT = "worktree_archive_content_v1"
 CAP_TERMINAL_ELEVATED = "terminal_elevated_v1"
@@ -200,6 +205,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_WAIT_PROBE_V1,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -324,6 +330,8 @@ class HostFrameKind(str, Enum):
     HELLO = "host.hello"
     HOST_RESTART = "host_restart"
     HOST_RESTART_RESULT = "host_restart_result"
+    HOST_WAIT_PROBE = "host.wait_probe"
+    HOST_WAIT_PROBE_RESULT = "host.wait_probe_result"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
     HARNESS_ADMISSION = "host.harness_admission"
@@ -522,6 +530,37 @@ class HostRestartResultFrame:
     running_sessions: list[str] = field(default_factory=list)
     runner_count: int = 0
     phase: str = "draining"
+
+
+@dataclass
+class HostWaitProbeFrame:
+    """Server request to observe a bounded batch of durable waits on this host.
+
+    :param request_id: Server-minted correlation id for the result frame.
+    :param probes: Serialized probes, each with ``wait_id``, a ``spec`` wait-spec
+        object, and an optional ``cwd`` anchoring relative paths.
+    :param deadline_s: How long the host may spend observing before it answers
+        with the results it already has, e.g. ``12.0``.
+    """
+
+    request_id: str
+    probes: list[dict[str, Any]] = field(default_factory=list)
+    deadline_s: float = 12.0
+
+
+@dataclass
+class HostWaitProbeResultFrame:
+    """Host's settled observations for one ``host.wait_probe`` request.
+
+    :param request_id: Correlation id from the request frame.
+    :param results: One serialized probe result per requested ``wait_id``; a
+        probe that outlived the frame deadline reports ``frame_deadline_exceeded``.
+    :param error: Frame-level failure, or ``None`` when the host answered.
+    """
+
+    request_id: str
+    results: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None
 
 
 @dataclass
@@ -2359,6 +2398,8 @@ HostFrame = (
     | HostHelloFrame
     | HostRestartFrame
     | HostRestartResultFrame
+    | HostWaitProbeFrame
+    | HostWaitProbeResultFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
     | HostHarnessAdmissionFrame
@@ -2564,6 +2605,15 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": "host_restart"
                 if isinstance(frame, HostRestartFrame)
                 else "host_restart_result",
+                **asdict(frame),
+            }
+        )
+    if isinstance(frame, (HostWaitProbeFrame, HostWaitProbeResultFrame)):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HOST_WAIT_PROBE.value
+                if isinstance(frame, HostWaitProbeFrame)
+                else HostFrameKind.HOST_WAIT_PROBE_RESULT.value,
                 **asdict(frame),
             }
         )
@@ -3908,6 +3958,21 @@ def _decode_known_host_frame(
                 requested_by_session_id=_optional_nullable_str(msg, "requested_by_session_id"),
                 drain_timeout_s=timeout,
                 force=_required_bool(msg, "force"),
+            )
+        case HostFrameKind.HOST_WAIT_PROBE:
+            deadline = _required_float(msg, "deadline_s")
+            if not math.isfinite(deadline) or not 0.1 <= deadline <= 60.0:
+                raise ValueError("deadline_s must be between 0.1 and 60.0")
+            return HostWaitProbeFrame(
+                request_id=_required_str(msg, "request_id"),
+                probes=_optional_dict_list(msg, "probes"),
+                deadline_s=deadline,
+            )
+        case HostFrameKind.HOST_WAIT_PROBE_RESULT:
+            return HostWaitProbeResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                results=_optional_dict_list(msg, "results"),
+                error=_optional_nullable_str(msg, "error"),
             )
         case HostFrameKind.HOST_RESTART_RESULT:
             return HostRestartResultFrame(
@@ -5951,6 +6016,27 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     if not isinstance(val, str):
         raise ValueError(f"frame field must be a string or null: {key!r}")
     return val
+
+
+def _optional_dict_list(msg: _JsonObject, key: str) -> list[dict[str, Any]]:
+    """Return an optional list-of-objects field, defaulting to an empty list.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, e.g. ``"probes"``.
+    :returns: The object entries as mutable dicts; empty when absent or null.
+    :raises ValueError: If the field is not a list of objects.
+    """
+    val = msg.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ValueError(f"frame field must be a list of objects: {key!r}")
+    entries: list[dict[str, Any]] = []
+    for item in val:
+        if not isinstance(item, dict):
+            raise ValueError(f"frame field must be a list of objects: {key!r}")
+        entries.append(cast(dict[str, Any], item))
+    return entries
 
 
 def _optional_positive_float(msg: _JsonObject, key: str) -> float | None:

@@ -11,6 +11,7 @@ from omnigent.permission_tiers.pi_light import (
     MAX_COMMAND_BYTES,
     PiHostFacts,
     evaluate_pi_call,
+    plan_visible_tool_names,
 )
 
 POSIX = PiHostFacts(platform="darwin", home="/Users/sample", cwd="/opt/work/repo")
@@ -153,6 +154,73 @@ def test_auto_file_targets_and_other_tools(
 ) -> None:
     decision = evaluate_pi_call("auto", name, arguments, POSIX)
     assert decision.action == expected, decision.reason
+
+
+def _wait(**overrides: object) -> dict[str, object]:
+    args: dict[str, object] = {
+        "action": "set",
+        "kind": "manual",
+        "deadline_minutes": 30,
+        "summary": "Wait for the review",
+    }
+    args.update(overrides)
+    return args
+
+
+def test_wait_is_plan_visible_and_plan_still_refuses_writes() -> None:
+    assert "sys_session_wait" in plan_visible_tool_names(["sys_session_wait", "write", "read"])
+    assert evaluate_pi_call("plan", "sys_session_wait", {"action": "read"}, POSIX).action == (
+        Verdict.ALLOW
+    )
+    for args in ({"action": "clear"}, _wait()):
+        assert evaluate_pi_call("plan", "sys_session_wait", args, POSIX).action == Verdict.DENY
+
+
+def test_wait_reads_are_allowed_and_plan_refuses_writes() -> None:
+    assert evaluate_pi_call("plan", "sys_session_wait", {"action": "read"}, POSIX).action == (
+        Verdict.ALLOW
+    )
+    assert evaluate_pi_call("auto", "sys_session_wait", {"action": "read"}, POSIX).action == (
+        Verdict.ALLOW
+    )
+    for args in ({"action": "clear"}, _wait()):
+        plan = evaluate_pi_call("plan", "sys_session_wait", args, POSIX)
+        assert plan.action == Verdict.DENY
+        assert plan.reason.startswith("Plan mode")
+        assert evaluate_pi_call("auto", "sys_session_wait", args, POSIX).action == Verdict.ALLOW
+
+
+def test_wait_auto_asks_on_key_material_and_severe_commands() -> None:
+    normal = _wait(kind="file", path="reports/final.md")
+    assert evaluate_pi_call("auto", "sys_session_wait", normal, POSIX).action == Verdict.ALLOW
+    for severe in (DOTENV, PRIVATE_KEY, ".pi/agent/auth.json"):
+        decision = evaluate_pi_call(
+            "auto", "sys_session_wait", _wait(kind="file", path=severe), POSIX
+        )
+        assert decision.action == Verdict.ASK, severe
+        assert "reads key material" in decision.reason
+    process = _wait(kind="process", pid=4321, exit_file=PRIVATE_KEY)
+    assert (
+        "reads key material" in evaluate_pi_call("auto", "sys_session_wait", process, POSIX).reason
+    )
+    benign = _wait(kind="process", pid=4321, exit_file="/tmp/demo/build.exit")
+    assert evaluate_pi_call("auto", "sys_session_wait", benign, POSIX).action == Verdict.ALLOW
+    for argv in (["ps", "-p", "123"], ["git", "status"], ["custom-status-cli", "check", "42"]):
+        assert (
+            evaluate_pi_call(
+                "auto", "sys_session_wait", _wait(kind="command", argv=argv), POSIX
+            ).action
+            == Verdict.ALLOW
+        ), argv
+    for argv, reason in (
+        (["rm", "-rf", "/tmp/demo/dir"], "recursive delete"),
+        (["git", "push", "--force"], "force push"),
+    ):
+        decision = evaluate_pi_call(
+            "auto", "sys_session_wait", _wait(kind="command", argv=argv), POSIX
+        )
+        assert decision.action == Verdict.ASK, argv
+        assert reason in decision.reason
 
 
 def test_command_field_is_found_whatever_the_tool_name_suggests() -> None:
