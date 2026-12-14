@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import builtins
 import contextlib
 import errno
-import io
 import json
 import logging
 import os
-from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -35,21 +32,19 @@ from tests.harnesses.claude_native.forwarder._support import (
 @pytest.fixture(autouse=True)
 def _fresh_spawn_id_memo(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test with an empty spawn-id memo so entries never leak between tests."""
-    monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE", OrderedDict())
+    monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE", {})
 
 
 def _count_transcript_scans(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     """Record every transcript the forwarder parses for spawn ids from now on."""
     scans: list[Path] = []
-    real_scan = forwarder._read_spawn_tool_use_ids_from
+    real_scan = forwarder._tool_use_ids_in_transcript
 
-    def counting_scan(
-        path: Path, start_offset: int, *, include_sidechains: bool
-    ) -> tuple[set[str], int] | None:
+    def counting_scan(path: Path, *, include_sidechains: bool) -> set[str] | None:
         scans.append(path)
-        return real_scan(path, start_offset, include_sidechains=include_sidechains)
+        return real_scan(path, include_sidechains=include_sidechains)
 
-    monkeypatch.setattr(forwarder, "_read_spawn_tool_use_ids_from", counting_scan)
+    monkeypatch.setattr(forwarder, "_tool_use_ids_in_transcript", counting_scan)
     return scans
 
 
@@ -914,384 +909,6 @@ async def test_subagent_watcher_preserves_parked_sentinel_across_restart(
     assert starts == [], f"forwarder retried a parked sub-agent after restart: {starts!r}"
 
 
-def _spawn_tool_use_record(
-    *,
-    tool_use_id: str,
-    is_sidechain: bool = False,
-    tool_name: str = "Agent",
-) -> dict[str, Any]:
-    """Build the assistant row carrying one spawn ``tool_use`` block."""
-    return {
-        "isSidechain": is_sidechain,
-        "type": "assistant",
-        "uuid": f"spawn-record-{tool_use_id}",
-        "message": {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "tool_use",
-                    "id": tool_use_id,
-                    "name": tool_name,
-                    "input": {"description": "test"},
-                }
-            ],
-        },
-    }
-
-
-def _write_jsonl_rows(path: Path, rows: list[Any]) -> None:
-    """Write JSONL rows, allowing deliberately invalid raw string lines."""
-    lines = [row if isinstance(row, str) else json.dumps(row) for row in rows]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def test_tool_use_ids_in_transcript_parses_like_a_full_scan(tmp_path: Path) -> None:
-    """Parent lanes exclude sidechains; child lanes include them."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(
-        transcript_path,
-        [
-            _spawn_tool_use_record(tool_use_id="toolu_parent"),
-            _spawn_tool_use_record(tool_use_id="toolu_side", is_sidechain=True),
-            {
-                "type": "assistant",
-                "message": {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "toolu_bash", "name": "Bash"}],
-                },
-            },
-            "not-json",
-        ],
-    )
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_parent"
-    }
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=True) == {
-        "toolu_parent",
-        "toolu_side",
-    }
-
-
-def _count_file_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record every path opened through either name of the builtin ``open``."""
-    opened: list[str] = []
-    real_open = builtins.open
-
-    def _spy_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        opened.append(str(file))
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(io, "open", _spy_open)
-    monkeypatch.setattr(builtins, "open", _spy_open)
-    return opened
-
-
-def test_tool_use_ids_in_transcript_does_not_reread_an_unchanged_file(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An unchanged file is answered from the cache without opening it."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_parent")])
-    first = forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False)
-    assert first == {"toolu_parent"}
-
-    opened = _count_file_opens(monkeypatch)
-    second = forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False)
-    assert second == first
-    assert opened == []
-    second.add("toolu_mutated")
-    third = forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False)
-    assert third == {"toolu_parent"}
-    assert opened == []
-
-
-def test_tool_use_ids_in_transcript_reads_only_appended_bytes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A later call consumes just the bytes appended since the cursor."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_first")])
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first"
-    }
-    appended = (json.dumps(_spawn_tool_use_record(tool_use_id="toolu_second")) + "\n").encode(
-        "utf-8"
-    )
-    with transcript_path.open("ab") as handle:
-        handle.write(appended)
-
-    reads: list[int] = []
-    real_open = builtins.open
-
-    class _ReadingHandle:
-        """Context-manager proxy that records how many bytes were read."""
-
-        def __init__(self, handle: Any) -> None:
-            self._handle = handle
-
-        def __enter__(self) -> _ReadingHandle:
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            self._handle.close()
-
-        def seek(self, offset: int) -> int:
-            return self._handle.seek(offset)
-
-        def read(self, *args: Any) -> bytes:
-            data = self._handle.read(*args)
-            reads.append(len(data))
-            return data
-
-    def _spy_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        handle = real_open(file, *args, **kwargs)
-        if str(file) == str(transcript_path):
-            return _ReadingHandle(handle)
-        return handle
-
-    monkeypatch.setattr(builtins, "open", _spy_open)
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first",
-        "toolu_second",
-    }
-    assert reads == [len(appended)]
-
-
-def test_tool_use_ids_in_transcript_retries_after_a_transient_read_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed incremental read is retried instead of caching its stale ids."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_first")])
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first"
-    }
-    with transcript_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(_spawn_tool_use_record(tool_use_id="toolu_second")) + "\n")
-
-    real_open = builtins.open
-    failed: list[bool] = []
-
-    def _failing_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if not failed and str(file) == str(transcript_path):
-            failed.append(True)
-            raise OSError("transient read failure")
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", _failing_open)
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) is None
-    assert failed == [True]
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first",
-        "toolu_second",
-    }
-
-
-def test_tool_use_ids_in_transcript_retries_a_failed_first_read(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed first read leaves no observation, so the next call reads the file."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_first")])
-    real_open = builtins.open
-    failed: list[bool] = []
-
-    def _failing_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if not failed and str(file) == str(transcript_path):
-            failed.append(True)
-            raise OSError("transient read failure")
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", _failing_open)
-    first = forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False)
-    assert first is None
-    assert failed == [True]
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first"
-    }
-
-
-def test_tool_use_ids_in_transcript_waits_for_a_trailing_newline(
-    tmp_path: Path,
-) -> None:
-    """A partial trailing line is parsed only once its newline arrives."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_first")])
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first"
-    }
-    partial = json.dumps(_spawn_tool_use_record(tool_use_id="toolu_partial"))
-    with transcript_path.open("a", encoding="utf-8") as handle:
-        handle.write(partial)
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first"
-    }
-    with transcript_path.open("a", encoding="utf-8") as handle:
-        handle.write("\n")
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first",
-        "toolu_partial",
-    }
-
-
-def test_tool_use_ids_in_transcript_skips_rereading_an_unterminated_tail(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An unchanged unterminated tail is answered without reopening the file."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_first")])
-    with transcript_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(_spawn_tool_use_record(tool_use_id="toolu_partial")))
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_first"
-    }
-
-    opened = _count_file_opens(monkeypatch)
-    for _ in range(3):
-        assert forwarder._tool_use_ids_in_transcript(
-            transcript_path, include_sidechains=False
-        ) == {"toolu_first"}
-    assert opened == []
-
-
-def test_tool_use_ids_in_transcript_resets_on_truncation_and_replacement(
-    tmp_path: Path,
-) -> None:
-    """Rewriting smaller or swapping the inode drops stale spawn ids."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(
-        transcript_path,
-        [
-            _spawn_tool_use_record(tool_use_id="toolu_old_one"),
-            _spawn_tool_use_record(tool_use_id="toolu_old_two"),
-        ],
-    )
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_old_one",
-        "toolu_old_two",
-    }
-
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_new")])
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_new"
-    }
-
-    replacement = tmp_path / "replacement.jsonl"
-    _write_jsonl_rows(replacement, [_spawn_tool_use_record(tool_use_id="toolu_replaced")])
-    os.replace(replacement, transcript_path)
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_replaced"
-    }
-
-
-def test_tool_use_ids_in_transcript_resets_on_same_inode_regrow(tmp_path: Path) -> None:
-    """A same-inode truncate-and-regrow past the old size drops stale ids."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_old")])
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_old"
-    }
-    old_size = transcript_path.stat().st_size
-
-    with transcript_path.open("w", encoding="utf-8") as handle:
-        handle.write("")
-    _write_jsonl_rows(
-        transcript_path,
-        [
-            {
-                "type": "assistant",
-                "message": {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "toolu_bash", "name": "Bash"}],
-                },
-            },
-            _spawn_tool_use_record(tool_use_id="toolu_new"),
-        ],
-    )
-    assert transcript_path.stat().st_size > old_size
-
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_new"
-    }
-
-
-def test_tool_use_ids_in_transcript_resets_on_equal_length_rewrite(tmp_path: Path) -> None:
-    """A same-size same-inode rewrite still replaces the parsed ids."""
-    transcript_path = tmp_path / "session.jsonl"
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_old")])
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_old"
-    }
-    old_size = transcript_path.stat().st_size
-
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_new")])
-    rewritten = transcript_path.stat()
-    assert rewritten.st_size == old_size
-    os.utime(
-        transcript_path,
-        ns=(rewritten.st_atime_ns, rewritten.st_mtime_ns + 1_000_000_000),
-    )
-
-    assert forwarder._tool_use_ids_in_transcript(transcript_path, include_sidechains=False) == {
-        "toolu_new"
-    }
-
-
-def test_subagent_parents_by_tool_use_stops_rereading_on_repeat(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An orphan meta leaves repeat scans from re-opening a transcript."""
-    transcript_path = tmp_path / "session.jsonl"
-    subagents_dir = tmp_path / "session" / "subagents"
-    subagents_dir.mkdir(parents=True)
-    _write_jsonl_rows(transcript_path, [_spawn_tool_use_record(tool_use_id="toolu_parent_spawn")])
-    _write_jsonl_rows(
-        subagents_dir / "agent-child.jsonl",
-        [_spawn_tool_use_record(tool_use_id="toolu_child_spawn", is_sidechain=True)],
-    )
-    _write_jsonl_rows(subagents_dir / "agent-orphan.jsonl", [])
-    (subagents_dir / "agent-orphan.meta.json").write_text(
-        json.dumps({"toolUseId": "toolu_orphan"}), encoding="utf-8"
-    )
-
-    first = forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir)
-    assert first == {"toolu_parent_spawn": None, "toolu_child_spawn": "child"}
-
-    opened = _count_file_opens(monkeypatch)
-    for _ in range(50):
-        owners = forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir)
-    assert not [path for path in opened if path.endswith(".jsonl")]
-    assert owners == first
-
-
-def test_spawn_tool_use_id_cache_evicts_the_least_recently_used(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Touching a cursor keeps it alive; the stale entry is evicted first."""
-    monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE_MAX", 2)
-    paths: list[Path] = []
-    for index in range(3):
-        path = tmp_path / f"session-{index}.jsonl"
-        _write_jsonl_rows(path, [_spawn_tool_use_record(tool_use_id=f"toolu_{index}")])
-        paths.append(path)
-
-    forwarder._tool_use_ids_in_transcript(paths[0], include_sidechains=False)
-    forwarder._tool_use_ids_in_transcript(paths[1], include_sidechains=False)
-    forwarder._tool_use_ids_in_transcript(paths[0], include_sidechains=False)
-    forwarder._tool_use_ids_in_transcript(paths[2], include_sidechains=False)
-
-    assert (str(paths[0]), False) in forwarder._SPAWN_TOOL_USE_ID_CACHE
-    assert (str(paths[1]), False) not in forwarder._SPAWN_TOOL_USE_ID_CACHE
-    assert (str(paths[2]), False) in forwarder._SPAWN_TOOL_USE_ID_CACHE
-
-
 def _spawn_record(tool_use_id: str, description: str, *, sidechain: bool) -> dict[str, Any]:
     """An assistant transcript row carrying one Agent spawn ``tool_use`` block."""
     return {
@@ -1499,7 +1116,7 @@ def test_spawn_id_memo_rescans_only_changed_files_and_stays_bounded(
     """An unchanged transcript is served from the memo; a hit refreshes its recency;
     the least recently used entry is evicted past the cap; a vanished file is forgotten."""
     scans = _count_transcript_scans(monkeypatch)
-    monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE_MAX", 2)
+    monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES", 2)
     paths = []
     for index in range(3):
         path = tmp_path / f"transcript-{index}.jsonl"
@@ -1540,15 +1157,14 @@ def test_spawn_id_memo_rescans_only_changed_files_and_stays_bounded(
     # the untouched one instead.
     forwarder._spawn_tool_use_ids_cached(paths[0], include_sidechains=False)
     forwarder._spawn_tool_use_ids_cached(paths[2], include_sidechains=False)
-    assert set(forwarder._SPAWN_TOOL_USE_ID_CACHE) == {
-        (str(paths[0]), False),
-        (str(paths[2]), False),
-    }, "the least recently used entry was not the one evicted past the cap"
+    assert set(forwarder._SPAWN_TOOL_USE_ID_CACHE) == {paths[0], paths[2]}, (
+        "the least recently used entry was not the one evicted past the cap"
+    )
     assert scans == [paths[0]] * 3 + [paths[1], paths[2]]
 
     paths[2].unlink()
     assert forwarder._spawn_tool_use_ids_cached(paths[2], include_sidechains=False) == frozenset()
-    assert set(forwarder._SPAWN_TOOL_USE_ID_CACHE) == {(str(paths[0]), False)}
+    assert set(forwarder._SPAWN_TOOL_USE_ID_CACHE) == {paths[0]}
 
 
 def test_transient_read_failure_is_not_memoized_as_an_empty_scan(
@@ -1567,20 +1183,19 @@ def test_transient_read_failure_is_not_memoized_as_an_empty_scan(
         tool_use_id="toolu_child",
     )
     subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
-    real_open = builtins.open
+    real_read_text = Path.read_text
     failures_left = [1]
 
-    def flaky_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if Path(file) == transcript_path and mode == "rb" and failures_left[0]:
+    def flaky_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == transcript_path and failures_left[0]:
             failures_left[0] -= 1
             raise OSError(errno.EIO, "transient read failure")
-        return real_open(file, mode, *args, **kwargs)
+        return real_read_text(self, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", flaky_open)
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
 
     assert forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir) == {}
-    cursor = forwarder._SPAWN_TOOL_USE_ID_CACHE[(str(transcript_path), False)]
-    assert cursor.st_size == -1  # a failed read cannot publish an observation
+    assert transcript_path not in forwarder._SPAWN_TOOL_USE_ID_CACHE
     assert forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir) == {
         "toolu_child": None
     }

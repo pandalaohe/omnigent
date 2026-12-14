@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -21,18 +20,6 @@ def _allow_tmp_path_as_bridge_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
-
-
-@pytest.fixture(autouse=True)
-def _clear_spawn_tool_use_id_cache() -> Iterator[None]:
-    """
-    Drop the process-local spawn-id cursor cache between tests.
-
-    :returns: None.
-    """
-    forwarder._SPAWN_TOOL_USE_ID_CACHE.clear()
-    yield
-    forwarder._SPAWN_TOOL_USE_ID_CACHE.clear()
 
 
 @pytest.fixture(autouse=True)

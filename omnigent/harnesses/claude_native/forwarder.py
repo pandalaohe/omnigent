@@ -14,7 +14,6 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -4142,95 +4141,6 @@ async def _publish_subagent_status(
         await checkpoint.put(entry)
 
 
-@dataclass
-class _SpawnToolUseIdCursor:
-    """Incremental read position and parse result for one transcript."""
-
-    st_dev: int
-    st_ino: int
-    st_size: int
-    st_mtime_ns: int
-    fingerprint: str | None
-    offset: int
-    tool_use_ids: set[str]
-
-
-# Parent correlation re-scans every tick while an orphan sub-agent meta stays
-# unresolved, so parse each transcript only once per appended byte.
-_SPAWN_TOOL_USE_ID_CACHE_MAX = 256
-_SPAWN_TOOL_USE_ID_CACHE: OrderedDict[tuple[str, bool], _SpawnToolUseIdCursor] = OrderedDict()
-_SPAWN_TOOL_USE_ID_CACHE_LOCK = threading.Lock()
-
-
-def _spawn_tool_use_ids_in_record(
-    record: object,
-    *,
-    include_sidechains: bool,
-) -> set[str]:
-    """Return the spawn tool-use ids carried by one decoded transcript record."""
-    if not isinstance(record, dict):
-        return set()
-    if record.get("isSidechain") is True and not include_sidechains:
-        return set()
-    message = record.get("message")
-    if not isinstance(message, dict):
-        return set()
-    content = message.get("content")
-    if not isinstance(content, list):
-        return set()
-    tool_use_ids: set[str] = set()
-    for block in content:
-        if not isinstance(block, dict) or block.get("type") != "tool_use":
-            continue
-        if block.get("name") not in _SUBAGENT_SPAWN_TOOL_NAMES:
-            continue
-        tool_use_id = block.get("id")
-        if isinstance(tool_use_id, str) and tool_use_id:
-            tool_use_ids.add(tool_use_id)
-    return tool_use_ids
-
-
-def _read_spawn_tool_use_ids_from(
-    transcript_path: Path,
-    start_offset: int,
-    *,
-    include_sidechains: bool,
-) -> tuple[set[str], int] | None:
-    """
-    Parse complete newline-terminated records appended after ``start_offset``.
-
-    Bytes past the last newline stay unconsumed so a partial trailing line is
-    retried by the next call, mirroring ``_read_complete_jsonl_records``.
-
-    :param transcript_path: JSONL transcript to read.
-    :param start_offset: Byte offset where reading begins, e.g. ``0``.
-    :param include_sidechains: Whether sidechain records count as owners.
-    :returns: Spawn tool-use ids plus the offset just past the consumed
-        bytes, or ``None`` when the read failed and must be retried.
-    """
-    try:
-        with open(transcript_path, "rb") as handle:
-            handle.seek(start_offset)
-            tail = handle.read()
-    except OSError:
-        return None
-    consumed_length = tail.rfind(b"\n") + 1
-    if consumed_length <= 0:
-        return set(), start_offset
-    tool_use_ids: set[str] = set()
-    for raw_line in tail[:consumed_length].split(b"\n"):
-        if not raw_line:
-            continue
-        try:
-            record = json.loads(raw_line.decode("utf-8", errors="replace"))
-        except (json.JSONDecodeError, TypeError):
-            continue
-        tool_use_ids.update(
-            _spawn_tool_use_ids_in_record(record, include_sidechains=include_sidechains)
-        )
-    return tool_use_ids, start_offset + consumed_length
-
-
 async def _post_subagent_model_if_new(
     client: httpx.AsyncClient,
     *,
@@ -4290,62 +4200,70 @@ def _tool_use_ids_in_transcript(
     *,
     include_sidechains: bool,
 ) -> set[str] | None:
-    """Return sub-agent spawn tool-use ids owned by one transcript."""
-    cache_key = (str(transcript_path), include_sidechains)
-    # One lock covers stat, compare, read, and update: reads parse only the
-    # appended bytes, and serializing them keeps offset and ids coherent
-    # without a second window where eviction or reset could interleave.
-    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
-        try:
-            file_stat = os.stat(transcript_path)
-        except OSError:
-            _SPAWN_TOOL_USE_ID_CACHE.pop(cache_key, None)
-            return None
-        cursor = _SPAWN_TOOL_USE_ID_CACHE.get(cache_key)
-        identity = (file_stat.st_dev, file_stat.st_ino)
-        observation = (file_stat.st_size, file_stat.st_mtime_ns)
-        if cursor is not None and (cursor.st_dev, cursor.st_ino) == identity:
-            observation_changed = (cursor.st_size, cursor.st_mtime_ns) != observation
-            if observation_changed and (
-                file_stat.st_size < cursor.offset
-                or _jsonl_cursor_fingerprint(transcript_path, cursor.offset) != cursor.fingerprint
-            ):
-                # A same-inode rewrite changed the already-parsed prefix.
-                cursor.offset = 0
-                cursor.tool_use_ids = set()
-        else:
-            observation_changed = True
-            # No observation until a read succeeds, so a failed first read retries.
-            cursor = _SpawnToolUseIdCursor(
-                st_dev=file_stat.st_dev,
-                st_ino=file_stat.st_ino,
-                st_size=-1,
-                st_mtime_ns=-1,
-                fingerprint=None,
-                offset=0,
-                tool_use_ids=set(),
-            )
-            _SPAWN_TOOL_USE_ID_CACHE[cache_key] = cursor
-        _SPAWN_TOOL_USE_ID_CACHE.move_to_end(cache_key)
-        while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX:
-            _SPAWN_TOOL_USE_ID_CACHE.popitem(last=False)
-        if not observation_changed:
-            return set(cursor.tool_use_ids)
+    """Return assistant tool-use ids from a Claude transcript.
 
-        read_result = _read_spawn_tool_use_ids_from(
-            transcript_path,
-            cursor.offset,
-            include_sidechains=include_sidechains,
-        )
-        if read_result is None:
-            return None
-        read_ids, consumed_offset = read_result
-        cursor.tool_use_ids.update(read_ids)
-        cursor.offset = consumed_offset
-        cursor.st_size = file_stat.st_size
-        cursor.st_mtime_ns = file_stat.st_mtime_ns
-        cursor.fingerprint = _jsonl_cursor_fingerprint(transcript_path, consumed_offset)
-        return set(cursor.tool_use_ids)
+    A partial trailing record is ignored because Claude may still be writing it;
+    the next watcher poll reads the completed record.
+
+    :param transcript_path: Claude JSONL transcript to inspect.
+    :param include_sidechains: Whether records mirrored from child agents
+        belong to this transcript owner.
+    :returns: Tool-use ids owned by this transcript, or ``None`` when the file
+        could not be read so the caller retries on the next poll.
+    """
+    try:
+        # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
+        # while Claude is writing; the mangled tail line fails JSON parse below
+        # and is skipped, and the completed record is read on the next poll.
+        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    tool_use_ids: set[str] = set()
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("isSidechain") is True and not include_sidechains:
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            # Only the sub-agent spawn tool mints the ids in ``.meta.json``.
+            # Restricting to it keeps an unrelated tool-use id collision from
+            # making a legitimate spawn look ambiguous.
+            if block.get("name") not in _SUBAGENT_SPAWN_TOOL_NAMES:
+                continue
+            tool_use_id = block.get("id")
+            if isinstance(tool_use_id, str) and tool_use_id:
+                tool_use_ids.add(tool_use_id)
+    return tool_use_ids
+
+
+@dataclass(frozen=True)
+class _TranscriptSpawnIdCacheEntry:
+    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode."""
+
+    size: int
+    mtime_ns: int
+    include_sidechains: bool
+    tool_use_ids: frozenset[str]
+
+
+# Spawn-id memo keyed by transcript path: an unregistered meta re-runs
+# correlation every poll, so unchanged files must not be re-parsed. Shared by
+# every session's forwarder thread (hence the lock); LRU entries age out.
+_SPAWN_TOOL_USE_ID_CACHE: dict[Path, _TranscriptSpawnIdCacheEntry] = {}
+_SPAWN_TOOL_USE_ID_CACHE_LOCK = threading.Lock()
+_SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES = 1024
 
 
 def _spawn_tool_use_ids_cached(
@@ -4353,9 +4271,49 @@ def _spawn_tool_use_ids_cached(
     *,
     include_sidechains: bool,
 ) -> frozenset[str]:
-    """Read spawn ids through the incremental, identity-checked transcript cursor."""
+    """
+    :func:`_tool_use_ids_in_transcript`, rescanning only when the file changed.
+
+    :param transcript_path: Claude JSONL transcript to inspect.
+    :param include_sidechains: Forwarded to :func:`_tool_use_ids_in_transcript`.
+    :returns: Spawn tool-use ids owned by this transcript; empty when it
+        cannot be read.
+    """
+    try:
+        stat = transcript_path.stat()
+    except OSError:
+        with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+            _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
+        return frozenset()
+    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
+        if (
+            cached is not None
+            and cached.size == stat.st_size
+            and cached.mtime_ns == stat.st_mtime_ns
+            and cached.include_sidechains == include_sidechains
+        ):
+            # Re-insert so the entry is the most recently used.
+            _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
+            return cached.tool_use_ids
+    # Stat before read: a write landing in between is filed under the older
+    # stat, so the next poll sees a changed file and rescans.
     scanned = _tool_use_ids_in_transcript(transcript_path, include_sidechains=include_sidechains)
-    return frozenset(scanned or ())
+    if scanned is None:
+        # A failed read is not an empty transcript; leave it uncached so the
+        # next poll retries instead of trusting an empty result.
+        return frozenset()
+    tool_use_ids = frozenset(scanned)
+    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
+            size=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+            include_sidechains=include_sidechains,
+            tool_use_ids=tool_use_ids,
+        )
+        while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES:
+            _SPAWN_TOOL_USE_ID_CACHE.pop(next(iter(_SPAWN_TOOL_USE_ID_CACHE)))
+    return tool_use_ids
 
 
 def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
