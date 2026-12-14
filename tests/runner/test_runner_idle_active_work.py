@@ -1347,3 +1347,158 @@ async def test_native_pane_with_live_work_holds_watchdog_despite_idle_edge(
             background(conv_id, False)
             assert app.state.has_active_work() is False
             assert app.state.has_sandbox_work() is False
+
+
+@pytest.mark.asyncio
+async def test_pi_native_queued_drain_spawn_failure_surfaces_failed_not_idle() -> None:
+    """Spawn failure on PTY-idle drain publishes ``failed`` instead of fake idle."""
+    from omnigent.runner import subagent_work
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+    from tests.runner.conftest import _runner_client, _spec_resolver_returning
+
+    parent_id = "conv_parent_pi_spawn_fail"
+    child_id = "conv_child_pi_spawn_fail"
+    fail_spawn = False
+
+    class _SpawnFailPM(HarnessProcessManager):
+        async def get_client(
+            self,
+            conversation_id: str,
+            harness: str,
+            *,
+            env: dict[str, str] | None = None,
+        ) -> httpx.AsyncClient:
+            del conversation_id, harness, env
+            if fail_spawn:
+                raise RuntimeError("pi-native terminal spawn failed")
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"ok": True})),
+                base_url="http://harness",
+            )
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="pi-native-ui",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
+    )
+    app = create_runner_app(
+        process_manager=_SpawnFailPM(),
+        spec_resolver=await _spec_resolver_returning(spec),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = parent_inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="pi-worker",
+        title="pi-task",
+    )
+
+    try:
+        async with _runner_client(app, permission_harness="pi-native") as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": child_id, "agent_id": "ag"}
+            )
+            assert created.status_code == 201, created.text
+            app.state.session_harness_names[child_id] = "pi-native"
+            fail_spawn = True
+            publish = app.state.session_resource_registry._session_status_publisher
+            assert publish is not None
+            publish(child_id, "running", None)
+
+            q_resp = await client.post(
+                f"/v1/sessions/{child_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "run after idle"}],
+                    "delivery_mode": "queue",
+                },
+            )
+            assert q_resp.status_code == 202, q_resp.text
+            assert q_resp.json()["delivery_outcome"] == "queued"
+
+            # PTY quiescence idle drains the message; spawn fails and must surface failed.
+            publish(child_id, "idle", None)
+            await poll_until_async(
+                lambda: (
+                    not app.state.session_message_buffers.get(child_id)
+                    and child_id not in app.state.active_turns
+                    and app.state.native_pane_status.get(child_id) == "failed"
+                    and not parent_inbox.empty()
+                ),
+                timeout_s=5.0,
+            )
+
+            assert app.state.native_pane_status[child_id] == "failed"
+            wake = parent_inbox.get_nowait()
+            assert wake["status"] == "failed"
+            assert "harness_spawn_failed" in wake["output"]
+
+            events_queue = app.state.session_event_queues[child_id]
+            emitted: list[dict[str, Any]] = []
+            while not events_queue.empty():
+                item = events_queue.get_nowait()
+                if item is not None:
+                    emitted.append(item)
+            assert any(
+                ev.get("type") == "session.status" and ev.get("status") == "failed"
+                for ev in emitted
+            )
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+@pytest.mark.asyncio
+async def test_pi_native_pty_quiescence_defers_while_auto_retry_active_then_fires_when_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PTY quiescence defers during an active Pi turn snapshot and fires once Pi marks idle."""
+    from omnigent.harnesses.pi_native import bridge as pi_bridge
+    from omnigent.native.auto_retry import admit_prompt, observe_turn
+    from omnigent.runner.resource_registry import (
+        PI_NATIVE_TERMINAL_ROLE,
+        SessionResourceRegistry,
+    )
+    from omnigent.terminals import TerminalRegistry
+    from tests.runner.helpers import make_test_terminal_instance
+
+    conv_id = "conv_pi_pty_auto_retry_guard"
+    bridge_root = tmp_path / "pi-bridges"
+    monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", bridge_root)
+    bridge_dir = pi_bridge.prepare_bridge_dir(conv_id)
+
+    terminals = TerminalRegistry()
+    instance = make_test_terminal_instance("pi", "main", tmp_path)
+    captured_hooks: dict[str, Any] = {}
+
+    def _capture_watcher(**kwargs: Any) -> None:
+        captured_hooks.update(kwargs)
+
+    monkeypatch.setattr(instance, "start_idle_watcher_thread", _capture_watcher)
+    monkeypatch.setattr(instance, "close", AsyncMock())
+    terminals._by_conversation.setdefault(conv_id, {})[("pi", "main")] = instance
+
+    published: list[tuple[str, str]] = []
+    registry = SessionResourceRegistry(terminals)
+    registry.set_session_status_publisher(
+        lambda sid, status, *_a, **_k: published.append((sid, status))
+    )
+    await registry.observe_required_terminal(
+        conv_id, "pi", "main", instance, resource_role=PI_NATIVE_TERMINAL_ROLE
+    )
+
+    admission = admit_prompt(bridge_dir, conv_id, turn_id="pi-turn-1")
+    captured_hooks["on_idle"]()
+    await asyncio.sleep(0)
+    assert published == []
+
+    # Once Pi finishes flushing & reporting, auto-retry flips idle and tick emits deferred idle.
+    observe_turn(bridge_dir, conv_id, admission.turn_id, idle=True)
+    captured_hooks["on_tick"]()
+    await asyncio.sleep(0)
+    assert published == [(conv_id, "idle")]

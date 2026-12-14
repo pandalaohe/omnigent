@@ -2455,8 +2455,25 @@ class SessionResourceRegistry:
             ):
                 _publish_inferred_running(edge, turn, None)
 
+        pi_deferred_idle = False
+
+        def _pi_turn_active() -> bool:
+            if resource_role != PI_NATIVE_TERMINAL_ROLE:
+                return False
+            from omnigent.harnesses.pi_native.bridge import bridge_dir_for_session_id
+            from omnigent.native.auto_retry import get_snapshot
+
+            bridge_dir = bridge_dir_for_session_id(session_id)
+            if not (bridge_dir / "auto-retry.json").is_file():
+                return False
+            try:
+                snapshot = get_snapshot(bridge_dir, session_id)
+            except OSError:
+                return False
+            return snapshot.turn_id is not None and not snapshot.idle
+
         def _on_tick() -> None:
-            nonlocal native_input_ready
+            nonlocal native_input_ready, pi_deferred_idle
             if not _owns_terminal():
                 return
             if status_poller is not None:
@@ -2516,10 +2533,21 @@ class SessionResourceRegistry:
                         exc_info=True,
                         extra={"session_id": session_id},
                     )
+            if (
+                pi_deferred_idle
+                and _owns_terminal()
+                and not _structured_status_active()
+                and not _pi_turn_active()
+            ):
+                pi_deferred_idle = False
+                _publish_status("idle")
+                last_activity_emit["value"] = None
 
         def _on_activity() -> None:
+            nonlocal pi_deferred_idle
             if not _owns_terminal():
                 return
+            pi_deferred_idle = False
             with contextlib.suppress(Exception):
                 instance.lifecycle_trace.note_activity()
             # Runs on the watcher daemon thread; hop to the loop so the
@@ -2618,6 +2646,7 @@ class SessionResourceRegistry:
             return
 
         def _on_idle() -> None:
+            nonlocal pi_deferred_idle
             # Pane quiet for the claude-native status threshold → the
             # agent has stopped. Edge-triggered: re-arms only after new
             # output mutates the pane (which flips back to ``running``).
@@ -2627,6 +2656,10 @@ class SessionResourceRegistry:
             # Edge ordering: the watcher thread runs idle/exit serially, so
             # this idle commits before any later on_exit reads the memo.
             if not _structured_status_active():
+                if _pi_turn_active():
+                    pi_deferred_idle = True
+                    return
+                pi_deferred_idle = False
                 _publish_status("idle")
             # Clear the activity throttle so the next working episode emits
             # its first pulse immediately, keeping the activity badge

@@ -2528,15 +2528,21 @@ def _parse_steer_refused_http(
     return None
 
 
-def _response_delivery_outcome(resp: httpx.Response) -> str | None:
+def _response_delivery_state(resp: httpx.Response) -> tuple[str | None, bool]:
     try:
         body = resp.json()
     except ValueError:
-        return None
+        return None, False
     if not isinstance(body, dict):
-        return None
-    outcome = body.get("delivery_outcome")
-    return outcome if isinstance(outcome, str) and outcome else None
+        return None, False
+    raw_outcome = body.get("delivery_outcome")
+    outcome = raw_outcome if isinstance(raw_outcome, str) and raw_outcome else None
+    has_envelope = "forwarded" in body or outcome is not None
+    return outcome, has_envelope
+
+
+def _response_delivery_outcome(resp: httpx.Response) -> str | None:
+    return _response_delivery_state(resp)[0]
 
 
 async def _send_to_in_flight_child(
@@ -2711,23 +2717,12 @@ async def _send_to_in_flight_child(
             "Server did not positively confirm mid-turn steering.",
             conversation_id=child_session_id,
         )
-    resolved_outcome = delivery_outcome or ("queued" if delivery == "queue" else "unconfirmed")
     child = f"sub-agent {agent!r} title {title!r}"
-    status = "running"
-    if resolved_outcome == "queued":
-        status = "queued"
-        result = (
-            f"Queued for the next turn of {child}."
-            if delivery == "queue"
-            else f"The runner queued the message for {child}."
-        )
-    elif resolved_outcome == "steered":
-        result = f"Steered the in-flight turn of {child}."
-    elif resolved_outcome == "started":
-        result = f"The runner accepted the message to start a new turn of {child}."
-    else:
-        status = "unconfirmed"
-        result = f"The runner accepted the message for {child}. Turn delivery is unconfirmed."
+    queued_result = (
+        f"Queued for the next turn of {child}."
+        if delivery == "queue"
+        else f"The runner queued the message for {child}."
+    )
     handle_payload: _JsonObject = {
         "task_id": child_session_id,
         "handle_id": child_session_id,
@@ -2735,12 +2730,25 @@ async def _send_to_in_flight_child(
         "kind": "sub_agent",
         "agent": agent,
         "title": title,
-        "status": status,
-        "delivery_outcome": resolved_outcome,
-        "message": f"{result} Use sys_read_inbox for the result.",
     }
-    if delivery is not None:
-        handle_payload["delivery"] = delivery
+    _apply_child_delivery_outcome(
+        handle_payload,
+        msg_resp,
+        delivery=delivery,
+        started_status="running",
+        started_message=(
+            f"The runner accepted the message to start a new turn of {child}. "
+            "Use sys_read_inbox for the result."
+        ),
+        steered_message=(
+            f"Steered the in-flight turn of {child}. Use sys_read_inbox for the result."
+        ),
+        queued_message=f"{queued_result} Use sys_read_inbox for the result.",
+        unconfirmed_message=(
+            f"The runner accepted the message for {child}. Turn delivery is unconfirmed. "
+            "Use sys_read_inbox for the result."
+        ),
+    )
     return json.dumps(handle_payload)
 
 
@@ -4024,6 +4032,105 @@ def _subagent_launching_message(agent: str, title: object, task_id: str) -> str:
     )
 
 
+def _subagent_started_message(agent: str, title: object, task_id: str) -> str:
+    """Tool-result text for a sub-agent dispatch accepted by the runner to start a turn."""
+    return (
+        f"[System: runner accepted the message to start a turn for sub-agent {agent} "
+        f"title {title!r} (task {task_id}). Result will appear in your inbox; call "
+        "sys_read_inbox to check or sys_cancel_task to interrupt it. When it finishes, "
+        "the runtime posts a `[System: sub-agent ... finished ...]` wake notice "
+        "into this session; that notice comes from the runtime, not from a person.]"
+    )
+
+
+def _subagent_queued_message(agent: str, title: object, task_id: str) -> str:
+    """Tool-result text for a sub-agent dispatch buffered in the runner queue."""
+    return (
+        f"[System: sub-agent {agent} title {title!r} queued for the next turn as task "
+        f"{task_id}. Result will appear in your inbox; call sys_read_inbox to "
+        "check or sys_cancel_task to interrupt it. When it finishes, the "
+        "runtime posts a `[System: sub-agent ... finished ...]` wake notice "
+        "into this session; that notice comes from the runtime, not from a "
+        "person.]"
+    )
+
+
+def _subagent_unconfirmed_message(agent: str, title: object, task_id: str) -> str:
+    """Tool-result text for a sub-agent dispatch whose turn delivery is unconfirmed."""
+    return (
+        f"[System: message for sub-agent {agent} title {title!r} (task {task_id}) "
+        "was accepted by the server, but turn delivery is unconfirmed; call "
+        "sys_read_inbox or check session status before relying on it. If it runs "
+        "and finishes, the runtime posts a `[System: sub-agent ... finished ...]` "
+        "wake notice into this session; that notice comes from the runtime, not "
+        "from a person.]"
+    )
+
+
+def _apply_child_delivery_outcome(
+    handle: _JsonObject,
+    msg_resp: httpx.Response,
+    *,
+    delivery: Literal["queue", "steer"] | None,
+    started_status: str,
+    queued_message: str,
+    unconfirmed_message: str,
+    started_message: str | None = None,
+    steered_message: str | None = None,
+    bare_legacy_status: str | None = None,
+) -> None:
+    """Resolve delivery outcome and align handle status, outcome, and message."""
+    outcome, has_envelope = _response_delivery_state(msg_resp)
+    if delivery is not None:
+        handle["delivery"] = delivery
+    if (
+        outcome is None
+        and not has_envelope
+        and delivery is None
+        and bare_legacy_status is not None
+    ):
+        handle["status"] = bare_legacy_status
+        return
+    resolved = outcome or "unconfirmed"
+    handle["delivery_outcome"] = resolved
+    if resolved == "queued":
+        handle["status"] = "queued"
+        handle["message"] = queued_message
+    elif resolved == "steered":
+        handle["status"] = "running"
+        if steered_message is not None:
+            handle["message"] = steered_message
+    elif resolved == "started":
+        handle["status"] = started_status
+        if started_message is not None:
+            handle["message"] = started_message
+    else:
+        handle["status"] = "unconfirmed"
+        handle["message"] = unconfirmed_message
+
+
+def _apply_child_launch_delivery_outcome(
+    handle: _JsonObject,
+    msg_resp: httpx.Response,
+    *,
+    agent: str,
+    title: object,
+    task_id: str,
+    delivery: Literal["queue", "steer"] | None,
+) -> None:
+    """Propagate an explicit or missing runner delivery outcome onto a child handle."""
+    _apply_child_delivery_outcome(
+        handle,
+        msg_resp,
+        delivery=delivery,
+        started_status="launching",
+        started_message=_subagent_started_message(agent, title, task_id),
+        queued_message=_subagent_queued_message(agent, title, task_id),
+        unconfirmed_message=_subagent_unconfirmed_message(agent, title, task_id),
+        bare_legacy_status="launching",
+    )
+
+
 def _member_harness_name(harness: object) -> str | None:
     """Canonicalize a member snapshot / override harness spelling for comparison."""
     if not isinstance(harness, str) or not harness:
@@ -5216,12 +5323,14 @@ async def _execute_subagent_tool(
         "status": "launching",
         "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
     }
-    if delivery == "queue":
-        fresh_outcome = _response_delivery_outcome(msg_resp) or "started"
-        fresh_handle["delivery"] = "queue"
-        fresh_handle["delivery_outcome"] = fresh_outcome
-        if fresh_outcome == "queued":
-            fresh_handle["status"] = "queued"
+    _apply_child_launch_delivery_outcome(
+        fresh_handle,
+        msg_resp,
+        agent=str(sub_agent_name),
+        title=session_name,
+        task_id=child_session_id,
+        delivery=delivery,
+    )
     return json.dumps(fresh_handle)
 
 
@@ -5646,22 +5755,29 @@ async def _send_to_descendant_session(
             f"its parent {parent_id}, not to you. Read that session to collect it."
         ),
     }
-    if delivery == "steer":
-        desc_outcome = _response_delivery_outcome(msg_resp)
-        if desc_outcome != "steered":
-            return _steer_ambiguous_json(
-                "steer_unconfirmed",
-                "Server did not positively confirm mid-turn steering.",
-                conversation_id=target_session_id,
-            )
-        desc_payload["delivery"] = "steer"
-        desc_payload["delivery_outcome"] = "steered"
-    elif delivery == "queue":
-        desc_outcome = _response_delivery_outcome(msg_resp) or "queued"
-        desc_payload["delivery"] = "queue"
-        desc_payload["delivery_outcome"] = desc_outcome
-        if desc_outcome == "queued":
-            desc_payload["status"] = "queued"
+    if delivery == "steer" and _response_delivery_outcome(msg_resp) != "steered":
+        return _steer_ambiguous_json(
+            "steer_unconfirmed",
+            "Server did not positively confirm mid-turn steering.",
+            conversation_id=target_session_id,
+        )
+    _apply_child_delivery_outcome(
+        desc_payload,
+        msg_resp,
+        delivery=delivery,
+        started_status="running",
+        queued_message=(
+            f"Message queued for the next turn of descendant sub-agent {agent_label} "
+            f"title {instance_title!r} ({target_session_id}); the result returns to "
+            f"its parent {parent_id}, not to you. Read that session to collect it."
+        ),
+        unconfirmed_message=(
+            f"Message for descendant sub-agent {agent_label} title {instance_title!r} "
+            f"({target_session_id}) was accepted, but turn delivery is unconfirmed; "
+            f"the result returns to its parent {parent_id}, not to you."
+        ),
+        bare_legacy_status="running",
+    )
     return json.dumps(desc_payload)
 
 
@@ -5928,12 +6044,14 @@ async def _send_to_existing_session(
         "status": "launching",
         "message": _subagent_launching_message(agent_label, instance_title, target_session_id),
     }
-    if delivery == "queue":
-        idle_outcome = _response_delivery_outcome(msg_resp) or "started"
-        idle_handle["delivery"] = "queue"
-        idle_handle["delivery_outcome"] = idle_outcome
-        if idle_outcome == "queued":
-            idle_handle["status"] = "queued"
+    _apply_child_launch_delivery_outcome(
+        idle_handle,
+        msg_resp,
+        agent=agent_label,
+        title=instance_title,
+        task_id=target_session_id,
+        delivery=delivery,
+    )
     return json.dumps(idle_handle)
 
 

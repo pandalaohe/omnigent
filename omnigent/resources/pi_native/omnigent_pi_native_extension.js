@@ -3790,64 +3790,74 @@ module.exports = function (pi) {
     const endResponseId =
       turnStatusResponseId ?? `pi-${Date.now()}-${++sequence}`;
     const endInputId = turnInputId;
-    nativePromptAdmission(config, { action: "status", turn_id: endResponseId, idle: true });
-    const result = turnResult;
-    const drainedHistory = compacting ? Promise.resolve(true) : history.flush();
-    clearPendingInterrupt();
-    agentRunning = false;
-    setOmnigentStatus(config, ctx, "idle");
-    activeResponseId = null;
-    // Last-chance usage capture from the agent loop's final message set, in
-    // case neither ``message_end`` nor ``turn_end`` carried usage for some
-    // call. ``event.messages`` may hold the whole conversation; the
-    // fingerprint dedup means re-scanning already-counted messages is a no-op,
-    // so a plain forward-scan is safe (no overcount).
-    const messages =
-      event && Array.isArray(event.messages) ? event.messages : [];
-    for (const message of messages) {
-      accumulateUsage(message);
-    }
-    await postSessionUsage(ctx);
-    await flushPreviews();
-    if (outcomeSignal.aborted) return;
-    // Reuse the agent_start response_id so the web client matches the idle
-    // edge and clears the "streaming" status, unblocking queued follow-ups.
-    turnStatusResponseId = null;
-    // Compaction interrupts a loop without completing its delegated task.
-    if (compacting) return;
-    const outcome = cancelled ? "cancelled" : result?.outcome ?? "failed";
-    // Readiness is not a completed result. Older servers may ignore this observation.
-    await postEvent(config, {
-      type: "subagent.status",
-      data: { idle: true, response_id: endResponseId },
-    }, AbortSignal.timeout(assistantItemPostTimeoutMs(config)));
-    const drained = await drainedHistory;
-    if (outcomeSignal.aborted) return;
-    // Pi continues queued steering after agent_end; the parent's dispatch is still active.
-    if (outcome === "completed" && ctx?.hasPendingMessages?.()) return;
-    const deliveryFailed = !drained || (Boolean(result?.output) && !result.item?.accepted);
-    const finalOutcome = outcome === "cancelled" ? "cancelled"
-      : deliveryFailed ? "failed" : outcome;
-    const status = finalOutcome === "failed" ? "failed" : "idle";
-    const output = deliveryFailed
-      ? "Omnigent could not save the Pi turn output; see host logs."
-      : (result?.output ?? (cancelled ? "" : "Pi turn ended without a final response."));
+    let keepBusyForSteer = false;
     try {
-      await postEventWithRetry(config, {
-        type: "external_session_status",
-        data: {
-          status, response_id: endResponseId,
-          turn_id: endResponseId, input_id: endInputId,
-          turn_completed: finalOutcome === "completed",
-          turn_outcome: finalOutcome,
-          output,
-          ...(status === "failed" ? { failure_detail: output } : {}),
-        },
-      }, outcomeSignal);
-    } catch (error) {
+      const result = turnResult;
+      const drainedHistory = compacting ? Promise.resolve(true) : history.flush();
+      clearPendingInterrupt();
+      agentRunning = false;
+      setOmnigentStatus(config, ctx, "idle");
+      activeResponseId = null;
+      // Last-chance usage capture from the agent loop's final message set, in
+      // case neither ``message_end`` nor ``turn_end`` carried usage for some
+      // call. ``event.messages`` may hold the whole conversation; the
+      // fingerprint dedup means re-scanning already-counted messages is a no-op,
+      // so a plain forward-scan is safe (no overcount).
+      const messages =
+        event && Array.isArray(event.messages) ? event.messages : [];
+      for (const message of messages) {
+        accumulateUsage(message);
+      }
+      await postSessionUsage(ctx);
+      await flushPreviews();
       if (outcomeSignal.aborted) return;
-      console.error("[pi-native] Failed to deliver turn outcome:", error);
-      ctx?.ui?.notify?.("Omnigent could not deliver the Pi turn outcome; see host logs.", "error");
+      // Reuse the agent_start response_id so the web client matches the idle
+      // edge and clears the "streaming" status, unblocking queued follow-ups.
+      turnStatusResponseId = null;
+      // Compaction interrupts a loop without completing its delegated task.
+      if (compacting) return;
+      const outcome = cancelled ? "cancelled" : result?.outcome ?? "failed";
+      // Readiness is not a completed result. Older servers may ignore this observation.
+      await postEvent(config, {
+        type: "subagent.status",
+        data: { idle: true, response_id: endResponseId },
+      }, AbortSignal.timeout(assistantItemPostTimeoutMs(config)));
+      const drained = await drainedHistory;
+      if (outcomeSignal.aborted) return;
+      // Pi continues queued steering after agent_end; the parent's dispatch is still active.
+      if (outcome === "completed" && ctx?.hasPendingMessages?.()) {
+        keepBusyForSteer = true;
+        return;
+      }
+      const deliveryFailed = !drained || (Boolean(result?.output) && !result.item?.accepted);
+      const finalOutcome = outcome === "cancelled" ? "cancelled"
+        : deliveryFailed ? "failed" : outcome;
+      const status = finalOutcome === "failed" ? "failed" : "idle";
+      const output = deliveryFailed
+        ? "Omnigent could not save the Pi turn output; see host logs."
+        : (result?.output ?? (cancelled ? "" : "Pi turn ended without a final response."));
+      try {
+        await postEventWithRetry(config, {
+          type: "external_session_status",
+          data: {
+            status, response_id: endResponseId,
+            turn_id: endResponseId, input_id: endInputId,
+            turn_completed: finalOutcome === "completed",
+            turn_outcome: finalOutcome,
+            output,
+            ...(status === "failed" ? { failure_detail: output } : {}),
+          },
+        }, outcomeSignal);
+      } catch (error) {
+        if (outcomeSignal.aborted) return;
+        console.error("[pi-native] Failed to deliver turn outcome:", error);
+        ctx?.ui?.notify?.("Omnigent could not deliver the Pi turn outcome; see host logs.", "error");
+      }
+    } finally {
+      // Publish turn-idle readiness only after history flush and outcome reporting settle.
+      if (!outcomeSignal.aborted && !keepBusyForSteer) {
+        nativePromptAdmission(config, { action: "status", turn_id: endResponseId, idle: true });
+      }
     }
   });
 
