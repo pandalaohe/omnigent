@@ -1227,6 +1227,26 @@
   font-size: 12.5px;
 }
 
+.tb-ov-usage-item.is-ordering {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 2px 6px;
+  border-radius: 8px;
+  padding: 2px 0;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.tb-ov-usage-item[data-quota-dragging="true"],
+.tb-quota-order li[data-quota-dragging="true"] {
+  position: relative;
+  z-index: 2;
+  background: var(--card);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--foreground) 14%, transparent);
+  outline: 1px solid var(--ring);
+  outline-offset: -1px;
+}
+
 .tb-ov-usage-item .tb-meter {
   grid-column: 1 / -1;
   height: 6px;
@@ -1267,8 +1287,49 @@
   color: var(--muted-foreground);
 }
 
+.tb-quota-grip {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 34px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.tb-quota-grip:hover {
+  border-color: var(--border);
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.tb-quota-grip:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
+}
+
+.tb-quota-grip:active,
+[data-quota-dragging="true"] .tb-quota-grip {
+  cursor: grabbing;
+  color: var(--foreground);
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .tb-quota-grip {
+    width: 34px;
+  }
+}
+
 .tb-quota-move {
   display: inline-flex;
+  flex: none;
   gap: 4px;
 }
 
@@ -1293,6 +1354,8 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1301,16 +1364,28 @@
 .tb-quota-order li {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+  border-radius: 8px;
+  padding: 2px 0;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
-.tb-quota-order li > span {
+.tb-quota-order-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tb-ov-usage-item,
+  .tb-quota-order li {
+    transition: none !important;
+  }
 }
 
 /* Responsive breakpoints */

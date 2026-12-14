@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useBoardTabState } from "./taskBoardTabState";
 import { ChevronDownIcon, GaugeIcon, ServerIcon } from "lucide-react";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
@@ -8,13 +8,17 @@ import type { BoardPreferenceChange, BoardPreferences } from "./taskBoardPrefere
 import {
   BoardMeter,
   moveQuotaOrder,
+  QuotaDragHandle,
   QuotaMoveButtons,
+  QuotaSortableList,
   quotaAccounts,
   quotaPercent,
   quotaReading,
   quotaUnreadable,
   quotaWindows,
+  reorderQuotaOrder,
   resetLabel,
+  useQuotaSortable,
   windowLabel,
 } from "./TaskBoardQuota";
 import { hostReading } from "./TaskBoardHosts";
@@ -223,10 +227,18 @@ function UsageItem({
   account,
   watch,
   move,
+  itemRef,
+  style,
+  dragging,
+  dragHandle,
 }: {
   account: UsageAccountView;
   watch: number;
   move?: React.ReactNode;
+  itemRef?: (node: HTMLLIElement | null) => void;
+  style?: CSSProperties;
+  dragging?: boolean;
+  dragHandle?: ReactNode;
 }) {
   const deciding = quotaReading(account)!;
   const pct = deciding.percent_used!;
@@ -235,7 +247,13 @@ function UsageItem({
     .filter((window) => window !== deciding)
     .map((window) => `${windowLabel(window)} ${quotaPercent(window)}`);
   return (
-    <li className={`tb-ov-usage-item${pct >= 90 ? " hot" : pct >= watch ? " warm" : ""}`}>
+    <li
+      ref={itemRef}
+      style={style}
+      data-quota-dragging={dragging || undefined}
+      className={`tb-ov-usage-item${dragHandle ? " is-ordering" : ""}${pct >= 90 ? " hot" : pct >= watch ? " warm" : ""}`}
+    >
+      {dragHandle}
       <span className="tb-ov-quota-name" title={account.display_name}>
         {account.display_name}
         {account.plan && <small>{account.plan}</small>}
@@ -253,6 +271,39 @@ function UsageItem({
           .join(" · ")}
       </small>
     </li>
+  );
+}
+
+function SortableUsageItem({
+  account,
+  watch,
+  move,
+}: {
+  account: UsageAccountView;
+  watch: number;
+  move: ReactNode;
+}) {
+  const { setNodeRef, handleRef, attributes, listeners, style, isDragging } = useQuotaSortable(
+    account.id,
+    true,
+  );
+  return (
+    <UsageItem
+      account={account}
+      watch={watch}
+      move={move}
+      itemRef={setNodeRef}
+      style={style}
+      dragging={isDragging}
+      dragHandle={
+        <QuotaDragHandle
+          name={account.display_name}
+          handleRef={handleRef}
+          attributes={attributes}
+          listeners={listeners}
+        />
+      }
+    />
   );
 }
 
@@ -309,14 +360,17 @@ export function TaskBoardHostRail({
   const shownHosts = open === "hosts" ? sorted : sorted.slice(0, RAIL_HOSTS);
   const allUsage = open === "usage" || ordering;
   const shownUsage = allUsage ? readable : readable.slice(0, RAIL_USAGE);
+  const canDragUsage = ordering && shownUsage.length > 1;
+  const shownUsageIds = shownUsage.map((account) => account.id);
+  const shownUsageNames = new Map(shownUsage.map((account) => [account.id, account.display_name]));
+  const readableIds = readable.map((account) => account.id);
   const move = (id: string, step: -1 | 1) =>
     updatePreferences({
-      quotaOrder: moveQuotaOrder(
-        preferences.quotaOrder,
-        readable.map((account) => account.id),
-        id,
-        step,
-      ),
+      quotaOrder: moveQuotaOrder(preferences.quotaOrder, readableIds, id, step),
+    });
+  const reorder = (fromId: string, toId: string) =>
+    updatePreferences({
+      quotaOrder: reorderQuotaOrder(preferences.quotaOrder, readableIds, fromId, toId),
     });
 
   const hostSection = open !== "usage" && (
@@ -388,25 +442,40 @@ export function TaskBoardHostRail({
         </p>
       )}
       {shownUsage.length > 0 && (
-        <ul className="tb-ov-usage-list">
-          {shownUsage.map((account, index) => (
-            <UsageItem
-              key={account.id}
-              account={account}
-              watch={preferences.watch}
-              move={
-                ordering && (
-                  <QuotaMoveButtons
-                    name={account.display_name}
-                    first={index === 0}
-                    last={index === shownUsage.length - 1}
-                    onMove={(step) => move(account.id, step)}
-                  />
-                )
-              }
-            />
-          ))}
-        </ul>
+        <QuotaSortableList
+          ids={shownUsageIds}
+          names={shownUsageNames}
+          disabled={!canDragUsage}
+          onReorder={reorder}
+        >
+          <ul className="tb-ov-usage-list">
+            {shownUsage.map((account, index) => {
+              const buttons = ordering ? (
+                <QuotaMoveButtons
+                  name={account.display_name}
+                  first={index === 0}
+                  last={index === shownUsage.length - 1}
+                  onMove={(step) => move(account.id, step)}
+                />
+              ) : undefined;
+              return canDragUsage ? (
+                <SortableUsageItem
+                  key={account.id}
+                  account={account}
+                  watch={preferences.watch}
+                  move={buttons}
+                />
+              ) : (
+                <UsageItem
+                  key={account.id}
+                  account={account}
+                  watch={preferences.watch}
+                  move={buttons}
+                />
+              );
+            })}
+          </ul>
+        </QuotaSortableList>
       )}
       {saveFailed && (
         <p className="tb-ov-usage-off" role="status">

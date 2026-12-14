@@ -1,4 +1,25 @@
-import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
+import {
+  closestCenter,
+  DndContext,
+  KeyboardSensor,
+  MouseSensor,
+  TouchSensor,
+  useSensor,
+  useSensors,
+  type Announcements,
+  type DragEndEvent,
+  type Modifier,
+} from "@dnd-kit/core";
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { ArrowDownIcon, ArrowUpIcon, GripVerticalIcon } from "lucide-react";
+import { useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
+import { DRAG_MOUSE_SENSOR_OPTIONS, DRAG_TOUCH_SENSOR_OPTIONS } from "@/lib/dragSensorOptions";
 import type { UsageAccountView, UsageWindowView } from "@/pages/usageBoard/usageBoardData";
 import { quotaSourceRejectionLabel } from "@/pages/usageBoard/usageBoardFormat";
 import { QUOTA_ORDER_LIMIT } from "./taskBoardPreferences";
@@ -62,12 +83,8 @@ export function quotaUnreadable(accounts: UsageAccountView[], readable: UsageAcc
         t(account.state === "paused" ? "quota.paused" : "quota.stale"),
     }));
 }
-/** Swap one shown account with its neighbour. Ids not shown now (no reading) keep their saved slots. */
-export function moveQuotaOrder(order: string[], shown: string[], id: string, step: -1 | 1) {
-  const next = [...shown];
-  const from = next.indexOf(id),
-    to = from + step;
-  if (from >= 0 && to >= 0 && to < next.length) [next[from], next[to]] = [next[to], next[from]];
+/** Merge an updated visible order back into saved slots; unread ids keep their slots. */
+function mergeQuotaSlots(order: string[], shown: string[], next: string[]) {
   const visible = new Set(shown);
   const slots = [...order, ...shown.filter((item) => !order.includes(item))];
   let filled = 0;
@@ -76,6 +93,134 @@ export function moveQuotaOrder(order: string[], shown: string[], id: string, ste
   for (let index = result.length - 1; result.length > QUOTA_ORDER_LIMIT && index >= 0; index--)
     if (!visible.has(result[index])) result.splice(index, 1);
   return result.slice(0, QUOTA_ORDER_LIMIT);
+}
+/** Move one shown account to `toId`'s slot. Ids not shown now (no reading) keep their saved slots. */
+export function reorderQuotaOrder(order: string[], shown: string[], fromId: string, toId: string) {
+  const from = shown.indexOf(fromId);
+  const to = shown.indexOf(toId);
+  const next = from >= 0 && to >= 0 && from !== to ? arrayMove(shown, from, to) : [...shown];
+  return mergeQuotaSlots(order, shown, next);
+}
+/** Swap one shown account with its neighbour. Ids not shown now (no reading) keep their saved slots. */
+export function moveQuotaOrder(order: string[], shown: string[], id: string, step: -1 | 1) {
+  const from = shown.indexOf(id);
+  const to = from + step;
+  const target = from >= 0 && to >= 0 && to < shown.length ? shown[to] : id;
+  return reorderQuotaOrder(order, shown, id, target);
+}
+const restrictToVerticalAxis: Modifier = ({ transform }) => ({ ...transform, x: 0 });
+/** Shared drag-and-drop list wrapper for vertical quota account lists. */
+export function QuotaSortableList({
+  ids,
+  names,
+  disabled = false,
+  onReorder,
+  children,
+}: {
+  ids: string[];
+  names: ReadonlyMap<string, string>;
+  disabled?: boolean;
+  onReorder: (fromId: string, toId: string) => void;
+  children: ReactNode;
+}) {
+  const sensors = useSensors(
+    useSensor(MouseSensor, DRAG_MOUSE_SENSOR_OPTIONS),
+    useSensor(TouchSensor, DRAG_TOUCH_SENSOR_OPTIONS),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const namesRef = useRef(names);
+  useEffect(() => {
+    namesRef.current = names;
+  }, [names]);
+  const announcements = useMemo<Announcements>(() => {
+    const labelOf = (id: string | number) => namesRef.current.get(String(id)) ?? String(id);
+    return {
+      onDragStart: ({ active }) => t("quota.dragStart", { name: labelOf(active.id) }),
+      onDragOver: () => undefined,
+      onDragEnd: ({ active, over }) =>
+        over && active.id !== over.id
+          ? t("quota.dragEnd", { name: labelOf(active.id) })
+          : t("quota.dragCancel", { name: labelOf(active.id) }),
+      onDragCancel: ({ active }) => t("quota.dragCancel", { name: labelOf(active.id) }),
+    };
+  }, []);
+  if (disabled || ids.length <= 1) return children;
+  const handleDragEnd = ({ active, over }: DragEndEvent) => {
+    if (!over || active.id === over.id) return;
+    const fromId = String(active.id);
+    const toId = String(over.id);
+    if (!ids.includes(fromId) || !ids.includes(toId)) return;
+    onReorder(fromId, toId);
+  };
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      modifiers={[restrictToVerticalAxis]}
+      accessibility={{
+        announcements,
+        container: typeof document !== "undefined" ? document.body : undefined,
+      }}
+      onDragEnd={handleDragEnd}
+    >
+      <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+        {children}
+      </SortableContext>
+    </DndContext>
+  );
+}
+/** Bind one quota row to `@dnd-kit/sortable` using a dedicated activator handle. */
+export function useQuotaSortable(id: string, enabled: boolean) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id, disabled: !enabled });
+  const style: CSSProperties | undefined =
+    enabled && (transform || transition)
+      ? {
+          transform: transform ? `translate3d(0, ${Math.round(transform.y)}px, 0)` : undefined,
+          transition,
+        }
+      : undefined;
+  return {
+    setNodeRef,
+    handleRef: setActivatorNodeRef,
+    attributes: enabled ? attributes : undefined,
+    listeners: enabled ? listeners : undefined,
+    style,
+    isDragging: enabled && isDragging,
+  };
+}
+type QuotaSortableResult = ReturnType<typeof useQuotaSortable>;
+/** Accessible grip button driving mouse, touch, and keyboard drag-to-reorder. */
+export function QuotaDragHandle({
+  name,
+  handleRef,
+  attributes,
+  listeners,
+}: {
+  name: string;
+  handleRef: QuotaSortableResult["handleRef"];
+  attributes: QuotaSortableResult["attributes"];
+  listeners: QuotaSortableResult["listeners"];
+}) {
+  return (
+    <button
+      ref={handleRef}
+      type="button"
+      className="tb-quota-grip"
+      aria-label={t("quota.dragHandle", { name })}
+      {...attributes}
+      {...listeners}
+    >
+      <GripVerticalIcon className="size-3.5" aria-hidden="true" />
+    </button>
+  );
 }
 /** The moved row re-renders in a new place; keep focus on its arrow, or the other one at an end. */
 function keepFocus(button: HTMLButtonElement) {
