@@ -3035,6 +3035,7 @@ def create_app(
             scheduled_task_store=getattr(app_inst.state, "scheduled_task_store", None),
             startup_inputs=getattr(app_inst.state, "startup_inputs", None),
             host_load_inputs=getattr(app_inst.state, "host_load_inputs", None),
+            host_load_queue=getattr(app_inst.state, "host_load_queue", None),
             host_session_recoverer=getattr(app_inst.state, "host_session_recoverer", None),
         )
         await subtree_cancel_coordinator.start()
@@ -3841,6 +3842,7 @@ def create_app(
 
     app.state.host_load_inputs = ManagedStartupInputs(conversation_store, host_registry)
     app.state.host_load_queue = HostLoadQueue(conversation_store)
+    subtree_cancel_coordinator.bind_runtime(host_load_queue=app.state.host_load_queue)
     from omnigent.server.child_cap import ChildCapLocks
 
     app.state.child_cap_locks = ChildCapLocks()

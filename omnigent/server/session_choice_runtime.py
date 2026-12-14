@@ -8,8 +8,9 @@ import json
 import logging
 import math
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any, Literal
@@ -2895,6 +2896,42 @@ async def admit_create(
         )
 
 
+_release_retry_slot: ContextVar[list[float] | None] = ContextVar(
+    "release_choice_retry", default=None
+)
+
+
+@contextmanager
+def capture_release_retry_deadline() -> Iterator[list[float]]:
+    """Collect any live admission retry timestamp produced by ``release_choice``."""
+    slot: list[float] = []
+    token = _release_retry_slot.set(slot)
+    try:
+        yield slot
+    finally:
+        _release_retry_slot.reset(token)
+
+
+def _failure_retry_at(failure: Any, now: float) -> float | None:
+    if failure is None:
+        return None
+    reason = str(getattr(failure, "why", None) or getattr(failure, "reason", None) or "")
+    if reason == "busy" or reason.startswith("busy."):
+        return None
+    candidates = [
+        ts
+        for attr in ("until", "clears_at")
+        if (ts := _finite_future(getattr(failure, attr, None), now)) is not None
+    ]
+    return max(candidates) if candidates else None
+
+
+def _record_retry_deadline(failure: Any, now: float) -> None:
+    retry_at = _failure_retry_at(failure, now)
+    if retry_at is not None and (slot := _release_retry_slot.get()) is not None:
+        slot.append(retry_at)
+
+
 async def release_choice(app: Any, session: Conversation, host: str) -> bool:
     """Reserve only the held session's bound pool before doing any host work."""
     from omnigent.server.session_choice import _filter_link
@@ -3053,12 +3090,14 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                 settings, work, link, request, readings, running, floors, now, user_named=True
             )
             if failure is not None:
+                _record_retry_deadline(failure, now)
                 return False
         else:
             failure = _filter_link(
                 settings, work, link, request, readings, running, floors, cooldowns, now
             )
             if failure is not None:
+                _record_retry_deadline(failure, now)
                 return False
         receipt = await asyncio.to_thread(
             limit_receipt, app, settings, revision, link, request, running, now

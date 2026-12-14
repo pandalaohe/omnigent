@@ -1522,6 +1522,8 @@ async def apply_session_archive_transition(
 
         await cancel_turn_recovery(conversation_store, session_id)
         _prune_session_read_state(session_id)
+        if (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None:
+            load_queue.cancel_session(session_id)
         if archive_stop_when_idle or interrupt_archive_turn:
             # Fence new turns even on hosts that keep the runner. External
             # archive also interrupts active work before the Undo grace.

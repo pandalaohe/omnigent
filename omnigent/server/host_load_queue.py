@@ -234,14 +234,16 @@ class HostLoadQueue:
     def __init__(self, conversations: ConversationStore) -> None:
         self.conversations = conversations
         self._tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
+        self._scanning_hosts: set[tuple[int, str]] = set()
         self._timers: dict[tuple[int, str], tuple[float, asyncio.Task[None]]] = {}
+        self._active_releases: dict[tuple[int, str], asyncio.Task[None]] = {}
 
     @staticmethod
     def _held_clears_at(conv: Conversation) -> float | None:
         from omnigent.server.session_choice import SLOT_LABEL
         from omnigent.server.session_choice_runtime import choice_record
 
-        if active_hold_label(conv) != SLOT_LABEL:
+        if not conv.labels.get(SLOT_LABEL, "").startswith(("queued@", "releasing@")):
             return None
         record = choice_record(conv) or {}
         reason = str(record.get("reason") or "")
@@ -263,6 +265,11 @@ class HostLoadQueue:
         task = entry[1]
         if task is not asyncio.current_task() and not task.done():
             task.cancel()
+
+    def cancel_session(self, session_id: str, *, workspace: int | None = None) -> None:
+        """Cancel any pending release timer for *session_id* (e.g. on archive or cancel)."""
+        ws = current_workspace_id() if workspace is None else workspace
+        self._cancel_timer(ws, session_id)
 
     def schedule_release(
         self,
@@ -287,6 +294,9 @@ class HostLoadQueue:
         ws = current_workspace_id() if workspace is None else workspace
         target_at = float(release_at)
         key = (ws, session_id)
+        active = self._active_releases.get(key)
+        if active is not None and not active.done() and active is not asyncio.current_task():
+            return
         existing = self._timers.get(key)
         if existing is not None and not existing[1].done():
             if abs(existing[0] - target_at) < 1e-6:
@@ -330,9 +340,19 @@ class HostLoadQueue:
         host: str,
         release_at: float,
     ) -> None:
+        task = asyncio.current_task()
+        key = (workspace, session_id)
         try:
             while (remaining := release_at - time.time()) > 0:
                 await asyncio.sleep(min(remaining, 3600.0))
+            if task is not None:
+                current = self._timers.get(key)
+                if current is not None and current[1] is task:
+                    self._timers.pop(key, None)
+                active = self._active_releases.get(key)
+                if active is not None and not active.done() and active is not task:
+                    return
+                self._active_releases[key] = task
             with workspace_scope(workspace):
                 registry = getattr(app.state, "host_registry", None)
                 conn = registry.get(host, workspace_id=workspace) if registry is not None else None
@@ -350,6 +370,13 @@ class HostLoadQueue:
             raise
         except Exception:
             _logger.exception("Scheduled hold release failed for session %s", session_id)
+        finally:
+            if task is not None:
+                current = self._timers.get(key)
+                if current is not None and current[1] is task:
+                    self._timers.pop(key, None)
+                if self._active_releases.get(key) is task:
+                    self._active_releases.pop(key, None)
 
     def _rows(self) -> list[Conversation]:
         """Held sub-agents, archived included, found by their hold labels, not a full scan."""
@@ -375,27 +402,37 @@ class HostLoadQueue:
 
     async def tick_host(self, hub: Any, app: Any, workspace: int, host: str) -> None:
         key = (workspace, host)
-        if key in self._tasks:
+        existing = self._tasks.get(key)
+        if key in self._scanning_hosts or (existing is not None and not existing.done()):
             return
-        with workspace_scope(workspace):
-            rows = [
-                conv for conv in await asyncio.to_thread(self._rows) if held_host(conv) == host
-            ]
-        hub.set_queued_children(workspace, host, len(rows))
-        conn = app.state.host_registry.get(host, workspace_id=workspace)
-        if conn is None:
-            return
-        # Disabling new holds drains existing work even if the level remains high.
-        if (
-            hub.queue_enabled(workspace)
-            and hub.host_load(workspace, host)["level"] == "new_session_hold"
-        ):
-            return
-        task = asyncio.create_task(
-            self._release_host(app, workspace, host, rows, conn), name="host-load-release"
-        )
-        self._tasks[key] = task
-        task.add_done_callback(lambda _done, key=key: self._tasks.pop(key, None))
+        self._scanning_hosts.add(key)
+        try:
+            with workspace_scope(workspace):
+                rows = [
+                    conv for conv in await asyncio.to_thread(self._rows) if held_host(conv) == host
+                ]
+            hub.set_queued_children(workspace, host, len(rows))
+            conn = app.state.host_registry.get(host, workspace_id=workspace)
+            if conn is None:
+                return
+            # Disabling new holds drains existing work even if the level remains high.
+            if (
+                hub.queue_enabled(workspace)
+                and hub.host_load(workspace, host)["level"] == "new_session_hold"
+            ):
+                return
+            task = asyncio.create_task(
+                self._release_host(app, workspace, host, rows, conn), name="host-load-release"
+            )
+            self._tasks[key] = task
+
+            def _clear_host_task(done: asyncio.Task[None]) -> None:
+                if self._tasks.get(key) is done:
+                    self._tasks.pop(key, None)
+
+            task.add_done_callback(_clear_host_task)
+        finally:
+            self._scanning_hosts.discard(key)
 
     async def tick(self, hub: Any, app: Any) -> None:
         for workspace, host in hub.host_load_keys():
@@ -470,144 +507,197 @@ class HostLoadQueue:
         *,
         _scheduled_at: float | None = None,
     ) -> bool:
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None or held_host(conv) != host:
-            return False
-        from omnigent.server.session_choice import SLOT_LABEL
-        from omnigent.server.session_choice_runtime import (
-            choice_record,
-            release_choice,
-            release_choice_retry_at,
-        )
-
         workspace = current_workspace_id()
-        queue_label = LABEL if LABEL in conv.labels else SLOT_LABEL
-        marker = conv.labels[queue_label]
-        inputs = app.state.host_load_inputs
-        if (
-            conv.archived
-            or conv.cancel_fenced_generation is not None
-            or is_session_closed(conv.labels, conv.title)
-        ):
-            self._cancel_timer(workspace, session_id)
-            await inputs.cancel(session_id)
-            await asyncio.to_thread(
-                self.conversations.compare_and_set_label, session_id, queue_label, marker, None
+        key = (workspace, session_id)
+        task = asyncio.current_task()
+        registered_here = False
+        if task is not None:
+            active = self._active_releases.get(key)
+            if active is not None and not active.done() and active is not task:
+                return False
+            if active is not task:
+                self._active_releases[key] = task
+                registered_here = True
+        try:
+            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            if conv is None or held_host(conv) != host:
+                return False
+            from omnigent.server.session_choice import SLOT_LABEL
+            from omnigent.server.session_choice_runtime import (
+                capture_release_retry_deadline,
+                choice_record,
+                release_choice,
+                release_choice_retry_at,
             )
-            return False
-        was_queued = marker.startswith("queued@")
-        now = time.time()
-        backoff = 120 if queue_label == SLOT_LABEL else 600
-        if not was_queued:
-            with contextlib.suppress(ValueError):
-                released_at = float(marker.rsplit("@", 1)[-1])
-                if now - released_at < backoff:
-                    next_at = released_at + backoff
-                    if _scheduled_at is None or next_at > _scheduled_at:
-                        self.schedule_release(
-                            app, session_id, host, release_at=next_at, workspace=workspace
-                        )
-                    return False
-        if not await release_choice(app, conv, host):
-            next_at = await asyncio.to_thread(release_choice_retry_at, app, conv, host, now=now)
+
+            queue_label = LABEL if LABEL in conv.labels else SLOT_LABEL
+            marker = conv.labels[queue_label]
+            inputs = app.state.host_load_inputs
             if (
-                next_at is not None
-                and next_at > now
-                and (_scheduled_at is None or next_at > _scheduled_at)
+                conv.archived
+                or conv.cancel_fenced_generation is not None
+                or is_session_closed(conv.labels, conv.title)
             ):
-                self.schedule_release(
-                    app, session_id, host, release_at=next_at, workspace=workspace
+                self._cancel_timer(workspace, session_id)
+                await inputs.cancel(session_id)
+                await asyncio.to_thread(
+                    self.conversations.compare_and_set_label, session_id, queue_label, marker, None
                 )
-            return False
-        self._cancel_timer(workspace, session_id)
-        current = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if current is None:
-            return False
-        choice_marker = current.labels.get(SLOT_LABEL)
-        if queue_label == SLOT_LABEL:
-            assert choice_marker is not None
-            marker = choice_marker
-        releasing = f"releasing@{host}@{now}"
-        if queue_label == SLOT_LABEL:
-            assert choice_marker is not None
-            releasing = choice_marker
-        if not await asyncio.to_thread(
-            self.conversations.compare_and_set_label, session_id, queue_label, marker, releasing
-        ):
-            return False
-        token = _release_session.set(session_id)
-        async with inputs.session_barrier(session_id):
-            try:
-                tracked_input_id = current.labels.get(INITIAL_INPUT_ID_LABEL)
-                tracked_was_pending = (
-                    await asyncio.to_thread(
-                        _initial_input_is_pending, self.conversations, session_id, tracked_input_id
+                return False
+            was_queued = marker.startswith("queued@")
+            now = time.time()
+            backoff = 120 if queue_label == SLOT_LABEL else 600
+            if not was_queued:
+                with contextlib.suppress(ValueError):
+                    released_at = float(marker.rsplit("@", 1)[-1])
+                    if now - released_at < backoff:
+                        next_at = released_at + backoff
+                        if _scheduled_at is None or next_at > _scheduled_at:
+                            self.schedule_release(
+                                app, session_id, host, release_at=next_at, workspace=workspace
+                            )
+                        return False
+            with capture_release_retry_deadline() as captured_retry:
+                admitted = await release_choice(app, conv, host)
+            if not admitted:
+                failure_retry_at = captured_retry[0] if captured_retry else None
+                fallback_retry_at = await asyncio.to_thread(
+                    release_choice_retry_at, app, conv, host, now=now
+                )
+                next_at = max(
+                    (
+                        ts
+                        for ts in (failure_retry_at, fallback_retry_at)
+                        if ts is not None and ts > now
+                    ),
+                    default=None,
+                )
+                if next_at is not None and (_scheduled_at is None or next_at > _scheduled_at):
+                    self.schedule_release(
+                        app, session_id, host, release_at=next_at, workspace=workspace
                     )
-                    if tracked_input_id is not None
-                    else None
-                )
-                await self._start(app, conv, host, was_queued)
-                delivered = await inputs.deliver_session(app, session_id)
-                if queue_label != SLOT_LABEL:
+                return False
+            self._cancel_timer(workspace, session_id)
+            current = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            if current is None:
+                return False
+            choice_marker = current.labels.get(SLOT_LABEL)
+            if queue_label == SLOT_LABEL:
+                assert choice_marker is not None
+                marker = choice_marker
+            releasing = f"releasing@{host}@{now}"
+            if queue_label == SLOT_LABEL:
+                assert choice_marker is not None
+                releasing = choice_marker
+            if not await asyncio.to_thread(
+                self.conversations.compare_and_set_label,
+                session_id,
+                queue_label,
+                marker,
+                releasing,
+            ):
+                return False
+            token = _release_session.set(session_id)
+            async with inputs.session_barrier(session_id):
+                try:
+                    tracked_input_id = current.labels.get(INITIAL_INPUT_ID_LABEL)
+                    tracked_was_pending = (
+                        await asyncio.to_thread(
+                            _initial_input_is_pending,
+                            self.conversations,
+                            session_id,
+                            tracked_input_id,
+                        )
+                        if tracked_input_id is not None
+                        else None
+                    )
+                    await self._start(app, conv, host, was_queued)
+                    delivered = await inputs.deliver_session(app, session_id)
+                    if queue_label != SLOT_LABEL:
+                        await asyncio.to_thread(
+                            self.conversations.compare_and_set_label,
+                            session_id,
+                            queue_label,
+                            releasing,
+                            None,
+                        )
+                    if choice_marker:
+                        pool = (choice_record(conv) or {}).get("pool")
+                        await asyncio.to_thread(
+                            self.conversations.compare_and_set_label,
+                            session_id,
+                            SLOT_LABEL,
+                            choice_marker,
+                            f"admitted@{host}@{pool}@{time.time()}",
+                        )
+                    delivered += await inputs.deliver_session(app, session_id)
+                    if delivered > 0:
+                        await asyncio.to_thread(
+                            promote_initial_message_sent,
+                            self.conversations,
+                            session_id,
+                            was_initial_pending=tracked_was_pending,
+                        )
+                except (
+                    TimeoutError,
+                    httpx.TimeoutException,
+                    httpx.TransportError,
+                    ConnectionError,
+                ):
+                    _logger.warning(
+                        "Host-load release outcome uncertain for session %s",
+                        session_id,
+                        exc_info=True,
+                    )
+                    released_at = now
+                    with contextlib.suppress(ValueError):
+                        released_at = float(releasing.rsplit("@", 1)[-1])
+                    self.schedule_release(
+                        app,
+                        session_id,
+                        host,
+                        release_at=released_at + backoff,
+                        workspace=workspace,
+                    )
+                except Exception:
                     await asyncio.to_thread(
                         self.conversations.compare_and_set_label,
                         session_id,
                         queue_label,
                         releasing,
-                        None,
+                        f"queued@{host}",
                     )
-                if choice_marker:
-                    await asyncio.to_thread(
-                        self.conversations.compare_and_set_label,
+                    _logger.warning(
+                        "Host-load release failed for session %s; will retry",
                         session_id,
-                        SLOT_LABEL,
-                        choice_marker,
-                        f"admitted@{host}@{(choice_record(conv) or {}).get('pool')}@{time.time()}",
+                        exc_info=True,
                     )
-                delivered += await inputs.deliver_session(app, session_id)
-                if delivered > 0:
-                    await asyncio.to_thread(
-                        promote_initial_message_sent,
-                        self.conversations,
-                        session_id,
-                        was_initial_pending=tracked_was_pending,
-                    )
-            except (TimeoutError, httpx.TimeoutException, httpx.TransportError, ConnectionError):
-                _logger.warning(
-                    "Host-load release outcome uncertain for session %s", session_id, exc_info=True
-                )
-            except Exception:
-                await asyncio.to_thread(
-                    self.conversations.compare_and_set_label,
-                    session_id,
-                    queue_label,
-                    releasing,
-                    f"queued@{host}",
-                )
-                _logger.warning(
-                    "Host-load release failed for session %s; will retry",
-                    session_id,
-                    exc_info=True,
-                )
-                if choice_marker:
-                    await asyncio.to_thread(
-                        self.conversations.compare_and_set_label,
-                        session_id,
-                        SLOT_LABEL,
-                        choice_marker,
-                        f"queued@{host}@{(choice_record(conv) or {}).get('pool')}",
-                    )
-            finally:
-                _release_session.reset(token)
-        return True
+                    if choice_marker:
+                        await asyncio.to_thread(
+                            self.conversations.compare_and_set_label,
+                            session_id,
+                            SLOT_LABEL,
+                            choice_marker,
+                            f"queued@{host}@{(choice_record(conv) or {}).get('pool')}",
+                        )
+                finally:
+                    _release_session.reset(token)
+            return True
+        finally:
+            if registered_here and task is not None and self._active_releases.get(key) is task:
+                self._active_releases.pop(key, None)
 
     async def shutdown(self) -> None:
-        tasks = [
-            *self._tasks.values(),
-            *(entry[1] for entry in self._timers.values()),
-        ]
+        tasks = list(
+            {
+                *self._tasks.values(),
+                *(entry[1] for entry in self._timers.values()),
+                *self._active_releases.values(),
+            }
+        )
         self._tasks.clear()
         self._timers.clear()
+        self._active_releases.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

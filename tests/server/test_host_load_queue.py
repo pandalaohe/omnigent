@@ -1313,10 +1313,23 @@ async def test_pool_full_hold_releases_past_clears_at_and_delivers_first_message
     from omnigent.runner import subagent_work, tool_dispatch
     from omnigent.server.session_choice import SLOT_LABEL
 
-    clears_at = time.time() + 1.0
     store, parent, forwarded, runner = await _setup_pool_full_clears_at_env(
-        client, app, db_uri, monkeypatch, name="clears-at-child", clears_at=clears_at
+        client, app, db_uri, monkeypatch, name="clears-at-child", clears_at=time.time() + 60.0
     )
+    release_gate = asyncio.Event()
+    real_release = app.state.host_load_queue.release
+
+    async def gated_release(app_arg, session_id, host, *, _scheduled_at=None):
+        if _scheduled_at is not None:
+            await asyncio.wait_for(release_gate.wait(), timeout=10.0)
+        return await real_release(app_arg, session_id, host, _scheduled_at=_scheduled_at)
+
+    monkeypatch.setattr(app.state.host_load_queue, "release", gated_release)
+    clears_at = time.time() + 0.25
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import state_for
+
+    state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = clears_at
     created = await client.post(
         "/v1/sessions",
         headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
@@ -1347,9 +1360,10 @@ async def test_pool_full_hold_releases_past_clears_at_and_delivers_first_message
         before_expiry = await client.get(f"/v1/sessions/{child_id}")
         assert before_expiry.status_code == 200
         assert before_expiry.json()["startup_hold"]["reason"] == "pool_full"
+        release_gate.set()
 
         # Wait solely for clears_at to pass, with no extra pool event or manual release/tick call.
-        deadline = clears_at + 1.5
+        deadline = time.time() + 3.0
         while time.time() < deadline:
             current = store.get_conversation(child_id)
             if current is not None and held_host(current) is None and forwarded:
@@ -1384,10 +1398,20 @@ async def test_pool_full_extended_cooldown_reschedules_until_new_clears_at(
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.session_choice import SLOT_LABEL, state_for
 
-    first_clears_at = time.time() + 0.6
     store, parent, forwarded, runner = await _setup_pool_full_clears_at_env(
-        client, app, db_uri, monkeypatch, name="clears-at-extend", clears_at=first_clears_at
+        client, app, db_uri, monkeypatch, name="clears-at-extend", clears_at=time.time() + 60.0
     )
+    first_release_started = asyncio.Event()
+    real_release = app.state.host_load_queue.release
+
+    async def spy_release(app_arg, session_id, host, *, _scheduled_at=None):
+        if _scheduled_at is not None and not first_release_started.is_set():
+            first_release_started.set()
+        return await real_release(app_arg, session_id, host, _scheduled_at=_scheduled_at)
+
+    monkeypatch.setattr(app.state.host_load_queue, "release", spy_release)
+    first_clears_at = time.time() + 0.6
+    state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = first_clears_at
     created = await client.post(
         "/v1/sessions",
         headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
@@ -1396,7 +1420,7 @@ async def test_pool_full_extended_cooldown_reschedules_until_new_clears_at(
     assert created.status_code == 201, created.text
     data = created.json()
     child_id = data["id"]
-    extended_clears_at = time.time() + 1.1
+    extended_clears_at = time.time() + 1.4
     state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = extended_clears_at
 
     try:
@@ -1413,11 +1437,11 @@ async def test_pool_full_extended_cooldown_reschedules_until_new_clears_at(
         )
         assert completed["initial_message"] == {"status": "queued", "reason": "pool_full"}
 
-        await asyncio.sleep(max(0.0, first_clears_at + 0.04 - time.time()))
+        await asyncio.wait_for(first_release_started.wait(), timeout=2.0)
         assert held_host(store.get_conversation(child_id)) == HOST
         assert forwarded == []
 
-        deadline = extended_clears_at + 1.5
+        deadline = extended_clears_at + 2.0
         while time.time() < deadline:
             current = store.get_conversation(child_id)
             if current is not None and held_host(current) is None and forwarded:
@@ -1435,4 +1459,282 @@ async def test_pool_full_extended_cooldown_reschedules_until_new_clears_at(
     finally:
         subagent_work.unregister_child_session(child_id)
         subagent_work.unregister_subagent_work(child_id)
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tick_does_not_cancel_in_flight_timer_release(queue_env, monkeypatch):
+    """A concurrent host tick seeing releasing@ must not cancel an active timer release."""
+    import time
+
+    e = queue_env
+    row = child(e)
+    start_entered = asyncio.Event()
+    release_proceed = asyncio.Event()
+    release_cancelled = False
+
+    async def blocked_start(app, conv, host, was_queued):
+        nonlocal release_cancelled
+        start_entered.set()
+        try:
+            await release_proceed.wait()
+        except asyncio.CancelledError:
+            release_cancelled = True
+            raise
+
+    monkeypatch.setattr(e.queue, "_start", blocked_start)
+    monkeypatch.setattr(e.inputs, "deliver_session", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice",
+        AsyncMock(return_value=True),
+    )
+    e.queue.schedule_release(e.app, row.id, HOST, release_at=time.time() + 0.05)
+    await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+
+    hub = SimpleNamespace(
+        host_load_keys=lambda: [(0, HOST)],
+        set_queued_children=Mock(),
+        queue_enabled=lambda _ws: False,
+        host_load=lambda _ws, _host: {"level": "normal"},
+    )
+    await e.queue.tick(hub, e.app)
+    for task in list(e.queue._tasks.values()):
+        await task
+
+    assert not release_cancelled
+    # An active in-flight release must not have a spurious backoff timer armed beside it.
+    assert (0, row.id) not in e.queue._timers
+    release_proceed.set()
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if held_host(e.store.get_conversation(row.id)) is None:
+            break
+        await asyncio.sleep(0.02)
+    assert held_host(e.store.get_conversation(row.id)) is None
+    await e.queue.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_and_awaits_in_flight_timer_release(queue_env, monkeypatch):
+    """shutdown() cancels and awaits a timer release already inside _start()."""
+    import time
+
+    e = queue_env
+    row = child(e)
+    start_entered = asyncio.Event()
+    release_proceed = asyncio.Event()
+    start_done = False
+
+    async def blocked_start(app, conv, host, was_queued):
+        nonlocal start_done
+        start_entered.set()
+        try:
+            await release_proceed.wait()
+        finally:
+            start_done = True
+
+    monkeypatch.setattr(e.queue, "_start", blocked_start)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    e.queue.schedule_release(e.app, row.id, HOST, release_at=time.time() + 0.05)
+    await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+
+    await e.queue.shutdown()
+    assert start_done
+
+
+@pytest.mark.asyncio
+async def test_tick_host_deduplicates_concurrent_calls(queue_env, monkeypatch):
+    """Concurrent tick_host calls do not overlap _rows scans or spawn duplicate drains."""
+    import threading
+
+    e = queue_env
+    row = child(e)
+    rows_entered = threading.Event()
+    rows_allow = threading.Event()
+    rows_calls = 0
+
+    def slow_rows():
+        nonlocal rows_calls
+        rows_calls += 1
+        rows_entered.set()
+        rows_allow.wait(timeout=2.0)
+        return [row]
+
+    release_host_calls = 0
+
+    async def fake_release_host(*args, **kwargs):
+        nonlocal release_host_calls
+        release_host_calls += 1
+
+    monkeypatch.setattr(e.queue, "_rows", slow_rows)
+    monkeypatch.setattr(e.queue, "_release_host", fake_release_host)
+    hub = SimpleNamespace(
+        set_queued_children=Mock(),
+        queue_enabled=lambda _ws: False,
+        host_load=lambda _ws, _host: {"level": "normal"},
+    )
+
+    t1 = asyncio.create_task(e.queue.tick_host(hub, e.app, 0, HOST))
+    assert await asyncio.to_thread(rows_entered.wait, 2.0)
+    t2 = asyncio.create_task(e.queue.tick_host(hub, e.app, 0, HOST))
+    await asyncio.sleep(0.05)
+    rows_allow.set()
+    await asyncio.gather(t1, t2)
+    for task in list(e.queue._tasks.values()):
+        await task
+
+    assert rows_calls == 1
+    assert release_host_calls == 1
+    assert (0, HOST) not in e.queue._tasks
+
+
+@pytest.mark.asyncio
+async def test_release_captures_live_failure_deadline_from_release_choice(
+    client, app, db_uri, monkeypatch
+):
+    """release() arms a timer from the live admission Skipped deadline when quota extends."""
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import SLOT_LABEL, Skipped, state_for
+
+    store, parent, _forwarded, runner = await _setup_pool_full_clears_at_env(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        name="clears-at-live-failure",
+        clears_at=time.time() + 60.0,
+    )
+    try:
+        base_now = time.time()
+        state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = base_now + 60.0
+        created = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        assert created.status_code == 201
+        child_id = created.json()["id"]
+        app.state.host_load_queue._cancel_timer(0, child_id)
+        # Expire stored clears_at & clear cooldowns; simulate refreshed quota reserve expiry > now.
+        state_for(app).cooldowns.clear()
+        quota_until = base_now + 180.0
+        monkeypatch.setattr(
+            "omnigent.server.session_choice._filter_link",
+            lambda *args, **kwargs: Skipped(args[2], "quota_reserve", quota_until),
+        )
+        conv = store.get_conversation(child_id)
+        assert conv is not None and SLOT_LABEL in conv.labels
+        assert not await app.state.host_load_queue.release(app, child_id, HOST)
+        scheduled = app.state.host_load_queue._timers.get((0, child_id))
+        assert scheduled is not None
+        assert scheduled[0] == pytest.approx(quota_until, abs=1.0)
+    finally:
+        await app.state.host_load_queue.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_release_timeout_preserves_releasing_marker_and_schedules_backoff_timer(
+    client, app, db_uri, monkeypatch
+):
+    """A TimeoutError during _start keeps releasing@ and arms the backoff timer."""
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import SLOT_LABEL, state_for
+
+    store, parent, _forwarded, runner = await _setup_pool_full_clears_at_env(
+        client, app, db_uri, monkeypatch, name="clears-at-timeout", clears_at=time.time() + 60.0
+    )
+    try:
+        created = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        assert created.status_code == 201
+        child_id = created.json()["id"]
+        app.state.host_load_queue._cancel_timer(0, child_id)
+        state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = time.time() - 5.0
+        monkeypatch.setattr(
+            app.state.host_load_queue,
+            "_start",
+            AsyncMock(side_effect=TimeoutError("runner timeout")),
+        )
+        before = time.time()
+        await app.state.host_load_queue.release(app, child_id, HOST)
+        updated = store.get_conversation(child_id)
+        assert updated is not None
+        assert updated.labels.get(SLOT_LABEL, "").startswith(f"releasing@{HOST}@pool-0@")
+        scheduled = app.state.host_load_queue._timers.get((0, child_id))
+        assert scheduled is not None
+        assert scheduled[0] >= before + 119.0
+    finally:
+        await app.state.host_load_queue.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dual_hold_schedules_timer_and_archive_or_subtree_cancel_clears_it(
+    client, app, db_uri, monkeypatch
+):
+    """Dual host_load + pool_full holds arm a timer, cleared eagerly by archive and cancel."""
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import state_for
+
+    store, parent, _forwarded, runner = await _setup_pool_full_clears_at_env(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        name="clears-at-dual-cancel",
+        clears_at=time.time() + 120.0,
+    )
+    try:
+        state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = time.time() + 120.0
+        resp_a = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        resp_b = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        assert resp_a.status_code == 201 and resp_b.status_code == 201
+        id_a, id_b = resp_a.json()["id"], resp_b.json()["id"]
+        app.state.host_load_queue._cancel_timer(0, id_a)
+        app.state.host_load_queue._cancel_timer(0, id_b)
+        store.set_labels(id_a, {LABEL: f"queued@{HOST}"})
+        store.set_labels(id_b, {LABEL: f"queued@{HOST}"})
+        dual_a = store.get_conversation(id_a)
+        dual_b = store.get_conversation(id_b)
+        assert dual_a is not None and dual_b is not None
+
+        app.state.host_load_queue.schedule_for_conversation(app, dual_a)
+        app.state.host_load_queue.schedule_for_conversation(app, dual_b)
+        assert (0, id_a) in app.state.host_load_queue._timers
+        assert (0, id_b) in app.state.host_load_queue._timers
+
+        # Host offline ensures only eager archive/cancel cleanup can drop the sleeping timer.
+        app.state.host_registry.deregister(HOST)
+        archived = await client.patch(f"/v1/sessions/{id_a}", json={"archived": True})
+        assert archived.status_code == 200
+        assert (0, id_a) not in app.state.host_load_queue._timers
+
+        subtree_cancel = app.state.subtree_cancel_coordinator
+        await subtree_cancel._cleanup_server_queues(
+            SimpleNamespace(targets=[SimpleNamespace(target_id=id_b, parent_id=parent.id)]),
+            {id_b},
+        )
+        assert (0, id_b) not in app.state.host_load_queue._timers
+    finally:
+        await app.state.host_load_queue.shutdown()
         await runner.aclose()
