@@ -538,7 +538,9 @@ export function TaskBoardRouteMap({
           {scene.edges.length > 0 && (
             <details className="rt-relations" ref={relations}>
               <summary>
-                {t("routes.relationTitle")} · {scene.edges.length}
+                {t("routes.relationTitle")}
+                {" · "}
+                {scene.edges.length}
               </summary>
               {scene.edges.map((edge) => (
                 <div
@@ -561,8 +563,8 @@ export function TaskBoardRouteMap({
                       >
                         {t(
                           `relation.${link.kind === "parent" ? "childTask" : link.kind === "include" ? "includes" : "dependency"}`,
-                        )}{" "}
-                        →
+                        )}
+                        {" →"}
                       </button>
                       <button
                         type="button"

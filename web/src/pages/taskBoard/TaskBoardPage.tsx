@@ -315,7 +315,10 @@ function TaskBoardContent({
   const sessions = sessionsQuery.data ?? EMPTY_SESSIONS;
   const sessionCounts = overviewQuery.data?.sessions;
   const stoppedQuery = useStoppedSessions(Boolean(sessionCounts));
-  const activityNow = useSessionHoldClock(sessions, Boolean(sessionCounts));
+  const activityNow = useSessionHoldClock(
+    sessions,
+    Boolean(sessionCounts) || view === "overview" || view === "sessions",
+  );
   const readVersion = useUnseenTick(Boolean(sessionCounts));
   const stopped = useMemo(() => {
     void readVersion;

@@ -242,7 +242,9 @@ function RouteSchedule({
               <Popover key={key}>
                 <PopoverTrigger asChild>
                   <button type="button" className="tb-ov-link">
-                    {label} · {list.count}
+                    {label}
+                    {" · "}
+                    {list.count}
                   </button>
                 </PopoverTrigger>
                 <PopoverContent className="max-h-[60dvh] max-w-[90vw] overflow-auto">

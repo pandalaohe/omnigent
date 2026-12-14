@@ -343,7 +343,9 @@ export function TaskBoardStoppedList({
           onToggle={(e) => setShowHistory(e.currentTarget.open)}
         >
           <summary>
-            {t("stopped.history")} · {history.length}
+            {t("stopped.history")}
+            {" · "}
+            {history.length}
           </summary>
           {showHistory && (
             <>
