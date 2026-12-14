@@ -294,6 +294,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
             : null,
       codexModelOptions,
       pickerSelectedModel,
+      { allowPersistent: modelPickerKind === "codex" },
     ) ?? effortLevels;
   useEffect(() => {
     if (!openNonce || openNonce === appliedOpenNonce.current) return;
@@ -366,6 +367,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
             codexModelOptions,
             modelId,
             selectedEffort,
+            { allowPersistent: modelPickerKind === "codex" },
           ) !== selectedEffort))
     )
       await store.setEffort(null, ...target);
@@ -593,7 +595,9 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
               ? sessionHarness
               : null;
   const levelsForCycleModel = (model: string | null) =>
-    effortLevelsFor(cycleEffortHarness, codexModelOptions, model) ?? availableEfforts;
+    effortLevelsFor(cycleEffortHarness, codexModelOptions, model, {
+      allowPersistent: cycleEffortHarness === "codex-native",
+    }) ?? availableEfforts;
   const cycleEffortLevels = levelsForCycleModel(cycleModel);
   const stageModel = (
     key: string,

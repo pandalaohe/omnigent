@@ -536,3 +536,59 @@ async def test_plan_mode_keeps_codex_preset_and_closes_client(
         },
     )
     client.close.assert_awaited_once()
+
+
+def test_persistent_effort_clamps_by_model_and_pins_config(tmp_path: Path) -> None:
+    """Keep ``persistent`` on gpt-6.3-astra, clamp on others, and pin config.toml."""
+    catalog = {
+        "models": [
+            {
+                "slug": "gpt-6.3-astra",
+                "supported_reasoning_levels": [
+                    {"effort": value} for value in ("high", "xhigh", "max", "ultra", "persistent")
+                ],
+            },
+            {
+                "slug": "gpt-6.2-astra",
+                "supported_reasoning_levels": [
+                    {"effort": value} for value in ("low", "medium", "high", "xhigh")
+                ],
+            },
+        ]
+    }
+    assert (
+        app_server.clamp_codex_effort_for_model("persistent", "gpt-6.3-astra", catalog)
+        == "persistent"
+    )
+    clamped = app_server.clamp_codex_effort_for_model("persistent", "gpt-6.2-astra", catalog)
+    assert clamped == "xhigh"
+    str_catalog = [{"id": "gpt-6.2-astra", "supportedReasoningEfforts": ["low", "high"]}]
+    assert (
+        app_server.clamp_codex_effort_for_model("persistent", "gpt-6.2-astra", str_catalog)
+        == "high"
+    )
+
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    app_server._pin_codex_config_effort(codex_home, "persistent", "gpt-6.3-astra")
+    assert read_codex_config_effort(tmp_path) == "persistent"
+
+
+def test_populate_codex_home_preserves_persistent_on_native(tmp_path: Path) -> None:
+    """Native home seed preserves ``persistent`` when listed in supported_efforts."""
+    from omnigent.inner.codex_executor import _populate_codex_home_config
+    from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, CODEX_PERSISTENT_EFFORT
+
+    src = tmp_path / "src"
+    dst = tmp_path / "codex-home"
+    src.mkdir()
+    dst.mkdir()
+    (src / "config.toml").write_text(
+        'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "persistent"\n'
+    )
+    _populate_codex_home_config(
+        dst,
+        src,
+        supported_efforts=CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
+    )
+    assert read_codex_config_effort(tmp_path) == "persistent"

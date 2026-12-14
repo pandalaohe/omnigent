@@ -120,10 +120,13 @@ class SysSessionOpenTool(Tool):
                                 "xhigh",
                                 "max",
                                 "ultra",
+                                "persistent",
                             ],
                             "description": (
                                 "Optional reasoning level for the new "
-                                "session, e.g. 'high'; omit to use the "
+                                "session, e.g. 'high'; 'persistent' is allowed "
+                                "only for codex-native sessions on models "
+                                "whose Codex catalog lists it; omit to use the "
                                 "agent's default."
                             ),
                         },

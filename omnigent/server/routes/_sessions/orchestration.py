@@ -231,6 +231,7 @@ from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._session_create_validation import (
     _authorize_host_for_workspace,
+    validate_codex_persistent_effort,
     validate_session_agent,
     validate_session_model_metadata,
 )
@@ -18359,6 +18360,8 @@ def _create_resolved_harness(
     agent: Agent,
     harness_override: str | None,
     agent_cache: AgentCache | None,
+    *,
+    sub_agent_name: str | None = None,
 ) -> str | None:
     """Resolve the harness a create will run on, before any row exists.
 
@@ -18389,7 +18392,14 @@ def _create_resolved_harness(
         # validation reports it.
         _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
         return None
-    raw = loaded.spec.executor.config.get("harness") or loaded.spec.executor.type
+    spec = loaded.spec
+    if sub_agent_name:
+        from omnigent.runtime.workflow import _find_spec_by_name
+
+        sub_spec = _find_spec_by_name(loaded.spec, sub_agent_name)
+        if sub_spec is not None:
+            spec = sub_spec
+    raw = spec.executor.config.get("harness") or spec.executor.type
     return raw if raw.startswith("acp:") else canonicalize_harness(raw) or None
 
 
@@ -19562,10 +19572,15 @@ async def _create_session_from_existing_agent_impl(
     # The persisted override reaches a native CLI as a ``--model`` argv
     # element at terminal launch, so reject shell-/flag-shaped values
     # before any row or worktree exists.
+    _resolved_create_harness = await asyncio.to_thread(
+        _create_resolved_harness,
+        agent,
+        body.harness_override,
+        agent_cache,
+        sub_agent_name=body.sub_agent_name,
+    )
     model_override, reasoning_effort = validate_session_model_metadata(
-        harness=await asyncio.to_thread(
-            _create_resolved_harness, agent, body.harness_override, agent_cache
-        ),
+        harness=_resolved_create_harness,
         # Native Smart Routing bakes the routed model into the terminal launch;
         # the client sends none of its own on that path. A fixed-harness routed
         # create does the same, and only ever ran because the client sent none.
@@ -19575,6 +19590,7 @@ async def _create_session_from_existing_agent_impl(
             else _fixed_routed_model or body.model_override
         ),
         reasoning_effort=body.reasoning_effort,
+        allow_codex_persistent=True,
     )
 
     # Validated before any row exists so a bad value never creates an
@@ -19995,6 +20011,23 @@ async def _create_session_from_existing_agent_impl(
     )
 
     require_permission_protocol(request, harness=selected_harness)
+    from omnigent.util.reasoning_effort import CODEX_PERSISTENT_EFFORT
+
+    if reasoning_effort == CODEX_PERSISTENT_EFFORT:
+        target_spec = sub_spec or selection_spec
+        persistent_host_id = (
+            None
+            if body.host_type == "managed"
+            else (runtime_host_id or parent_host_id or body.requested_host_id)
+        )
+        await validate_codex_persistent_effort(
+            effort=reasoning_effort,
+            harness=selected_harness,
+            model=model_override,
+            host_id=persistent_host_id,
+            agent_default_model=target_spec.executor.model if target_spec is not None else None,
+            request=request,
+        )
     if (
         body.permission_tier is not None
         and selected_harness not in TIER_HARNESSES
@@ -21520,6 +21553,7 @@ def _create_session_from_bundle(
         model_override=metadata.model_override,
         reasoning_effort=effort,
         harness=spec.executor.harness_kind,
+        allow_codex_persistent="reasoning_effort" in metadata.model_fields_set,
     )
     if seeded_effort != metadata.reasoning_effort:
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})

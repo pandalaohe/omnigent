@@ -29,7 +29,12 @@ from omnigent.session_default_modes import (
     mode_values,
     valid_speed_tier,
 )
-from omnigent.util.reasoning_effort import EFFORT_VALUES, efforts_for_harness, validate_effort
+from omnigent.util.reasoning_effort import (
+    CODEX_PERSISTENT_EFFORT,
+    EFFORT_VALUES,
+    efforts_for_harness,
+    validate_effort,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -529,11 +534,11 @@ def _catalog_efforts(rows: list[Mapping[str, Any]], model: str | None) -> set[st
             return None
         values: set[str] = set()
         for item in raw:
-            if isinstance(item, str) and item:
+            if isinstance(item, str) and item and item != CODEX_PERSISTENT_EFFORT:
                 values.add(item)
             elif isinstance(item, Mapping):
                 effort = item.get("reasoningEffort")
-                if isinstance(effort, str) and effort:
+                if isinstance(effort, str) and effort and effort != CODEX_PERSISTENT_EFFORT:
                     values.add(effort)
         return values or None
     return None
@@ -909,6 +914,13 @@ def validate_project_calling_defaults(value: object) -> dict:
                     from omnigent.acp_cli_harnesses import is_acp_harness
 
                     effort = entry["effort"]
+                    if (
+                        isinstance(effort, str)
+                        and effort.strip().lower() == CODEX_PERSISTENT_EFFORT
+                    ):
+                        raise _invalid(
+                            f"{base}.effort: 'persistent' cannot be configured in calling defaults"
+                        )
                     try:
                         validate_effort(
                             effort,
