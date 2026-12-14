@@ -403,14 +403,25 @@ async def record_plan_step_dispatch(
             exc,
         )
         return None, f"invalid dispatch response: {exc}"
-    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("id"), str)
+        or not entry["id"].strip()
+        or not isinstance(entry.get("position"), int)
+        or isinstance(entry.get("position"), bool)
+        or entry["position"] < 0
+        or not isinstance(entry.get("created_at"), int)
+        or isinstance(entry.get("created_at"), bool)
+        or entry.get("kind") not in JOURNAL_KINDS
+        or not isinstance(entry.get("content"), dict)
+    ):
         _logger.warning(
             "Malformed dispatch link payload for %s[%s] -> %s",
             conversation_id,
             norm_step,
             norm_target,
         )
-        return None, "invalid dispatch response: missing entry id"
+        return None, "invalid dispatch response: malformed journal entry"
     try:
         _publish(publish_event, conversation_id, entry)
     except Exception as exc:

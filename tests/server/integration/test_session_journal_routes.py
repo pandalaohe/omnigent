@@ -2591,3 +2591,139 @@ async def test_journal_dispatches_links_hydration_permissions_and_triage_window(
     finally:
         _session_status_cache.pop(running_child, None)
         pending_elicitations.resolve(waiting_child, "elicit_triage_1")
+
+
+async def test_journal_linked_sessions_enforce_agent_session_scope(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Scoped agent requests never write or read linked sessions outside their project scope."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_permissions import _end_stream_via_close
+
+    proj_a = (
+        await client.post("/v1/projects", json={"name": "Scope A"}, headers=_headers(ALICE))
+    ).json()["id"]
+    proj_b = (
+        await client.post("/v1/projects", json={"name": "Scope B"}, headers=_headers(ALICE))
+    ).json()["id"]
+    parent_a = _session(db_uri, owner=ALICE, title="parent-a")
+    peer_a = _session(db_uri, owner=ALICE, title="peer-a")
+    peer_b = _session(db_uri, owner=ALICE, title="peer-b")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(parent_a, proj_a)
+    conversations.set_conversation_project(peer_a, proj_a)
+    conversations.set_conversation_project(peer_b, proj_b)
+
+    assert (
+        await client.post(
+            f"/v1/sessions/{parent_a}/journal",
+            json=_write(
+                "plan",
+                {
+                    "name": "Scoped mother",
+                    "steps": [
+                        {"id": "same", "name": "Same project", "depends_on": []},
+                        {"id": "other", "name": "Other project", "depends_on": []},
+                    ],
+                },
+                "p-scope",
+            ),
+            headers=_runner(parent_a, ALICE),
+        )
+    ).status_code == 200
+    # Seed links before turning on Factory scope so GET/SSE redaction can be verified on both.
+    seed_a = await client.post(
+        f"/v1/sessions/{parent_a}/journal/dispatches",
+        json={"step": "same", "session_id": peer_a, "idempotency_key": "seed-a"},
+        headers=_runner(parent_a, ALICE),
+    )
+    assert seed_a.status_code == 200, seed_a.text
+    seed_b = await client.post(
+        f"/v1/sessions/{parent_a}/journal/dispatches",
+        json={"step": "other", "session_id": peer_b, "idempotency_key": "seed-b"},
+        headers=_runner(parent_a, ALICE),
+    )
+    assert seed_b.status_code == 200, seed_b.text
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "workflows,factory"})
+
+    # Out-of-scope POST dispatch and POST manual linked_sessions are rejected with 404.
+    denied_dispatch = await client.post(
+        f"/v1/sessions/{parent_a}/journal/dispatches",
+        json={"step": "other", "session_id": peer_b, "idempotency_key": "deny-b"},
+        headers=_runner(parent_a, ALICE),
+    )
+    assert denied_dispatch.status_code == 404
+    denied_relink = await client.post(
+        f"/v1/sessions/{parent_a}/journal",
+        json=_write(
+            "status",
+            {"status": "started", "linked_sessions": [peer_b]},
+            "deny-relink",
+            step="other",
+        ),
+        headers=_runner(parent_a, ALICE),
+    )
+    assert denied_relink.status_code == 404
+
+    # In-project dispatch still succeeds under Factory scope.
+    ok_dispatch = await client.post(
+        f"/v1/sessions/{parent_a}/journal/dispatches",
+        json={"step": "same", "session_id": peer_a, "idempotency_key": "ok-a"},
+        headers=_runner(parent_a, ALICE),
+    )
+    assert ok_dispatch.status_code == 200, ok_dispatch.text
+
+    # GET /journal redacts peer_b even though ALICE owns both projects.
+    scoped_get = await client.get(
+        f"/v1/sessions/{parent_a}/journal", headers=_runner(parent_a, ALICE)
+    )
+    assert scoped_get.status_code == 200, scoped_get.text
+    scoped_page = scoped_get.json()
+    assert peer_a in scoped_page["linked_sessions"]
+    assert peer_b not in scoped_page["linked_sessions"]
+    assert peer_b not in json.dumps(scoped_page["data"])
+    other_entries = [e for e in scoped_page["data"] if e["step"] == "other"]
+    assert other_entries and all(
+        e["kind"] == "dispatch" and e["content"] == {"redacted": True} for e in other_entries
+    )
+
+    # Real HTTP /stream SSE delivery also redacts peer_b while keeping peer_a intact.
+    stream_task = asyncio.create_task(
+        client.get(f"/v1/sessions/{parent_a}/stream", headers=_runner(parent_a, ALICE))
+    )
+    try:
+        for _ in range(2000):
+            if session_stream.has_subscribers(parent_a):
+                break
+            await asyncio.sleep(0)
+        assert session_stream.has_subscribers(parent_a), "stream route never subscribed"
+        base_entry = ok_dispatch.json()
+        session_stream.publish(
+            parent_a,
+            {"type": "session.journal.appended", "conversation_id": parent_a, "entry": base_entry},
+        )
+        session_stream.publish(
+            parent_a,
+            {
+                "type": "session.journal.appended",
+                "conversation_id": parent_a,
+                "entry": {
+                    **base_entry,
+                    "id": "b" + "0" * 31,
+                    "position": base_entry["position"] + 1,
+                    "step": "other",
+                    "content": {"session_id": peer_b},
+                },
+            },
+        )
+        stream_resp = await _end_stream_via_close(parent_a, stream_task)
+    finally:
+        stream_task.cancel()
+        await asyncio.gather(stream_task, return_exceptions=True)
+
+    assert stream_resp.status_code == 200, stream_resp.text
+    assert peer_a in stream_resp.text
+    assert peer_b not in stream_resp.text
+    assert '{"redacted":true}' in stream_resp.text.replace(" ", "")

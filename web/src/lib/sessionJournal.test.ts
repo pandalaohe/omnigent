@@ -945,16 +945,46 @@ describe("motherPlan step links and 5-state derivation", () => {
       }),
     ];
     const resolvedRedact = resolveStepLinks(redactEntries);
-    expect(resolvedRedact.get("redacted-dispatch")).toEqual(["redacted:e1"]);
-    expect(resolvedRedact.get("redacted-relink")).toEqual(["redacted:e2"]);
+    expect(resolvedRedact.get("redacted-dispatch")).toEqual(["redacted:hidden"]);
+    expect(resolvedRedact.get("redacted-relink")).toEqual(["redacted:hidden"]);
     expect(resolvedRedact.get("explicit-clear")).toEqual([]);
-    const redactedChip = classifyLinkedSession("redacted:e1", undefined);
+    const redactedChip = classifyLinkedSession("redacted:hidden", undefined);
     expect(redactedChip).toMatchObject({
       label: "—",
       fullLabel: "Linked session unavailable",
       status: "unavailable",
       available: false,
     });
+
+    // Sixteen hidden dispatches never crowd out a readable waiting child from links or derived state.
+    const hiddenSpam = Array.from({ length: 16 }, (_, idx) => ({
+      ...link(idx + 1, "crowded", `${idx}`.padStart(32, "a")),
+      content: { redacted: true },
+    }));
+    const waitingReadable = "b".repeat(32);
+    const spamEntries = [plan(0, ["crowded"]), ...hiddenSpam, link(17, "crowded", waitingReadable)];
+    const crowdedLinks = resolveStepLinks(spamEntries);
+    expect(crowdedLinks.get("crowded")).toEqual([waitingReadable, "redacted:hidden"]);
+    const crowdedList = sessionTaskList(spamEntries, [], false, false, {
+      motherPlan: true,
+      linkedSessions: new Map([
+        [
+          waitingReadable,
+          {
+            id: waitingReadable,
+            title: "worker:wait",
+            busy: false,
+            pending_elicitations_count: 1,
+          },
+        ],
+      ]),
+    });
+    expect(crowdedList.progress[0].state).toBe("needs_input");
+    expect(crowdedList.progress[0].derivedChildWait?.sessionId).toBe(waitingReadable);
+    expect(crowdedList.progress[0].linkedSessions?.map((c) => c.id)).toEqual([
+      waitingReadable,
+      "redacted:hidden",
+    ]);
 
     // Native task fallback never inherits motherPlan=true even when options pass motherPlan.
     const nativeList = sessionTaskList([], [TODOS[2]!], false, false, {

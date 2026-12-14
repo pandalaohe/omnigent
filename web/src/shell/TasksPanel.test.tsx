@@ -2242,4 +2242,42 @@ describe("TasksPanel", () => {
     expect(card).toHaveTextContent("Ship binary");
     expect(card).not.toHaveTextContent("Working on build");
   });
+
+  it("prefers fresh polled journalLinked status over stale sidebar loadedPages rows", () => {
+    const peerId = "p".repeat(32);
+    vi.mocked(useOptionalLoadedConversations).mockReturnValue({
+      ...conversationPage([
+        conversation(peerId, { status: "running", pending_elicitations_count: 0 }),
+      ]).data!,
+      pageParams: [undefined],
+    });
+    showJournal(
+      [
+        journalPlan(0, ["deploy"]),
+        journalEntry(1, {
+          kind: "dispatch",
+          step: "deploy",
+          author: { type: "omnigent" },
+          content: { session_id: peerId },
+        }),
+      ],
+      {
+        linkedSessions: {
+          [peerId]: {
+            id: peerId,
+            title: "peer:deploy",
+            busy: false,
+            archived: false,
+            pending_elicitations_count: 1,
+          },
+        },
+      },
+    );
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row).toHaveAttribute("data-state", "needs_input");
+    expect(row).toHaveTextContent("Waiting for you · Waiting on linked session");
+    expect(within(row).getByTestId("tasks-row-open-linked-session")).toBeInTheDocument();
+  });
 });

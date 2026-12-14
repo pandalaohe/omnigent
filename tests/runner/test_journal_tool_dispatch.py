@@ -1334,7 +1334,7 @@ async def test_record_plan_step_dispatch_retries_publishes_and_degrades_graceful
         )
     assert entry2 is None and warn2 == "no"
 
-    # Malformed HTTP 200 JSON or failing stream publisher still never raises.
+    # Malformed HTTP 200 JSON, incomplete payloads, or failing publisher never raises.
     async with _client(lambda _req: httpx.Response(200, content=b"not-json")) as client:
         entry3, warn3 = await record_plan_step_dispatch(
             client,
@@ -1344,6 +1344,20 @@ async def test_record_plan_step_dispatch_retries_publishes_and_degrades_graceful
             idempotency_key="dispatch:call_3",
         )
     assert entry3 is None and warn3 is not None and "invalid dispatch response" in warn3
+
+    published_malformed: list[dict[str, object]] = []
+    async with _client(lambda _req: httpx.Response(200, json={"id": "only-id"})) as client:
+        entry_bad, warn_bad = await record_plan_step_dispatch(
+            client,
+            conversation_id=SESSION,
+            step="build",
+            target_session_id=child_id,
+            idempotency_key="dispatch:call_bad_shape",
+            publish_event=lambda _sid, evt: published_malformed.append(evt),
+        )
+    assert entry_bad is None
+    assert warn_bad is not None and "invalid dispatch response" in warn_bad
+    assert published_malformed == []
 
     def failing_publisher(_sid: str, _evt: dict[str, object]) -> None:
         raise RuntimeError("stream closed")

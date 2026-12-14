@@ -18,6 +18,7 @@ import {
   applyJournalEntry,
   JOURNAL_FALLBACK_REFETCH_MS,
   LINKED_SUMMARY_POLL_MS,
+  useExternalLinkedSummaryPolling,
   useSessionJournal,
 } from "./useSessionJournal";
 
@@ -408,32 +409,75 @@ describe("useSessionJournal", () => {
       expect(result.current.linkedSessions?.["peer-catchup"]?.title).toBe("Catchup Worker"),
     );
 
-    // Live SSE dispatch entry lacking a summary triggers one hydration fetch.
-    const liveDispatch = journalEntry(2, {
+    // Burst live SSE dispatch entries lacking summaries coalesce into bounded single-flight hydration
+    // without passing dynamic cache keys or merging entries over a catch-up gap.
+    const liveDispatch1 = journalEntry(2, {
       kind: "dispatch",
       step: "build",
       author: { type: "omnigent" },
-      content: { session_id: "peer-live" },
+      content: { session_id: "peer-live-1" },
     });
+    const liveDispatch2 = journalEntry(3, {
+      kind: "dispatch",
+      step: "build",
+      author: { type: "omnigent" },
+      content: { session_id: "peer-live-2" },
+    });
+    let releaseHydration!: (value: Response) => void;
+    vi.mocked(authenticatedFetch).mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseHydration = resolve;
+        }),
+    );
+    const fetchesBeforeBurst = vi.mocked(authenticatedFetch).mock.calls.length;
+    act(() => applyJournalEntry(queryClient, SESSION, liveDispatch1));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(fetchesBeforeBurst + 1));
     respond(
-      journalPage([liveDispatch], {
+      journalPage([liveDispatch2, liveDispatch1], {
         linked_sessions: {
-          "peer-live": {
-            id: "peer-live",
-            title: "Live Peer",
+          "peer-live-1": {
+            id: "peer-live-1",
+            title: "Live Peer 1",
+            busy: true,
+            pending_elicitations_count: 0,
+          },
+          "peer-live-2": {
+            id: "peer-live-2",
+            title: "Live Peer 2",
             busy: true,
             pending_elicitations_count: 0,
           },
         },
       }),
     );
-    act(() => applyJournalEntry(queryClient, SESSION, liveDispatch));
+    act(() => applyJournalEntry(queryClient, SESSION, liveDispatch2));
+    // While first hydration request is in flight, second burst entry does not issue an overlapping GET.
+    expect(authenticatedFetch).toHaveBeenCalledTimes(fetchesBeforeBurst + 1);
+    await act(async () => {
+      releaseHydration(
+        new Response(
+          JSON.stringify(
+            journalPage([liveDispatch1], {
+              linked_sessions: {
+                "peer-live-1": {
+                  id: "peer-live-1",
+                  title: "Live Peer 1",
+                  busy: true,
+                  pending_elicitations_count: 0,
+                },
+              },
+            }),
+          ),
+        ),
+      );
+    });
     await waitFor(() =>
-      expect(result.current.linkedSessions?.["peer-live"]?.title).toBe("Live Peer"),
+      expect(result.current.linkedSessions?.["peer-live-2"]?.title).toBe("Live Peer 2"),
     );
   });
 
-  it("polls active non-child linked peers until archived or done", async () => {
+  it("shares one external-peer poll across observers without advancing the catch-up cursor", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     noteSessionStreamOpen(SESSION, false);
     const plan = journalPlan(0, ["deploy"]);
@@ -455,15 +499,38 @@ describe("useSessionJournal", () => {
         },
       }),
     );
+    const liveChildIds = new Set<string>();
     const { result } = renderHook(
-      () => useSessionJournal(SESSION, true, { liveChildIds: new Set() }),
+      () => {
+        const journal = useSessionJournal(SESSION, true);
+        // Simulate Transcript + TasksPanel both observing the same session.
+        useExternalLinkedSummaryPolling(
+          SESSION,
+          journal.hydrated === true,
+          journal.entries,
+          journal.linkedSessions,
+          journal.hasOlder,
+          liveChildIds,
+        );
+        useExternalLinkedSummaryPolling(
+          SESSION,
+          journal.hydrated === true,
+          journal.entries,
+          journal.linkedSessions,
+          journal.hasOlder,
+          liveChildIds,
+        );
+        return journal;
+      },
       { wrapper },
     );
     await waitFor(() => expect(result.current.linkedSessions?.["peer-ext"]?.busy).toBe(true));
 
-    // Next poll sees peer transition to waiting_user.
+    // Next poll sees peer transition to waiting_user AND server returns newer entry 5 across a gap:
+    // cache updates linked_sessions via one shared GET without advancing entry cursor past e1.
+    const callsBeforePoll = vi.mocked(authenticatedFetch).mock.calls.length;
     respond(
-      journalPage([linkEntry, plan], {
+      journalPage([journalEntry(5, { kind: "note", content: { body: "gap-note" } }), linkEntry], {
         linked_sessions: {
           "peer-ext": {
             id: "peer-ext",
@@ -478,6 +545,16 @@ describe("useSessionJournal", () => {
     await waitFor(() =>
       expect(result.current.linkedSessions?.["peer-ext"]?.pending_elicitations_count).toBe(1),
     );
+    expect(vi.mocked(authenticatedFetch).mock.calls.length).toBe(callsBeforePoll + 1);
+
+    // Reopening stream catches up from e1 (not e5 from summary poll!).
+    respond(journalPage([journalEntry(2, { kind: "note", content: { body: "recovered" } })]));
+    act(() => noteSessionStreamClosed(SESSION));
+    act(() => noteSessionStreamOpen(SESSION, false));
+    await waitFor(() =>
+      expect(requestedQueries().some((params) => params.get("after") === "e1")).toBe(true),
+    );
+    expect(requestedQueries().some((params) => params.get("after") === "e5")).toBe(false);
 
     // Once archived, external polling stops cleanly.
     respond(
@@ -498,6 +575,56 @@ describe("useSessionJournal", () => {
     const countAfterArchive = vi.mocked(authenticatedFetch).mock.calls.length;
     await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS * 2));
     expect(authenticatedFetch).toHaveBeenCalledTimes(countAfterArchive);
+  });
+
+  it("preserves older same-run dispatch links across a metadata-only replan", async () => {
+    const olderDispatch = journalEntry(1, {
+      kind: "dispatch",
+      step: "build",
+      author: { type: "omnigent" },
+      content: { session_id: "child-pre-replan" },
+    });
+    const metadataReplan = journalPlan(10, ["build"]);
+    const latestBusy = journalEntry(120, {
+      kind: "dispatch",
+      step: "build",
+      author: { type: "omnigent" },
+      content: { session_id: "child-post-replan" },
+    });
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const params = new URL(String(url), "http://test").searchParams;
+      const kind = params.get("kind");
+      const step = params.get("step");
+      const after = params.get("after");
+      if (!kind) {
+        return new Response(JSON.stringify(journalPage([journalEntry(150)], { has_more: true })));
+      }
+      if (kind === "plan") return new Response(JSON.stringify(journalPage([metadataReplan])));
+      if (kind === "status") return new Response(JSON.stringify(journalPage([])));
+      if (kind === "dispatch" && step === "build" && !after) {
+        // Note: oldest.position is 5 (< metadataReplan.position 10), still has_more=true!
+        return new Response(
+          JSON.stringify(
+            journalPage([latestBusy, journalEntry(5, { kind: "note", content: { body: "x" } })], {
+              has_more: true,
+              last_id: "e5",
+            }),
+          ),
+        );
+      }
+      if (kind === "dispatch" && step === "build" && after === "e5") {
+        return new Response(JSON.stringify(journalPage([olderDispatch], { has_more: false })));
+      }
+      return new Response(JSON.stringify(journalPage([])));
+    });
+
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() =>
+      expect(resolveStepLinks(result.current.entries).get("build")).toEqual([
+        "child-pre-replan",
+        "child-post-replan",
+      ]),
+    );
   });
 
   it("follows dispatch cursor pages so quiet steps keep links past 100 busy dispatches", async () => {

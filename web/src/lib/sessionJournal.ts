@@ -324,15 +324,12 @@ function shortSessionId(id: string): string {
  */
 export function resolveStepLinks(entries: readonly JournalEntry[]): Map<string, string[]> {
   const links = new Map<string, string[]>();
+  const redactedSteps = new Set<string>();
   for (const entry of currentRunEntries(entries)) {
     if (!entry.step) continue;
     if (entry.kind === "dispatch") {
       if (entry.content.redacted === true) {
-        const redactedId = `redacted:${entry.id}`;
-        const list = links.get(entry.step) ?? [];
-        if (!list.includes(redactedId) && list.length < LINKED_SESSIONS_MAX) {
-          links.set(entry.step, [...list, redactedId]);
-        }
+        redactedSteps.add(entry.step);
         continue;
       }
       const sid = entry.content.session_id;
@@ -349,15 +346,17 @@ export function resolveStepLinks(entries: readonly JournalEntry[]): Map<string, 
           if (next.length >= LINKED_SESSIONS_MAX) break;
         }
       }
-      if (
-        typeof entry.content.redacted_links === "number" &&
-        entry.content.redacted_links > 0 &&
-        next.length < LINKED_SESSIONS_MAX
-      ) {
-        next.push(`redacted:${entry.id}`);
+      if (typeof entry.content.redacted_links === "number" && entry.content.redacted_links > 0) {
+        redactedSteps.add(entry.step);
+      } else {
+        redactedSteps.delete(entry.step);
       }
       links.set(entry.step, next);
     }
+  }
+  for (const step of redactedSteps) {
+    const list = links.get(step) ?? [];
+    links.set(step, [...list, "redacted:hidden"]);
   }
   return links;
 }

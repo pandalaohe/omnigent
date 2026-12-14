@@ -14,7 +14,7 @@ import {
   type Query,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useContext, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   fetchJournalEntryPosition,
   fetchJournalPage,
@@ -48,6 +48,65 @@ type JournalData = InfiniteData<JournalPage, string | null>;
 const liveEntriesDuringFetch = new WeakMap<Query, Map<string, JournalEntry>>();
 // Live SSE entries that introduced unhydrated linked session IDs awaiting one summary fetch.
 const liveLinkedEntriesPendingHydration = new WeakMap<Query, Set<string>>();
+// Single-flight hydration guard per cached journal query so burst events never overlap GETs.
+const liveHydrationInFlight = new WeakMap<Query, boolean>();
+
+interface ExternalPollObserver {
+  externalIds: Set<string>;
+  externalSteps: Set<string>;
+  olderExist: boolean;
+}
+
+interface ExternalPollSlot {
+  observers: Set<ExternalPollObserver>;
+  timer: number | null;
+  inFlight: boolean;
+}
+
+// One session-keyed poll timer per (QueryClient, conversationId) shared across observers.
+const externalPollSlots = new WeakMap<QueryClient, Map<string, ExternalPollSlot>>();
+
+async function drainLiveLinkedHydration(
+  queryClient: QueryClient,
+  conversationId: string,
+): Promise<void> {
+  const key = sessionJournalKey(conversationId);
+  const targetQuery = queryClient.getQueryCache().find({ queryKey: key, exact: true });
+  if (!targetQuery || liveHydrationInFlight.get(targetQuery)) return;
+  const initialSet = liveLinkedEntriesPendingHydration.get(targetQuery);
+  if (!initialSet || initialSet.size === 0) return;
+
+  liveHydrationInFlight.set(targetQuery, true);
+  try {
+    /* oxlint-disable no-await-in-loop -- bounded single-flight drain across burst entries */
+    for (let pass = 0; pass < 3; pass += 1) {
+      const currentSet = liveLinkedEntriesPendingHydration.get(targetQuery);
+      if (!currentSet || currentSet.size === 0) break;
+      const drainedIds = [...currentSet];
+      for (const entryId of drainedIds) currentSet.delete(entryId);
+      const page = await fetchJournalPage(conversationId, {
+        order: "desc",
+        limit: PAGE_SIZE,
+      });
+      const currentData = queryClient.getQueryData<JournalData>(key);
+      if (currentData && page.linked_sessions) {
+        queryClient.setQueryData<JournalData>(
+          key,
+          withEntries(currentData, [], page.linked_sessions),
+        );
+      }
+    }
+    /* oxlint-enable no-await-in-loop */
+  } catch {
+    // Best-effort live link summary hydration; next poll or stream update retries.
+  } finally {
+    liveHydrationInFlight.delete(targetQuery);
+    const remaining = liveLinkedEntriesPendingHydration.get(targetQuery);
+    if (remaining && remaining.size === 0) {
+      liveLinkedEntriesPendingHydration.delete(targetQuery);
+    }
+  }
+}
 
 function referencedSessionIds(entry: JournalEntry): string[] {
   if (entry.kind === "dispatch") {
@@ -210,7 +269,6 @@ export interface SessionJournalView {
 export function useSessionJournal(
   rawConversationId: string | undefined,
   enabled: boolean,
-  options?: { liveChildIds?: ReadonlySet<string> },
 ): SessionJournalView {
   const queryClient = useQueryClient();
   const conversationId =
@@ -300,7 +358,6 @@ export function useSessionJournal(
       });
       // A busy step must not crowd another step's last status or dispatch links out.
       const steps = plan.data[0] ? planSteps(plan.data[0]) : [];
-      const planPos = plan.data[0]?.position ?? -1;
       const statuses = await Promise.all(
         steps.map(({ id }) =>
           fetchJournalPage(conversationId!, {
@@ -311,7 +368,14 @@ export function useSessionJournal(
           }),
         ),
       );
-      const fetchDispatches = async (stepId?: string): Promise<JournalPage[]> => {
+      const manualRelinkPosByStep = new Map<string, number>();
+      for (let index = 0; index < steps.length; index += 1) {
+        const latestStatus = statuses[index]?.data[0];
+        if (latestStatus && Array.isArray(latestStatus.content.linked_sessions)) {
+          manualRelinkPosByStep.set(steps[index].id, latestStatus.position);
+        }
+      }
+      const fetchDispatches = async (stepId?: string, stopPos = -1): Promise<JournalPage[]> => {
         const collected: JournalPage[] = [];
         let cursor: string | null = null;
         /* oxlint-disable no-await-in-loop -- cursor pagination requires each page's last_id */
@@ -329,7 +393,7 @@ export function useSessionJournal(
             !page.has_more ||
             !page.last_id ||
             !oldest ||
-            (planPos >= 0 && oldest.position <= planPos)
+            (stopPos >= 0 && oldest.position <= stopPos)
           ) {
             break;
           }
@@ -340,7 +404,11 @@ export function useSessionJournal(
       };
       const dispatchPages =
         steps.length > 0
-          ? (await Promise.all(steps.map(({ id }) => fetchDispatches(id)))).flat()
+          ? (
+              await Promise.all(
+                steps.map(({ id }) => fetchDispatches(id, manualRelinkPosByStep.get(id) ?? -1)),
+              )
+            ).flat()
           : await fetchDispatches();
       return [plan, ...statuses, ...dispatchPages];
     },
@@ -408,51 +476,15 @@ export function useSessionJournal(
     queryKey: sessionJournalKey(conversationId),
     exact: true,
   });
-  const pendingHydrationSet = cachedJournalQuery
-    ? liveLinkedEntriesPendingHydration.get(cachedJournalQuery)
-    : undefined;
-  const liveHydrationKey =
-    pendingHydrationSet && pendingHydrationSet.size > 0
-      ? [...pendingHydrationSet].sort().join(",")
-      : "";
-  useQuery({
-    queryKey: [...sessionJournalKey(conversationId), "hydrate-live", liveHydrationKey],
-    queryFn: async () => {
-      const page = await fetchJournalPage(conversationId!, {
-        order: "desc",
-        limit: PAGE_SIZE,
-      });
-      const currentData = queryClient.getQueryData<JournalData>(sessionJournalKey(conversationId));
-      if (currentData) {
-        queryClient.setQueryData<JournalData>(
-          sessionJournalKey(conversationId),
-          withEntries(currentData, page.data, page.linked_sessions),
-        );
-      }
-      const targetQuery = queryClient.getQueryCache().find({
-        queryKey: sessionJournalKey(conversationId),
-        exact: true,
-      });
-      const targetSet = targetQuery && liveLinkedEntriesPendingHydration.get(targetQuery);
-      if (targetSet) {
-        for (const entryId of liveHydrationKey.split(",")) targetSet.delete(entryId);
-        if (targetSet.size === 0) liveLinkedEntriesPendingHydration.delete(targetQuery);
-      }
-      return true;
-    },
-    enabled: active && query.status === "success" && liveHydrationKey.length > 0,
-    staleTime: Number.POSITIVE_INFINITY,
-    refetchOnWindowFocus: false,
-  });
-
-  useExternalLinkedSummaryPolling(
-    rawConversationId,
-    options !== undefined && active && query.status === "success",
-    entries,
-    linkedSessions,
-    olderExist,
-    options?.liveChildIds,
-  );
+  const pendingHydrationCount = cachedJournalQuery
+    ? (liveLinkedEntriesPendingHydration.get(cachedJournalQuery)?.size ?? 0)
+    : 0;
+  useEffect(() => {
+    if (!active || !conversationId || query.status !== "success" || pendingHydrationCount === 0) {
+      return;
+    }
+    void drainLiveLinkedHydration(queryClient, conversationId);
+  }, [active, conversationId, query.status, queryClient, pendingHydrationCount]);
   const error =
     query.error ??
     (olderExist ? planAndStatuses.error : null) ??
@@ -501,11 +533,13 @@ export function useExternalLinkedSummaryPolling(
   const active = enabled && conversationId !== undefined && queryClient != null;
   const plan = useMemo(() => currentPlan(entries), [entries]);
 
-  const hasActiveExternalLinks = useMemo(() => {
-    if (!active) return false;
+  const externalLinks = useMemo(() => {
+    const ids = new Set<string>();
+    const steps = new Set<string>();
+    if (!active) return { ids, steps };
     const runEntries = currentRunEntries(entries);
     const stepLinks = resolveStepLinks(runEntries);
-    if (stepLinks.size === 0) return false;
+    if (stepLinks.size === 0) return { ids, steps };
     const activeStepIds = plan ? new Set(planSteps(plan).map((step) => step.id)) : null;
     const latestStepStatus = new Map<string, string>();
     for (const entry of runEntries) {
@@ -514,52 +548,137 @@ export function useExternalLinkedSummaryPolling(
         if (st) latestStepStatus.set(entry.step, st);
       }
     }
-    for (const [stepId, ids] of stepLinks) {
+    for (const [stepId, linkIds] of stepLinks) {
       if (activeStepIds && !activeStepIds.has(stepId)) continue;
       const st = latestStepStatus.get(stepId);
       if (st === "done" || st === "failed") continue;
-      for (const sid of ids) {
+      for (const sid of linkIds) {
         if (sid.startsWith("redacted:")) continue;
         if (liveChildIds?.has(sid)) continue;
         if (linkedSessions?.[sid]?.archived === true) continue;
-        return true;
+        ids.add(sid);
+        steps.add(stepId);
       }
     }
-    return false;
+    return { ids, steps };
   }, [active, entries, plan, linkedSessions, liveChildIds]);
 
+  const observerRef = useRef<ExternalPollObserver>({
+    externalIds: new Set(),
+    externalSteps: new Set(),
+    olderExist: false,
+  });
+  useEffect(() => {
+    observerRef.current.externalIds = externalLinks.ids;
+    observerRef.current.externalSteps = externalLinks.steps;
+    observerRef.current.olderExist = olderExist;
+  }, [externalLinks, olderExist]);
+
+  const hasActiveExternalLinks = externalLinks.ids.size > 0;
   useEffect(() => {
     if (!active || !hasActiveExternalLinks || !queryClient || !conversationId) return;
-    let inFlight = false;
-    const timer = window.setInterval(() => {
-      if (inFlight || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
-        return;
-      }
-      inFlight = true;
-      void (async () => {
-        try {
-          const page = await fetchJournalPage(conversationId, {
-            order: "desc",
-            limit: PAGE_SIZE,
-          });
-          const key = sessionJournalKey(conversationId);
-          queryClient.setQueryData<JournalData>(key, (prev) =>
-            prev ? withEntries(prev, page.data, page.linked_sessions) : prev,
-          );
-          if (olderExist) {
-            await queryClient.invalidateQueries({
-              queryKey: [...key, "plan-and-statuses"],
-            });
-          }
-        } catch {
-          // Best-effort linked peer summary refresh; next tick retries.
-        } finally {
-          inFlight = false;
+    const observer = observerRef.current;
+    observer.externalIds = externalLinks.ids;
+    observer.externalSteps = externalLinks.steps;
+    observer.olderExist = olderExist;
+
+    let byConv = externalPollSlots.get(queryClient);
+    if (!byConv) {
+      byConv = new Map();
+      externalPollSlots.set(queryClient, byConv);
+    }
+    let slot = byConv.get(conversationId);
+    if (!slot) {
+      slot = { observers: new Set(), timer: null, inFlight: false };
+      byConv.set(conversationId, slot);
+    }
+    slot.observers.add(observer);
+    if (slot.timer === null) {
+      slot.timer = window.setInterval(() => {
+        const activeSlot = slot!;
+        if (
+          activeSlot.inFlight ||
+          (typeof document !== "undefined" && document.visibilityState === "hidden")
+        ) {
+          return;
         }
-      })();
-    }, LINKED_SUMMARY_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [active, hasActiveExternalLinks, conversationId, queryClient, olderExist]);
+        const unionIds = new Set<string>();
+        const unionSteps = new Set<string>();
+        let anyOlder = false;
+        for (const item of activeSlot.observers) {
+          for (const id of item.externalIds) unionIds.add(id);
+          for (const step of item.externalSteps) unionSteps.add(step);
+          if (item.olderExist) anyOlder = true;
+        }
+        if (unionIds.size === 0) return;
+
+        activeSlot.inFlight = true;
+        void (async () => {
+          try {
+            const page = await fetchJournalPage(conversationId, {
+              order: "desc",
+              limit: PAGE_SIZE,
+            });
+            const mergedLinked: Record<string, LinkedSessionSummaryWire> = {
+              ...(page.linked_sessions ?? {}),
+            };
+            if (anyOlder && [...unionIds].some((id) => !Object.hasOwn(mergedLinked, id))) {
+              const dispatchPages = await Promise.all(
+                [...unionSteps].map((step) =>
+                  fetchJournalPage(conversationId, {
+                    kind: "dispatch",
+                    step,
+                    order: "desc",
+                    limit: PAGE_SIZE,
+                  }),
+                ),
+              );
+              for (const extra of dispatchPages) {
+                if (extra.linked_sessions) Object.assign(mergedLinked, extra.linked_sessions);
+              }
+              if ([...unionIds].some((id) => !Object.hasOwn(mergedLinked, id))) {
+                const statusPages = await Promise.all(
+                  [...unionSteps].map((step) =>
+                    fetchJournalPage(conversationId, {
+                      kind: "status",
+                      step,
+                      order: "desc",
+                      limit: "1",
+                    }),
+                  ),
+                );
+                for (const extra of statusPages) {
+                  if (extra.linked_sessions) Object.assign(mergedLinked, extra.linked_sessions);
+                }
+              }
+            }
+            if (Object.keys(mergedLinked).length > 0) {
+              const key = sessionJournalKey(conversationId);
+              queryClient.setQueryData<JournalData>(key, (prev) =>
+                prev ? withEntries(prev, [], mergedLinked) : prev,
+              );
+            }
+          } catch {
+            // Best-effort linked peer summary refresh; next tick retries.
+          } finally {
+            activeSlot.inFlight = false;
+          }
+        })();
+      }, LINKED_SUMMARY_POLL_MS);
+    }
+    return () => {
+      slot.observers.delete(observer);
+      if (slot.observers.size === 0) {
+        if (slot.timer !== null) {
+          window.clearInterval(slot.timer);
+          slot.timer = null;
+        }
+        byConv.delete(conversationId);
+      }
+    };
+    // observerRef syncs externalLinks/olderExist without resetting the shared interval timer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, hasActiveExternalLinks, conversationId, queryClient]);
 }
 
 /**

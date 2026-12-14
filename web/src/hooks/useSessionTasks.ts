@@ -179,17 +179,17 @@ export function useSessionTasks(
             continue;
           }
           const ownStatus =
-            conv.foreground_status ?? conv.status ?? prev?.current_task_status ?? null;
+            prev?.current_task_status ?? conv.foreground_status ?? conv.status ?? null;
           map.set(conv.id, {
             ...prev,
             id: conv.id,
-            title: conv.title ?? prev?.title ?? null,
-            archived: conv.archived ?? prev?.archived ?? false,
-            busy: ownStatus === "running" || Boolean(prev?.busy && ownStatus == null),
+            title: prev?.title ?? conv.title ?? null,
+            archived: prev?.archived ?? conv.archived ?? false,
+            busy: prev !== undefined ? Boolean(prev.busy) : ownStatus === "running",
             current_task_status: ownStatus,
             pending_elicitations_count:
-              conv.pending_elicitations_count ?? prev?.pending_elicitations_count ?? 0,
-            host_id: conv.host_id ?? prev?.host_id ?? null,
+              prev?.pending_elicitations_count ?? conv.pending_elicitations_count ?? 0,
+            host_id: prev?.host_id ?? conv.host_id ?? null,
             hostOffline: conv.host_online === false ? true : prev?.hostOffline,
           });
         }

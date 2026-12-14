@@ -63,6 +63,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime import session_stream
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.journal_markers import (
     record_journal_checkpoint,
@@ -484,6 +485,35 @@ def _resolve_readable_linked_sessions(
     return hydrated, readable_ids
 
 
+async def _filter_linked_sessions_by_scope(
+    request: Request,
+    entries: Sequence[JournalEntry],
+    hydrated: dict[str, LinkedSessionSummary],
+    readable_ids: set[str] | None,
+) -> tuple[dict[str, LinkedSessionSummary], set[str] | None]:
+    """Enforce agent project scope across hydrated summaries and entry references."""
+    if not agent_scope_enabled(request):
+        return hydrated, readable_ids
+    candidates = (
+        set(readable_ids) if readable_ids is not None else set(_referenced_session_ids(entries))
+    )
+    scoped_readable: set[str] = set()
+    for target_id in candidates:
+        canonical = parse_uuid(target_id)
+        if canonical is None:
+            hydrated.pop(target_id, None)
+            continue
+        try:
+            await require_session_scope(request, canonical, "read")
+        except OmnigentError as exc:
+            if exc.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.INVALID_INPUT}:
+                hydrated.pop(target_id, None)
+                continue
+            raise
+        scoped_readable.add(target_id)
+    return hydrated, scoped_readable
+
+
 def _hydrate_linked_sessions(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
@@ -614,6 +644,12 @@ def create_session_journal_router(
             user_id,
             page.entries,
         )
+        linked_sessions, readable_ids = await _filter_linked_sessions_by_scope(
+            request,
+            page.entries,
+            linked_sessions,
+            readable_ids,
+        )
         data = await asyncio.to_thread(_entries_to_responses, store, page.entries, readable_ids)
         return SessionJournalPage(
             data=data,
@@ -739,6 +775,7 @@ def create_session_journal_router(
                         "invalid_entry: linked_sessions cannot reference the current session",
                         code=ErrorCode.INVALID_INPUT,
                     )
+                await require_session_scope(request, sid, "read")
             body.content["linked_sessions"] = links
         description = body.content.get("description") if body.kind == "plan" else None
         if isinstance(description, str) and description.strip():
@@ -772,6 +809,7 @@ def create_session_journal_router(
                     code=ErrorCode.INVALID_INPUT,
                 )
         await _session(request, target_id, LEVEL_READ)
+        await require_session_scope(request, target_id, "read")
         entry = await _append(
             session,
             "dispatch",
