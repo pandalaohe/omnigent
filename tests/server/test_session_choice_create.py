@@ -7254,6 +7254,7 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
                 pool="codex-pro",
                 admission="unavailable",
                 valid_until=datetime.fromtimestamp(now + 300, UTC),
+                retry_at=None,
             )
         ],
     )

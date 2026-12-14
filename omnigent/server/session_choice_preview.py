@@ -456,7 +456,11 @@ async def candidate_preview(
             else None,
             **(
                 {
-                    **({"pool": failure.pool} if failure.pool is not None else {}),
+                    **(
+                        {"pool": failure.display_pool or failure.pool}
+                        if (failure.display_pool or failure.pool) is not None
+                        else {}
+                    ),
                     **({"clearsAt": failure.clears_at} if failure.clears_at is not None else {}),
                     **(
                         {"recoveryAccount": failure.recovery_account}

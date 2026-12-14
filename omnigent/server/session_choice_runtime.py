@@ -2898,7 +2898,9 @@ async def admit_create(
                 cooldowns = state.cooldowns_for(
                     owner, now, host=host, groups=request.provider_groups
                 )
-                failure = pool_block_skip(link, pool, request, cooldowns, now)
+                failure = pool_block_skip(
+                    link, pool, request, cooldowns, now, raw_pool=judged_raw_pool
+                )
             if failure:
                 receipt = await asyncio.to_thread(
                     limit_receipt,
@@ -2909,8 +2911,8 @@ async def admit_create(
                     request,
                     running,
                     now,
-                    pool_override=failure.pool or pool,
-                    raw_pool_override=failure.raw_pool or judged_raw_pool,
+                    pool_override=pool or failure.pool,
+                    raw_pool_override=judged_raw_pool or failure.raw_pool,
                 )
                 code = {
                     "stop": "agent_stopped",

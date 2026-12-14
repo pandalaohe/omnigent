@@ -4608,3 +4608,92 @@ def test_drain_lock_continuing_on_fallback_refreshes_pool_and_route():
     assert continued.lock.since == started.lock.since
     assert continued.lock.pool == "krill"
     assert continued.lock.route == '["host-a", "codex-native", "krill"]'
+
+
+def test_router_refusal_display_pool_keeps_evaluated_pool_for_queue_hold() -> None:
+    """Keep router display pool names in recovery payloads without altering queue pool binding."""
+    from omnigent.router_refusal import RouterRefusalInfo
+
+    settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work", "ifFull": "queue"}],
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {"agent": "claude-native", "model": "claude-opus"},
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    pool = "claude:claude-opus"
+    clears_at = NOW + 1800
+    refusal = RouterRefusalInfo(
+        pool="claude-gpt",
+        clears_at=clears_at,
+        earliest_candidate="acct-1",
+    )
+    req = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"claude-native": "claude"},
+        pool_refusals={pool: refusal},
+    )
+
+    cooldown_plan = plan_choice(
+        settings,
+        "work",
+        req,
+        {},
+        {},
+        {},
+        {pool: NOW + 600},
+        {},
+        now=NOW,
+    )
+    assert cooldown_plan.choice.outcome == "hold"
+    assert cooldown_plan.choice.pool == pool
+    assert cooldown_plan.choice.skipped[0].pool == pool
+    assert cooldown_plan.choice.skipped[0].payload()["pool"] == "claude-gpt"
+    assert "claude-gpt" in (cooldown_plan.choice.skipped[0].message or "")
+
+    exhausted_reading = UsageAccountView(
+        id=pool,
+        kind="account",
+        display_name="Claude Opus",
+        freshness="fresh",
+        state="exhausted",
+        windows=[
+            UsageWindowView(
+                id="5h",
+                kind="rolling",
+                remaining_pct=0.0,
+                resets_at=clears_at,
+                window_minutes=300,
+                state="exhausted",
+            ),
+        ],
+    )
+    exhausted_plan = plan_choice(
+        settings,
+        "work",
+        req,
+        {pool: exhausted_reading},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert exhausted_plan.choice.outcome == "hold"
+    assert exhausted_plan.choice.pool == pool
+    assert exhausted_plan.choice.skipped[0].pool == pool
+    assert exhausted_plan.choice.skipped[0].payload()["pool"] == "claude-gpt"
+    assert "claude-gpt" in (exhausted_plan.choice.skipped[0].message or "")

@@ -2188,10 +2188,11 @@ def _quota_failure_from_lines(
                     return _pool_recovery_skip(
                         reason,
                         link,
-                        display_pool,
+                        pool,
                         until=line.clears_at,
                         clears_at=line.clears_at,
                         earliest_candidate=account,
+                        display_pool=display_pool,
                         raw_pool=raw_pool,
                         lines=line_tuple,
                     )
@@ -2416,6 +2417,7 @@ class Skipped:
     rule_id: str | None = None
     clears_at: float | None = field(default=None, compare=False)
     pool: str | None = field(default=None, compare=False)
+    display_pool: str | None = field(default=None, compare=False)
     recovery_account: str | None = field(default=None, compare=False)
     message: str | None = field(default=None, compare=False)
     model_was_omitted: bool = field(default=False, compare=False)
@@ -2424,6 +2426,7 @@ class Skipped:
     lines: tuple[tuple[TileLimits, TileLine], ...] = field(default=(), compare=False)
 
     def payload(self) -> dict[str, Any]:
+        shown_pool = self.display_pool or self.pool
         return {
             "link": self.link.model_dump(mode="json", by_alias=True, exclude_none=True),
             "why": self.why,
@@ -2431,7 +2434,7 @@ class Skipped:
             "running": list(self.running),
             **({"ruleId": self.rule_id} if self.rule_id is not None else {}),
             **({"clears_at": self.clears_at} if self.clears_at is not None else {}),
-            **({"pool": self.pool} if self.pool is not None else {}),
+            **({"pool": shown_pool} if shown_pool is not None else {}),
             **(
                 {"recoveryAccount": self.recovery_account}
                 if self.recovery_account is not None
@@ -2449,18 +2452,21 @@ def _pool_recovery_skip(
     until: float | None,
     clears_at: float | None,
     earliest_candidate: str | None = None,
+    display_pool: str | None = None,
     raw_pool: str | None = None,
     lines: tuple[tuple[TileLimits, TileLine], ...] = (),
 ) -> Skipped:
+    shown_pool = display_pool or pool
     return Skipped(
         link,
         why,
         until,
         clears_at=clears_at,
         pool=pool,
+        display_pool=shown_pool,
         recovery_account=earliest_candidate,
         message=format_pool_recovery_message(
-            pool=pool,
+            pool=shown_pool,
             clears_at=clears_at,
             earliest_candidate=earliest_candidate,
         ),
@@ -2878,6 +2884,7 @@ def pool_block_skip(
             until=valid_until,
             clears_at=retry_at,
             earliest_candidate=account,
+            display_pool=(refusal.pool if refusal and refusal.pool else None) or pool,
             raw_pool=raw_pool,
             lines=lines,
         )
@@ -2887,10 +2894,11 @@ def pool_block_skip(
         return _pool_recovery_skip(
             "cooldown",
             link,
-            display_pool,
+            pool,
             until=until,
             clears_at=refusal.clears_at,
             earliest_candidate=refusal.earliest_candidate,
+            display_pool=display_pool,
             raw_pool=raw_pool,
             lines=lines,
         )
