@@ -129,6 +129,7 @@ def test_session_search_index_migration_roundtrip_sqlite(tmp_path: Path) -> None
         with pytest.raises(OperationalError):
             ensure_session_search_fts(_NoFts5Conn("disk I/O error"))
     finally:
+        engine.dispose()
         clear_engine_cache()
 
 
@@ -164,7 +165,7 @@ def test_session_search_index_downgrade_preflights_pending_lead_notices(tmp_path
     uri = f"sqlite:///{db_file}"
     cfg = _build_alembic_config(uri)
     command.upgrade(cfg, _NEW_REVISION)
-    engine = get_or_create_engine(uri)
+    engine = sa.create_engine(uri)
     try:
         with engine.begin() as conn:
             conn.execute(
@@ -209,4 +210,5 @@ def test_session_search_index_downgrade_preflights_pending_lead_notices(tmp_path
             ).scalar_one()
             assert notice_count == 1
     finally:
+        engine.dispose()
         clear_engine_cache()
