@@ -6825,8 +6825,89 @@ def _acp_update_frame(session_id: str, update: dict[str, object]) -> dict[str, o
 
 
 @pytest.mark.asyncio
-async def test_acp_idle_timer_pauses_and_refreshes_during_long_tool_run() -> None:
+@pytest.mark.parametrize("outcome", ["complete", "eof", "stop"])
+async def test_agy_silent_tool_outlives_default_idle_bounds(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "_RUNNING_TOOL_TIMEOUT_SECONDS", 360.0)
+    clock = _FakeAcpClock()
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(executor)
+    stdout = asyncio.StreamReader()
+    stdin = Mock(drain=AsyncMock())
+    executor._proc = Mock(returncode=None, stdout=stdout, stdin=stdin)
+    executor._initialized = True
+    executor._session_id = "s1"
+    executor._stdout_eof_event = asyncio.Event()
+    executor._reader_task = reader = asyncio.create_task(executor._read_stdout())
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode())
+
+    task = asyncio.create_task(
+        _collect_events(executor.run_turn([{"role": "user", "content": "Build"}], [], ""))
+    )
+    try:
+        await clock.settle()
+        (prompt,) = (json.loads(call.args[0]) for call in stdin.write.call_args_list)
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "build",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "make"},
+                },
+            )
+        )
+        await clock.advance(361.0)
+        assert not task.done(), task.result() if task.done() else None
+
+        if outcome == "eof":
+            stdout.feed_eof()
+        else:
+            stop_reason = "end_turn"
+            if outcome == "stop":
+                assert await executor.interrupt_session("s1")
+                assert json.loads(stdin.write.call_args.args[0])["method"] == "session/cancel"
+                stop_reason = "cancelled"
+            else:
+                feed(
+                    _acp_update_frame(
+                        "s1",
+                        {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "build",
+                            "status": "completed",
+                        },
+                    )
+                )
+            feed({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": stop_reason}})
+
+        events = await asyncio.wait_for(task, timeout=2.0)
+        if outcome == "eof":
+            assert isinstance(events[-1], ExecutorError)
+            assert "ACP subprocess closed stdout" in events[-1].message
+        else:
+            assert isinstance(events[-1], TurnComplete)
+            assert not any(isinstance(event, ExecutorError) for event in events)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        stdout.feed_eof()
+        await reader
+
+
+@pytest.mark.asyncio
+async def test_acp_idle_timer_pauses_and_refreshes_during_long_tool_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Active tools pause the 300s idle timer and refresh their window on progress."""
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 300.0)
     clock = _FakeAcpClock()
     ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
     clock.bind(ex)
@@ -6918,8 +6999,11 @@ async def test_acp_idle_timer_pauses_and_refreshes_during_long_tool_run() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["cancelled-tool", "slow-approval", "silent-after-text"])
-async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) -> None:
+async def test_acp_idle_timer_cancelled_tool_and_slow_approval(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
     """Cancelled tools, human approval, and a silent prompt use distinct deadlines."""
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 300.0)
     clock = _FakeAcpClock()
     ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
     clock.bind(ex)

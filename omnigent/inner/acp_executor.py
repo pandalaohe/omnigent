@@ -461,20 +461,21 @@ _INACTIVE_TOOL_STATUSES = frozenset(
 )
 _INACTIVE_SUBAGENT_STATES = frozenset({"idle", "completed", "failed", "cancelled"})
 
-# Idle (time-without-progress) timeout for a prompt turn, in seconds.
-# Some ACP agents stay silent while an external interaction is pending, so
-# this is configurable. Parsing is import-time and fail-loud: a malformed,
-# non-positive, or non-finite value aborts the ACP child at startup.
+# ACP agents can stay silent while a tool runs. Only an explicit setting
+# enables a prompt idle deadline. Invalid settings fail at startup.
 _PROMPT_TIMEOUT_ENV = "HARNESS_ACP_PROMPT_TIMEOUT_S"
 _PROMPT_TIMEOUT_ERR = f"{_PROMPT_TIMEOUT_ENV} must be a positive finite number of seconds"
-try:
-    _PROMPT_TIMEOUT_SECONDS = float(os.environ.get(_PROMPT_TIMEOUT_ENV, "300"))
-except ValueError as exc:
-    raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
-if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
-    raise ValueError(_PROMPT_TIMEOUT_ERR)
+_RAW_PROMPT_TIMEOUT = os.environ.get(_PROMPT_TIMEOUT_ENV)
+_PROMPT_TIMEOUT_SECONDS: float | None = None
+if _RAW_PROMPT_TIMEOUT is not None:
+    try:
+        _PROMPT_TIMEOUT_SECONDS = float(_RAW_PROMPT_TIMEOUT)
+    except ValueError as exc:
+        raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
+    if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
+        raise ValueError(_PROMPT_TIMEOUT_ERR)
 
-# A running tool can be silent for the harness's normal one-hour idle window.
+# When the prompt idle limit is enabled, a running tool gets at least an hour.
 _RUNNING_TOOL_TIMEOUT_SECONDS = 3600.0
 _ACP_IDLE_TRACE_LIMIT = 20
 _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
@@ -482,6 +483,8 @@ _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 # Upper bound for Antigravity background notification and post-prompt waits,
 # matching the harness's one-hour idle window for running tools.
 _AGY_BACKGROUND_WAIT_SECONDS = _RUNNING_TOOL_TIMEOUT_SECONDS
+# Keep read-backfill policy checks bounded when the prompt idle limit is off.
+_AGY_READ_BACKFILL_TIMEOUT_SECONDS = 300.0
 # agy needs time to resume after its notification timer expires.
 _AGY_NOTIFICATION_RESUME_GRACE_SECONDS = 10.0
 # Quiet settle window after Antigravity background work clears, so a follow-up
@@ -672,6 +675,7 @@ def _agy_background_notification_window(
             type(async_after) is int
             and async_after > 0
             and type(notify_after) is int
+            and _PROMPT_TIMEOUT_SECONDS is not None
             and notify_after >= _PROMPT_TIMEOUT_SECONDS
         ):
             # Let agy resume after its notification timer, even if the shell already returned.
@@ -7064,7 +7068,11 @@ class AcpExecutor(Executor):
             else (
                 self._post_prompt_deadline
                 if self._post_prompt_deadline is not None
-                else (self._now() + _PROMPT_TIMEOUT_SECONDS if prompt_fut is not None else None)
+                else (
+                    self._now() + (_PROMPT_TIMEOUT_SECONDS or _AGY_READ_BACKFILL_TIMEOUT_SECONDS)
+                    if prompt_fut is not None
+                    else None
+                )
             )
         )
         if active_prompt_id is None or not self._can_backfill_read(
@@ -8374,8 +8382,11 @@ class AcpExecutor(Executor):
             if sending_panel_guidance:
                 self._panel_guidance_sent = True
 
-            tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS)
-            deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+            # An infinite prompt deadline also disables the tool and notification
+            # idle cutoffs below. The transport poll and post-prompt wait stay bounded.
+            prompt_window = _PROMPT_TIMEOUT_SECONDS or math.inf
+            tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS or 0.0)
+            deadline = self._now() + prompt_window
             notification_deadline = deadline
             prompt_tool_calls: set[str] = set()
             unreported_subagent_launches: dict[str, float] = {}
@@ -8411,7 +8422,7 @@ class AcpExecutor(Executor):
                     fut = new_fut
                     prompt_marker_seen = False
                     prompt_wait_declined = False
-                    deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+                    deadline = self._now() + prompt_window
                     notification_deadline = deadline
                     prompt_tool_calls.clear()
                     unreported_subagent_launches.clear()
@@ -8837,7 +8848,7 @@ class AcpExecutor(Executor):
                         )
 
                 # Inbound message = progress; reset the idle deadline.
-                deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+                deadline = self._now() + prompt_window
 
             prompt_stop_reason = (
                 prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None

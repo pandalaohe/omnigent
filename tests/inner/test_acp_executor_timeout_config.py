@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
+from omnigent.inner import acp_harness
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.runtime.harnesses import _scaffold
 
 _TIMEOUT_ENV = "HARNESS_ACP_PROMPT_TIMEOUT_S"
 _PRINT_TIMEOUT = (
@@ -64,8 +68,6 @@ async def test_initialize_timeout_names_configured_deadline() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["slow", "hang", "stop"])
 async def test_initialize_slow_reply_hang_and_cancellation(outcome) -> None:
-    import asyncio
-
     # Scale the default to milliseconds; the peer answers after the old 30s cut.
     config = AcpAgentConfig(
         command="test-agent",
@@ -129,7 +131,7 @@ def test_prompt_timeout_defaults_and_override() -> None:
             env=_subprocess_env(None),
             text=True,
         ).strip()
-        == "300.0"
+        == "None"
     )
     assert (
         subprocess.check_output(
@@ -139,6 +141,66 @@ def test_prompt_timeout_defaults_and_override() -> None:
         ).strip()
         == "7200.0"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("watchdog", [None, "idle", "absolute"])
+async def test_acp_app_only_uses_explicit_harness_watchdogs(
+    monkeypatch: pytest.MonkeyPatch, watchdog: str | None
+) -> None:
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 0.04)
+    monkeypatch.setattr(
+        _scaffold, "_CONFIGURED_TURN_IDLE_TIMEOUT", "0.02" if watchdog == "idle" else None
+    )
+    monkeypatch.setattr(
+        _scaffold, "_CONFIGURED_TURN_ABSOLUTE_TIMEOUT", "0.04" if watchdog == "absolute" else None
+    )
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False))
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "s1"
+    monkeypatch.setattr(executor, "close", AsyncMock())
+    monkeypatch.setattr(acp_harness, "_build_acp_executor", lambda _extension: executor)
+    replies: list[asyncio.TimerHandle] = []
+
+    async def send(message: dict) -> None:
+        if message.get("method") == "session/prompt":
+            pending = executor._pending[message["id"]]
+            replies.append(
+                asyncio.get_running_loop().call_later(
+                    0.10, pending.set_result, {"result": {"stopReason": "end_turn"}}
+                )
+            )
+
+    monkeypatch.setattr(executor, "_send", send)
+    try:
+        app = acp_harness.create_app()
+        app.state.conversation_id = "conv_acp"
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await asyncio.wait_for(
+                client.post(
+                    "/v1/sessions/conv_acp/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "model": "test-agent",
+                        "content": [{"type": "input_text", "text": "Build"}],
+                    },
+                ),
+                timeout=5.0,
+            )
+        response.raise_for_status()
+        if watchdog is None:
+            assert "event: response.completed" in response.text
+        else:
+            assert "event: response.failed" in response.text
+            assert f"harness {watchdog} watchdog" in response.text
+    finally:
+        for reply in replies:
+            reply.cancel()
 
 
 def test_prompt_timeout_malformed_value_fails_loud() -> None:

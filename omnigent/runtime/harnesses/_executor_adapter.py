@@ -242,8 +242,9 @@ class ExecutorAdapter(HarnessApp):
         executor_factory_on_thread: bool = False,
         *,
         startup_source: Literal["codex", "claude-sdk", "native", "acp"] | None = None,
+        use_default_turn_watchdogs: bool = True,
     ) -> None:
-        super().__init__()
+        super().__init__(use_default_turn_watchdogs=use_default_turn_watchdogs)
         self._executor_factory = executor_factory
         self._startup_source = startup_source
         self._executor_factory_on_thread = executor_factory_on_thread
