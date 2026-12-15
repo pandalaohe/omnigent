@@ -283,6 +283,9 @@ async def test_unarchiving_after_capped_delete_clears_descendant_wake(
     agent = uuid4().hex
     for session_id in (root, child, grandchild):
         _age(env, session_id, agent_id=agent)
+    # Report grandchild wake while root is still live so child carries
+    # next_wake_at before root is archived in-place without cascading yet.
+    _age(env, root, archived=False, archived_at=None)
     wake_at = _NOW + 600
     runner_id = "retention-runner"
     assert env.store.set_runner_id(grandchild, runner_id)
@@ -297,6 +300,7 @@ async def test_unarchiving_after_capped_delete_clears_descendant_wake(
     )
     assert report.result(timeout=10) is True
     assert env.store.get_conversation(child).task_board_liveness.next_wake_at == wake_at
+    _age(env, root, archived=True, archived_at=_OLD)
 
     monkeypatch.setattr("omnigent.server.session_retention.SESSION_CAP", 1)
     summary = await env.job.sweep_once(now=_NOW)
