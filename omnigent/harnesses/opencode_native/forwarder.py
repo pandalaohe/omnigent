@@ -771,12 +771,15 @@ class OpenCodeNativeForwarder:
         turn.assistant_message_id = None
         turn.running_response_id = None
 
-    async def _finish_turn(self, turn: _SessionTurn) -> None:
+    async def _finish_turn(self, turn: _SessionTurn, *, confirmed: bool = False) -> None:
         """End an active turn as idle; a second terminal signal is a no-op."""
         if not turn.turn_active:
             return
         await self._post_session_usage()
-        await self._end_turn(turn)
+        await self._end_turn(
+            turn,
+            extra={"turn_completed": True} if confirmed and turn.running_response_id else None,
+        )
 
     async def _on_execution_started(self, event: OpenCodeEvent) -> None:
         """Handle ``session.execution.started`` — open the turn."""
@@ -788,7 +791,7 @@ class OpenCodeNativeForwarder:
         """Handle ``session.execution.succeeded`` — flush, usage, idle."""
         turn = await self._active_turn(event)
         if turn is not None:
-            await self._finish_turn(turn)
+            await self._finish_turn(turn, confirmed=True)
 
     async def _on_session_status(self, event: OpenCodeEvent) -> None:
         """Handle ``session.status {busy|idle|retry}``."""
@@ -1267,6 +1270,8 @@ class OpenCodeNativeForwarder:
             message = "OpenCode session ended with an error."
         is_auth = error_type == _AUTH_ERROR_TYPE or error_map.get("status") in _AUTH_STATUS_CODES
         extra: _JsonObject = {"output": message.strip()}
+        if error_map.get("status") == 429:
+            extra["failure_context"] = {"http_status": 429}
         if is_auth:
             extra["output"] = f"{message.strip()}\n\n{_OPENCODE_REAUTH_HINT}"
             extra["reauth_required"] = True

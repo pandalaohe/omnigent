@@ -5885,6 +5885,12 @@ async def test_quota_outcome_at_idle_close(monkeypatch: pytest.MonkeyPatch, scen
         "benign": ["running", "idle"],
     }
     assert sink.statuses() == expected[scenario]
+    statuses = [data for kind, data in sink.posts if kind == "external_session_status"]
+    assert statuses[0]["response_id"] == statuses[1]["response_id"]
+    if scenario == "next_success":
+        assert statuses[2]["response_id"] == statuses[3]["response_id"]
+        assert statuses[2]["response_id"] != statuses[0]["response_id"]
+        assert statuses[3]["turn_completed"] is True
     failures = [
         data
         for kind, data in sink.posts

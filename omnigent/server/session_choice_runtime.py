@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Iterable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any, Literal
@@ -44,6 +44,7 @@ from omnigent.server.session_choice import (
     Link,
     PermissionTierSource,
     ProviderAttempt,
+    ProviderGroups,
     RunningIdentity,
     RunningSnapshot,
     SessionChoice,
@@ -84,10 +85,13 @@ from omnigent.server.session_choice_external import (
     ExternalRefusal,
     external_admission_for,
     refusal_until,
+    relay_reset_at,
     route_states,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
 from omnigent.usage.contract import PoolAdmissionObservation
+from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL, RouteHold
+from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
 
 CHOICE_PROTOCOL_HEADER = "x-omnigent-session-choice"
@@ -237,6 +241,96 @@ def session_identity(app, session, settings: SessionChoice | None = None):
         routing_host_id(session, app.state.conversation_store),
         model,
         product=product,
+    )
+
+
+def _session_provider_route(
+    app, session, identity, model, route_pools, groups, *, use_launched=True
+) -> str:
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(identity.host) if registry is not None and identity.host else None
+    reports = getattr(connection.hello, "routes", {}) if connection is not None else None
+    endpoint = _launched_endpoint(session) if use_launched else None
+    # A connected older host can only match the legacy key before admission.
+    if endpoint and (connection is None or reports):
+        return json.dumps([identity.host, identity.agent, endpoint])
+    return provider_route(
+        identity.host,
+        identity.agent,
+        model,
+        route_pools=route_pools,
+        product=identity.product,
+        groups=groups,
+        host_routes=reports,
+        harness=(
+            _resolve_harness_impl(
+                session,
+                agent_store=getattr(app.state, "agent_store", None),
+                agent_cache=getattr(app.state, "agent_cache", None),
+                preserve_acp_namespace=True,
+            )
+            if hasattr(session, "harness_override") and hasattr(session, "agent_id")
+            else None
+        ),
+        host_capabilities=getattr(connection.hello, "capabilities", ()) if connection else (),
+    )
+
+
+def _valid_bound_route(bound_route: object, groups: ProviderGroups) -> str | None:
+    if not isinstance(bound_route, str) or not bound_route:
+        return None
+    try:
+        saved_route = json.loads(bound_route)
+    except ValueError:
+        return None
+    if (
+        isinstance(saved_route, list)
+        and len(saved_route) == 3
+        and isinstance(saved_route[0], str)
+        and saved_route[0]
+        and isinstance(saved_route[1], str)
+        and isinstance(saved_route[2], str)
+    ):
+        return json.dumps([saved_route[0], saved_route[1], canonical_pool(saved_route[2], groups)])
+    return None
+
+
+def _bound_or_host_route(
+    session: Conversation,
+    current: RunningIdentity,
+    bound_route: object,
+    host_route: str,
+    groups: ProviderGroups,
+) -> str:
+    if (
+        _launched_endpoint(session) is None
+        and (canonical_bound := _valid_bound_route(bound_route, groups)) is not None
+    ):
+        saved_route = json.loads(canonical_bound)
+        return json.dumps(
+            [
+                current.host or saved_route[0],
+                current.agent or saved_route[1],
+                saved_route[2],
+            ]
+        )
+    return host_route
+
+
+def _launched_endpoint(session: Conversation) -> str | None:
+    try:
+        binding, endpoint = json.loads(session.labels.get(LAUNCHED_ENDPOINT_LABEL, "null")) or (
+            None,
+            None,
+        )
+    except (TypeError, ValueError):
+        return None
+    return (
+        endpoint
+        if binding and binding == session.runner_id and isinstance(endpoint, str)
+        else None
     )
 
 
@@ -716,6 +810,167 @@ def choice_record(session: Conversation) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
+class ProviderRouteLimited(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(
+            409, {"code": "provider_route_limited", "message": "Provider route is limited"}
+        )
+
+
+def _route_snapshot_store(app):
+    return getattr(getattr(app.state, "agent_quota_service", None), "snapshot_store", None)
+
+
+def _reported_route(app: Any, owner: str, route: str) -> bool:
+    from omnigent.runner.routing import routing_host_id
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_collab import collab_owner_for
+
+    try:
+        host, agent, provider = json.loads(route)
+    except (ValueError, TypeError):
+        return False
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(host) if registry is not None and isinstance(host, str) else None
+    if connection is not None and (connection.owner or RESERVED_USER_LOCAL) == owner:
+        if any(
+            provider in report.providers.values() or (provider == "launcher" and report.launcher)
+            for report in getattr(connection.hello, "routes", {}).values()
+        ):
+            return True
+    conversations = getattr(app.state, "conversation_store", None)
+    list_convs = getattr(conversations, "list_conversations", None)
+    if conversations is None or not callable(list_convs) or not isinstance(host, str):
+        return False
+    permission_store = getattr(app.state, "permission_store", None)
+    cursor: str | None = None
+    while True:
+        page: Any = list_convs(
+            limit=200,
+            after=cursor,
+            kind=None,
+            host_id=host,
+            include_archived=False,
+        )
+        items: Any = getattr(page, "data", None)
+        if not isinstance(items, (list, tuple)):
+            break
+        for conv in items:
+            if collab_owner_for(conv, conversations, permission_store) != owner:
+                continue
+            record = choice_record(conv)
+            if record is not None and record.get("poolRoute") == route:
+                return True
+            if (
+                conv.agent_id == agent
+                and _launched_endpoint(conv) == provider
+                and routing_host_id(conv, conversations) == host
+            ):
+                return True
+        if not getattr(page, "has_more", False):
+            break
+        next_cursor = getattr(page, "last_id", None)
+        if not isinstance(next_cursor, str) or not next_cursor:
+            break
+        cursor = next_cursor
+    return False
+
+
+def _hydrate_route_holds(
+    app: Any, state: ChoiceState, owner: str, now: float, *, prune=True
+) -> None:
+    state.route_holds.hydrate(
+        owner,
+        _route_snapshot_store(app),
+        now,
+        prune=prune,
+        visible=lambda route: _reported_route(app, owner, route),
+    )
+    for key in tuple(state.refusals):
+        if key[0] != owner:
+            continue
+        hold = state.route_holds.get(owner, key[2])
+        if hold is None or hold.state != "stopped" or not hold.active(now):
+            state.refusals.pop(key, None)
+
+
+def _session_admission_route(app: Any, session: Conversation, host: str, owner: str) -> str:
+    identity = session_identity(app, session)
+    identity = replace(identity, host=host)
+    settings = SessionChoice()
+    with suppress(HTTPException):
+        settings = choice_settings(app, owner)
+    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    return _session_provider_route(
+        app,
+        session,
+        identity,
+        identity.model,
+        settings.codex_route_pools,
+        groups,
+        use_launched=False,
+    )
+
+
+async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> None:
+    """Apply route limits at the host admission seam when queue release is not owning it."""
+    if choice_record(session) is not None and session.labels.get(SLOT_LABEL, "").startswith(
+        ("queued@", "releasing@")
+    ):
+        return
+    from omnigent.server.session_collab import collab_owner_for
+
+    owner = await asyncio.to_thread(
+        collab_owner_for, session, app.state.conversation_store, app.state.permission_store
+    )
+    async with app.state.child_cap_locks.hold(f"owner:{owner}"):
+        now = time.time()
+        store = _route_snapshot_store(app)
+        state = state_for(app)
+        await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
+        if store is None and not state.route_holds.has_routes(owner):
+            return
+        route = await asyncio.to_thread(_session_admission_route, app, session, host, owner)
+        if not await asyncio.to_thread(state.route_holds.claim_probe, owner, route, store, now):
+            raise ProviderRouteLimited()
+
+
+async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str) -> None:
+    """Enforce route limits when a runner reports a launch-specific Codex endpoint."""
+    from omnigent.runner.routing import routing_host_id
+    from omnigent.server.session_collab import collab_owner_for
+
+    if _launched_endpoint(session) == endpoint:
+        return
+    conversations = getattr(app.state, "conversation_store", None)
+    locks = getattr(app.state, "child_cap_locks", None)
+    if conversations is None or locks is None:
+        return
+    host = await asyncio.to_thread(routing_host_id, session, conversations) or session.host_id
+    if not host:
+        return
+    owner = await asyncio.to_thread(
+        collab_owner_for, session, conversations, getattr(app.state, "permission_store", None)
+    )
+    async with locks.hold(f"owner:{owner}"):
+        admitted_route = await asyncio.to_thread(
+            _session_admission_route, app, session, host, owner
+        )
+        target_route = json.dumps([host, session.agent_id, endpoint])
+        if target_route == admitted_route:
+            return
+        now = time.time()
+        store = _route_snapshot_store(app)
+        state = state_for(app)
+        await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
+        if store is None and not state.route_holds.has_routes(owner):
+            return
+        if not await asyncio.to_thread(
+            state.route_holds.claim_probe, owner, target_route, store, now
+        ):
+            raise ProviderRouteLimited()
+
+
 async def record_quota_exhaustion(
     app: Any,
     session: Conversation,
@@ -725,6 +980,7 @@ async def record_quota_exhaustion(
     from_runner: bool,
     response_id: str | None,
     input_generation: int | None = None,
+    failure_context: object = None,
     error_item_id: str | None = None,
 ) -> None:
     """Record a provider error for the session's server-selected owner and pool."""
@@ -733,32 +989,43 @@ async def record_quota_exhaustion(
     if "approval review failed" in lowered or "model: codex-auto-review" in lowered:
         return
 
-    from omnigent.runner.launch_failure import capacity_refusal, provider_billing_refusal
+    from omnigent.runner.launch_failure import (
+        capacity_refusal,
+        provider_billing_refusal,
+        provider_limit_error,
+    )
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.session_choice import POOL_COOLDOWN_SECONDS, ProviderRefusal
     from omnigent.server.session_collab import collab_owner_for
 
     now = time.time()
     refusal = parse_router_refusal(message, now=now)
-    until = (
+    refusal_until_ts = (
         refusal.clears_at
         if refusal is not None
         and refusal.clears_at is not None
         and 0 < refusal.clears_at - now <= 366 * 86400
-        else quota_reset_at(message, now)
+        else None
     )
+    quota_until = quota_reset_at(message, now)
+    relay_until = relay_reset_at(message, now)
+    limit = provider_limit_error(message, now, context=failure_context)
+    until = refusal_until_ts or quota_until or relay_until or (limit.until if limit else None)
     record = choice_record(session)
     pool = record.get("pool") if record else None
+    pool = pool if isinstance(pool, str) and pool else None
     reason = provider_billing_refusal(message)
     capacity = (
         reason is None
         and until is None
         and session.parent_conversation_id is not None
         and (refusal is not None or capacity_refusal(message, _check_router=False))
+        and not (limit is not None and from_runner and response_id)
     )
-    if not capacity and until is None and reason is None:
+    if not capacity and until is None and reason is None and limit is None:
         return
-    if not isinstance(pool, str) or not pool:
+    if capacity and (not isinstance(pool, str) or not pool):
+        return
         return
     conversations = getattr(app.state, "conversation_store", None)
     admission_locks = getattr(app.state, "child_cap_locks", None)
@@ -772,6 +1039,7 @@ async def record_quota_exhaustion(
     state = state_for(app)
     async with admission_locks.hold(f"owner:{owner}"):
         if capacity:
+            assert pool is not None
             # A tracked ACP result has an item id but no response id. Its next
             # dispatch may fail with identical text and must get a fresh cooldown.
             identity = (
@@ -807,79 +1075,174 @@ async def record_quota_exhaustion(
             return
         if any(receipt == identity for receipt, _ in state.pending_drain_closures.get(owner, ())):
             return
-        if reason is None:
-            assert until is not None
-            key = (owner, pool)
-            if refusal is not None:
-                recorded = state.record_router_refusal(
-                    owner,
-                    pool,
-                    refusal,
-                    host=session.host_id,
-                    source="exhausted",
-                    source_until=until,
-                    observed_at=now,
-                    expires_at=until,
-                )
-                if not recorded:
-                    return
-            else:
-                new_exhausted = max(state.non_router_exhausted.get(key, 0.0), until)
-                state.non_router_exhausted[key] = new_exhausted
-                state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
+        # Older status producers have no generation receipt. Preserve router refusal
+        # overlays, and scope owner /events quota windows to routes when known.
+        attempt = state.provider_attempts.get((owner, session.id))
+        current = session_identity(app, session)
+        generation_matched_attempt = (
+            attempt is not None
+            and from_runner
+            and bool(response_id)
+            and (input_generation is None or type(input_generation) is int)
+            and (attempt.response_id, attempt.generation, attempt.pool)
+            == (
+                response_id,
+                input_generation or 0,
+                canonical_pool(pool, attempt.provider_groups) if pool else None,
+            )
+            and _session_provider_route(
+                app,
+                session,
+                current,
+                current.model,
+                attempt.route_pools,
+                attempt.provider_groups,
+            )
+            == attempt.observed_route
+        )
+        if (
+            refusal is not None
+            and refusal.pool is not None
+            and reason is None
+            and until is not None
+            and pool is not None
+            and ((input_generation is None and attempt is None) or generation_matched_attempt)
+        ):
+            recorded = state.record_router_refusal(
+                owner,
+                pool,
+                refusal,
+                host=session.host_id,
+                source="exhausted",
+                source_until=until,
+                observed_at=now,
+                expires_at=until,
+            )
+            if not recorded:
+                return
             if until > now:
                 await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
             else:
                 state.quota_rejections.add(identity)
             return
+        legacy_quota_until = (
+            refusal is None
+            and quota_until is not None
+            and reason is None
+            and (not from_runner or not response_id)
+        )
+        if not legacy_quota_until and (not from_runner or not response_id):
+            return
+        if legacy_quota_until or (input_generation is None and attempt is None):
+            if reason is not None:
+                return
+            groups = await asyncio.to_thread(
+                read_provider_groups, getattr(app.state, "user_preferences_store", None), owner
+            )
+            bound_route = record.get("poolRoute") if record else None
+            route: str | None = None
+            if current.host:
+                settings = SessionChoice()
+                with suppress(HTTPException):
+                    settings = await asyncio.to_thread(choice_settings, app, owner)
+                host_route = _session_provider_route(
+                    app, session, current, current.model, settings.codex_route_pools, groups
+                )
+                route = _bound_or_host_route(session, current, bound_route, host_route, groups)
+            else:
+                route = _valid_bound_route(bound_route, groups)
+            if route is None:
+                if legacy_quota_until and pool is not None:
+                    assert quota_until is not None
+                    key = (owner, pool)
+                    new_exhausted = max(state.non_router_exhausted.get(key, 0.0), quota_until)
+                    state.non_router_exhausted[key] = new_exhausted
+                    state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
+                    if quota_until > now:
+                        await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
+                    else:
+                        state.quota_rejections.add(identity)
+                return
+            if legacy_quota_until:
+                until = quota_until
+            started_at = now
+        else:
+            if not generation_matched_attempt:
+                return
+            assert attempt is not None
+            route, started_at = attempt.route, attempt.started_at
+        store = _route_snapshot_store(app)
+        await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
+        previous = state.route_holds.get(owner, route)
         if (
-            not from_runner
-            or not response_id
-            or type(input_generation) is not int
-            or input_generation <= 0
+            previous
+            and previous.last_success_at is not None
+            and started_at <= previous.last_success_at
         ):
             return
-        attempt = state.provider_attempts.get((owner, session.id))
-        if attempt is None or (attempt.response_id, attempt.generation, attempt.pool) != (
-            response_id,
-            input_generation,
-            canonical_pool(pool, attempt.provider_groups),
+        if previous and previous.active(now) and previous.state == "stopped" and reason is None:
+            return
+        if previous and previous.active(now) and previous.until is not None and reason is None:
+            until = max(previous.until, until or 0)
+        hold = RouteHold(
+            route=route,
+            state="stopped" if reason is not None else "limited",
+            until=until,
+            probe_after=now + ROUTE_PROBE_INTERVAL if until is None and reason is None else None,
+            observed_at=now,
+            code=reason
+            or (
+                "relay_limit"
+                if relay_until
+                else "provider_quota_reached"
+                if (quota_until or refusal_until_ts)
+                else limit.code
+                if limit
+                else None
+            ),
+            last_success_at=previous.last_success_at if previous else None,
+        )
+        if not await asyncio.to_thread(
+            state.route_holds.record, owner, hold, store, attempt_started_at=started_at
         ):
             return
-        current = session_identity(app, session)
-        key = (owner, attempt.pool, attempt.route)
-        if provider_route(
-            current.host,
-            current.agent,
-            current.model,
-            route_pools=attempt.route_pools,
-            product=current.product,
-            groups=attempt.provider_groups,
-        ) != attempt.observed_route or attempt.started_at <= state.provider_recoveries.get(
-            key, float("-inf")
-        ):
-            return
-        state.refusals[key] = ProviderRefusal(reason, now, until, session.id, identity[1])
-        await _close_drain_locks(app, owner, receipt=identity, pools=(pool,), route=attempt.route)
+        if attempt is not None and attempt.pool and reason is not None:
+            state.refusals[(owner, attempt.pool, route)] = ProviderRefusal(
+                reason, now, until, session.id, identity[1]
+            )
+        if pool and (until is None or until > now):
+            await _close_drain_locks(app, owner, receipt=identity, pools=(pool,), route=route)
+        else:
+            state.quota_rejections.add(identity)
 
 
 async def record_provider_recovery(
-    app, session, *, from_runner, response_id, input_generation=None, started=False
+    app,
+    session,
+    *,
+    from_runner,
+    response_id,
+    input_generation=None,
+    started=False,
+    allow_unversioned=False,
 ):
     """Clear a refusal only after a newer, authenticated same-route attempt succeeds."""
     if (
         not from_runner
         or not response_id
-        or type(input_generation) is not int
-        or input_generation <= 0
+        or (
+            not (input_generation is None and allow_unversioned)
+            and (type(input_generation) is not int or input_generation <= 0)
+        )
     ):
         return
     from omnigent.server.session_collab import collab_owner_for
 
     record = choice_record(session)
     pool = record.get("pool") if record else None
+    pool = pool if isinstance(pool, str) and pool else None
     conversations = getattr(app.state, "conversation_store", None)
-    if not isinstance(pool, str) or not pool or conversations is None:
+    if conversations is None:
         return
     owner = await asyncio.to_thread(
         collab_owner_for, session, conversations, getattr(app.state, "permission_store", None)
@@ -887,8 +1250,17 @@ async def record_provider_recovery(
     state = state_for(app)
     execution = (owner, session.id)
     attempt = state.provider_attempts.get(execution)
+    generation = input_generation or 0
+
+    def newer(previous: ProviderAttempt | None) -> bool:
+        return (
+            previous is None
+            or generation > previous.generation
+            or (generation == previous.generation == 0 and response_id != previous.response_id)
+        )
+
     if started:
-        if attempt is not None and input_generation <= attempt.generation:
+        if not newer(attempt):
             return
         try:
             settings = await asyncio.to_thread(choice_settings, app, owner)
@@ -899,47 +1271,23 @@ async def record_provider_recovery(
         )
         current = session_identity(app, session)
         route_pools = settings.codex_route_pools
-        route = provider_route(
-            current.host,
-            current.agent,
-            current.model,
-            route_pools=route_pools,
-            product=current.product,
-            groups=groups,
-        )
+        route = _session_provider_route(app, session, current, current.model, route_pools, groups)
         model = record.get("model") if record else None
-        if isinstance(model, str) and route != provider_route(
-            current.host,
-            current.agent,
-            model,
-            route_pools=route_pools,
-            product=current.product,
-            groups=groups,
+        if isinstance(model, str) and route != _session_provider_route(
+            app, session, current, model, route_pools, groups
         ):
             return
         # Recheck the watermark after loading settings. Duplicate or superseded starts
         # must not acquire a newer timestamp.
         attempt = state.provider_attempts.get(execution)
-        if attempt is None or input_generation > attempt.generation:
+        if newer(attempt):
             bound_route = record.get("poolRoute") if record else None
-            try:
-                saved_route = json.loads(bound_route) if isinstance(bound_route, str) else None
-            except ValueError:
-                saved_route = None
-            route_key = route
-            if (
-                isinstance(saved_route, list)
-                and len(saved_route) == 3
-                and isinstance(saved_route[2], str)
-            ):
-                route_key = json.dumps(
-                    [current.host, current.agent, canonical_pool(saved_route[2], groups)]
-                )
+            route_key = _bound_or_host_route(session, current, bound_route, route, groups)
             state.provider_attempts[execution] = ProviderAttempt(
                 response_id,
-                input_generation,
+                generation,
                 time.time(),
-                canonical_pool(pool, groups),
+                canonical_pool(pool, groups) if pool is not None else None,
                 route_key,
                 route,
                 dict(route_pools),
@@ -948,35 +1296,55 @@ async def record_provider_recovery(
         return
     if attempt is None or (attempt.response_id, attempt.generation, attempt.pool) != (
         response_id,
-        input_generation,
-        canonical_pool(pool, attempt.provider_groups),
+        generation,
+        canonical_pool(pool, attempt.provider_groups) if pool is not None else None,
     ):
         return
     current = session_identity(app, session)
     if (
-        provider_route(
-            current.host,
-            current.agent,
+        _session_provider_route(
+            app,
+            session,
+            current,
             current.model,
-            route_pools=attempt.route_pools,
-            product=current.product,
-            groups=attempt.provider_groups,
+            attempt.route_pools,
+            attempt.provider_groups,
         )
         != attempt.observed_route
     ):
         return
-    key = (owner, attempt.pool, attempt.route)
-    started_at = attempt.started_at
-    state.provider_recoveries[key] = max(
-        state.provider_recoveries.get(key, started_at), started_at
-    )
-    refusal = state.refusals.get(key)
-    if (
-        refusal is not None
-        and started_at > refusal.observed_at
-        and (refusal.session_id != session.id or refusal.response_id != response_id)
-    ):
-        state.refusals.pop(key, None)
+    locks = getattr(app.state, "child_cap_locks", None)
+    if locks is None:
+        return
+    async with locks.hold(f"owner:{owner}"):
+        if state.provider_attempts.get(execution) != attempt:
+            return
+        now = time.time()
+        store = _route_snapshot_store(app)
+        await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
+        previous = state.route_holds.get(owner, attempt.route)
+        if previous is not None and (
+            (previous.state is not None and attempt.started_at <= previous.observed_at)
+            or (
+                previous.last_success_at is not None
+                and attempt.started_at <= previous.last_success_at
+            )
+        ):
+            return
+        healthy = RouteHold(
+            route=attempt.route, observed_at=now, last_success_at=attempt.started_at
+        )
+        await asyncio.to_thread(
+            state.route_holds.record,
+            owner,
+            healthy,
+            store,
+            attempt_started_at=attempt.started_at,
+        )
+        if attempt.pool:
+            key = (owner, attempt.pool, attempt.route)
+            state.provider_recoveries[key] = attempt.started_at
+            state.refusals.pop(key, None)
 
 
 async def observe_external_admission(
@@ -1662,6 +2030,14 @@ def _context_request(
         managed_models=managed_models,
         routing_host_unready=frozenset(routing_host_unready),
         launcher_admission=launcher_admission,
+        host_routes=(
+            getattr(connection.hello, "routes", {})
+            if connection is not None and check_launcher_admission
+            else {}
+        ),
+        host_capabilities=tuple(getattr(connection.hello, "capabilities", ()))
+        if connection
+        else (),
         pool_admission_blocks=pool_admission_blocks,
         pool_admission_retry_at=pool_admission_retry_at,
         pool_refusals=pool_refusals,
@@ -1843,6 +2219,7 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
         else {}
     )
     choice_state = (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
+    _hydrate_route_holds(app, choice_state, request.owner, now, prune=not request.preview)
     readings = choice_state.quota_readings(request.owner, readings, now, request.provider_groups)
     floors = canonical_pool_values(floors, request.provider_groups)
     return readings, running, floors
@@ -3093,19 +3470,27 @@ async def admit_create(
         if tier_source == "link":
             update_fields["permission_tier"] = selected_permission_tier
         updated = body.model_copy(update=update_fields)
-        configured_pool = pool_of(settings, link, product, request.provider_groups)
-        pool_route = (
-            json.dumps([host, link.agent_id, choice.pool])
-            if choice.pool is not None and choice.pool != configured_pool
-            else provider_route(
-                host,
-                link.agent_id,
-                link.model,
-                route_pools=settings.codex_route_pools,
-                product=product,
-                groups=request.provider_groups,
-            )
+        pool_route = provider_route(
+            host,
+            link.agent_id,
+            link.model,
+            route_pools=settings.codex_route_pools,
+            product=product,
+            groups=request.provider_groups,
+            host_routes=request.host_routes,
+            harness=request.harnesses.get(link.agent_id),
+            host_capabilities=request.host_capabilities,
         )
+        if choice.outcome != "hold" and not await asyncio.to_thread(
+            state.route_holds.claim_probe,
+            owner,
+            pool_route,
+            _route_snapshot_store(app),
+            time.time(),
+        ):
+            raise HTTPException(
+                409, {"code": "session_choice_ask", "reason": "Provider route is limited"}
+            )
         yield CreateChoice(
             updated,
             choice,
@@ -3190,7 +3575,20 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
         bound_raw_pool = record.get("rawPool") if isinstance(record.get("rawPool"), str) else None
         bound_route = record.get("poolRoute")
         product = request.products.get(link.agent_id)
-        if isinstance(bound_route, str):
+        live_route = provider_route(
+            host,
+            link.agent_id,
+            link.model,
+            route_pools=settings.codex_route_pools,
+            product=product,
+            groups=request.provider_groups,
+            host_routes=request.host_routes,
+            harness=request.harnesses.get(link.agent_id),
+            host_capabilities=request.host_capabilities,
+        )
+        if str(json.loads(live_route)[2]).startswith("ep-"):
+            object.__setattr__(link, "_bound_routes", (live_route,))
+        elif isinstance(bound_route, str):
             object.__setattr__(link, "_bound_routes", (bound_route,))
         if isinstance(bound_pool, str) and bound_pool:
             different_pool = pool_of(
@@ -3352,6 +3750,11 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             pool_override=bound_pool if isinstance(bound_pool, str) and bound_pool else None,
             raw_pool_override=bound_raw_pool,
         )
+        route = link._bound_routes[0] if link._bound_routes else live_route
+        if not await asyncio.to_thread(
+            state_for(app).route_holds.claim_probe, owner, route, _route_snapshot_store(app), now
+        ):
+            return False
         return await asyncio.to_thread(
             app.state.conversation_store.compare_and_set_label,
             session.id,
@@ -3363,6 +3766,7 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                     **record,
                     **link.model_dump(mode="json", by_alias=True, exclude_none=True),
                     **receipt,
+                    "poolRoute": route,
                     "outcome": "pick",
                     "reason": "Queued session admitted",
                 }

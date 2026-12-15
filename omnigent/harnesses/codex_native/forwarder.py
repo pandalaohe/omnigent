@@ -2059,6 +2059,8 @@ class _CodexTerminalError:
 
     message: str
     kind: str
+    http_status: int | None = None
+    limit_type: str | None = None
 
     @property
     def is_auth(self) -> bool:
@@ -2239,8 +2241,7 @@ def _terminal_error_from_turn(params: _JsonObject) -> _CodexTerminalError | None
         payload = _error_item_from_turn(turn)
     if payload is None:
         return None
-    message = _error_payload_message(payload)
-    return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+    return _typed_terminal_error(payload)
 
 
 def _terminal_error_from_notification(params: _JsonObject) -> _CodexTerminalError | None:
@@ -2248,8 +2249,33 @@ def _terminal_error_from_notification(params: _JsonObject) -> _CodexTerminalErro
     payload = params.get("error")
     if not isinstance(payload, dict):
         return None
+    return _typed_terminal_error(payload)
+
+
+def _typed_terminal_error(payload: _JsonObject) -> _CodexTerminalError:
     message = _error_payload_message(payload)
-    return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+    info = payload.get("codexErrorInfo")
+    status = info.get("httpStatusCode") if isinstance(info, dict) else None
+    if isinstance(info, dict):
+        status = next(
+            (
+                nested["httpStatusCode"]
+                for nested in info.values()
+                if isinstance(nested, dict) and nested.get("httpStatusCode") == 429
+            ),
+            status,
+        )
+    variant = (
+        (info.get("type") or info.get("kind") or info.get("variant"))
+        if (isinstance(info, dict))
+        else info
+    )
+    return _CodexTerminalError(
+        message=message,
+        kind=_classify_codex_error(payload, message),
+        http_status=429 if status == 429 else None,
+        limit_type="usageLimitExceeded" if variant == "usageLimitExceeded" else None,
+    )
 
 
 def _terminal_error_from_hook_run(
@@ -11646,6 +11672,7 @@ async def _post_status(
     turn_outcome: str | None = None,
     native_turn_generation: int | None = None,
     is_current: Callable[[], bool] | None = None,
+    failure_context: _JsonObject | None = None,
 ) -> bool:
     """
     Publish a native Codex status edge.
@@ -11688,6 +11715,8 @@ async def _post_status(
         data["response_id"] = response_id
     if output is not None:
         data["output"] = output
+    if failure_context:
+        data["failure_context"] = failure_context
     if reauth_required:
         data["reauth_required"] = True
     if compaction_model is not None and selected_model is not None:
@@ -11802,8 +11831,13 @@ async def _post_turn_status_edge(
     response_id = _response_id(_params_with_turn_id({}, edge.turn_id)) if edge.turn_id else None
     output: str | None = None
     reauth_required = False
+    failure_context: _JsonObject = {}
     if edge.error is not None:
         output = edge.error.message
+        if edge.error.http_status is not None:
+            failure_context["http_status"] = edge.error.http_status
+        if edge.error.limit_type is not None:
+            failure_context["provider_error_type"] = edge.error.limit_type
         if edge.error.is_auth:
             reauth_required = True
             output = f"{output}\n\n{_CODEX_REAUTH_HINT}"
@@ -11838,6 +11872,7 @@ async def _post_turn_status_edge(
                 and (bridge_dir is None or edge.bridge_revision is not None)
             ),
             turn_outcome="cancelled" if edge.terminal_outcome == "cancelled" else None,
+            **({"failure_context": failure_context} if failure_context else {}),
         )
         if delivered and forwarder_state is not None and edge.status == "failed":
             forwarder_state.turn_failure_surfaced = True

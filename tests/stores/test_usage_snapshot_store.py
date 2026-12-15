@@ -1,5 +1,8 @@
 """Usage snapshots share preference rows without entering the settings envelope."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -39,3 +42,36 @@ def test_usage_rows_do_not_become_user_settings(db_uri):
             )
         ).all()
     assert [(row.key, row.value) for row in rows] == [("usage.account.gw", '{"schema_version":1}')]
+
+
+def test_conditional_snapshot_update_has_one_winner(db_uri):
+    owner, key = "owner@example.test", "usage.route.example"
+    first = UsageSnapshotStore(db_uri)
+    second = UsageSnapshotStore(db_uri)
+    first.write(owner, key, {"available": True})
+    start = Barrier(2)
+
+    def claim(store):
+        start.wait(timeout=10)
+        return store.update_existing(
+            owner, key, lambda row: {"available": False} if row["available"] else None
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(claim, (first, second)))
+    assert sorted(claimed for _, claimed in results) == [False, True]
+    assert all(row == {"available": False} for row, _ in results)
+    assert first.update_existing("other@example.test", key, lambda _row: {}) == (None, False)
+
+
+def test_conditional_snapshot_delete_leaves_replaced_rows_intact(db_uri):
+    owner, key = "owner@example.test", "usage.route.stale"
+    store = UsageSnapshotStore(db_uri)
+    store.write(owner, key, {"observed_at": 100})
+
+    assert not store.delete_if(owner, key, lambda row: row.get("observed_at") == 50)
+    assert store.read(owner)[key] == {"observed_at": 100}
+
+    assert store.delete_if(owner, key, lambda row: row.get("observed_at") == 100)
+    assert key not in store.read(owner)
+    assert not store.delete_if(owner, key, lambda _row: True)

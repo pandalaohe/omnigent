@@ -3502,6 +3502,7 @@ def register_core_routes(
             resolve_launch_timeout_s,
         )
         from omnigent.server.routes._sessions.helpers import retained_runner_ids
+        from omnigent.server.session_choice_runtime import ProviderRouteLimited, choice_record
 
         with creation_stage("create_acl_ms"):
             target = await asyncio.to_thread(
@@ -3520,7 +3521,15 @@ def register_core_routes(
         retained = await asyncio.to_thread(
             retained_runner_ids, conversation_store, host_id, session_id
         )
-        await host_registry.admit_launch(conn, session_id)
+        try:
+            if choice_record(target.conv) is not None:
+                with host_registry.same_launch_retry():
+                    await host_registry.admit_launch(conn, session_id)
+            else:
+                await host_registry.admit_launch(conn, session_id)
+        except ProviderRouteLimited:
+            # Create already committed the session and its initial input.
+            return None
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
         # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
@@ -8241,6 +8250,7 @@ def register_core_routes(
                 scalar_keys[0]
             )
         from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+        from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
         launched_keys = [
             key
@@ -8254,6 +8264,35 @@ def register_core_routes(
             )
         if launched_keys:
             labels_to_set[LAUNCHED_MODEL_LABEL] = labels_to_set.pop(launched_keys[0])
+        endpoint_keys = [
+            key
+            for key in labels_to_set
+            if _may_collate_to(key, LAUNCHED_ENDPOINT_LABEL, prefix=False)
+        ]
+        endpoint_update: tuple[str, str] | None = None
+        if endpoint_keys:
+            from omnigent.runner.identity import token_bound_runner_id
+
+            conv_for_endpoint = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+            bound = token_bound_runner_id(token) if token else None
+            if conv_for_endpoint is None or not bound or bound != conv_for_endpoint.runner_id:
+                raise OmnigentError(
+                    "The launched endpoint is runner-owned", code=ErrorCode.INVALID_INPUT
+                )
+            value = labels_to_set[endpoint_keys[0]]
+            if len(endpoint_keys) != 1 or (
+                value not in {"", "default"} and re.fullmatch(r"ep-[0-9a-f]{12}", value) is None
+            ):
+                raise OmnigentError("Invalid launched endpoint", code=ErrorCode.INVALID_INPUT)
+            labels_to_set.pop(endpoint_keys[0])
+            if value:
+                from omnigent.server.session_choice_runtime import admit_launched_endpoint
+
+                await admit_launched_endpoint(request.app, conv_for_endpoint, value)
+            endpoint_update = (bound, value)
         from omnigent.server.session_collab import (
             AGENT_SESSION_HEADER,
             require_session_action_allowed,
@@ -8424,6 +8463,9 @@ def register_core_routes(
                 "Antigravity permission tier is server-owned", code=ErrorCode.INVALID_INPUT
             )
         if body.labels:
+            client_labels = {
+                key: value for key, value in body.labels.items() if key not in endpoint_keys
+            }
             if LAUNCHED_MODEL_LABEL in labels_to_set:
                 from omnigent.server.routes._sessions.helpers import _has_runner_tunnel_authority
 
@@ -8440,12 +8482,12 @@ def register_core_routes(
                 _reject_server_reserved_label_seed(
                     {
                         k: v
-                        for k, v in body.labels.items()
+                        for k, v in client_labels.items()
                         if not _may_collate_to(k, LAUNCHED_MODEL_LABEL, prefix=False)
                     }
                 )
             else:
-                _reject_server_reserved_label_seed(body.labels)
+                _reject_server_reserved_label_seed(client_labels)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -10334,6 +10376,31 @@ def register_core_routes(
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+        if endpoint_update is not None:
+            endpoint_runner, endpoint = endpoint_update
+            encoded = json.dumps([endpoint_runner, endpoint])
+            for _ in range(2):
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is None or current.runner_id != endpoint_runner:
+                    break
+                expected = current.labels.get(LAUNCHED_ENDPOINT_LABEL)
+                if expected is None:
+                    saved = await asyncio.to_thread(
+                        conversation_store.insert_label_if_absent,
+                        session_id,
+                        LAUNCHED_ENDPOINT_LABEL,
+                        encoded,
+                    )
+                    if saved == encoded:
+                        break
+                elif await asyncio.to_thread(
+                    conversation_store.compare_and_set_label,
+                    session_id,
+                    LAUNCHED_ENDPOINT_LABEL,
+                    expected,
+                    encoded,
+                ):
+                    break
         if runtime_runner_deferred:
             # Only seed a cold runner after validating and saving the selections.
             if effort is not None or clear_effort:
@@ -11054,6 +11121,7 @@ def register_core_routes(
             _resolution_label_keys,
             resolution_labels,
         )
+        from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
         fork_label_updates: dict[str, str] = {}
         drop_source_provenance = new_model_selection
@@ -11077,7 +11145,11 @@ def register_core_routes(
         # labels from the fork; otherwise the copied label would shadow the
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
-        dropped_label_keys_set: set[str] = {LAUNCHED_MODEL_LABEL, ACP_SESSION_ID_LABEL_KEY}
+        dropped_label_keys_set: set[str] = {
+            LAUNCHED_MODEL_LABEL,
+            LAUNCHED_ENDPOINT_LABEL,
+            ACP_SESSION_ID_LABEL_KEY,
+        }
         if drop_source_provenance:
             dropped_label_keys_set.update(_resolution_label_keys(source.labels))
         if launch_args_set:

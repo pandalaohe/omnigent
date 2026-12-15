@@ -5258,7 +5258,9 @@ def register_events_routes(
                     from omnigent.server.session_choice_runtime import record_quota_exhaustion
 
                     quota_output = body.data.get("failure_detail") or body.data.get("output")
-                    if isinstance(quota_output, str):
+                    if isinstance(quota_output, str) and (
+                        provider_input_generation is not None or native_identity.input_id is None
+                    ):
                         await record_quota_exhaustion(
                             request.app,
                             conv,
@@ -5267,6 +5269,7 @@ def register_events_routes(
                             from_runner=_has_bound_runner_authority(request, conv),
                             response_id=response_id,
                             input_generation=provider_input_generation,
+                            failure_context=body.data.get("failure_context"),
                         )
                 harness = await asyncio.to_thread(
                     _resolve_harness,
@@ -5344,13 +5347,31 @@ def register_events_routes(
             if (turn_completed or status == "running") and not replayed:
                 from omnigent.server.session_choice_runtime import record_provider_recovery
 
+                is_bound_runner = _has_bound_runner_authority(request, conv)
+                allow_unversioned = (
+                    is_bound_runner
+                    and provider_input_generation is None
+                    and native_identity.input_id is None
+                    and isinstance(response_id, str)
+                    and (
+                        response_id.startswith("agy-route:")
+                        or await asyncio.to_thread(
+                            _resolve_harness,
+                            conv,
+                            agent_store=agent_store,
+                            agent_cache=agent_cache,
+                        )
+                        == "opencode-native"
+                    )
+                )
                 await record_provider_recovery(
                     request.app,
                     conv,
-                    from_runner=_has_bound_runner_authority(request, conv),
+                    from_runner=is_bound_runner,
                     response_id=response_id,
                     started=status == "running",
                     input_generation=provider_input_generation,
+                    allow_unversioned=allow_unversioned,
                 )
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             recovery_terminal = turn_completed

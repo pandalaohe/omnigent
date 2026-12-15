@@ -9351,7 +9351,8 @@ async def _launch_runner_on_host_locked(
                     and replacement is not host_conn
                 ):
                     # send_text rejected before enqueue; reuse this binding and frame once.
-                    await host_registry.admit_launch(replacement, conv.id)
+                    with host_registry.same_launch_retry():
+                        await host_registry.admit_launch(replacement, conv.id)
                     host_conn = replacement
                     continue
                 _logger.warning(
@@ -14865,6 +14866,7 @@ def _reject_server_reserved_label_seed(
         HISTORY_CLEAR_AFTER_LABEL_KEY,
         _may_collate_to,
     )
+    from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
     if any(_may_collate_to(key, HISTORY_CLEAR_AFTER_LABEL_KEY, prefix=False) for key in labels):
         raise OmnigentError(
@@ -14883,6 +14885,8 @@ def _reject_server_reserved_label_seed(
             f"label {LAUNCHED_MODEL_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    if any(_may_collate_to(key, LAUNCHED_ENDPOINT_LABEL, prefix=False) for key in labels):
+        raise OmnigentError("The launched endpoint is runner-owned", code=ErrorCode.INVALID_INPUT)
 
     if not allow_model_resolution:
         _reject_model_resolution_label_seed(labels)

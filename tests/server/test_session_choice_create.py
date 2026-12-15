@@ -581,7 +581,10 @@ async def test_absolute_reset_receipts_start_and_end_a_drain(
 
     await record(head_session, "head quota reported", "head-reset")
     state = runtime.state_for(env.app)
-    assert state.exhausted[(owner, "pool-0")] == now + 300
+    saved_head = runtime.choice_record(head_session)
+    assert saved_head is not None
+    head_hold = state.route_holds.get(owner, saved_head["poolRoute"])
+    assert head_hold is not None and head_hold.until == now + 300
     fallback = await create(env)
     assert fallback.status_code == 201, fallback.text
     assert fallback.json()["session_choice"]["pool"] == "pool-1"
@@ -591,7 +594,10 @@ async def test_absolute_reset_receipts_start_and_end_a_drain(
     fallback_session = env.store.get_conversation(fallback.json()["id"])
     monkeypatch.setattr(runtime.time, "time", lambda: now + 400)
     await record(fallback_session, "fallback quota reported", "fallback-reset")
-    assert state.exhausted[(owner, "pool-1")] == now + 900
+    saved_fallback = runtime.choice_record(fallback_session)
+    assert saved_fallback is not None
+    fallback_hold = state.route_holds.get(owner, saved_fallback["poolRoute"])
+    assert fallback_hold is not None and fallback_hold.until == now + 900
     assert (await choice_settings_client.get(CHOICE_URL)).json()["runtime"]["drainLocks"] == []
 
     monkeypatch.setattr(runtime.time, "time", lambda: now + 1000)
@@ -790,6 +796,7 @@ async def test_weighted_winner_and_saved_row_edits_reach_next_create(
 async def test_feedback_ends_drain_before_another_pick(drain_choice_env, monkeypatch, signal):
     from omnigent.server.session_choice import state_for
     from omnigent.server.session_choice_runtime import (
+        choice_record,
         observe_external_admission,
         record_provider_recovery,
         record_quota_exhaustion,
@@ -838,7 +845,10 @@ async def test_feedback_ends_drain_before_another_pick(drain_choice_env, monkeyp
             from_runner=True,
             response_id="rejected",
         )
-        assert state_for(env.app).exhausted[(owner, "pool-1")] > now
+        saved_choice = choice_record(session)
+        assert saved_choice is not None
+        hold = state_for(env.app).route_holds.get(owner, saved_choice["poolRoute"])
+        assert hold is not None and hold.until is not None and hold.until > now
     else:
         attempt = {"from_runner": True, "response_id": "rejected", "input_generation": 1}
         await record_provider_recovery(env.app, session, started=True, **attempt)
@@ -959,6 +969,7 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
 ):
     from omnigent.server.session_choice import ProviderRefusal, provider_route, state_for
     from omnigent.server.session_choice_runtime import release_choice
+    from omnigent.usage.route_holds import RouteHold
     from tests.server.test_agent_quota import usage_report
 
     env = choice_env
@@ -987,6 +998,7 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
         env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
     )
     if limit == "billing":
+        now = time.time()
         route = provider_route(
             HOST,
             env.agents[0]["id"],
@@ -994,8 +1006,24 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
             route_pools=env.settings["codexRoutePools"],
             product="codex",
         )
-        state_for(env.app).refusals[(RESERVED_USER_LOCAL, "pool-secondary", route)] = (
-            ProviderRefusal("billing_disabled", time.time(), None, "child", "turn")
+        state = state_for(env.app)
+        state.refusals[(RESERVED_USER_LOCAL, "pool-secondary", route)] = ProviderRefusal(
+            "billing_disabled", now, None, "child", "turn"
+        )
+        assert state.route_holds.record(
+            RESERVED_USER_LOCAL,
+            RouteHold(
+                route=route,
+                state="stopped",
+                until=None,
+                observed_at=now,
+                code="billing_disabled",
+            ),
+            getattr(
+                getattr(env.app.state, "agent_quota_service", None),
+                "snapshot_store",
+                None,
+            ),
         )
     elif limit == "busy":
         first = await create(env)
@@ -1534,7 +1562,7 @@ async def test_provider_quota_failure_blocks_pool_until_reset(
     assert second.status_code == 201, second.text
     choice = second.json()["session_choice"]
     assert choice["pool"] == "pool-1"
-    assert choice["skipped"][0]["why"] == "exhausted"
+    assert choice["skipped"][0]["why"] == "stop"
     assert choice["skipped"][0]["until"] == reset
 
     named = await create(
@@ -1544,7 +1572,7 @@ async def test_provider_quota_failure_blocks_pool_until_reset(
         choice_reason="specific need",
     )
     assert named.status_code == 409, named.text
-    assert named.json()["detail"]["code"] == "agent_exhausted"
+    assert named.json()["detail"]["code"] == "agent_stopped"
     assert named.json()["detail"]["reset"] == reset
 
     clock[0] += 30
@@ -1556,8 +1584,17 @@ async def test_provider_quota_failure_blocks_pool_until_reset(
                 raise AssertionError("replayed refusal rewrote the absolute deadline")
 
         state = state_for(env.app)
-        assert state.exhausted[(RESERVED_USER_LOCAL, "pool-0")] == reset
+        route = first["session_choice"]["poolRoute"]
+        hold = state.route_holds.get(RESERVED_USER_LOCAL, route)
+        assert hold is not None
+        assert hold.until == reset
+        assert state.exhausted == {}
         state.exhausted = NoDeadlineRewrite(state.exhausted)
+
+        def guard_record(*args, **kwargs):
+            raise AssertionError("replayed refusal rewrote the absolute deadline")
+
+        monkeypatch.setattr(state.route_holds, "record", guard_record)
     replay = await env.client.post(f"/v1/sessions/{first['id']}/events", json=payload)
     assert replay.status_code == 202, replay.text
     env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]
@@ -1682,8 +1719,15 @@ async def test_codex_reviewer_quota_does_not_close_secondary_drain(
     assert following.json()["session_choice"]["pool"] == "pool-secondary"
 
     await report("Individual quota reached. Resets in 20m", "model-error")
-    assert state.exhausted[(owner, "pool-secondary")] == now + 1200
+    hold = state.route_holds.get(owner, child["session_choice"]["poolRoute"])
+    assert hold is not None
+    assert hold.until == now + 1200
+    assert state.exhausted == exhausted
     assert not env.prefs.session_choice_snapshot(owner).locks
+    held = await create(env)
+    assert held.status_code == 201, held.text
+    assert held.json()["session_choice"]["outcome"] == "hold"
+    assert held.json()["session_choice"]["clears_at"] == now + 1200
 
 
 @pytest.mark.asyncio
@@ -1858,7 +1902,14 @@ async def test_capacity_report_does_not_consume_the_same_turns_quota_receipt(quo
     assert status.status_code == 202, status.text
     state = state_for(env.app)
     key = (RESERVED_USER_LOCAL, "pool-0")
-    assert state.exhausted[key] > state.cooldowns[key]
+    hold = state.route_holds.get(RESERVED_USER_LOCAL, child["session_choice"]["poolRoute"])
+    assert hold is not None and hold.until is not None
+    assert hold.until > state.cooldowns[key]
+    assert state.exhausted == {}
+    after = (await create(env)).json()["session_choice"]
+    assert after["pool"] == "pool-1"
+    assert after["skipped"][0]["why"] == "stop"
+    assert after["skipped"][0]["until"] == hold.until
 
 
 @pytest.mark.asyncio
@@ -3699,6 +3750,7 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     from omnigent.harnesses.codex_native import forwarder as fwd
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.server.session_choice import state_for
+    from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
     env = quota_runner
     first = (await create(env)).json()
@@ -3706,7 +3758,15 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     binding = "test-provider-recovery-runner"
     env.store.clear_runner_id(sid)
     assert env.store.set_runner_id(sid, token_bound_runner_id(binding))
+    endpoint = "ep-0123456789ab"
+    labels = {"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint}}
+    rejected = await env.client.patch(f"/v1/sessions/{sid}", json=labels)
+    assert rejected.status_code == 400, rejected.text
     env.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding
+    recorded = await env.client.patch(f"/v1/sessions/{sid}", json=labels)
+    assert recorded.status_code == 200, recorded.text
+    saved = env.store.get_conversation(sid)
+    assert json.loads(saved.labels[LAUNCHED_ENDPOINT_LABEL]) == [saved.runner_id, endpoint]
     state = state_for(env.app)
 
     async def start(turn, generation):
@@ -3736,6 +3796,7 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     await start("failure", 2)
     await fail("failure", 2)
     assert state.refusals
+    assert json.loads(next(iter(state.refusals))[2])[-1] == endpoint
     await start("success", 3)
     if delivery == "resume":
         assert await fwd._post_status(

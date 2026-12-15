@@ -6871,6 +6871,7 @@ async def _auto_create_codex_terminal(
         is_missing_rollout_error,
         is_unreadable_thread_error,
         native_codex_launch_pins_model_provider,
+        native_codex_launched_endpoint,
         preload_codex_thread_for_resume,
         resolve_native_codex_launch,
     )
@@ -7535,15 +7536,47 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         turn_routing=launch_config.turn_routing,
     )
-    # Codex can list tools during startup or resume, before the first turn.
-    # Publish the relay first so its initial tools/list sees the session's
-    # tool surface. Keep notification asynchronous: its lazy MCP server may
-    # not exist yet.
-    if ensure_comment_relay is not None:
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+    try:
+        if callable(getattr(app_server, "prepare_home_config", None)):
+            await app_server.prepare_home_config()
+        endpoint = await asyncio.to_thread(
+            native_codex_launched_endpoint,
+            _codex_launch,
+            codex_home,
+            terminal_launch_args=launch_config.terminal_launch_args or (),
+            codex_version=getattr(app_server, "codex_cli_version", None),
+        )
+        if (
+            endpoint
+            and server_client is not None
+            and callable(getattr(server_client, "patch", None))
+        ):
+            from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
-    app_server.listen_url = codex_ws_url
-    await _start_native_backend(session_id, "codex-native", app_server)
+            response = await server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint}},
+                params={"include_usage": "false"},
+                timeout=2.0,
+            )
+            if response.status_code == 409:
+                raise RuntimeError(f"Provider route {endpoint!r} is limited")
+            response.raise_for_status()
+        # Codex can list tools during startup or resume, before the first turn.
+        # Publish the relay first so its initial tools/list sees the session's
+        # tool surface. Keep notification asynchronous: its lazy MCP server may
+        # not exist yet.
+        if ensure_comment_relay is not None:
+            await ensure_comment_relay(
+                session_id, explicit_bridge_dir=bridge_dir, await_notify=False
+            )
+
+        app_server.listen_url = codex_ws_url
+        await _start_native_backend(session_id, "codex-native", app_server)
+    except BaseException:
+        await _shutdown_session_router_async(session_id, _codex_router)
+        await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
+        raise
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
     _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
 

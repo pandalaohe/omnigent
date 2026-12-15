@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from _thread import LockType
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -72,6 +72,7 @@ _logger = logging.getLogger(__name__)
 _expected_host_owner: ContextVar[AccountAuthority | None] = ContextVar(
     "expected_host_owner", default=None
 )
+_RETRY_SAME_LAUNCH: ContextVar[bool] = ContextVar("_retry_same_launch", default=False)
 
 
 @contextmanager
@@ -752,6 +753,7 @@ class HostRegistry:
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
+        self.route_launch_authorizer: Callable[[str, str], Awaitable[None]] | None = None
         self.connection_observer: Callable[[HostConnection, bool], None] | None = None
 
     def _note_connection(self, conn: HostConnection, connected: bool) -> None:
@@ -1163,6 +1165,15 @@ class HostRegistry:
             reported = self._interactive_shells.get(_canonical_host_id(host_id))
         return list(reported) if reported is not None else None
 
+    @contextmanager
+    def same_launch_retry(self) -> Iterator[None]:
+        """Mark an immediate replacement retry of an already-admitted launch."""
+        token = _RETRY_SAME_LAUNCH.set(True)
+        try:
+            yield
+        finally:
+            _RETRY_SAME_LAUNCH.reset(token)
+
     async def admit_launch(
         self,
         conn: HostConnection,
@@ -1182,6 +1193,8 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
+        if self.route_launch_authorizer is not None and not _RETRY_SAME_LAUNCH.get():
+            await self.route_launch_authorizer(conn.host_id, session_id)
 
     def send_text(self, conn: HostConnection, data: str) -> None:
         """Enqueue a text frame for sending to the host.
