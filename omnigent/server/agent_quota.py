@@ -1393,6 +1393,8 @@ class AgentQuotaService:
                     "resets_at": window.resets_at,
                     "used_value": window.used_value,
                     "limit_value": window.limit_value,
+                    **({"unit": window.unit} if window.unit is not None else {}),
+                    **({"models": list(window.models)} if window.models is not None else {}),
                 }
                 for window in windows
             ],
@@ -5954,11 +5956,16 @@ class AgentQuotaService:
         base_record = record
         target_weekly = _board_weekly_id(report)
         product_name = str(record["product"]) if record.get("product") is not None else ""
-        if report is not None and (
-            latest_native is None
-            or (record.get("read_at") or 0) >= (latest_native[2].get("read_at") or 0)
+        reported_windows = _account_windows(record, report) if report is not None else []
+        if (
+            report is not None
+            and reported_windows
+            and (
+                latest_native is None
+                or (record.get("read_at") or 0) >= (latest_native[2].get("read_at") or 0)
+            )
         ):
-            windows = _account_windows(record, report)
+            windows = reported_windows
         elif latest_native is not None:
             base_record = latest_native[2]
             windows = _map_native_weekly_window(
@@ -5967,7 +5974,7 @@ class AgentQuotaService:
                 target_weekly,
             )
         else:
-            windows = []
+            windows = reported_windows
         raw_windows = windows
         if base_record is record:
             windows = self._staggered_krill_windows(record, windows, accounts, now)

@@ -4756,3 +4756,181 @@ async def test_f3_and_f6_archived_cards_and_legacy_rows_exit_main_table_keeping_
 
     assert len(service.hours_store.read(owner, hour, hour + 3600, card_a)) == 1
     assert len(service.hours_store.read(owner, hour, hour + 3600, legacy_silent)) == 1
+
+
+def test_f4_and_f5_claude_product_merge_and_generic_router_group(db_uri, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 70)
+    service = service_with_store(db_uri)
+    service.note_claude_usage(
+        OWNER,
+        HOST,
+        {
+            "schema_version": 1,
+            "observed_at": NOW + 10,
+            "status": "available",
+            "windows": [
+                {
+                    "id": "5h",
+                    "kind": "session",
+                    "label": "5h",
+                    "percent_used": 20.0,
+                    "window_minutes": 300,
+                    "resets_at": NOW + 3600,
+                },
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "label": "7d",
+                    "percent_used": 35.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 4 * 86400,
+                },
+                {
+                    "id": "7d-sonnet",
+                    "kind": "weekly_model",
+                    "label": "Sonnet",
+                    "percent_used": 50.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 4 * 86400,
+                },
+            ],
+        },
+        now=NOW + 10,
+    )
+    # Metadata/empty-window pusher declaration after statusline keeps merging native frames.
+    service.report_account(
+        OWNER,
+        "claude-max",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 60,
+            fresh_until=NOW + 3600,
+            product="claude",
+            source_type="subscription",
+            display_name="Claude Max",
+            host_id=HOST,
+            windows=[],
+        ),
+        now=NOW + 60,
+    )
+
+    ov = service.overview(OWNER, now=NOW + 60)
+    ov_ids = {item.id for item in ov.accounts}
+    assert "claude" not in ov_ids
+    claude_tile = next(item for item in ov.accounts if item.id == "claude-max")
+    assert claude_tile.display_name == "Claude Max"
+    assert claude_tile.state == "ok"
+    assert {w.id for w in claude_tile.windows} >= {"5h", "7d", "7d-sonnet"}
+
+    tmb_claude = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW + 60)["claude-max"]
+    assert {w.id for w in tmb_claude.windows} >= {"5h", "7d"}
+    resolved_claude = service.resolve_quota(
+        OWNER, "claude-max", None, NOW + 60, host_id=HOST, product="claude"
+    )
+    assert resolved_claude.view is not None and resolved_claude.view.id == "claude-max"
+    assert any(w.id == "7d" and w.remaining_pct == 65.0 for w in resolved_claude.view.windows)
+
+    # F5: Generic router group (pi-tmb) over LiteLLM members evaluates all members and switches.
+    service.report_account(
+        OWNER,
+        "cc-hotmail",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 60,
+            fresh_until=NOW + 3600,
+            product="openai",
+            host_id=HOST,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 25.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        ),
+        now=NOW + 60,
+    )
+    service.report_account(
+        OWNER,
+        "cc-gmail",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 60,
+            fresh_until=NOW + 3600,
+            product="openai",
+            host_id=HOST,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 10.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 3 * 86400,
+                }
+            ],
+        ),
+        now=NOW + 60,
+    )
+    service.report_account(
+        OWNER,
+        "pi-tmb",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 60,
+                "fresh_until": NOW + 3600,
+                "source": "litellm",
+                "product": "openai",
+                "host_id": HOST,
+                "account_group": {
+                    "bucket": "pi-tmb",
+                    "members": [
+                        {"account_id": "cc-hotmail"},
+                        {"account_id": "cc-gmail"},
+                    ],
+                    "pick": "cc-hotmail",
+                },
+            }
+        ),
+        now=NOW + 60,
+    )
+    ov_pi = service.overview(OWNER, now=NOW + 60)
+    pi_tile = next(item for item in ov_pi.accounts if item.id == "pi-tmb")
+    assert pi_tile.group is not None
+    assert pi_tile.group.total == 2 and pi_tile.group.usable == 2
+    assert pi_tile.group.pick == "cc-hotmail"
+    hotmail_tile = next(item for item in ov_pi.accounts if item.id == "cc-hotmail")
+    assert hotmail_tile.member_of == ["pi-tmb"]
+
+    # When cc-hotmail hits 100%, pi-tmb immediately flips pick to cc-gmail (1/2 usable).
+    service.report_account(
+        OWNER,
+        "cc-hotmail",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 70,
+            fresh_until=NOW + 3600,
+            product="openai",
+            host_id=HOST,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 100.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        ),
+        now=NOW + 70,
+    )
+    ctx_line = service.context_line(QuotaContext(OWNER, HOST))
+    pi_after = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW + 70)["pi-tmb"]
+    assert pi_after.group is not None
+    assert pi_after.group.usable == 1 and pi_after.group.total == 2
+    assert pi_after.group.pick == "cc-gmail"
+    assert pi_after.group.pick_disagrees is True
+    assert pi_after.group.pick_source == "soonest_reset"
+    assert "[pi-tmb: cc-gmail 1/2]" in ctx_line
