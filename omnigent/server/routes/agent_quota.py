@@ -667,12 +667,14 @@ def create_agent_quota_router(
         return Response(status_code=204)
 
     @router.get("/me/usage", response_model=UsageOverview)
-    async def read_usage(request: Request) -> Response:
+    async def read_usage(request: Request, include_archived: bool = False) -> Response:
         require_usage()
         from fastapi.responses import JSONResponse
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        overview = await asyncio.to_thread(service.overview, owner)
+        overview = await asyncio.to_thread(
+            service.overview, owner, include_archived=include_archived
+        )
         from omnigent.server.session_choice import state_for
 
         effective = state_for(request.app).quota_readings(
@@ -688,6 +690,22 @@ def create_agent_quota_router(
             ),
             headers={"Cache-Control": "private, no-store"},
         )
+
+    @router.post("/me/usage/accounts/{account_id}/archive", status_code=204)
+    async def archive_usage_account(
+        request: Request,
+        account_id: str,
+        reason: str | None = Query(default=None, max_length=128),
+    ) -> Response:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if _ACCOUNT_ID.fullmatch(account_id) is None:
+            raise HTTPException(422, "Invalid usage account id")
+        archived = await asyncio.to_thread(
+            service.archive_account, owner, account_id, reason=reason
+        )
+        if not archived:
+            raise HTTPException(404, "Usage account not found")
+        return Response(status_code=204)
 
     @router.delete("/me/usage/accounts/{account_id}", status_code=204)
     async def delete_usage_account(request: Request, account_id: str) -> Response:

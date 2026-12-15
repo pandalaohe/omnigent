@@ -4620,3 +4620,139 @@ def test_f1_windowless_cost_and_relay_rows_attach_under_parent_without_cap_or_ov
     assert totals["requests"] == 6
     assert totals["cost_usd"] == 6.5
     assert totals["metered"]["cost_usd"] == 2.0
+
+
+async def test_f3_and_f6_archived_cards_and_legacy_rows_exit_main_table_keeping_history(
+    db_uri, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+    from omnigent.usage.contract import ActivityEntryV2
+
+    owner = RESERVED_USER_LOCAL
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    monkeypatch.setattr("omnigent.stores.usage_hours_store.now_epoch", lambda: NOW)
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 15)
+    service = service_with_store(db_uri)
+    service.hours_store = UsageHoursStore(db_uri)
+    service.usage_enabled = True
+    hour = (NOW // 3600) * 3600
+    card_a = "gw-" + "a" * 28
+    card_b = "gw-" + "b" * 28
+    legacy_silent = "gw-" + "1454" + "0" * 24
+
+    for idx in range(28):
+        service.report_account(
+            owner,
+            f"filler-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    # Two Krill cards with start dates in display_name + one krill group + one silent legacy row.
+    for cid, label in ((card_a, "尊享月卡 (2026-11-01)"), (card_b, "尊享月卡 (2026-12-01)")):
+        service.report_account(
+            owner,
+            cid,
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW,
+                fresh_until=NOW + 3600,
+                source="krill",
+                display_name=label,
+                windows=[
+                    {
+                        "id": "card",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+                activity=[ActivityEntryV2(hour=hour, model="gpt-5", tokens=120, cost_usd=1.0)],
+            ),
+            now=NOW,
+        )
+    service.report_account(
+        owner,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "source": "krill",
+                "product": "codex",
+                "account_group": {
+                    "members": [{"account_id": card_a}, {"account_id": card_b}],
+                    "pick": card_b,
+                },
+            }
+        ),
+        now=NOW,
+    )
+    old_ts = datetime(2026, 1, 1, tzinfo=UTC).timestamp() if NOW > 10**9 else NOW - 20 * 86400
+    service.report_account(
+        owner,
+        legacy_silent,
+        UsageReportV2(
+            schema_version=2,
+            observed_at=old_ts,
+            windows=[{"id": "weekly", "kind": "weekly", "percent_used": 50.0}],
+            activity=[ActivityEntryV2(hour=hour, model="gpt-5", tokens=80, cost_usd=0.5)],
+        ),
+        now=old_ts,
+    )
+
+    # F3: Explicit exit signal status="archived" archives expired card_a immediately
+    # without touching hours_store history, excluding it from cap and krill group counts.
+    service.report_account(
+        owner,
+        card_a,
+        UsageReportV2(schema_version=2, observed_at=NOW + 10, status="archived"),
+        now=NOW + 10,
+    )
+    # Cap now has a freed slot for a new card_c despite 28 fillers + card_b + krill.
+    card_c = "gw-" + "c" * 28
+    service.report_account(
+        owner,
+        card_c,
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW + 11,
+    )
+
+    # F6: HTTP POST archives legacy silent row without deleting DB hours.
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        arch = await client.post(
+            f"/v1/me/usage/accounts/{legacy_silent}/archive?reason=legacy_silent"
+        )
+        assert arch.status_code == 204
+        assert (
+            await client.post("/v1/me/usage/accounts/no-such-account/archive")
+        ).status_code == 404
+
+        default_resp = await client.get("/v1/me/usage")
+        assert default_resp.status_code == 200
+        default_accts = default_resp.json()["accounts"]
+        default_ids = {item["id"] for item in default_accts}
+        assert {card_a, legacy_silent}.isdisjoint(default_ids)
+        assert {card_b, "krill"}.issubset(default_ids)
+        krill_tile = next(item for item in default_accts if item["id"] == "krill")
+        assert krill_tile["group"]["total"] == 1
+        assert krill_tile["group"]["usable"] == 1
+        card_b_tile = next(item for item in default_accts if item["id"] == card_b)
+        assert card_b_tile["display_name"] == "尊享月卡 (2026-12-01)"
+
+        archived_resp = await client.get("/v1/me/usage?include_archived=true")
+        assert archived_resp.status_code == 200
+        by_id = {item["id"]: item for item in archived_resp.json()["accounts"]}
+        assert by_id[card_a]["state"] == "archived"
+        assert by_id[legacy_silent]["state"] == "archived"
+
+    assert len(service.hours_store.read(owner, hour, hour + 3600, card_a)) == 1
+    assert len(service.hours_store.read(owner, hour, hour + 3600, legacy_silent)) == 1

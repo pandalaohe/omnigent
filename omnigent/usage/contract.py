@@ -285,7 +285,7 @@ class _ReportFields(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     observed_at: Annotated[_Number, Field(gt=0)]
-    status: Literal["available", "unavailable"] = "available"
+    status: Literal["available", "unavailable", "archived"] = "available"
     fresh_until: Annotated[_Number, Field(gt=0)] | None = None
     polling_seconds: Annotated[StrictInt, Field(gt=0, le=86400)] | None = None
     pinned_window: _Id | None = None

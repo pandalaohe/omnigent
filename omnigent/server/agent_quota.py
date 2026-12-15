@@ -214,6 +214,13 @@ def _record_parent_account_id(record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _record_is_archived(record: Mapping[str, Any]) -> bool:
+    return bool(
+        record.get("archived_at") is not None
+        or (record.get("report") or {}).get("status") == "archived"
+    )
+
+
 def _record_is_windowless_attachment(record: Mapping[str, Any]) -> bool:
     report = record.get("report")
     if not isinstance(report, Mapping):
@@ -416,7 +423,7 @@ def _record_is_active(
     visiting: set[str] | None = None,
 ) -> bool:
     record = records_by_id.get(account_id)
-    if record is None or _record_is_windowless_attachment(record):
+    if record is None or _record_is_archived(record) or _record_is_windowless_attachment(record):
         return False
     decl = _has_active_account_group(record)
     if decl is None:
@@ -1911,7 +1918,11 @@ class AgentQuotaService:
         observed = float(report.observed_at)
         with self._lock:
             previous = deepcopy(self._accounts.get(key))
-            if previous is None and not _report_is_windowless_attachment(report):
+            if (
+                previous is None
+                and report.status != "archived"
+                and not _report_is_windowless_attachment(report)
+            ):
                 self._check_new_account_limit(key[:2], now)
         record = previous or {"schema_version": 1, "account_id": account_id, "report_log": []}
         record.setdefault("first_seen_at", _first_account_observation(record, observed))
@@ -2000,7 +2011,23 @@ class AgentQuotaService:
         windows_changed = False
         windows_retracted = False
         windows_written: list[UsageWindow] = []
+        if report.status == "archived":
+            if not older_report:
+                record["archived_at"] = observed
+                record["last_attempt_status"] = "archived"
+                stored["status"] = "archived"
+                self._append_log(owner, record, "archived", observed, session=session)
+        elif report.status == "available" and _record_is_archived(record):
+            if observed >= float(record.get("archived_at") or 0):
+                record.pop("archived_at", None)
+                record.pop("archived_reason", None)
+                stored["status"] = "available"
+        elif not _record_is_archived(record):
+            stored["status"] = report.status
+
         for name in ("windows", "balances"):
+            if report.status == "archived":
+                continue
             if name not in reading_sections:
                 continue
             section = dict(sections.get(name) or {})
@@ -2558,6 +2585,38 @@ class AgentQuotaService:
                 self._append_log(owner, record, "import_rejected", now, format=format)
             self._accounts[key] = record
             self._dirty[(key[0], owner, self._account_key(account_id))] = record
+
+    def archive_account(
+        self,
+        owner: str,
+        account_id: str,
+        *,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Archive an account or retired card without deleting stored history."""
+        with self._account_write_lock:
+            self._hydrate(owner, required=True)
+            key = (current_workspace_id(), owner, account_id)
+            ts = time.time() if now is None else now
+            with self._lock:
+                existing = self._accounts.get(key)
+                if existing is None:
+                    return False
+                record = deepcopy(existing)
+                record["archived_at"] = ts
+                if reason:
+                    record["archived_reason"] = reason[:128]
+                record["last_attempt_status"] = "archived"
+                stored = dict(record.get("report") or {"schema_version": 2, "observed_at": ts})
+                stored["status"] = "archived"
+                record["report"] = stored
+                self._append_log(owner, record, "archived", ts, reason=reason)
+                self._accounts[key] = record
+                self._dirty[(key[0], owner, self._account_key(account_id))] = record
+            if self.snapshot_store is not None:
+                self.snapshot_store.write(owner, self._account_key(account_id), record)
+            return True
 
     def delete_account(self, owner: str, account_id: str) -> bool:
         with self._account_write_lock:
@@ -4460,6 +4519,8 @@ class AgentQuotaService:
             if visible_account_ids is not None and aid not in visible_account_ids:
                 continue
             rec = records_by_id[aid]
+            if _record_is_archived(rec):
+                continue
             src_prio = (
                 group_priority.get(view.group.declared_by, 1) if view.group is not None else 1
             )
@@ -4616,6 +4677,7 @@ class AgentQuotaService:
         include_marks: bool = True,
         display_source_rejections: bool = True,
         record_evidence: bool = True,
+        include_archived: bool = False,
     ) -> UsageOverview:
         return self._build_overview_accounts(
             owner,
@@ -4623,6 +4685,7 @@ class AgentQuotaService:
             include_marks=include_marks,
             display_source_rejections=display_source_rejections,
             record_evidence=record_evidence,
+            include_archived=include_archived,
         )
 
     def _build_overview_accounts(
@@ -4635,6 +4698,7 @@ class AgentQuotaService:
         record_evidence: bool = True,
         host_id: str | None = None,
         settings: Any = None,
+        include_archived: bool = False,
     ) -> UsageOverview:
         now = time.time() if now is None else now
         tiers, quotas = self._quotas(
@@ -4658,6 +4722,7 @@ class AgentQuotaService:
             (aid, record)
             for aid, record in all_owner_records
             if not _record_is_windowless_attachment(record)
+            and (include_archived or not _record_is_archived(record))
             and (
                 not record.get("quota_source_only")
                 or _silent_account(record, now)
@@ -5943,7 +6008,18 @@ class AgentQuotaService:
         if raw_windows is not windows:
             # The last aggregate has no usable reserve clock if all card reports are missing.
             view._retained_windows.pop("card", None)
-        if _silent_account(record, now) and (
+        if _record_is_archived(record):
+            view.state = "archived"
+            archived_reason = record.get("archived_reason")
+            view.reason = (
+                str(archived_reason)
+                if isinstance(archived_reason, str) and archived_reason
+                else "archived"
+            )
+            view.pace_pct = None
+            view.deciding_window = None
+            view.freshness = "old" if view.read_at is not None else "none"
+        elif _silent_account(record, now) and (
             base_record is record or _silent_account(base_record, now)
         ):
             view.state = "disabled"

@@ -621,20 +621,20 @@ def _evaluate_member(
             raw_windows = list(account_view.windows)
             deciding_id = account_view.deciding_window
             read_at = account_view.read_at
-            if account_view.state == "disabled":
+            if account_view.state in {"disabled", "archived"}:
                 entry = GroupMemberView(
                     id=member_id,
                     kind=kind,
                     label=label,
                     status="disabled",
-                    state="disabled",
+                    state=account_view.state,
                     advisory=advisory,
                     windows=raw_windows,
                 )
                 return _EvaluatedMember(
                     entry=entry,
                     windows=raw_windows,
-                    state="disabled",
+                    state=account_view.state,
                     deciding_window=deciding_id,
                     pace_pct=account_view.pace_pct,
                     read_at=read_at,
