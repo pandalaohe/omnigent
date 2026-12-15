@@ -410,7 +410,14 @@ def evaluate_window_reserve(
         if reserve is not None
         else None
     )
-    retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
+    raw_retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
+    if raw_retained is not None and (candidate_model is not None or candidate_period is not None):
+        filtered_ret, _ = windows_for_model(
+            [raw_retained[0]], candidate_model, period=candidate_period
+        )
+        retained = raw_retained if filtered_ret else None
+    else:
+        retained = raw_retained
     window_reset = window is not None and (
         window.past_reset or (window.resets_at is not None and window.resets_at <= now)
     )

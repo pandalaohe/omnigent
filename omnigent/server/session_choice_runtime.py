@@ -7,11 +7,11 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import HTTPException
 
@@ -788,7 +788,6 @@ def choice_labels(
     pool_route: str,
     pool_label: str | None = None,
     *,
-    pool_state: Sequence[Mapping[str, Any]] = (),
     choice_revision: str | None = None,
 ) -> dict[str, str]:
     payload = {**choice.payload(), "poolRoute": pool_route}
@@ -797,8 +796,6 @@ def choice_labels(
     # Display only: the relay's live route, never the selector's pool.
     if pool_label is not None:
         payload["poolLabel"] = pool_label
-    if pool_state:
-        payload["pool_state"] = [dict(item) for item in pool_state]
     effective_rev = choice_revision or choice.saved_revision
     if effective_rev is not None:
         payload["choice_revision"] = effective_rev
@@ -2269,77 +2266,133 @@ def with_resolved_quotas(
     work_type: str | None = None,
     extra_links: Iterable[Link] = (),
 ) -> ChoiceRequest:
-    """Attach per-candidate QuotaResolution results (route claims + hold recovery)."""
+    """Attach per-candidate QuotaResolution results via one request-scoped snapshot."""
     service = getattr(app.state, "agent_quota_service", None)
+    batch_fn = getattr(service, "resolve_quotas_batch", None)
     resolve_fn = getattr(service, "resolve_quota", None)
-    if service is None or not callable(resolve_fn):
+    if service is None or (not callable(batch_fn) and not callable(resolve_fn)):
         return request
-    choice_state = (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
-    host_tiers = settings.hosts.get(request.host, {})
-    links: list[Link] = list(extra_links)
-    if work_type is not None and work_type in host_tiers:
-        for tier in host_tiers[work_type]:
-            for row in tier:
-                links.extend(row.links)
-    else:
-        for wt_tiers in host_tiers.values():
-            for tier in wt_tiers:
+    try:
+        choice_state = (
+            (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
+        )
+        host_tiers = settings.hosts.get(request.host, {})
+        links: list[Link] = list(extra_links)
+        if work_type is not None and work_type in host_tiers:
+            for tier in host_tiers[work_type]:
                 for row in tier:
                     links.extend(row.links)
-    if not links:
+        else:
+            for wt_tiers in host_tiers.values():
+                for tier in wt_tiers:
+                    for row in tier:
+                        links.extend(row.links)
+        if not links:
+            return request
+        member_limits = {
+            **settings.limits,
+            **canonical_pool_values(settings.limits, request.provider_groups),
+        }
+        queries: list[dict[str, Any]] = []
+        query_meta: list[tuple[tuple[str, str | None], Link, Link]] = []
+        seen: set[tuple[str, str | None]] = set()
+        for raw_link in links:
+            cand = _candidate_link(settings, raw_link, request)
+            key = (cand.agent_id, cand.model)
+            if key in seen:
+                continue
+            seen.add(key)
+            product = request.products.get(cand.agent_id, cand.agent_id)
+            route = provider_route(
+                request.host,
+                cand.agent_id,
+                cand.model,
+                route_pools=settings.codex_route_pools,
+                product=product,
+                groups=request.provider_groups,
+                host_routes=request.host_routes,
+                harness=request.harnesses.get(cand.agent_id),
+                host_capabilities=request.host_capabilities,
+            )
+            pool = pool_of(settings, cand, product, request.provider_groups)
+            try:
+                provider = json.loads(route)[2]
+            except (ValueError, IndexError, TypeError):
+                provider = "default"
+            is_launcher = provider == "launcher"
+            m_prefix, m_sep, _ = (cand.model or "").partition("/")
+            route_prefix = m_prefix if m_sep else None
+            is_official = bool(
+                product
+                and provider == "default"
+                and not is_launcher
+                and route_prefix in {None, product}
+            )
+            queries.append(
+                {
+                    "pool": pool,
+                    "route": route,
+                    "product": product,
+                    "endpoint": None if provider in {"default", "launcher"} else provider,
+                    "is_launcher": is_launcher,
+                    "is_official": is_official,
+                    "model": cand.model,
+                }
+            )
+            query_meta.append((key, raw_link, cand))
+        route_holds = None if request.preview else choice_state.route_holds
+        results: list[Any]
+        if callable(batch_fn):
+            results = list(
+                cast(
+                    Iterable[Any],
+                    batch_fn(
+                        request.owner,
+                        queries,
+                        now,
+                        host_id=request.host,
+                        member_limits=member_limits,
+                        member_floors=floors,
+                        work_type_id=work_type,
+                        route_holds=route_holds,
+                    ),
+                )
+            )
+        elif callable(resolve_fn):
+            resolve_call = cast(Callable[..., Any], resolve_fn)
+            results = [
+                resolve_call(
+                    request.owner,
+                    q["pool"],
+                    q["route"],
+                    now,
+                    host_id=request.host,
+                    product=q["product"],
+                    endpoint=q["endpoint"],
+                    is_launcher=q["is_launcher"],
+                    is_official=q["is_official"],
+                    model=q["model"],
+                    member_limits=member_limits,
+                    member_floors=floors,
+                    work_type_id=work_type,
+                    route_holds=route_holds,
+                )
+                for q in queries
+            ]
+        else:
+            return request
+        resolved: dict[tuple[str, str | None], QuotaResolution] = dict(request.quota_resolutions)
+        for (key, raw_link, cand), res in zip(query_meta, results, strict=True):
+            if isinstance(res, QuotaResolution):
+                resolved[key] = res
+                if raw_link.model != cand.model:
+                    resolved[(raw_link.agent_id, raw_link.model)] = res
+        if resolved == dict(request.quota_resolutions):
+            return request
+        return replace(request, quota_resolutions=resolved)
+    except Exception:
+        _logger.warning("Session quota resolution unavailable", exc_info=True)
         return request
-    member_limits = {
-        **settings.limits,
-        **canonical_pool_values(settings.limits, request.provider_groups),
-    }
-    resolved: dict[tuple[str, str | None], QuotaResolution] = dict(request.quota_resolutions)
-    seen: set[tuple[str, str | None]] = set()
-    for raw_link in links:
-        cand = _candidate_link(settings, raw_link, request)
-        key = (cand.agent_id, cand.model)
-        if key in seen:
-            continue
-        seen.add(key)
-        product = request.products.get(cand.agent_id, cand.agent_id)
-        route = provider_route(
-            request.host,
-            cand.agent_id,
-            cand.model,
-            route_pools=settings.codex_route_pools,
-            product=product,
-            groups=request.provider_groups,
-            host_routes=request.host_routes,
-            harness=request.harnesses.get(cand.agent_id),
-            host_capabilities=request.host_capabilities,
-        )
-        pool = pool_of(settings, cand, product, request.provider_groups)
-        try:
-            provider = json.loads(route)[2]
-        except (ValueError, IndexError, TypeError):
-            provider = "default"
-        is_launcher = provider == "launcher"
-        res = resolve_fn(
-            request.owner,
-            pool,
-            route,
-            now,
-            host_id=request.host,
-            product=product,
-            endpoint=None if provider in {"default", "launcher"} else provider,
-            is_launcher=is_launcher,
-            model=cand.model,
-            member_limits=member_limits,
-            member_floors=floors,
-            work_type_id=work_type,
-            route_holds=None if request.preview else choice_state.route_holds,
-        )
-        if isinstance(res, QuotaResolution):
-            resolved[key] = res
-            if raw_link.model != cand.model:
-                resolved[(raw_link.agent_id, raw_link.model)] = res
-    if resolved == dict(request.quota_resolutions):
-        return request
-    return replace(request, quota_resolutions=resolved)
 
 
 def limit_receipt(
@@ -2510,7 +2563,6 @@ class CreateChoice:
                 self.choice,
                 self.pool_route,
                 label,
-                pool_state=self.pool_state,
                 choice_revision=self.choice.saved_revision
                 or getattr(self.snapshot, "revision", None),
             ),

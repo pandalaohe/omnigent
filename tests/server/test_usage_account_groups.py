@@ -2201,3 +2201,51 @@ def test_f2_multihost_unified_group_host_picks_and_route_host_ids(db_uri):
     assert res_tmb.view.group is not None and res_tmb.view.group.pick == "gw-tr1"
     assert res_hds.matched_claim is True and res_hds.view is not None
     assert res_hds.view.group is not None and res_hds.view.group.pick == "gw-tr2"
+
+
+def test_m4_retained_reserve_respects_model_and_period_filter():
+    from omnigent.server.session_choice import TileLimits
+    from omnigent.usage.account_groups import evaluate_window_reserve
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
+
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "pct": 10, "stopPct": 5, "window": "7d"}}
+    )
+    spark_retained = UsageWindowView(
+        id="7d",
+        kind="weekly_model",
+        label="GPT-5.3-Codex-Spark 7d",
+        state="tight",
+        remaining_pct=1.0,
+        window_minutes=10080,
+        resets_at=NOW + 86400,
+        models=["gpt-5.3-codex-spark"],
+    )
+    reading = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Codex Pro",
+        state="ok",
+        freshness="old",
+        read_at=NOW - 4000,
+        windows=[
+            UsageWindowView(
+                id="5h",
+                kind="session",
+                label="5h",
+                state="ok",
+                remaining_pct=80.0,
+                window_minutes=300,
+                resets_at=NOW + 3600,
+            )
+        ],
+    )
+    reading._retained_windows["7d"] = (spark_retained, float(NOW - 3000))
+
+    decision = evaluate_window_reserve(
+        limits,
+        reading,
+        NOW,
+        candidate_model="gpt-5",
+    )
+    assert decision.held is False

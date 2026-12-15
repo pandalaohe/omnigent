@@ -4934,3 +4934,203 @@ def test_f4_and_f5_claude_product_merge_and_generic_router_group(db_uri, monkeyp
     assert pi_after.group.pick_disagrees is True
     assert pi_after.group.pick_source == "soonest_reset"
     assert "[pi-tmb: cc-gmail 1/2]" in ctx_line
+
+
+async def test_round1_fixes_host_validation_archival_safety_f1_parent_and_claude_harness(
+    db_uri, monkeypatch
+):
+    from omnigent.server.agent_quota import UsagePoolRelationError
+    from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.server.session_choice import TileLimits
+    from omnigent.usage.contract import PoolScope
+
+    owner = OWNER
+    other_user = "stranger@example.test"
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 20)
+    app = FastAPI()
+    service = service_with_store(db_uri)
+    service.usage_enabled = True
+    conv_store = service.conversations
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user(owner)
+    perm_store.ensure_user(other_user)
+    host_store = HostStore(db_uri)
+    owned_host = "b" * 32
+    foreign_host = "c" * 32
+    host_store.upsert_on_connect(owned_host, "Owned", owner)
+    host_store.upsert_on_connect(foreign_host, "Foreign", other_user)
+    service.host_store = host_store
+    service.permissions = perm_store
+    provider = UnifiedAuthProvider(source="header", local_single_user=False)
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=provider, host_store=host_store),
+        prefix="/v1",
+    )
+
+    # 1. Host ownership checks all declared host fields on PUT.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for bad_payload in (
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "route": {"product": "antigravity", "host_ids": [owned_host, foreign_host]},
+            },
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "account_group": {
+                    "hosts": [owned_host, foreign_host],
+                    "members": [{"account_id": "m1"}],
+                },
+            },
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "account_group": {
+                    "host_picks": {foreign_host: "m1"},
+                    "members": [{"account_id": "m1"}],
+                },
+            },
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "account_group": {
+                    "scope": {"mode": "exclusive", "hostId": foreign_host},
+                    "members": [{"account_id": "m1"}],
+                },
+            },
+        ):
+            bad = await client.put(
+                "/v1/me/usage/accounts/ag-bad", json=bad_payload, headers=_headers(owner)
+            )
+            assert bad.status_code == 404, bad.text
+
+    # 2. Archival atomicity: failed snapshot write leaves in-memory state active;
+    #    archived route claims never match; reactivation enforces active cap.
+    for idx in range(31):
+        service.report_account(
+            owner,
+            f"cap-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    service.report_account(
+        owner,
+        "routed-acct",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "codex",
+                "host_id": owned_host,
+                "windows": usage_report().stored()["windows"],
+                "route": {"product": "codex", "host_id": owned_host},
+            }
+        ),
+        now=NOW,
+    )
+    orig_write = service.snapshot_store.write
+
+    def boom_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service.snapshot_store, "write", boom_write)
+    with pytest.raises(OSError, match="disk full"):
+        service.archive_account(owner, "routed-acct", now=NOW + 5)
+    monkeypatch.setattr(service.snapshot_store, "write", orig_write)
+    assert any(item.id == "routed-acct" for item in service.overview(owner, now=NOW + 5).accounts)
+
+    assert service.archive_account(owner, "routed-acct", now=NOW + 6) is True
+    assert (
+        service.resolve_quota(
+            owner, "routed-acct", None, NOW + 7, host_id=owned_host, product="codex"
+        ).matched_claim
+        is False
+    )
+
+    service.report_account(
+        owner,
+        "cap-31",
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW + 8,
+    )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            owner,
+            "routed-acct",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW + 9,
+        )
+
+    # 3. F1: parent_account_id validates parent existence.
+    with pytest.raises(UsagePoolRelationError):
+        service.report_account(
+            owner,
+            "orphan-relay",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW + 10,
+                source_type="relay",
+                parent_account_id="does-not-exist",
+            ),
+            now=NOW + 10,
+        )
+
+    # 4. F4 + M7: note_claude_usage surfaces in harnesses["claude"] for that host only,
+    #    and session_quota passes live choice_state (running/cooldowns) into pool_state.
+    service.note_claude_usage(
+        owner,
+        owned_host,
+        {
+            "schema_version": 1,
+            "observed_at": NOW + 10,
+            "status": "available",
+            "windows": [
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "label": "7d",
+                    "percent_used": 30.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        },
+        now=NOW + 10,
+    )
+    from omnigent.server.session_choice import SessionChoice, state_for
+
+    service.preferences.replace_session_choice(
+        owner,
+        SessionChoice(
+            enabled=True,
+            limits={"claude": TileLimits()},
+        ).model_dump(by_alias=True, exclude_none=True),
+        service.preferences.session_choice(owner)["revision"],
+    )
+    root_owned = conv_store.create_conversation(
+        title="owned", host_id=owned_host, workspace="/opt/work/project", project_id=None
+    )
+    perm_store.grant(owner, root_owned.id, LEVEL_OWNER)
+    owned_payload = service.payload(root_owned, requester_id=owner, choice_state=state_for(app))
+    assert owned_payload["agents"]["claude"]["state"] == "ok"
+
+    other_owned = conv_store.create_conversation(
+        title="other", host_id=foreign_host, workspace="/opt/work/project", project_id=None
+    )
+    perm_store.grant(owner, other_owned.id, LEVEL_OWNER)
+    other_payload = service.payload(other_owned, requester_id=owner, choice_state=state_for(app))
+    assert other_payload["agents"]["claude"]["state"] == "unknown"
+    _ = PoolScope(mode="shared")

@@ -1451,13 +1451,17 @@ def _readings_for_candidate(
 ) -> Mapping[str, UsageAccountView]:
     claimed = request.quota_resolutions.get((link.agent_id, link.model))
     injected_view: UsageAccountView | None = None
+    clear_native = claimed is not None and claimed.view is None
     if claimed is not None and claimed.view is not None:
         if canonical_pool(claimed.view.id, request.provider_groups) == pool:
             injected_view = claimed.view
     if not isinstance(readings, EffectiveQuotaReadings):
-        if injected_view is not None:
+        if injected_view is not None or clear_native:
             merged = dict(readings)
-            merged[pool] = injected_view
+            if injected_view is not None:
+                merged[pool] = injected_view
+            else:
+                merged.pop(pool, None)
             return merged
         return readings
     product = request.products.get(link.agent_id, link.agent_id)
@@ -1487,6 +1491,9 @@ def _readings_for_candidate(
         )
         if hold is None:
             scoped[pool] = injected_view
+    elif clear_native:
+        scoped = dict(scoped)
+        scoped.pop(pool, None)
     return scoped
 
 
@@ -1569,11 +1576,18 @@ def candidate_lines(
                 settings, link.agent_id, request.host, link.model, request.provider_groups
             )[0]
         )
+    effective_model = _effective_model(settings, link, request)
+    resolved_period = candidate_period(request, link.agent_id, effective_model)
     return tuple(
         (
             cap,
             tile_line(
-                cap, readings.get(pool), floor_off.get(pool), now, candidate_model=link.model
+                cap,
+                readings.get(pool),
+                floor_off.get(pool),
+                now,
+                candidate_model=effective_model,
+                candidate_period=resolved_period,
             ),
         )
         for cap in limits
@@ -3054,7 +3068,32 @@ def build_pool_state_summary(
 
                         failure: Skipped | None = None
                         lines: tuple[tuple[TileLimits, TileLine], ...] = ()
-                        if (until := (request.link_exclusions or {}).get(link.agent_id, 0)) > now:
+                        from omnigent.project_agent_blocks import normalize_block_id
+
+                        if (
+                            link.agent_id in request.blocked
+                            or normalize_block_id(link.agent_id) in request.blocked
+                        ):
+                            failure = Skipped(
+                                link, "blocked_for_project", pool=pool, raw_pool=raw_pool
+                            )
+                        elif link.agent_id in request.unavailable:
+                            failure = Skipped(link, "unavailable", pool=pool, raw_pool=raw_pool)
+                        elif link.agent_id in request.routing_host_unready:
+                            catalog = (request.managed_models or {}).get(link.agent_id)
+                            res_meta = link._model_resolution
+                            if not (
+                                catalog
+                                and res_meta is not None
+                                and res_meta.outcome == "mapped"
+                                and res_meta.model in catalog
+                            ):
+                                failure = Skipped(
+                                    link, "unavailable", pool=pool, raw_pool=raw_pool
+                                )
+                        elif (
+                            until := (request.link_exclusions or {}).get(link.agent_id, 0)
+                        ) > now:
                             failure = Skipped(
                                 link, "excluded", until, pool=pool, raw_pool=raw_pool
                             )

@@ -1024,13 +1024,15 @@ class ChildIdleSweeper:
                         choice_settings_snapshot,
                         context_request,
                         inputs,
+                        with_resolved_quotas,
                     )
 
                     owner = await asyncio.to_thread(
                         collab_owner_for, parent, self._store, self._permissions
                     )
+                    snapshot = None
                     if prefs is not None:
-                        settings, _snapshot = await asyncio.to_thread(
+                        settings, snapshot = await asyncio.to_thread(
                             choice_settings_snapshot, self._app, owner
                         )
                     else:
@@ -1066,6 +1068,14 @@ class ChildIdleSweeper:
                         readings, running, floors = await asyncio.to_thread(
                             inputs, self._app, settings, choice_request, now
                         )
+                        choice_request = await asyncio.to_thread(
+                            with_resolved_quotas,
+                            self._app,
+                            settings,
+                            choice_request,
+                            floors,
+                            now,
+                        )
                         cooldowns = (
                             state.cooldowns_for(
                                 owner,
@@ -1084,6 +1094,10 @@ class ChildIdleSweeper:
                             floors,
                             cooldowns,
                             now=now,
+                            drain_locks=getattr(snapshot, "locks", {}) if snapshot else {},
+                            settings_revision=(
+                                getattr(snapshot, "revision", "") if snapshot else ""
+                            ),
                             pool_admissions=(
                                 state.pool_admission.active(owner, now, host=host_id)
                                 if state is not None

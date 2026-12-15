@@ -21421,9 +21421,16 @@ async def _create_session_from_existing_agent_impl(
         response.permission_tier_source = resolved_permission_tier_source
     if effective_choice_source is not None:
         response.choice_source = effective_choice_source
-    if choice_admission is not None and choice_admission.committed_drain:
-        assert response.session_choice is not None
-        response.session_choice["reason"] = choice_admission.choice.reason
+    if choice_admission is not None and response.session_choice is not None:
+        if choice_admission.committed_drain:
+            response.session_choice["reason"] = choice_admission.choice.reason
+        if (
+            choice_admission.pool_state
+            and (user_id or RESERVED_USER_LOCAL) == choice_admission.owner
+        ):
+            response.session_choice["pool_state"] = [
+                dict(entry) for entry in choice_admission.pool_state
+            ]
     return response, conv, body
 
 

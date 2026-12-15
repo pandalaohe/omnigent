@@ -3374,7 +3374,8 @@ async def test_admission_receipt_binds_locked_revision_sources_and_legacy(
     assert receipt["legacyChecks"]["limits"]["maxRunning"] == 2
     if mode != "automatic":
         assert receipt["flags"] == [mode]
-    assert choice_record(env.store.get_conversation(data["id"])) == receipt
+    receipt_persisted = {k: v for k, v in receipt.items() if k != "pool_state"}
+    assert choice_record(env.store.get_conversation(data["id"])) == receipt_persisted
 
 
 @pytest.mark.asyncio
@@ -8337,3 +8338,246 @@ async def test_g10_cxrouter_route_claim_switches_from_outer_krill_and_keeps_queu
     res_fallback = await create(env, title="g10-fallback-stop")
     assert res_fallback.status_code == 409, res_fallback.text
     assert res_fallback.json()["detail"]["skipped"][0]["why"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_recovery(
+    choice_env, monkeypatch
+):
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        Link,
+        _readings_for_candidate,
+        state_for,
+    )
+    from omnigent.server.session_choice_runtime import with_resolved_quotas
+    from omnigent.usage.contract import UsageReportV2
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+
+    # 1. Receipt visibility: pool_state returns on POST create response but never persists to
+    #    conversation label or LEVEL_READ session snapshot.
+    res = await create(env, title="visibility-check")
+    assert res.status_code == 201, res.text
+    created = res.json()
+    assert isinstance(created["session_choice"].get("pool_state"), list)
+    conv = env.store.get_conversation(created["id"])
+    assert conv is not None
+    stored_label = choice_record(conv)
+    assert stored_label is not None and "pool_state" not in stored_label
+
+    snap_res = await env.client.get(f"/v1/sessions/{created['id']}")
+    assert snap_res.status_code == 200
+    snap_sc = snap_res.json().get("session_choice") or {}
+    assert "pool_state" not in snap_sc
+
+    # 2. Request scaling + error boundary: 4-link host tier uses 1 settings read in batch resolver
+    #    and degrades cleanly without crashing create when the quota resolver fails.
+    import omnigent.server.agent_quota as aq_mod
+
+    prefs_reads = 0
+    orig_read_settings = aq_mod.read_collab_settings
+
+    def counting_settings(*args, **kwargs):
+        nonlocal prefs_reads
+        prefs_reads += 1
+        return orig_read_settings(*args, **kwargs)
+
+    monkeypatch.setattr(aq_mod, "read_collab_settings", counting_settings)
+    multi_links = (
+        *(
+            Link(agent=agent["id"], model=f"model-{idx}")
+            for idx, agent in enumerate(env.agents[:2])
+        ),
+        Link(agent=env.agents[0]["id"], model="model-extra-a"),
+        Link(agent=env.agents[0]["id"], model="model-extra-b"),
+    )
+    req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={agent["id"]: "codex" for agent in env.agents},
+    )
+    from omnigent.server.session_choice import Row, SessionChoice
+
+    resolved_settings = SessionChoice.model_validate(env.prefs.session_choice(owner)["settings"])
+    patched_tiers = dict(resolved_settings.hosts[HOST])
+    wt_id = next(iter(patched_tiers))
+
+    patched_tiers[wt_id] = ((Row(links=multi_links),),)
+    resolved_settings = resolved_settings.model_copy(
+        update={"hosts": {**resolved_settings.hosts, HOST: patched_tiers}}
+    )
+    prefs_reads = 0
+    _ = with_resolved_quotas(env.app, resolved_settings, req, {}, now, work_type=wt_id)
+    assert prefs_reads <= 1
+
+    def failing_batch(*args, **kwargs):
+        raise RuntimeError("transient quota failure")
+
+    monkeypatch.setattr(env.app.state.agent_quota_service, "resolve_quotas_batch", failing_batch)
+    degraded = with_resolved_quotas(env.app, resolved_settings, req, {}, now, work_type=wt_id)
+    assert degraded is not None
+
+    # 3. Hold recovery requires strictly newer claim (observed_at > hold.observed_at),
+    #    available router pick, and successful durable write; proxied view=None clears native.
+    aq = env.app.state.agent_quota_service
+    aq.report_account(
+        owner,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 100.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    aq.report_account(
+        owner,
+        "codex-backup",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    # Pick points at exhausted codex-pro while backup is usable; claim matches hold observed_at.
+    route_str = json.dumps([HOST, "codex-native", "cxrouter"])
+    state = state_for(env.app)
+    from omnigent.usage.route_holds import RouteHold
+
+    state.route_holds.record(
+        owner,
+        RouteHold(route=route_str, state="limited", observed_at=now, until=now + 600),
+        aq.snapshot_store,
+    )
+    aq.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "codex-backup"}],
+                    "pick": "codex-pro",
+                },
+                "route": {
+                    "product": "codex",
+                    "host_id": HOST,
+                    "model_prefixes": ["cxrouter"],
+                },
+            }
+        ),
+        now=now,
+    )
+    same_ts = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 5,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert same_ts.hold_state == "active"
+
+    # Even with strictly newer timestamp, if durable write fails, hold_state stays active.
+    aq.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 20,
+                "fresh_until": now + 3600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "codex-backup"}],
+                    "pick": "codex-backup",
+                },
+                "route": {
+                    "product": "codex",
+                    "host_id": HOST,
+                    "model_prefixes": ["cxrouter"],
+                },
+            }
+        ),
+        now=now + 20,
+    )
+    orig_record = state.route_holds.record
+    monkeypatch.setattr(state.route_holds, "record", lambda *a, **k: False)
+    failed_write = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 25,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert failed_write.hold_state == "active"
+    monkeypatch.setattr(state.route_holds, "record", orig_record)
+    cleared = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 26,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert cleared.hold_state == "cleared"
+
+    # Proxied candidate with QuotaResolution(view=None) drops native reading from scoped pool.
+    from omnigent.usage.contract import QuotaResolution, UsageAccountView
+
+    proxy_link = Link(agent=env.agents[0]["id"], model="cxrouter/gpt-5")
+    proxy_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={proxy_link.agent_id: "codex"},
+        quota_resolutions={(proxy_link.agent_id, proxy_link.model): QuotaResolution()},
+    )
+    native_view = UsageAccountView(
+        id="codex", kind="account", display_name="Codex", state="ok", freshness="fresh"
+    )
+    scoped = _readings_for_candidate(
+        resolved_settings, proxy_link, proxy_req, {"codex": native_view}, "codex"
+    )
+    assert "codex" not in scoped
