@@ -281,14 +281,44 @@ def build_helper_env(
 
     from omnigent.inner.agent_env import forwarded_session_env_names
 
+    startup_sensitive_exact = frozenset(
+        {
+            "BASH_ENV",
+            "CDPATH",
+            "ENV",
+            "GCONV_PATH",
+            "IFS",
+            "LOCPATH",
+            "NLSPATH",
+            "NODE_OPTIONS",
+            "PERL5OPT",
+            "PROMPT_COMMAND",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+            "RUBYOPT",
+            "ZDOTDIR",
+        }
+    )
+    startup_sensitive_prefixes = ("LD_", "DYLD_")
+
+    def _is_startup_sensitive(name: str) -> bool:
+        upper = name.upper()
+        return upper in startup_sensitive_exact or upper.startswith(startup_sensitive_prefixes)
+
     operator_names = {
-        name.strip()
+        name.strip().upper() if IS_WINDOWS else name.strip()
         for name in parent_env.get("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "").split(",")
         if name.strip()
     }
-    allowed = (
-        set(_DEFAULT_ENV_PASSTHROUGH) | operator_names | forwarded_session_env_names(parent_env)
-    )
+    forwarded_names = {
+        name.upper() if IS_WINDOWS else name for name in forwarded_session_env_names(parent_env)
+    }
+    auto_allowed = {
+        name for name in (operator_names | forwarded_names) if not _is_startup_sensitive(name)
+    }
+    allowed = set(_DEFAULT_ENV_PASSTHROUGH) | auto_allowed
     if sandbox.env_passthrough is not None:
         allowed.update(sandbox.env_passthrough)
     prefixes = _DEFAULT_ENV_PASSTHROUGH_PREFIXES

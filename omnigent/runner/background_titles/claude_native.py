@@ -103,11 +103,22 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
     for name in _claude_terminal_env_unset(claude_config):
         env.pop(name, None)
 
+    from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+    from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+    resolved_cmd = (
+        (resolve_cli_binary(command, env=env) or command)
+        if IS_WINDOWS and not os.path.isabs(command)
+        else command
+    )
+    argv_prefix, shim_env = windows_launch_spec(resolved_cmd, env=env, is_windows=IS_WINDOWS)
+    spawn_env = merge_shim_env(env, shim_env) or env
+
     process = await asyncio.create_subprocess_exec(
-        command,
+        *argv_prefix,
         *launch_args,
         cwd=str(context.cwd) if context.cwd is not None else None,
-        env=env,
+        env=spawn_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **_proc.spawn_kwargs(),

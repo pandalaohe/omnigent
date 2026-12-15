@@ -21,7 +21,7 @@ import os
 import platform
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from functools import cache
 from pathlib import Path
@@ -36,7 +36,7 @@ CLI_FALLBACK_DIRS_ENV_VAR = "OMNIGENT_CLI_FALLBACK_DIRS"
 # on ``PATH``. The host daemon snapshots ``PATH`` at spawn and never refreshes
 # it, so a CLI installed into an nvm/npm/homebrew bin dir that only interactive
 # shell init puts on ``PATH`` is invisible to ``shutil.which``.
-def _cli_fallback_dirs() -> tuple[Path, ...]:
+def _cli_fallback_dirs(*, env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
     """Return the global install dirs to probe when a CLI isn't on ``PATH``.
 
     Includes nvm's version-specific bin dirs (``~/.nvm/versions/node/*/bin``),
@@ -45,7 +45,8 @@ def _cli_fallback_dirs() -> tuple[Path, ...]:
     ``OMNIGENT_CLI_FALLBACK_DIRS`` replaces this list with path-separated
     directories; an empty value disables fallback discovery.
     """
-    if (override := os.environ.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
+    effective_env = os.environ if env is None else env
+    if (override := effective_env.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
         return tuple(Path(directory) for directory in override.split(os.pathsep) if directory)
     home = Path.home()
     dirs = [
@@ -90,6 +91,7 @@ def resolve_cli_binary(
     *,
     env_var: str | None = None,
     which: Callable[[str], str | None] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Resolve a CLI binary that may live off the process ``PATH``.
 
@@ -103,14 +105,22 @@ def resolve_cli_binary(
     :param name: The binary name, e.g. ``"codex"`` or ``"claude"``.
     :param env_var: Optional env var holding an override path/name, e.g.
         ``"OMNIGENT_CODEX_PATH"``.
-    :param which: PATH-lookup hook, defaulting to :func:`shutil.which`. The
-        native harness resolvers thread their own test seam through here; the
-        fallback ladder always uses the real filesystem.
+    :param which: PATH-lookup hook, defaulting to :func:`shutil.which` (scoped to
+        ``env["PATH"]`` when *env* is provided). The native harness resolvers
+        thread their own test seam through here; the fallback ladder always uses
+        the real filesystem.
+    :param env: Optional environment mapping to inspect instead of ``os.environ``.
     :returns: An absolute path to the executable, or ``None``.
     """
-    which = shutil.which if which is None else which
+    effective_env = os.environ if env is None else env
+    if which is None:
+        if env is not None:
+            env_path = effective_env.get("PATH")
+            which = lambda target: shutil.which(target, path=env_path)  # noqa: E731
+        else:
+            which = shutil.which
     if env_var:
-        override = os.environ.get(env_var, "").strip()
+        override = effective_env.get(env_var, "").strip()
         if override:
             resolved = which(override)
             if resolved:
@@ -145,22 +155,22 @@ def resolve_cli_binary(
 
         # Probe Machine + User registry PATH when fallback discovery is not
         # overridden, so tools installed after host startup resolve too.
-        if os.environ.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
+        if effective_env.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
             for directory in windows_registry_path_dirs():
                 probed = probe_windows_binary_in_dir(directory, name)
                 if probed:
                     return probed
-        for directory in _cli_fallback_dirs():
+        for directory in _cli_fallback_dirs(env=env):
             probed = probe_windows_binary_in_dir(directory, name)
             if probed:
                 return probed
             candidate = directory / name
             # Keep shutil.which fallback for tests that stub shutil.which on a virtual path.
-            resolved = shutil.which(str(candidate))
+            resolved = which(str(candidate))
             if resolved:
                 return resolved
         return None
-    for directory in _cli_fallback_dirs():
+    for directory in _cli_fallback_dirs(env=env):
         candidate = directory / name
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return str(candidate)

@@ -221,14 +221,21 @@ def format_memory_guidance(
 
 async def _git(workspace: str | Path, *args: str) -> str | None:
     """Output of ``git -C workspace <args>``, or ``None`` when it fails."""
+    from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+    from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+    git_cmd = (resolve_cli_binary("git") or "git") if IS_WINDOWS else "git"
+    argv_prefix, shim_env = windows_launch_spec(git_cmd, is_windows=IS_WINDOWS)
+    spawn_env = merge_shim_env(None, shim_env)
     process = await asyncio.create_subprocess_exec(
-        "git",
+        *argv_prefix,
         "-C",
         str(workspace),
         *args,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        env=spawn_env,
         **_proc.no_window_kwargs(),
     )
     try:

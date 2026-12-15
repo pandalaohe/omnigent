@@ -85,15 +85,24 @@ async def refresh_model_auth(auth_dir: Path, *, workspace: Path) -> float:
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+        from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+        node_bin = (
+            resolve_cli_binary("node") or "node" if IS_WINDOWS else shutil.which("node") or "node"
+        )
+        argv_prefix, shim_env = windows_launch_spec(node_bin, is_windows=IS_WINDOWS)
+        spawn_env = merge_shim_env(None, shim_env)
         try:
             process = await asyncio.create_subprocess_exec(
-                shutil.which("node") or "node",
+                *argv_prefix,
                 str(auth_dir / "command.cjs"),
                 str(config_path),
                 "--refresh",
                 cwd=workspace,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                env=spawn_env,
                 **_proc.no_window_kwargs(),
             )
         except OSError as error:

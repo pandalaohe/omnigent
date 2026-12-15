@@ -1041,11 +1041,23 @@ def _configure_opencode_on_demand() -> None:
             }
             # ucode has no use for the host's launch token; don't hand it over.
             configure_env.pop("OMNIGENT_HOST_TOKEN", None)
+            from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+            from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+            command = (
+                (resolve_cli_binary(argv[0], env=configure_env) or argv[0])
+                if IS_WINDOWS and not os.path.isabs(argv[0])
+                else argv[0]
+            )
+            argv_prefix, shim_env = windows_launch_spec(
+                command, env=configure_env, is_windows=IS_WINDOWS
+            )
+            spawn_env = merge_shim_env(configure_env, shim_env)
             subprocess.run(
-                argv,
+                [*argv_prefix, *argv[1:]],
                 capture_output=True,
                 timeout=120,
-                env=configure_env,
+                env=spawn_env,
                 **_proc.no_window_kwargs(),
             )
     except Exception:

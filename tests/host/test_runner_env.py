@@ -14,9 +14,16 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
+from omnigent.host import runner_env as _runner_env_mod
 from omnigent.host.connect import _build_runner_env
 from omnigent.host.harness_startup import describe_harness_startup
-from omnigent.host.runner_env import apply_runner_env, load_runner_env_config, prepend_path_entries
+from omnigent.host.runner_env import (
+    RUNNER_PATH_PREPEND_ENV_VAR,
+    apply_runner_env,
+    build_env_with_runner_env,
+    load_runner_env_config,
+    prepend_path_entries,
+)
 from omnigent.inner import _proc
 from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -58,7 +65,8 @@ def test_apply_runner_env_expands_tilde_and_updates_passthrough(
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
-    shim_dir = str(fake_home / "tools" / "shims")
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    shim_dir = os.path.join(str(fake_home), "tools", "shims")
     config = _write_config(
         tmp_path / "config.yaml",
         {
@@ -76,7 +84,29 @@ def test_apply_runner_env_expands_tilde_and_updates_passthrough(
 
     assert env["TOOL_GATE"] == shim_dir
     assert env["PATH"] == f"{shim_dir}{os.pathsep}/usr/bin:/bin"
+    assert env[RUNNER_PATH_PREPEND_ENV_VAR] == shim_dir
     assert env["OMNIGENT_RUNNER_ENV_PASSTHROUGH"] == "EXISTING_VAR,TOOL_GATE"
+
+
+def test_apply_runner_env_normalizes_mixed_case_keys_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import agent_env as _agent_env_mod
+
+    config = _write_config(
+        tmp_path / "config.yaml",
+        {"host": {"runner_env": {"env": {"Tool_Mode": "strict"}}}},
+    )
+    monkeypatch.setattr(_runner_env_mod, "IS_WINDOWS", True)
+    monkeypatch.setattr(_agent_env_mod, "IS_WINDOWS", True)
+    env: dict[str, str] = {"PATH": r"C:\Windows\System32"}
+
+    apply_runner_env(env, config)
+
+    assert env["TOOL_MODE"] == "strict"
+    assert "Tool_Mode" not in env
+    assert env["OMNIGENT_RUNNER_ENV_PASSTHROUGH"] == "TOOL_MODE"
+    assert clean_agent_env(source=env)["TOOL_MODE"] == "strict"
 
 
 def test_load_runner_env_config_ignores_malformed_or_reserved_entries(
@@ -84,26 +114,39 @@ def test_load_runner_env_config_ignores_malformed_or_reserved_entries(
 ) -> None:
     bad_yaml = tmp_path / "bad.yaml"
     bad_yaml.write_text(": [unclosed", encoding="utf-8")
+    bad_date = tmp_path / "bad_date.yaml"
+    bad_date.write_text("host:\n  runner_env:\n    stamp: 2026-99-99\n", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        assert load_runner_env_config(bad_yaml) == load_runner_env_config(
-            tmp_path / "missing.yaml"
-        )
+        empty = load_runner_env_config(tmp_path / "missing.yaml")
+        assert load_runner_env_config(bad_yaml) == empty
+        assert load_runner_env_config(bad_date) == empty
 
     config = _write_config(
         tmp_path / "config.yaml",
         {
             "host": {
                 "runner_env": {
-                    "path_prepend": ["", f"/opt/a{os.pathsep}/opt/b", "/opt/valid"],
+                    "path_prepend": [
+                        "",
+                        f"/opt/a{os.pathsep}/opt/b",
+                        "/opt/has\ttab",
+                        "/opt/has\x1besc",
+                        "/opt/has\x7fdel",
+                        "/opt/valid",
+                    ],
                     "env": {
                         "PATH": "/opt/bad",
                         "RUNNER_ID": "spoof",
                         "OMNIGENT_RUNNER_FOO": "spoof",
                         "OMNIGENT_HOST_BAR": "spoof",
+                        "OMNIGENT_COPY_ON_WRITE_ENVIRONMENT": "spoof",
+                        "OMNIGENT_HOST_SANDBOX_BACKEND": "spoof",
                         RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR: "spoof",
                         "123BAD": "x",
                         "GOOD_VAR": "ok",
                         "BAD_NEWLINE": "a\nb",
+                        "BAD_TAB": "a\tb",
+                        "BAD_ESC": "a\x1bb",
                     },
                 }
             }
@@ -205,12 +248,53 @@ def test_describe_harness_startup_uses_configured_runner_path_prepend(
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.delenv("OMNIGENT_CODEX_PATH", raising=False)
-    monkeypatch.setattr("omnigent.host.harness_startup.load_global_config", lambda: {"host": {}})
+    monkeypatch.setattr(
+        "omnigent.host.harness_startup.load_global_config", lambda _path=None: {"host": {}}
+    )
     assert config.exists()
 
     startup = describe_harness_startup("codex-native")
 
     assert startup.resolved_path == str(fake_codex)
+
+    alt_dir = tmp_path / "alt"
+    alt_dir.mkdir()
+    alt_shims = alt_dir / "shims"
+    alt_shims.mkdir()
+    alt_codex = alt_shims / "codex"
+    alt_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    alt_codex.chmod(0o755)
+    alt_config = _write_config(
+        alt_dir / "custom.yaml",
+        {"host": {"runner_env": {"path_prepend": [str(alt_shims)]}}},
+    )
+    alt_startup = describe_harness_startup("codex-native", config_path=alt_config)
+    assert alt_startup.resolved_path == str(alt_codex)
+
+
+def test_preflight_readiness_honors_configured_runner_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.onboarding.harness_install import harness_cli_binary, missing_harness_cli
+    from omnigent.onboarding.harness_readiness import harness_is_configured
+
+    shim_dir = tmp_path / "custom_shims"
+    shim_dir.mkdir()
+    fake_kimi = shim_dir / "kimi"
+    fake_kimi.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_kimi.chmod(0o755)
+    config = _write_config(
+        tmp_path / "config.yaml",
+        {"host": {"runner_env": {"path_prepend": [str(shim_dir)]}}},
+    )
+    monkeypatch.setenv("OMNIGENT_CLI_FALLBACK_DIRS", "")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    assert harness_cli_binary("kimi") is None
+    preflight_env = build_env_with_runner_env(os.environ, config)
+    assert harness_cli_binary("kimi", env=preflight_env) == str(fake_kimi)
+    assert missing_harness_cli("kimi", env=preflight_env) is None
+    assert harness_is_configured("kimi", env=preflight_env) is True
 
 
 def test_start_cli_runner_process_applies_host_runner_env(
@@ -402,4 +486,62 @@ def test_windows_launch_sites_use_create_no_window(
     monkeypatch.setattr(codex_executor.subprocess, "run", _fake_codex_run)
     codex_executor.verify_brokered_codex_native_tools_disabled("/opt/bin/codex", tmp_path)
     assert codex_calls and int(codex_calls[0]["creationflags"]) & fake_flag
+
+    # 6. cursor_native model discovery uses caller env PATH and Windows shim resolution
+    from omnigent.harnesses.cursor_native import main as cursor_main
+
+    cursor_calls: list[tuple[list[str], dict[str, object]]] = []
+    monkeypatch.setattr(
+        cursor_main, "resolve_cursor_executable", lambda env=None: r"C:\Shims\cursor-agent.cmd"
+    )
+    monkeypatch.setattr(
+        "omnigent._windows_launcher.windows_launch_spec",
+        lambda path, **_kw: ([r"C:\Node\node.exe", path], {"NODE_PATH": r"C:\Shims\modules"}),
+    )
+
+    def _fake_cursor_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        cursor_calls.append((cmd, dict(kwargs)))
+        return SimpleNamespace(returncode=0, stdout="gpt-5 - GPT 5 (default)\n", stderr="")
+
+    monkeypatch.setattr(cursor_main.subprocess, "run", _fake_cursor_run)
+    cursor_main.list_cursor_cli_model_options(env={"PATH": r"C:\Shims"})
+    assert cursor_calls
+    cursor_cmd, cursor_kw = cursor_calls[0]
+    assert cursor_cmd == [r"C:\Node\node.exe", r"C:\Shims\cursor-agent.cmd", "models"]
+    assert int(cursor_kw["creationflags"]) & fake_flag
+
+    # 7. qwen_executor gateway auth resolves shell via default_shell_argv (no bare "sh" on Windows)
+    from omnigent.inner import qwen_executor
+
+    qwen_argv: list[tuple[str, ...]] = []
+    qwen_kwargs: list[dict[str, object]] = []
+
+    async def _fake_qwen_exec(*args: str, **kwargs: object) -> object:
+        qwen_argv.append(args)
+        qwen_kwargs.append(dict(kwargs))
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"tok\n", b"")))
+
+    monkeypatch.setattr(
+        "omnigent._platform.default_shell_argv",
+        lambda cmd: [r"C:\Windows\System32\cmd.exe", "/c", cmd],
+    )
+    monkeypatch.setattr(
+        "omnigent._windows_launcher.windows_launch_spec",
+        lambda binary_path, **_kw: ([binary_path], {}),
+    )
+    monkeypatch.setattr(
+        qwen_executor,
+        "asyncio",
+        SimpleNamespace(
+            subprocess=asyncio.subprocess,
+            create_subprocess_exec=_fake_qwen_exec,
+        ),
+    )
+    qwen = qwen_executor.QwenExecutor(
+        gateway_base_url="https://gateway.example.com",
+        gateway_auth_command="echo tok",
+    )
+    assert asyncio.run(qwen._resolve_gateway_env())["OPENAI_API_KEY"] == "tok"
+    assert qwen_argv == [(r"C:\Windows\System32\cmd.exe", "/c", "echo tok")]
+    assert int(qwen_kwargs[0]["creationflags"]) & fake_flag
     assert sys.executable  # keep import used

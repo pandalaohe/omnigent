@@ -30,6 +30,7 @@ from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 
 _logger = logging.getLogger(__name__)
 
+RUNNER_PATH_PREPEND_ENV_VAR = "OMNIGENT_RUNNER_PATH_PREPEND"
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_EXACT = frozenset(
     {
@@ -37,6 +38,10 @@ _RESERVED_EXACT = frozenset(
         "PATH",
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH",
         "RUNNER_SESSION_ENV_NAMES",
+        # Mirrors sandbox SHARED_ENVIRONMENT_VAR / HOST_SANDBOX_BACKEND_ENV
+        # without importing omnigent.inner.sandbox at CLI startup.
+        "OMNIGENT_COPY_ON_WRITE_ENVIRONMENT",
+        "OMNIGENT_HOST_SANDBOX_BACKEND",
     }
 )
 _RESERVED_PREFIXES = ("RUNNER_", "OMNIGENT_RUNNER_", "OMNIGENT_HOST_")
@@ -51,7 +56,9 @@ class RunnerEnvConfig:
 
 
 def _has_control_chars(value: str) -> bool:
-    return any(char in value for char in ("\x00", "\r", "\n"))
+    return any(
+        ord(char) < 0x20 or ord(char) == 0x7F or 0x80 <= ord(char) <= 0x9F for char in value
+    )
 
 
 def _is_allowed_env_name(name: str) -> bool:
@@ -102,7 +109,8 @@ def _parse_extra_env(raw: object) -> tuple[tuple[str, str], ...]:
                 "Ignoring non-string or unsafe value for %r in host.runner_env.env", key
             )
             continue
-        pairs[key] = value
+        norm_key = key.upper() if IS_WINDOWS else key
+        pairs[norm_key] = value
     return tuple(pairs.items())
 
 
@@ -113,7 +121,7 @@ def load_runner_env_config(config_path: Path | None) -> RunnerEnvConfig:
     try:
         with open(config_path, encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh)
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
         _logger.warning("Could not read host.runner_env (%s)", type(exc).__name__)
         return RunnerEnvConfig()
     if not isinstance(cfg, Mapping):
@@ -172,19 +180,23 @@ def apply_runner_env(
 ) -> None:
     """Apply ``host.runner_env`` entries and PATH prefixes to *env* in place."""
     config = load_runner_env_config(config_path)
+    if not config.path_prepend:
+        env.pop(RUNNER_PATH_PREPEND_ENV_VAR, None)
     if not config.env and not config.path_prepend:
         return
     if config.env:
         added_names: list[str] = []
         for key, value in config.env:
+            target_key = key.upper() if IS_WINDOWS else key
             if IS_WINDOWS:
-                upper = key.upper()
-                for existing in [k for k in env if k.upper() == upper and k != key]:
+                for existing in [k for k in env if k.upper() == target_key and k != target_key]:
                     env.pop(existing, None)
-            env[key] = value
-            added_names.append(key)
+            env[target_key] = value
+            added_names.append(target_key)
         existing_passthrough = [
-            name.strip() for name in env.get(passthrough_var, "").split(",") if name.strip()
+            name.strip().upper() if IS_WINDOWS else name.strip()
+            for name in env.get(passthrough_var, "").split(",")
+            if name.strip()
         ]
         merged_passthrough = list(dict.fromkeys([*existing_passthrough, *added_names]))
         env[passthrough_var] = ",".join(merged_passthrough)
@@ -195,4 +207,14 @@ def apply_runner_env(
                 existing_path = env.pop(key)
         else:
             existing_path = env.get("PATH")
+        env[RUNNER_PATH_PREPEND_ENV_VAR] = os.pathsep.join(config.path_prepend)
         env["PATH"] = prepend_path_entries(existing_path, config.path_prepend)
+
+
+def build_env_with_runner_env(
+    base_env: Mapping[str, str], config_path: Path | None
+) -> dict[str, str]:
+    """Return a copy of *base_env* with ``host.runner_env`` applied."""
+    env = dict(base_env)
+    apply_runner_env(env, config_path)
+    return env

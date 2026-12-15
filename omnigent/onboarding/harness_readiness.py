@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -216,7 +216,12 @@ def _install_key(canonical: str) -> str:
     return _HARNESS_FAMILY.get(canonical) or PI_KEY
 
 
-def _harness_availability_core(harness: str, *, launch: bool = False) -> HarnessAvailability:
+def _harness_availability_core(
+    harness: str,
+    *,
+    launch: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> HarnessAvailability:
     """Return the detailed availability state for *harness*.
 
     Mirrors :func:`harness_is_configured` but preserves the distinction
@@ -255,40 +260,21 @@ def _harness_availability_core(harness: str, *, launch: bool = False) -> Harness
         # on that binary. Keep the missing-binary case as the historical bare
         # ``False`` sentinel, surfacing an outdated version only as
         # ``"version-too-low"``.
-        return _installer_only_availability(CURSOR_KEY, launch=launch)
+        return _installer_only_availability(CURSOR_KEY, launch=launch, env=env)
     if canonical in _KIRO_NATIVE_HARNESSES:
-        return _installer_only_availability(KIRO_KEY, launch=launch)
+        return _installer_only_availability(KIRO_KEY, launch=launch, env=env)
     if canonical in _GOOSE_NATIVE_HARNESSES or canonical == GOOSE_KEY:
-        return _installer_only_availability(GOOSE_KEY, launch=launch)
+        return _installer_only_availability(GOOSE_KEY, launch=launch, env=env)
     if canonical in _HERMES_NATIVE_HARNESSES or canonical == HERMES_KEY:
-        return _installer_only_availability(HERMES_KEY, launch=launch)
+        return _installer_only_availability(HERMES_KEY, launch=launch, env=env)
     if canonical in _DEVIN_NATIVE_HARNESSES:
-        return _installer_only_availability(DEVIN_KEY, launch=launch)
+        return _installer_only_availability(DEVIN_KEY, launch=launch, env=env)
     if canonical == CURSOR_KEY:
-        # Cursor runs in-process via ``cursor-sdk`` and authenticates with a
-        # ``CURSOR_API_KEY`` (a ``cursor-agent login`` does not apply). So,
-        # unlike the CLI-wrapping harnesses, there is no binary to gate on:
-        # readiness is whether a key is resolvable — stored by ``omnigent setup``
-        # (the ``cursor:`` block — see :mod:`omnigent.onboarding.cursor_auth`)
-        # or inherited from the env. A bad key surfaces at run time.
-        #
-        # ``cursor-sdk`` is now an OPTIONAL extra, but we deliberately do NOT
-        # also gate on SDK presence: this mirrors ``antigravity`` (also SDK-only
-        # and now-optional, never gated on the SDK). A missing SDK surfaces as
-        # the executor's import error on the first turn
-        # (:mod:`omnigent.inner.cursor_executor`); gating here would only
-        # duplicate that, less actionably. So cursor keeps its single key check.
         from omnigent.onboarding.cursor_auth import cursor_api_key_configured
 
-        return cursor_api_key_configured() or bool(os.environ.get("CURSOR_API_KEY"))
+        effective_env = os.environ if env is None else env
+        return cursor_api_key_configured() or bool(effective_env.get("CURSOR_API_KEY"))
     if canonical == COPILOT_KEY:
-        # Copilot runs in-process via the ``github-copilot-sdk`` package (the
-        # SDK bundles the CLI binary it drives, so there is no separate binary to
-        # gate on) and authenticates against GitHub's Copilot backend with a
-        # GitHub token. So, like cursor, readiness is whether a token is
-        # resolvable — one stored by ``omnigent setup`` (the ``copilot:`` config
-        # block — see :mod:`omnigent.onboarding.copilot_auth`) or inherited from
-        # the environment. A bad / Copilot-less token surfaces at run time.
         from omnigent.onboarding.copilot_auth import (
             COPILOT_TOKEN_ENV_VARS,
             copilot_github_host,
@@ -296,8 +282,9 @@ def _harness_availability_core(harness: str, *, launch: bool = False) -> Harness
             gh_cli_github_token,
         )
 
+        effective_env = os.environ if env is None else env
         if copilot_github_token_configured() or any(
-            os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
+            effective_env.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
             return True
         # A ``gh auth login`` session is a usable Copilot credential, so a
@@ -313,13 +300,13 @@ def _harness_availability_core(harness: str, *, launch: bool = False) -> Harness
     ):
         required_cli = required_cli_for_harness(canonical) or required_cli_for_harness(harness)
         if required_cli is not None:
-            return resolve_cli_binary(required_cli.binary) is not None
+            return resolve_cli_binary(required_cli.binary, env=env) is not None
         # Unknown harness — the daemon has no install metadata for it, so
         # it can't assess readiness. Fail open (custom/newer harnesses,
         # version skew).
         return True
     install_key = _install_key(canonical)
-    availability = _installer_only_availability(install_key, launch=launch)
+    availability = _installer_only_availability(install_key, launch=launch, env=env)
     # Families that authenticate via file-based credentials (not a CLI login
     # command) require both the binary AND a stored credential. The ``agy`` CLI
     # falls into this category: it has no ``agy login`` subcommand and writes
@@ -698,17 +685,18 @@ def _databricks_file_has_credentialed_profile(path: str) -> bool:
     return _databricks_file_credentialed_profile(path) is not None
 
 
-def _databricks_credential_source() -> str | None:
+def _databricks_credential_source(*, env: Mapping[str, str] | None = None) -> str | None:
     """Describe the ambient Databricks credential source that actually matched."""
-    if os.environ.get("DATABRICKS_HOST", "").strip():
-        if os.environ.get("DATABRICKS_TOKEN", "").strip():
+    effective_env = os.environ if env is None else env
+    if effective_env.get("DATABRICKS_HOST", "").strip():
+        if effective_env.get("DATABRICKS_TOKEN", "").strip():
             return "Databricks environment variables"
         if (
-            os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
-            and os.environ.get("DATABRICKS_CLIENT_SECRET", "").strip()
+            effective_env.get("DATABRICKS_CLIENT_ID", "").strip()
+            and effective_env.get("DATABRICKS_CLIENT_SECRET", "").strip()
         ):
             return "Databricks environment variables"
-    config_override = os.environ.get("DATABRICKS_CONFIG_FILE", "").strip()
+    config_override = effective_env.get("DATABRICKS_CONFIG_FILE", "").strip()
     if config_override:
         profile = _databricks_file_credentialed_profile(config_override)
         if profile is not None:
@@ -724,7 +712,7 @@ def _databricks_credential_source() -> str | None:
         return None
 
 
-def _databricks_workspace_configured() -> bool:
+def _databricks_workspace_configured(*, env: Mapping[str, str] | None = None) -> bool:
     """Whether an ambient Databricks credential source is resolvable here.
 
     The SDK executors mint a gateway bearer from ambient Databricks
@@ -741,7 +729,7 @@ def _databricks_workspace_configured() -> bool:
     :returns: ``True`` when an ambient Databricks credential source is
         resolvable.
     """
-    return _databricks_credential_source() is not None
+    return _databricks_credential_source(env=env) is not None
 
 
 def _adc_file_carries_credentials(path: Path) -> bool:
@@ -780,7 +768,7 @@ def _adc_file_carries_credentials(path: Path) -> bool:
     return True
 
 
-def _google_adc_configured() -> bool:
+def _google_adc_configured(*, env: Mapping[str, str] | None = None) -> bool:
     """Whether GCP Application Default Credentials are visible.
 
     Antigravity's Vertex AI path authenticates via ADC; whether a spec opts
@@ -792,7 +780,8 @@ def _google_adc_configured() -> bool:
     :returns: ``True`` when an ADC credential file with material is present.
     """
     try:
-        cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        effective_env = os.environ if env is None else env
+        cred_path = effective_env.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
         if cred_path and os.path.exists(cred_path):
             return _adc_file_carries_credentials(Path(cred_path))
         adc = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
@@ -802,7 +791,7 @@ def _google_adc_configured() -> bool:
         return False
 
 
-def _antigravity_credential_configured() -> bool:
+def _antigravity_credential_configured(*, env: Mapping[str, str] | None = None) -> bool:
     """Whether a credential the antigravity SDK harness can use is visible.
 
     Mirrors the spawn-env resolution (``_build_antigravity_spawn_env``):
@@ -819,13 +808,14 @@ def _antigravity_credential_configured() -> bool:
             antigravity_api_key_configured,
         )
 
+        effective_env = os.environ if env is None else env
         if antigravity_api_key_configured():
             return True
-        if any(os.environ.get(var) for var in ANTIGRAVITY_ENV_VARS):
+        if any(effective_env.get(var) for var in ANTIGRAVITY_ENV_VARS):
             return True
     except Exception:
         _logger.debug("readiness: antigravity credential check failed", exc_info=True)
-    return _google_adc_configured()
+    return _google_adc_configured(env=env)
 
 
 def _global_auth_configured() -> bool:
@@ -850,7 +840,9 @@ def _global_auth_configured() -> bool:
         return False
 
 
-def _sdk_harness_availability(canonical: str) -> HarnessAvailability:
+def _sdk_harness_availability(
+    canonical: str, *, env: Mapping[str, str] | None = None
+) -> HarnessAvailability:
     """Picker-facing readiness for an in-process SDK harness.
 
     ``True`` when any locally visible credential source could serve the
@@ -866,7 +858,7 @@ def _sdk_harness_availability(canonical: str) -> HarnessAvailability:
     :returns: ``True`` or ``"needs-auth"``.
     """
     if canonical == "antigravity":
-        return True if _antigravity_credential_configured() else HARNESS_NEEDS_AUTH
+        return True if _antigravity_credential_configured(env=env) else HARNESS_NEEDS_AUTH
     if _family_provider_configured(canonical):
         return True
     if _family_fallback_provider_configured(canonical):
@@ -882,12 +874,17 @@ def _sdk_harness_availability(canonical: str) -> HarnessAvailability:
         or _claude_code_login_configured()
     ):
         return True
-    if _databricks_workspace_configured():
+    if _databricks_workspace_configured(env=env):
         return True
     return HARNESS_NEEDS_AUTH
 
 
-def _installer_only_availability(install_key: str, *, launch: bool = False) -> HarnessAvailability:
+def _installer_only_availability(
+    install_key: str,
+    *,
+    launch: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> HarnessAvailability:
     """Return availability for a binary-gated harness without login commands.
 
     Mirrors :func:`_binary_availability_reason` but keeps the historical bare
@@ -897,7 +894,7 @@ def _installer_only_availability(install_key: str, *, launch: bool = False) -> H
     """
     try:
         state = harness_cli_readiness(
-            install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True
+            install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True, env=env
         )
     except subprocess.TimeoutExpired:
         state = HARNESS_CLI_UNRESPONSIVE
@@ -906,7 +903,9 @@ def _installer_only_availability(install_key: str, *, launch: bool = False) -> H
     return state
 
 
-def _binary_availability_reason(install_key: str) -> HarnessAvailability:
+def _binary_availability_reason(
+    install_key: str, *, env: Mapping[str, str] | None = None
+) -> HarnessAvailability:
     """Return the readiness reason when a CLI-backed harness can't be used.
 
     Distinguishes a genuinely missing CLI from a selected executable that is
@@ -918,13 +917,15 @@ def _binary_availability_reason(install_key: str) -> HarnessAvailability:
     """
     try:
         return harness_cli_readiness(
-            install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True
+            install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True, env=env
         )
     except subprocess.TimeoutExpired:
         return HARNESS_CLI_UNRESPONSIVE
 
 
-def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailability:
+def _cli_family_availability(
+    canonical: str, install_key: str, *, env: Mapping[str, str] | None = None
+) -> HarnessAvailability:
     """Two-step availability for a login-command CLI harness.
 
     :returns: ``"binary-missing"`` when the CLI isn't installed,
@@ -933,7 +934,7 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
         ``"needs-auth"`` when installed but neither a configured provider
         credential nor a CLI login is present, else ``True``.
     """
-    binary_state = _binary_availability_reason(install_key)
+    binary_state = _binary_availability_reason(install_key, env=env)
     if binary_state is not True:
         return binary_state
     if install_key == OPENCODE_KEY:
@@ -959,12 +960,14 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
         return True
     return (
         True
-        if harness_cli_logged_in(install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S)
+        if harness_cli_logged_in(install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S, env=env)
         else "needs-auth"
     )
 
 
-def _harness_availability(canonical: str) -> HarnessAvailability:
+def _harness_availability(
+    canonical: str, *, env: Mapping[str, str] | None = None
+) -> HarnessAvailability:
     """Return picker-facing availability for one canonical harness spelling."""
     if IS_WINDOWS and canonical in NATIVE_HARNESSES:
         return False
@@ -979,14 +982,14 @@ def _harness_availability(canonical: str) -> HarnessAvailability:
         # binary surfaces as the structured ``"binary-missing"`` reason — not the
         # bare ``False`` it historically reported. That keeps the picker badge /
         # warning copy uniform across every CLI-backed native harness.
-        return _cli_family_availability(canonical, install_key)
+        return _cli_family_availability(canonical, install_key, env=env)
     if canonical in _PI_HARNESSES:
         # pi has no CLI login — its only credential is either an omnigent-managed
         # provider (an API key / gateway) or a pi-subscription ("Pi original auth",
         # which signals "use Pi's own ~/.pi/agent as-is"). So the two-step signal
         # is binary + provider: installed-but-no-provider is the yellow "needs-auth"
         # state the setup dialog acts on.
-        binary_state = _binary_availability_reason(PI_KEY)
+        binary_state = _binary_availability_reason(PI_KEY, env=env)
         if binary_state is not True:
             return binary_state
         if _family_provider_configured(PI_SURFACE):
@@ -1006,11 +1009,11 @@ def _harness_availability(canonical: str) -> HarnessAvailability:
             pass
         return "needs-auth"
     if canonical in _SDK_HARNESSES:
-        return _sdk_harness_availability(canonical)
-    return _harness_availability_core(canonical)
+        return _sdk_harness_availability(canonical, env=env)
+    return _harness_availability_core(canonical, env=env)
 
 
-def harness_is_configured(harness: str) -> bool:
+def harness_is_configured(harness: str, *, env: Mapping[str, str] | None = None) -> bool:
     """Return whether *harness* can be launched on this machine.
 
     Only CLI-wrapping harnesses are assessed (native Claude/Codex/Kiro and
@@ -1035,7 +1038,7 @@ def harness_is_configured(harness: str) -> bool:
         daemon doesn't gate); ``False`` when the binary is missing or on
         an unsupported version.
     """
-    availability = _harness_availability_core(harness, launch=True)
+    availability = _harness_availability_core(harness, launch=True, env=env)
     if availability == HARNESS_CLI_UNRESPONSIVE:
         _logger.warning(
             "harness %r CLI did not respond to --version; launching unverified", harness
@@ -1066,7 +1069,9 @@ def _with_tmux_requirement(
     return HARNESS_TMUX_UNAVAILABLE
 
 
-def configured_harness_map() -> dict[str, HarnessAvailability]:
+def configured_harness_map(
+    *, env: Mapping[str, str] | None = None
+) -> dict[str, HarnessAvailability]:
     """Return per-harness readiness for every accepted harness spelling.
 
     Built so the server/web UI can do a plain dict lookup with whatever
@@ -1132,7 +1137,7 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
         # Windows natives already report False, so there is no tmux to probe.
         tmux_future = None if IS_WINDOWS else executor.submit(tmux_unavailable_reason)
         futures = {
-            cache_key: executor.submit(_harness_availability, canonical)
+            cache_key: executor.submit(_harness_availability, canonical, env=env)
             for cache_key, canonical in canonical_by_cache_key.items()
         }
         availability_cache = {cache_key: future.result() for cache_key, future in futures.items()}

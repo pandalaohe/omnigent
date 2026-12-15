@@ -466,12 +466,18 @@ class QwenExecutor(Executor):
         """
         if not self._gateway_base_url or not self._gateway_auth_command:
             return {}
+        from omnigent._platform import IS_WINDOWS, default_shell_argv
+        from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+        shell_argv = default_shell_argv(self._gateway_auth_command)
+        argv_prefix, shim_env = windows_launch_spec(shell_argv[0], is_windows=IS_WINDOWS)
+        spawn_env = merge_shim_env(None, shim_env)
         proc = await asyncio.create_subprocess_exec(
-            "sh",
-            "-c",
-            self._gateway_auth_command,
+            *argv_prefix,
+            *shell_argv[1:],
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=spawn_env,
             **_proc.no_window_kwargs(),
         )
         out, err = await proc.communicate()

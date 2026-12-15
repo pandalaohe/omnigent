@@ -175,12 +175,19 @@ def test_build_helper_env_active_honors_runner_passthrough_and_keeps_denies() ->
         "PATH": "/usr/bin",
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
             f"TOOL_GATE,{RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR},"
-            f"DBUS_SESSION_BUS_ADDRESS,{HOST_SANDBOX_BACKEND_ENV}"
+            f"DBUS_SESSION_BUS_ADDRESS,{HOST_SANDBOX_BACKEND_ENV},"
+            "LD_PRELOAD,DYLD_INSERT_LIBRARIES,PYTHONSTARTUP,BASH_ENV,NODE_OPTIONS"
         ),
-        "OMNIGENT_RUNNER_SESSION_ENV_NAMES": "SESSION_TOOL",
+        "OMNIGENT_RUNNER_SESSION_ENV_NAMES": "SESSION_TOOL,LD_LIBRARY_PATH",
         "TOOL_GATE": "/opt/tools/shims",
         "SESSION_TOOL": "enabled",
         "UNLISTED_SECRET": "must-not-pass",
+        "LD_PRELOAD": "/opt/test/evil.so",
+        "LD_LIBRARY_PATH": "/opt/test/lib",
+        "DYLD_INSERT_LIBRARIES": "/opt/test/evil.dylib",
+        "PYTHONSTARTUP": "/opt/test/startup.py",
+        "BASH_ENV": "/opt/test/bashenv.sh",
+        "NODE_OPTIONS": "--require=/opt/test/evil.js",
         RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR: "bug-binding-token-secret",
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
         HOST_SANDBOX_BACKEND_ENV: "phoenix-kubernetes",
@@ -194,6 +201,15 @@ def test_build_helper_env_active_honors_runner_passthrough_and_keeps_denies() ->
     assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
     assert "DBUS_SESSION_BUS_ADDRESS" not in env
     assert HOST_SANDBOX_BACKEND_ENV not in env
+    for startup_var in (
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "PYTHONSTARTUP",
+        "BASH_ENV",
+        "NODE_OPTIONS",
+    ):
+        assert startup_var not in env
 
 
 # ---------------------------------------------------------------------------
