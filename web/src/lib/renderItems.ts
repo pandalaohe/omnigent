@@ -42,6 +42,7 @@ import {
   routingExtras,
 } from "./routingDecision";
 import type { AssistantMessagePhase } from "./conversationItems";
+import { readSubagentActivity } from "./subagentActivity";
 import { isSystemUserContent } from "./systemMessage";
 import { readTaskActivity, repeatsTaskMarker } from "./taskActivity";
 import type {
@@ -123,6 +124,9 @@ export type RenderItem =
       kind: "subagent_activity";
       itemId: string | null;
       data: Record<string, unknown>;
+      noticeCount?: number;
+      createdAtS?: number;
+      itemIds?: string[];
       /**
        * Seconds into the turn's work when this task marker landed, on the clock
        * `Bubble.workedForS` spans, so the marker can split that duration. Only task
@@ -307,7 +311,14 @@ export type Bubble =
   | { kind: "compaction"; itemId: string }
   | { kind: "handover_note"; itemId: string; responseId: string; text: string }
   | { kind: "rotation_notice"; itemId: string; message: string }
-  | { kind: "subagent_activity"; itemId: string; data: Record<string, unknown> }
+  | {
+      kind: "subagent_activity";
+      itemId: string;
+      data: Record<string, unknown>;
+      noticeCount?: number;
+      createdAtS?: number;
+      itemIds?: string[];
+    }
   | {
       kind: "routing_decision";
       itemId: string;
@@ -1037,6 +1048,7 @@ function walkBubbles(
           kind: "subagent_activity",
           itemId: notice.ctx.itemId ?? `subagent_activity_${i}`,
           data: notice.data,
+          createdAtS: subagentNoticeTimestamp(notice),
         });
         lastBubbleCount += 1;
       }
@@ -1207,6 +1219,8 @@ function walkBubbles(
     // bubble of its own even under the turn's response id.
     const groupOpenedOnUserInput = isUserInputElicitationBlock(b);
     const handoverRows: Bubble[] = [];
+    let noticesAfterHandover: Set<AnyBlock> | undefined;
+    let handoverBeforeNotice = false;
     while (i < blocks.length) {
       const cur = blocks[i]!;
       // Break on boundaries that start a new top-level bubble. Include
@@ -1233,6 +1247,7 @@ function walkBubbles(
       if (isHandoverRowBlock(cur)) {
         // Render handover rows after this reply without affecting turn grouping.
         handoverRows.push(handoverRowBubble(cur, i));
+        handoverBeforeNotice = true;
         i += 1;
         continue;
       }
@@ -1246,6 +1261,8 @@ function walkBubbles(
         ) {
           break;
         }
+        if (handoverBeforeNotice) (noticesAfterHandover ??= new Set()).add(cur);
+        handoverBeforeNotice = false;
         i += 1;
         continue;
       }
@@ -1362,6 +1379,7 @@ function walkBubbles(
         crossBubbleReviews,
         liveTurnId !== null && groupResponseId === liveTurnId,
         workBlocks,
+        noticesAfterHandover,
       ),
       ...(workedForS !== undefined ? { workedForS } : {}),
       ...(lastActivityAtS !== undefined ? { lastActivityAtS } : {}),
@@ -1738,6 +1756,13 @@ function isSubagentActivityBlock(
   return b.type === "native_tool" && b.toolType === "subagent_activity";
 }
 
+function subagentNoticeTimestamp(notice: NativeToolBlock): number | undefined {
+  // Live resource events carry the server stamp in their payload; history
+  // also puts it in the block context.
+  const serverStamp = notice.data.created_at;
+  return typeof serverStamp === "number" && serverStamp > 0 ? serverStamp : notice.ctx.createdAtS;
+}
+
 /**
  * What a notice looks past to find the work beside it: other notices, and
  * blocks that never render on their own.
@@ -1882,6 +1907,7 @@ function buildAssistantItems(
   crossBubbleReviews: ReviewLookup,
   sessionLive = false,
   turnWork: AnyBlock[] = [],
+  noticesAfterHandover?: ReadonlySet<AnyBlock>,
 ): RenderItem[] {
   // Sidecar blocks render only by folding into a call's card — strip them so
   // an absorbed out-of-band event can't split a text/reasoning run.
@@ -1968,13 +1994,35 @@ function buildAssistantItems(
 
     if (isSubagentActivityBlock(b)) {
       const turnElapsedS = taskMarkerElapsedS(turnWork, b);
+      const childId = readSubagentActivity(b.data)?.sessionId;
+      let latest = b;
+      const start = i;
+      const itemIds = b.ctx.itemId === null ? [] : [b.ctx.itemId];
+      i += 1;
+      while (i < blocks.length) {
+        const next = blocks[i]!;
+        if (
+          childId === undefined ||
+          !isSubagentActivityBlock(next) ||
+          noticesAfterHandover?.has(next) ||
+          readSubagentActivity(next.data)?.sessionId !== childId
+        ) {
+          break;
+        }
+        latest = next;
+        if (next.ctx.itemId !== null) itemIds.push(next.ctx.itemId);
+        i += 1;
+      }
+      const noticeCount = i - start;
       items.push({
         kind: "subagent_activity",
         itemId: b.ctx.itemId,
-        data: b.data,
+        data: latest.data,
+        ...(noticeCount > 1
+          ? { noticeCount, itemIds, createdAtS: subagentNoticeTimestamp(latest) }
+          : {}),
         ...(turnElapsedS !== undefined ? { turnElapsedS } : {}),
       });
-      i += 1;
       continue;
     }
 
@@ -2257,6 +2305,56 @@ function shallowEqual(a: Record<string, unknown>, b: Record<string, unknown>): b
   return keys.every((k) => a[k] === b[k]);
 }
 
+/** Fold standalone notices after inserting undelivered messages into the transcript. */
+export function foldStandaloneSubagentNotices(
+  bubbles: Bubble[],
+  isHidden?: (bubble: Bubble) => boolean,
+): Bubble[] {
+  let visible: Bubble[] | undefined;
+  for (let index = 0; index < bubbles.length; index += 1) {
+    const bubble = bubbles[index]!;
+    if (isHidden?.(bubble)) {
+      visible ??= bubbles.slice(0, index);
+      continue;
+    }
+    if (bubble.kind !== "subagent_activity") {
+      visible?.push(bubble);
+      continue;
+    }
+    const childId = readSubagentActivity(bubble.data)?.sessionId;
+    let latest = bubble;
+    let end = index + 1;
+    const itemIds = [bubble.itemId];
+    for (; end < bubbles.length; end += 1) {
+      const next = bubbles[end]!;
+      if (
+        childId === undefined ||
+        next.kind !== "subagent_activity" ||
+        isHidden?.(next) ||
+        readSubagentActivity(next.data)?.sessionId !== childId
+      ) {
+        break;
+      }
+      latest = next;
+      itemIds.push(latest.itemId);
+    }
+    if (latest === bubble) {
+      visible?.push(bubble);
+      continue;
+    }
+    visible ??= bubbles.slice(0, index);
+    visible.push({
+      ...bubble,
+      data: latest.data,
+      noticeCount: itemIds.length,
+      createdAtS: latest.createdAtS,
+      itemIds,
+    });
+    index = end - 1;
+  }
+  return visible ?? bubbles;
+}
+
 /**
  * `React.memo` comparator for bubbles: true when two bubbles render
  * identically, so an unchanged bubble skips re-rendering (and re-running
@@ -2334,7 +2432,12 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
     return a.itemId === b.itemId && a.message === b.message;
   }
   if (a.kind === "subagent_activity" && b.kind === "subagent_activity") {
-    return a.itemId === b.itemId && a.data === b.data;
+    return (
+      a.itemId === b.itemId &&
+      a.data === b.data &&
+      a.noticeCount === b.noticeCount &&
+      a.createdAtS === b.createdAtS
+    );
   }
   return false;
 }

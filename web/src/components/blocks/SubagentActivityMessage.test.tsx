@@ -5,10 +5,11 @@ import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
 import { BubbleView } from "@/pages/ChatPage";
 import { useChatStore } from "@/store/chatStore";
-import { buildBubbles } from "@/lib/renderItems";
+import { buildBubbles, foldStandaloneSubagentNotices } from "@/lib/renderItems";
 import type { Bubble } from "@/lib/renderItems";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { parseEvent } from "@/lib/sse";
 
 afterEach(() => {
@@ -92,6 +93,45 @@ describe("sub-agent activity", () => {
     expect(screen.getByRole("link")).toHaveAttribute("href", "/c/conv_child?debug=1&panel=agents");
     expect(screen.queryByTestId("message-bubble")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+  });
+
+  it("shows the latest phase and time for one child's consecutive notices", () => {
+    const phases = ["delegated", "returned", "delegated", "returned"];
+    const latestAt = 1_700_000_180;
+    const items = phases.map((phase, index) => ({
+      id: `activity_${index}`,
+      type: "resource_event",
+      status: "completed",
+      response_id: `activity_turn_${index}`,
+      event_type: `session.subagent.${phase}`,
+      resource_type: "session",
+      resource_id: "conv_child",
+      created_at: latestAt - 60 * (phases.length - 1 - index),
+      resource:
+        index === phases.length - 1
+          ? { title: "Review follow-up", status: "failed" }
+          : { title: "Review", status: "completed" },
+    }));
+    const events = items.map((item) => parseEvent("response.output_item.done", { item })!);
+    const live = foldStandaloneSubagentNotices(
+      buildBubbles(new BlockStream().reduceSync(events), null),
+    );
+    expect(live).toHaveLength(1);
+    expect(foldStandaloneSubagentNotices(buildBubbles(itemsToBlocks(items), null))).toEqual(live);
+
+    render(
+      <MemoryRouter>
+        <BubbleView bubble={live[0]!} />
+      </MemoryRouter>,
+    );
+    const activity = screen.getByTestId("subagent-activity");
+    expect(activity).toHaveTextContent("Failed Review follow-up ×4");
+    expect(activity).toHaveTextContent(formatMessageTimestamp(latestAt));
+    expect(activity).toHaveAttribute("data-phase", "returned");
+    expect(screen.getByRole("link", { name: "Review follow-up" })).toHaveAttribute(
+      "href",
+      "/c/conv_child?panel=agents",
+    );
   });
 
   it.each([

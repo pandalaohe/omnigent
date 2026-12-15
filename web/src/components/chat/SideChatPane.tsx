@@ -28,6 +28,7 @@ import {
   type BubbleCache,
   buildBubbles,
   createBubbleCache,
+  foldStandaloneSubagentNotices,
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
 import {
@@ -471,7 +472,10 @@ export function SideChatPane({
       failedUploads,
       failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
     );
-    return hideSessionMessages ? all.filter((bubble) => !isSessionMessageBubble(bubble)) : all;
+    return foldStandaloneSubagentNotices(
+      all,
+      hideSessionMessages ? isSessionMessageBubble : undefined,
+    );
   }, [
     visibleBlocks,
     loadedItemIds,

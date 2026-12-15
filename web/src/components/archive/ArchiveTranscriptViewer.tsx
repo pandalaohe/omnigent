@@ -27,7 +27,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { copyText } from "@/lib/clipboard";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { panelOpenItemPath } from "@/lib/panelOpenItem";
-import { buildBubbles, type Bubble } from "@/lib/renderItems";
+import { buildBubbles, type Bubble, foldStandaloneSubagentNotices } from "@/lib/renderItems";
 import {
   fetchSessionItemsPage,
   fetchSessionItemsWindow,
@@ -233,23 +233,25 @@ export function ArchiveTranscriptViewer({
   // path is rendered below as text without passing it through message markup.
   const bubbles = useMemo(
     () =>
-      buildBubbles(
-        itemsToBlocks(
-          focusedOpenPath === null
-            ? items
-            : items.map((item) =>
-                item.id === focusItemId
-                  ? {
-                      ...item,
-                      type: "message",
-                      role: "user",
-                      runtime_notice: true,
-                      content: [],
-                    }
-                  : item,
-              ),
+      foldStandaloneSubagentNotices(
+        buildBubbles(
+          itemsToBlocks(
+            focusedOpenPath === null
+              ? items
+              : items.map((item) =>
+                  item.id === focusItemId
+                    ? {
+                        ...item,
+                        type: "message",
+                        role: "user",
+                        runtime_notice: true,
+                        content: [],
+                      }
+                    : item,
+                ),
+          ),
+          null,
         ),
-        null,
       ),
     [focusItemId, focusedOpenPath, items],
   );

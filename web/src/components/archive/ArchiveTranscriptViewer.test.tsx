@@ -4,6 +4,8 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Conversation } from "@/hooks/useConversations";
+import type { AnyBlock, BlockContext } from "@/lib/blocks";
+import type * as RenderItemsModule from "@/lib/renderItems";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ArchiveTranscriptViewer } from "./ArchiveTranscriptViewer";
@@ -31,15 +33,24 @@ vi.mock("@/lib/itemsToBlocks", () => ({
   itemsToBlocks: (items: { type?: string }[]) =>
     items.filter((item) => item.type !== "resource_event"),
 }));
-vi.mock("@/lib/renderItems", () => ({
-  buildBubbles: (items: { id: string; text?: string }[]) =>
-    items.map((item) => ({
-      kind: "user",
-      itemId: item.id,
-      stableKey: item.id,
-      content: [{ type: "input_text", text: item.text ?? "hello archive" }],
-    })),
-}));
+vi.mock("@/lib/renderItems", async (importOriginal) => {
+  const actual = await importOriginal<typeof RenderItemsModule>();
+  return {
+    ...actual,
+    buildBubbles: (items: (AnyBlock | { id: string; text?: string })[]) => {
+      const blocks = items.filter((item) => "ctx" in item);
+      if (blocks.length > 0) return actual.buildBubbles(blocks, null);
+      return items
+        .filter((item) => "id" in item)
+        .map((item) => ({
+          kind: "user",
+          itemId: item.id,
+          stableKey: item.id,
+          content: [{ type: "input_text", text: item.text ?? "hello archive" }],
+        }));
+    },
+  };
+});
 vi.mock("@/pages/ChatPage", () => ({
   BubbleView: ({ bubble }: { bubble: { itemId: string } }) => (
     <div>Rendered message {bubble.itemId}</div>
@@ -174,6 +185,57 @@ describe("ArchiveTranscriptViewer", () => {
     expect(row?.previousElementSibling).toHaveAttribute("data-archive-item", "before");
     expect(row?.nextElementSibling).toHaveAttribute("data-archive-item", "after");
     expect(screen.queryByText(/other_open|reports\/other/)).not.toBeInTheDocument();
+  });
+
+  it("highlights the assistant row when a deep link targets a later folded notice", async () => {
+    const ctx = (itemId: string, responseId: string): BlockContext => ({
+      itemId,
+      responseId,
+      agent: "codex",
+      timestamp: 0,
+      depth: 0,
+      turn: 0,
+    });
+    const reply: AnyBlock = {
+      type: "text_done",
+      ctx: ctx("msg_parent", "resp_parent"),
+      fullText: "Checking the review.",
+      hasCodeBlocks: false,
+    };
+    const notices: AnyBlock[] = ["returned_first", "returned_latest"].map((id) => ({
+      type: "native_tool",
+      ctx: ctx(id, `resp_${id}`),
+      toolType: "subagent_activity",
+      label: "Sub-agent activity",
+      data: {
+        type: "resource_event",
+        event_type: "session.subagent.returned",
+        resource_type: "session",
+        resource_id: "child",
+        resource: { title: "Reviewer" },
+      },
+    }));
+    mocks.fetchWindow.mockResolvedValueOnce({
+      items: [reply, ...notices],
+      hasOlder: false,
+      hasNewer: false,
+    });
+    renderViewer({
+      ...conversation,
+      search_match: {
+        item_id: "returned_latest",
+        response_id: "resp_returned_latest",
+        created_at: 123,
+        snippet: "Reviewer",
+      },
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-archive-match]")).toHaveAttribute(
+        "data-archive-item",
+        "msg_parent returned_first returned_latest",
+      ),
+    );
   });
 
   it("loads earlier messages when the reader scrolls upward at the top", async () => {

@@ -1142,7 +1142,14 @@ function renderItem(
     case "elicitation":
       return <ElicitationCard key={key} item={item} />;
     case "subagent_activity":
-      return <ActivityNotice key={key} data={item.data} />;
+      return (
+        <ActivityNotice
+          key={key}
+          data={item.data}
+          noticeCount={item.noticeCount}
+          createdAtS={item.createdAtS}
+        />
+      );
   }
 }
 
