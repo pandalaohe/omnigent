@@ -50,6 +50,16 @@ export interface SystemResourceGpu {
 
 type StatusText = string | Partial<Record<"en" | "zh-CN", string>>;
 
+export interface WorkSlots {
+  schema: 1;
+  base: number;
+  running: number;
+  queued: number;
+  kinds: { id: string; label?: StatusText; running: number; queued?: number }[];
+  note?: StatusText;
+  updated_at: string;
+}
+
 export interface StatusPresentation {
   label: StatusText;
   state: "ok" | "warn" | "alert";
@@ -61,6 +71,7 @@ export interface StatusPresentation {
   detail?: StatusText;
   action?: StatusText;
   since?: string;
+  slots?: WorkSlots;
 }
 
 /** One generic opaque status entry from ``run/host-status.d/<writer>.json``. */

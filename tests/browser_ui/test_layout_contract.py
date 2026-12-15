@@ -115,6 +115,114 @@ def test_project_settings_save_footer_layout(
     expect(dialog).to_be_hidden()
 
 
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_system_work_slots_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime.now(UTC)
+
+    def report(running: int, queued: int, state: str) -> dict[str, Any]:
+        return {
+            "writer": "worker",
+            "label": "Jobs",
+            "value": f"{running} running",
+            "since": (now - timedelta(hours=3)).isoformat(),
+            "reason": None,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "presentation": {
+                "label": "Work slots",
+                "state": state,
+                "metrics": [
+                    {"label": "Free memory", "value": 19, "unit": "GiB"},
+                    {"label": "Wait", "value": 180, "unit": "s"},
+                ],
+                "slots": {
+                    "schema": 1,
+                    "base": 4,
+                    "running": running,
+                    "queued": queued,
+                    "updated_at": (now - timedelta(seconds=12)).isoformat(),
+                    "kinds": [
+                        {"id": "test", "running": running - 1, "queued": queued},
+                        {"id": "build", "running": 1},
+                        {"id": "render", "label": "Render", "running": 0, "queued": 0},
+                    ],
+                    "note": "Waiting for capacity" if queued else "Ready",
+                },
+            },
+        }
+
+    browser_contract.json("/v1/system/history", {"points": []})
+    browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 1,
+            "level": "ok",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp(),
+                "last_point": None,
+                "status_entries": [report(6, 120, "warn")],
+            },
+            "hosts": [
+                {
+                    "host_id": name,
+                    "name": name,
+                    "state": "online",
+                    "since": now.timestamp(),
+                    "last_snapshot": None,
+                    "last_runner_count": 0,
+                    "status_entries": entries,
+                }
+                for name, entries in [("Builder", [report(4, 0, "ok")]), ("Laptop", [])]
+            ],
+            "monitor_overhead": {
+                "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
+                "hosts": {},
+            },
+        },
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
+    page.goto(appearance_url + "/system")
+    expect(page.get_by_role("heading", name="System status", exact=True)).to_be_visible()
+    server = page.get_by_test_id("system-status-server-card")
+    expect(server.get_by_text("Turbo", exact=False)).to_be_visible()
+    expect(server.get_by_text("Warning", exact=True)).to_be_visible()
+    expect(server.get_by_text(re.compile(r"^for 3 h\b"))).to_be_visible()
+    expect(server.get_by_text("Free memory", exact=True)).to_be_visible()
+    expect(server.get_by_text("19 GiB", exact=True)).to_be_visible()
+    expect(server.get_by_text("3 min", exact=True)).to_be_visible()
+    expect(page.get_by_test_id("host-card-Builder").get_by_text("Normal")).to_be_visible()
+    expect(
+        page.get_by_test_id("host-card-Laptop").get_by_text("No current report")
+    ).to_be_visible()
+    expect(page.get_by_text("Work slots", exact=True)).to_have_count(3)
+    shots = Path(output_path)
+    for card in [
+        server,
+        page.get_by_test_id("host-card-Builder"),
+        page.get_by_test_id("host-card-Laptop"),
+    ]:
+        card.scroll_into_view_if_needed()
+        assert_layout(card, f"work-slots-{width}", shots)
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.get_by_role("heading", name="System status", exact=True).scroll_into_view_if_needed()
+    page.screenshot(path=shots / f"work-slots-{width}.png", animations="disabled")
+    if width == 390:
+        page.get_by_test_id("host-card-Laptop").scroll_into_view_if_needed()
+        page.screenshot(path=shots / "work-slots-hosts-390.png", animations="disabled")
+    server.get_by_text("View details").click()
+    expect(server.get_by_text("6 running")).to_be_visible()
+
+
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
 def test_task_board_status_and_detail_layout(
     page: Page,

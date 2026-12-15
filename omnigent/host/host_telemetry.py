@@ -28,10 +28,18 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 import psutil
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 
 from omnigent.host.load_level import MAX_READING_AGE_S
 from omnigent.host.memory_pressure import (
@@ -91,6 +99,46 @@ class _StatusMetric(BaseModel):
     unit: Literal["count", "%", "s", "B", "B/s", "MiB", "GiB"]
 
 
+type _Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
+
+
+class _SlotKind(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    id: str = Field(pattern=r"^[a-z0-9-]{1,32}$")
+    label: _Localized[_Label] | None = None
+    running: _Count
+    queued: _Count | None = None
+
+
+class _WorkSlots(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    schema_version: int = Field(alias="schema", ge=1, le=1)
+    base: _Count
+    running: _Count
+    queued: _Count
+    kinds: list[_SlotKind] = Field(max_length=8)
+    note: _Localized[_Detail] | None = None
+    updated_at: str = Field(
+        max_length=64,
+        pattern=(
+            r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def check_report(self) -> Self:
+        if _parse_aware_iso(self.updated_at)[1] is None:
+            raise ValueError("Expected a timezone-aware update time")
+        if len({kind.id for kind in self.kinds}) != len(self.kinds):
+            raise ValueError("Duplicate work kind")
+        if any(kind.label is None and kind.id not in {"test", "build"} for kind in self.kinds):
+            raise ValueError("Custom work kinds require a label")
+        return self
+
+
 class _StatusPresentation(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
 
@@ -100,6 +148,17 @@ class _StatusPresentation(BaseModel):
     detail: _Localized[_Detail] | None = None
     action: _Localized[_Detail] | None = None
     since: str | None = Field(default=None, max_length=64)
+    slots: _WorkSlots | None = None
+
+    @field_validator("slots", mode="wrap")
+    @classmethod
+    def optional_slots(
+        cls, value: object, handler: ValidatorFunctionWrapHandler
+    ) -> _WorkSlots | None:
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
 
 
 @dataclass(frozen=True)
@@ -800,7 +859,7 @@ def validate_status_hook_dict(writer: str, raw: object, *, now: float) -> Status
         try:
             display = _StatusPresentation.model_validate(raw["presentation"])
             if display.since is None or display.since == since_iso:
-                presentation = display.model_dump(exclude_none=True)
+                presentation = display.model_dump(exclude_none=True, by_alias=True)
         except ValidationError:
             pass
     return StatusHookEntry(
