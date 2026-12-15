@@ -5776,6 +5776,9 @@ class SessionInputSendingEvent(_SSEEventBase):
     ``received`` is true once the native agent accepted the input; a running
     turn may still hold it queued until its next step. ``stable_id`` is the
     client's id for that input, for a sender that has no pending id yet.
+    ``content``, ``created_by``, and ``origin`` ride along on initial intake so
+    other connected clients can show the pending user message before the harness
+    transcript echoes it back.
     """
 
     type: Literal["session.input.sending"]
@@ -5784,6 +5787,11 @@ class SessionInputSendingEvent(_SSEEventBase):
     received: bool = False
     stable_id: str | None = None
     can_dismiss: bool = Field(default=False, exclude_if=lambda value: not value)
+    content: list[dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    created_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SessionInputDismissedEvent(_SSEEventBase):

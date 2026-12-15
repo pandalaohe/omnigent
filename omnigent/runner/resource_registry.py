@@ -152,12 +152,6 @@ _CLAUDE_NATIVE_STATUS_IDLE_THRESHOLD_SECONDS = 1.0
 # don't 5x the capture-pane subprocess load on every terminal.
 _CLAUDE_NATIVE_STATUS_POLL_INTERVAL_SECONDS = 0.2
 
-# Pane-probe cadence (seconds) once Claude's status file owns the session
-# status: 1s while the file says running (matching the one-pulse-per-second
-# activity throttle) and 5s otherwise. A dead pane pid still forces a probe.
-_CLAUDE_NATIVE_BUSY_PANE_PROBE_INTERVAL_SECONDS = 1.0
-_CLAUDE_NATIVE_QUIET_PANE_PROBE_INTERVAL_SECONDS = 5.0
-
 # Minimum wall-clock interval (seconds) between consecutive
 # ``session.terminal.activity`` emissions for a single terminal. The
 # claude-native agent terminal polls its pane every 200ms
@@ -1597,6 +1591,30 @@ class SessionResourceRegistry:
                 getattr(getattr(environment, "sandbox", None), "copy_on_write_roots", None)
             )
 
+    def uses_isolated_environment(self, session_id: str) -> bool:
+        """Report whether a cached session environment enforces OS isolation."""
+        with self._lock:
+            candidates: list[object] = []
+            primary = self._primary_envs.get(session_id)
+            if primary is not None:
+                candidates.append(primary)
+            lease = self._tool_envs.get(session_id)
+            if lease is not None and lease.environment is not None:
+                candidates.append(lease.environment)
+            for environment in candidates:
+                sandbox = getattr(environment, "sandbox", None)
+                spec = getattr(environment, "spec", None)
+                if (
+                    getattr(sandbox, "active", False)
+                    or getattr(sandbox, "copy_on_write_roots", None)
+                    or getattr(spec, "fork", False)
+                    or getattr(spec, "start_in_scratch", False)
+                    or getattr(environment, "_fork_dir", None) is not None
+                    or getattr(environment, "_start_in_scratch", False)
+                ):
+                    return True
+            return False
+
     def _resolve_terminal_environment(self, session_id: str, spec: OSEnvSpec) -> OSEnvironment:
         """Resolve the environment shared by inherited terminals and file tools."""
         return self._resolve_primary(session_id, None, os_env_spec=spec)
@@ -2304,14 +2322,11 @@ class SessionResourceRegistry:
         # than replacing it — the file is written only on a value *change*, so
         # it cannot be trusted to re-assert a status it already holds. Built
         # only for the claude-native role; other native roles stay PTY-only.
-        file_status: dict[str, str | None] = {"value": None}
-
         def _on_file_status(
             status: str,
             blocked_on: str | None = None,
             background_task_count: int | None = None,
         ) -> None:
-            file_status["value"] = status
             _publish_status(
                 status,
                 blocked_on,
@@ -2362,13 +2377,6 @@ class SessionResourceRegistry:
         if status_poller is not None:
             with self._lock:
                 self._status_pollers[session_id] = status_poller
-
-        def _pane_probe_interval() -> float | None:
-            if not _structured_status_active():
-                return None
-            if file_status["value"] == "running":
-                return _CLAUDE_NATIVE_BUSY_PANE_PROBE_INTERVAL_SECONDS
-            return _CLAUDE_NATIVE_QUIET_PANE_PROBE_INTERVAL_SECONDS
 
         def _idle_poll_backoff_allowed() -> bool:
             # Claude's OSC report or status file is authoritative, so back off
@@ -2570,9 +2578,15 @@ class SessionResourceRegistry:
             # Pane changed → the agent is working. Coalesce to the
             # idle→running edge so a continuously-redrawing pane doesn't
             # re-emit ``running`` every poll. Skipped once the status file owns
-            # the session (see :func:`_structured_status_active`) — a post-turn prompt
-            # redraw is not a new turn, and the file already said so.
-            if emit_status and not _structured_status_active():
+            # the session (see :func:`_structured_status_active`) and for
+            # ``pi-native``, whose extension emits ``agent_start`` on real
+            # turns so TUI startup rendering without input cannot fake
+            # ``running``.
+            if (
+                emit_status
+                and resource_role != PI_NATIVE_TERMINAL_ROLE
+                and not _structured_status_active()
+            ):
                 _publish_status("running")
 
         def _on_exit() -> None:
@@ -2678,7 +2692,6 @@ class SessionResourceRegistry:
             ),
             idle_threshold_s=_CLAUDE_NATIVE_STATUS_IDLE_THRESHOLD_SECONDS,
             poll_interval_s=_CLAUDE_NATIVE_STATUS_POLL_INTERVAL_SECONDS,
-            pane_probe_interval_s=_pane_probe_interval if status_poller is not None else None,
             replace=replace,
         )
 

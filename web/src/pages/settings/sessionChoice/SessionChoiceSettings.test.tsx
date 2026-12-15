@@ -13,6 +13,7 @@ import {
   type SessionChoiceDocument,
 } from "./sessionChoiceData";
 import type * as SessionChoiceData from "./sessionChoiceData";
+import type * as UseHostsModule from "@/hooks/useHosts";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -53,14 +54,28 @@ vi.mock("./ChoicePolicySettings", () => ({ ChoicePolicySettings: () => null }));
 vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: (options?: { pinnedAgentIds?: string[] }) => mocks.availableAgents(options),
 }));
-vi.mock("@/lib/callingDefaultsApi", () => ({ listCallingDefaultCatalogs: async () => [] }));
-vi.mock("@/hooks/useHosts", () => ({
+vi.mock("@/lib/callingDefaultsApi", () => ({
+  listCallingDefaultCatalogs: async () => [
+    {
+      host_id: "host-a",
+      harness: "codex",
+      fetched_at: 100,
+      stale: false,
+      error: null,
+      models: [{ id: "opus-5" }],
+    },
+  ],
+}));
+vi.mock("@/hooks/useHosts", async (original) => ({
+  ...(await original<typeof UseHostsModule>()),
   useHosts: () => ({
     data: [
       { host_id: "host-a", name: "Desktop" },
       { host_id: "host-b", name: "Laptop" },
     ],
   }),
+  useHostModelOptions: () => ({ data: [] }),
+  refreshHostModelOptions: async () => [],
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ usage_board_enabled: false }),
@@ -557,6 +572,9 @@ it("adds, edits, and saves a multi-member group cap rule", async () => {
   expect(rule).toHaveTextContent("Group cap (1 member)");
   fireEvent.click(within(rule).getByRole("button", { name: "+ Add member" }));
   expect(rule).toHaveTextContent("Group cap (2 members)");
+  await within(within(rule).getByLabelText("Member 1 model")).findByRole("option", {
+    name: "opus-5",
+  });
   fireEvent.change(within(rule).getByLabelText("Member 1 model"), {
     target: { value: "opus-5" },
   });

@@ -78,6 +78,7 @@ class Feature(StrEnum):
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
+    DISCUSSIONS = "discussions"
 
 
 class FeatureIntent(StrEnum):
@@ -493,6 +494,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.DISCUSSIONS,
+        description="Bounded multi-session discussions behind release flag",
         owner="server",
         review_by_release="0.30.0",
     ),

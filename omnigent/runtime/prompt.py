@@ -100,7 +100,9 @@ CHILD_QUIET_INSTRUCTION = (
     "nothing your parent must act on, end with the exact final line `[quiet]`; the runtime "
     "records it without waking your parent. A notice that your own sub-agent finished is "
     "not such a turn: collect its result with sys_read_inbox and continue your task first. "
-    "A turn your parent asked for reports normally."
+    "A turn your parent asked for reports normally. After arming a wait with "
+    'sys_session_wait(action="set") when it says quiet_turn_recommended, end the declaring '
+    "turn with `[quiet]` instead of reporting completion early."
 )
 
 

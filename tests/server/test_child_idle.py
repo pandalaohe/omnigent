@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi import APIRouter
+from sqlalchemy import event
 
 from omnigent.child_checkin import (
     FOLLOWUP_NEXT_KEY,
@@ -20,6 +21,7 @@ from omnigent.child_checkin import (
     decode_followup,
     encode_followup,
 )
+from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import (
     MessageData,
@@ -41,9 +43,13 @@ from omnigent.server.child_idle import (
     DEFAULT_CHECKIN_INSTRUCTIONS,
     ChildIdleSweeper,
     NoticeOutcome,
+    _has_server_wait_hint,
+    _server_wait_source,
     batch_claim_valid,
     build_checkin_text,
+    cooldown_open,
 )
+from omnigent.server.routes._host_wait_probe import HostWaitProbeOutcome
 from omnigent.server.routes.sessions.routes_peer import register_peer_routes
 from omnigent.server.session_live_state import RUNNING_SINCE_LABEL_KEY
 from omnigent.server.session_overrides import AGENT_TEMPLATE_ID_LABEL, resolve_override
@@ -53,6 +59,24 @@ from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
     UserPreferencesValidationError,
     read_child_idle_settings,
+)
+from omnigent.session_liveness import Liveness
+from omnigent.session_wait import (
+    WAIT_LABEL_PREFIX,
+    WAIT_META_KEY,
+    WAIT_PROBE_MAX_BATCH,
+    WAIT_PROBE_MAX_COMMAND_BATCH,
+    WAIT_SPEC_KEY,
+    WAIT_STATE_KEY,
+    CommandWaitSpec,
+    FileWaitSpec,
+    ProcessWaitSpec,
+    WaitState,
+    decode_wait_spec,
+    decode_wait_state,
+    encode_wait_meta,
+    encode_wait_spec_labels,
+    encode_wait_state,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import LabelGroupChange
@@ -2501,3 +2525,1195 @@ async def test_child_idle_checkin_marks_stale_choice_revision_in_lines_roster_an
     assert '"stale_choice_revision": false' in body
     assert "stale_rev=[old-worker]" in body
     assert "new-worker" not in body.split("stale_rev=")[-1]
+
+
+def _wait_parent(harness: _Harness) -> Conversation:
+    parent = harness.store.create_conversation(title="mother")
+    harness.owned.add(parent.id)
+    return parent
+
+
+def _append_marker(harness: _Harness, child: Conversation, text: str = "ready") -> Conversation:
+    harness.store.append(
+        child.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"wait-{text}",
+                data=MessageData(
+                    role="assistant",
+                    agent="test-agent",
+                    content=[{"type": "output_text", "text": text}],
+                ),
+            )
+        ],
+    )
+    fresh = harness.store.get_conversation(child.id)
+    assert fresh is not None
+    return fresh
+
+
+def _wait_child(
+    harness: _Harness,
+    parent: Conversation,
+    *,
+    host_id: str | None = None,
+    runner_id: str | None = None,
+    title: str = "waiter",
+) -> Conversation:
+    child = harness.store.create_conversation(
+        title=title,
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        workspace="/opt/work/demo",
+        host_id=host_id,
+        runner_id=runner_id,
+        labels={RUNNING_SINCE_LABEL_KEY: "90000"},
+    )
+    harness.store.set_session_live_status(child.id, "idle")
+    fresh = harness.store.get_conversation(child.id)
+    assert fresh is not None
+    return fresh
+
+
+def _wait_spec(
+    child: Conversation,
+    *,
+    wait_id: str = "wait-1",
+    kind: str = "process",
+    host_id: str | None = None,
+    deadline_at: int | None = None,
+    summary: str = "Wait for build",
+) -> Any:
+    if kind == "command":
+        return CommandWaitSpec(
+            id=wait_id,
+            session_id=child.id,
+            host_id=host_id,
+            cwd="/opt/work/demo",
+            summary=summary,
+            argv=["ps", "-p", "4242"],
+            deadline_at=deadline_at,
+        )
+    if kind == "file":
+        return FileWaitSpec(
+            id=wait_id,
+            session_id=child.id,
+            host_id=host_id,
+            cwd="/opt/work/demo",
+            summary=summary,
+            path="/tmp/demo/marker",
+            deadline_at=deadline_at,
+        )
+    return ProcessWaitSpec(
+        id=wait_id,
+        session_id=child.id,
+        host_id=host_id,
+        cwd="/opt/work/demo",
+        summary=summary,
+        pid=4242,
+        create_time=1.0,
+        deadline_at=deadline_at,
+    )
+
+
+def _set_wait(
+    harness: _Harness,
+    child: Conversation,
+    spec: Any,
+    state: WaitState | None = None,
+) -> Conversation:
+    labels = encode_wait_spec_labels(spec)
+    labels[WAIT_META_KEY] = encode_wait_meta(spec)
+    if state is not None:
+        labels[WAIT_STATE_KEY] = encode_wait_state(state)
+    harness.store.set_labels(child.id, labels)
+    fresh = harness.store.get_conversation(child.id)
+    assert fresh is not None
+    return fresh
+
+
+def _wait_state(
+    child: Conversation,
+    spec: Any,
+    *,
+    now: int,
+    status: Any = "waiting",
+    since: int | None = None,
+    checked_at: int = 0,
+    settled_pos: int | None = None,
+    error_count: int = 0,
+    noticed_count: int = 0,
+    noticed_signal: str | None = None,
+    backoff_exp: int = 0,
+) -> WaitState:
+    return WaitState(
+        id=spec.id,
+        status=status,
+        checked_at=checked_at,
+        since=now if since is None else since,
+        detail="",
+        error_count=error_count,
+        noticed_count=noticed_count,
+        noticed_signal=noticed_signal,
+        settled_pos=child.next_position if settled_pos is None else settled_pos,
+        backoff_exp=backoff_exp,
+    )
+
+
+async def test_declared_wait_pulls_forward_one_coalesced_checkin(harness: _Harness) -> None:
+    harness.settings(
+        enabled=True,
+        idleThresholdSeconds=60,
+        minGapSeconds=3600,
+        mergeWindowSeconds=1800,
+        repeatSeconds=0,
+        coverage="summary",
+    )
+    parent = _wait_parent(harness)
+    # 1200 s since the last routine check-in: the 900 s pull-forward cap must
+    # unlock an early delivery that the 3600 s routine gap alone would block.
+    harness.store.set_labels(parent.id, {CHECKIN_LAST_LABEL: str(harness.now - 1200)})
+    wait_child = _append_marker(harness, _wait_child(harness, parent))
+    wait_child = _set_wait(
+        harness,
+        wait_child,
+        _wait_spec(wait_child, wait_id="w-build"),
+    )
+    harness.store.set_session_live_status(wait_child.id, "waiting")
+    idle_child = harness.child(parent=parent, title="idle-worker")
+    roster_child = harness.child(parent=parent, title="roster-worker")
+    harness.store.set_session_live_status(roster_child.id, "running")
+    probe_calls: list[list[str]] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        probe_calls.append([request.wait_id for request in requests])
+        return [
+            HostWaitProbeOutcome(
+                wait_id=request.wait_id,
+                status="ended",
+                detail="process_exited",
+                duration_ms=5,
+            )
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    assert probe_calls == []
+    assert harness.calls == []
+
+    from omnigent.runner.subagent_work import (
+        _SUBAGENT_DELIVERY_QUIET,
+        _deliver_subagent_completion,
+        _SubagentWorkEntry,
+    )
+
+    quiet_entry = _SubagentWorkEntry(
+        parent_session_id=parent.id,
+        child_session_id=wait_child.id,
+        work_id="work-wait-quiet",
+        agent="worker",
+        title="waiter",
+        status="completed",
+        output="Background job still running.\n[quiet]",
+    )
+    ack = _deliver_subagent_completion(quiet_entry, result_key="item-quiet-1")
+    assert ack.delivered is True
+    assert ack.delivered_now is False
+    assert ack.reason == _SUBAGENT_DELIVERY_QUIET
+    harness.store.set_session_live_status(wait_child.id, "idle")
+    harness.now += 121
+    await harness.sweeper._tick()
+    assert probe_calls == [["w-build"]]
+    assert harness.calls == []
+
+    harness.now += 100
+    await harness.sweeper._tick()
+    assert harness.calls == []
+
+    harness.now += 100
+    add_checkin_followup(
+        harness.store,
+        parent.id,
+        ChildFollowupAdd(text="Recheck CI gate", after_minutes=15),
+        harness.now - 900,
+    )
+    delivered_at = harness.now
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    text = harness.calls[0][1]
+    assert "idle-worker" in text
+    assert "roster-worker" in text
+    assert "Recheck CI gate" in text
+    assert '"signal": "wait_ended"' in text
+    assert '"wait_id": "w-build"' in text
+    assert "Wait for build" in text
+
+    labels = harness.store.get_conversation(parent.id).labels
+    assert labels[CHECKIN_LAST_LABEL] == str(delivered_at)
+    assert not any("urgent" in key for key in labels)
+    assert cooldown_open(harness.store.get_conversation(parent.id), 900, delivered_at + 900)
+    assert not cooldown_open(harness.store.get_conversation(parent.id), 3600, delivered_at + 900)
+    wait_labels = harness.store.get_conversation(wait_child.id).labels
+    wait_state = decode_wait_state(wait_labels)
+    assert wait_state is not None
+    assert wait_state.noticed_signal == "wait_ended"
+    assert wait_state.noticed_count == 1
+    assert idle_child.id != wait_child.id
+
+
+async def test_user_turn_during_grace_clears_wait_silently(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(child, spec, now=harness.now, status="ended", since=harness.now - 10),
+    )
+    await harness.sweeper._tick()
+    assert harness.calls == []
+
+    _append_marker(harness, child, "user-turn")
+    moved = harness.store.get_conversation(child.id)
+    assert moved is not None and moved.next_position != child.next_position
+    await harness.sweeper._tick()
+
+    labels = harness.store.get_conversation(child.id).labels
+    assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in labels)
+    assert harness.calls == []
+
+
+async def test_failed_wait_obeys_sixty_second_grace(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(
+            child,
+            spec,
+            now=harness.now,
+            status="failed",
+            since=harness.now - 59,
+        ),
+    )
+    await harness.sweeper._tick()
+    assert harness.calls == []
+
+    harness.now += 2
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert '"signal": "wait_failed"' in harness.calls[0][1]
+
+
+async def test_overdue_wait_has_zero_grace(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child, deadline_at=harness.now - 1)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(child, spec, now=harness.now, checked_at=harness.now),
+    )
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert '"signal": "wait_overdue"' in harness.calls[0][1]
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.status == "overdue"
+
+
+async def test_probe_error_notifies_on_third_failure(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(child, spec, now=harness.now),
+    )
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        return [
+            HostWaitProbeOutcome(
+                wait_id=request.wait_id,
+                status="probe_error",
+                detail="host_probe_failed",
+            )
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    for _ in range(3):
+        await harness.sweeper._tick()
+        harness.now += 121
+    assert len(harness.calls) == 1
+    assert '"signal": "wait_probe_error"' in harness.calls[0][1]
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None
+    assert state.error_count == 3
+    assert state.noticed_signal == "wait_probe_error"
+
+
+async def test_unsupported_wait_recovers_when_host_regains_capability(
+    harness: _Harness,
+) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    host_id = "10000000000000000000000000000001"
+    child = _append_marker(harness, _wait_child(harness, parent, host_id=host_id))
+    spec = _wait_spec(child, host_id=host_id)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(child, spec, now=harness.now),
+    )
+    capability = {"supported": False}
+    registry = SimpleNamespace(
+        host_supports_wait_probe=lambda _host, workspace_id=None: capability["supported"]
+    )
+    harness.sweeper._host_registry = registry
+    probe_calls: list[list[str]] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        probe_calls.append([request.wait_id for request in requests])
+        return [
+            HostWaitProbeOutcome(wait_id=request.wait_id, status="waiting", detail="process_alive")
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    assert probe_calls == []
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.status == "unsupported"
+
+    capability["supported"] = True
+    harness.now += 1
+    await harness.sweeper._tick()
+    assert probe_calls == [["wait-1"]]
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.status == "waiting"
+
+
+@pytest.mark.parametrize("outcome", ["deferred", "rejected"])
+async def test_wait_reservations_refund_on_non_delivery(harness: _Harness, outcome: str) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(
+            child,
+            spec,
+            now=harness.now,
+            status="ended",
+            since=harness.now - 200,
+            checked_at=harness.now - 200,
+        ),
+    )
+    original = harness.store.get_conversation(child.id).labels[WAIT_STATE_KEY]
+    harness.outcome = outcome  # type: ignore[assignment]
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    labels = harness.store.get_conversation(child.id).labels
+    assert labels[WAIT_STATE_KEY] == original
+    parent_labels = harness.store.get_conversation(parent.id).labels
+    assert CHECKIN_LAST_LABEL not in parent_labels
+
+
+async def test_server_wait_sources_read_only_hydrated_fields(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100000
+
+    def conv(**fields: Any) -> Any:
+        base: dict[str, Any] = {
+            "background_work_running": False,
+            "task_board_shell_count": 0,
+            "task_board_liveness": None,
+            "labels": {},
+        }
+        base.update(fields)
+        return SimpleNamespace(**base)
+
+    cases = [
+        (conv(task_board_liveness=Liveness(state="background")), "background_shell"),
+        (
+            conv(task_board_liveness=Liveness(state="children", child_idle_until=now + 60)),
+            "active_subagents",
+        ),
+        (conv(task_board_liveness=Liveness(state="idle", next_wake_at=now + 60)), "timer"),
+        (conv(task_board_liveness=Liveness(state="inbox")), "pending_card"),
+        (conv(task_board_liveness=Liveness(state="parent_wait")), "pending_card"),
+        (conv(task_board_liveness=Liveness(state="running")), None),
+        (conv(background_work_running=True), "background_shell"),
+        (conv(task_board_shell_count=2), "background_shell"),
+        (conv(labels={WAIT_SPEC_KEY: "{}"}), None),
+    ]
+    for subject, expected in cases:
+        assert _server_wait_source(subject, now) == expected
+    assert _has_server_wait_hint(conv()) is False
+    assert _has_server_wait_hint(conv(background_work_running=True)) is True
+    assert _has_server_wait_hint(conv(task_board_shell_count=1)) is True
+    assert _has_server_wait_hint(conv(labels={WAIT_SPEC_KEY: "{}"})) is True
+
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    event.listen(harness.store._conv_engine, "before_cursor_execute", record)
+    try:
+        for subject, _expected in cases:
+            _has_server_wait_hint(subject)
+            _server_wait_source(subject, now)
+    finally:
+        event.remove(harness.store._conv_engine, "before_cursor_execute", record)
+    assert statements == []
+
+    # A tick over children that declare no wait must not run wait reconciliation
+    # or owner resolution at all: compare full unfiltered SQL counts against
+    # adding a single declared wait.
+    harness.settings(
+        enabled=True,
+        idleThresholdSeconds=3600,
+        minGapSeconds=3600,
+        mergeWindowSeconds=0,
+        repeatSeconds=0,
+        freezeDefault={"enabled": False},
+    )
+    parent = harness.store.create_conversation(title="mother")
+    harness.store.set_labels(parent.id, {CHECKIN_LAST_LABEL: str(harness.now - 10)})
+    harness.owned.add(parent.id)
+    idle_worker = harness.child(parent=parent, title="idle-worker")
+    harness.store.set_labels(idle_worker.id, {RUNNING_SINCE_LABEL_KEY: str(harness.now)})
+    wait_calls: list[str] = []
+
+    def reconcile(*_args: Any, **_kwargs: Any) -> Any:
+        wait_calls.append("reconcile")
+        return [], []
+
+    async def probe_waits(*_args: Any, **_kwargs: Any) -> None:
+        wait_calls.append("probe")
+
+    def owner(*_args: Any, **_kwargs: Any) -> str:
+        wait_calls.append("owner")
+        return "local"
+
+    monkeypatch.setattr(harness.sweeper, "_reconcile_waits", reconcile)
+    monkeypatch.setattr(harness.sweeper, "_probe_waits", probe_waits)
+    monkeypatch.setattr(child_idle_module, "collab_owner_for", owner)
+    statements.clear()
+    event.listen(harness.store._conv_engine, "before_cursor_execute", record)
+    try:
+        await harness.sweeper._tick()
+    finally:
+        event.remove(harness.store._conv_engine, "before_cursor_execute", record)
+    no_wait_statements = list(statements)
+    assert no_wait_statements
+    assert wait_calls == []
+
+    monkeypatch.undo()
+    wait_worker = _wait_child(harness, parent, title="wait-worker")
+    harness.store.set_session_live_status(wait_worker.id, "waiting")
+    _set_wait(harness, wait_worker, _wait_spec(wait_worker, wait_id="w-sql", kind="manual"))
+    statements.clear()
+    event.listen(harness.store._conv_engine, "before_cursor_execute", record)
+    try:
+        await harness.sweeper._tick()
+    finally:
+        event.remove(harness.store._conv_engine, "before_cursor_execute", record)
+    with_wait_statements = list(statements)
+    assert len(no_wait_statements) < len(with_wait_statements)
+    no_wait_conv_selects = sum("FROM conversations" in s for s in no_wait_statements)
+    with_wait_conv_selects = sum("FROM conversations" in s for s in with_wait_statements)
+    assert no_wait_conv_selects < with_wait_conv_selects
+
+
+async def test_offline_runner_outranks_background_server_wait(harness: _Harness) -> None:
+    harness.settings(
+        enabled=True,
+        minGapSeconds=0,
+        repeatSeconds=0,
+        freezeDefault={"enabled": False},
+    )
+    child = harness.child()
+    harness.store.set_background_work_running(child.id, True)
+    child = harness.store.get_conversation(child.id)
+    assert child is not None
+    settings = read_child_idle_settings(harness.prefs, "local")
+    row = harness.sweeper._freeze_for(child, settings, {})
+    assert row.enabled is False
+    harness.sweeper._liveness_lookup = lambda ids: {
+        sid: SimpleNamespace(runner_online=False) for sid in ids
+    }
+    assert harness.sweeper._signal(child, settings, row) == "runner_offline"
+    harness.sweeper._liveness_lookup = lambda ids: {
+        sid: SimpleNamespace(runner_online=True) for sid in ids
+    }
+    assert harness.sweeper._signal(child, settings, row) == "server_waiting"
+
+
+async def test_wait_probe_batches_are_bounded_per_host(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    host_id = "10000000000000000000000000000002"
+    wait_ids: set[str] = set()
+    for index in range(10):
+        child = _wait_child(
+            harness,
+            parent,
+            host_id=host_id,
+            runner_id=f"runner-{index % 4}",
+            title=f"cmd-{index}",
+        )
+        child = _append_marker(harness, child)
+        spec = _wait_spec(child, wait_id=f"cmd-{index}", kind="command", host_id=host_id)
+        _set_wait(harness, child, spec)
+        wait_ids.add(spec.id)
+    for index in range(10):
+        child = _wait_child(
+            harness,
+            parent,
+            host_id=host_id,
+            runner_id=f"runner-{index % 4}",
+            title=f"file-{index}",
+        )
+        child = _append_marker(harness, child)
+        spec = _wait_spec(child, wait_id=f"file-{index}", kind="file", host_id=host_id)
+        _set_wait(harness, child, spec)
+        wait_ids.add(spec.id)
+    harness.sweeper._host_registry = SimpleNamespace(
+        host_supports_wait_probe=lambda _host, workspace_id=None: True
+    )
+    batches: list[list[Any]] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        batches.append(list(requests))
+        return [
+            HostWaitProbeOutcome(wait_id=request.wait_id, status="waiting", detail="waiting")
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    first_requests = [request for batch in batches for request in batch]
+    first = {request.wait_id for request in first_requests}
+    assert 0 < len(first_requests) <= WAIT_PROBE_MAX_BATCH
+    assert sum(item.spec.kind == "command" for item in first_requests) <= (
+        WAIT_PROBE_MAX_COMMAND_BATCH
+    )
+
+    served = len(batches)
+    await harness.sweeper._tick()
+    second_requests = [request for batch in batches[served:] for request in batch]
+    second = {request.wait_id for request in second_requests}
+    assert second
+    assert len(second_requests) <= WAIT_PROBE_MAX_BATCH
+    assert sum(item.spec.kind == "command" for item in second_requests) <= (
+        WAIT_PROBE_MAX_COMMAND_BATCH
+    )
+    # Rotation compares declared wait ids: a served wait never repeats while
+    # unserved ones move to the front of the next tick.
+    assert first.isdisjoint(second)
+    assert first | second == wait_ids
+
+
+async def test_wait_probe_batches_are_shared_across_parents(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0)
+    host_id = "10000000000000000000000000000003"
+    parents = [_wait_parent(harness), _wait_parent(harness)]
+    ids_by_parent: dict[str, set[str]] = {}
+    for parent_index, parent in enumerate(parents):
+        ids: set[str] = set()
+        for kind in ("command", "file"):
+            for index in range(10):
+                wait_id = f"p{parent_index}-{kind}-{index}"
+                child = _wait_child(
+                    harness,
+                    parent,
+                    host_id=host_id,
+                    runner_id=f"runner-{(parent_index * 3 + index) % 5}",
+                    title=wait_id,
+                )
+                child = _append_marker(harness, child)
+                spec = _wait_spec(child, wait_id=wait_id, kind=kind, host_id=host_id)
+                _set_wait(harness, child, spec)
+                ids.add(wait_id)
+        ids_by_parent[parent.id] = ids
+    harness.sweeper._host_registry = SimpleNamespace(
+        host_supports_wait_probe=lambda _host, workspace_id=None: True
+    )
+    batches: list[list[Any]] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        batches.append(list(requests))
+        return [
+            HostWaitProbeOutcome(wait_id=request.wait_id, status="waiting", detail="waiting")
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    first_requests = [request for batch in batches for request in batch]
+    assert len(first_requests) <= WAIT_PROBE_MAX_BATCH
+    assert sum(item.spec.kind == "command" for item in first_requests) <= (
+        WAIT_PROBE_MAX_COMMAND_BATCH
+    )
+    first = {request.wait_id for request in first_requests}
+
+    served = len(batches)
+    await harness.sweeper._tick()
+    second_requests = [request for batch in batches[served:] for request in batch]
+    assert len(second_requests) <= WAIT_PROBE_MAX_BATCH
+    assert sum(item.spec.kind == "command" for item in second_requests) <= (
+        WAIT_PROBE_MAX_COMMAND_BATCH
+    )
+    second = {request.wait_id for request in second_requests}
+    assert first.isdisjoint(second)
+    covered = first | second
+    all_ids = {wait_id for ids in ids_by_parent.values() for wait_id in ids}
+    assert covered <= all_ids
+    # The host budget is shared across parents, so both make progress.
+    for ids in ids_by_parent.values():
+        assert covered & ids
+
+
+async def test_command_probe_interval_backs_off_to_the_cap(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child, wait_id="cmd-slow", kind="command")
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(child, spec, now=harness.now, checked_at=harness.now - 120),
+    )
+    probe_times: list[int] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        probe_times.append(harness.now)
+        return [
+            HostWaitProbeOutcome(
+                wait_id=request.wait_id,
+                status="waiting",
+                detail="process_alive",
+                duration_ms=2500,
+            )
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.backoff_exp == 1
+
+    timeline = (
+        (239, 1),
+        (1, 2),
+        (479, 2),
+        (1, 3),
+        (599, 3),
+        (1, 3),
+        (599, 3),
+        (1, 3),
+    )
+    for advance, expected in timeline:
+        harness.now += advance
+        await harness.sweeper._tick()
+        state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+        assert state is not None
+        assert state.backoff_exp == expected
+    assert probe_times == [100000, 100240, 100720, 101320, 101920]
+
+
+async def test_stale_wait_probe_never_wipes_a_replacement_wait(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec_a = _wait_spec(child, wait_id="wait-a")
+    child = _set_wait(
+        harness,
+        child,
+        spec_a,
+        _wait_state(child, spec_a, now=harness.now),
+    )
+    _waits, probes = await asyncio.to_thread(
+        harness.sweeper._reconcile_waits, [child], parent.id, harness.now
+    )
+    assert [item.spec.id for item in probes] == ["wait-a"]
+    stale_item = probes[0]
+
+    spec_b = _wait_spec(child, wait_id="wait-b")
+    _set_wait(
+        harness,
+        child,
+        spec_b,
+        _wait_state(child, spec_b, now=harness.now + 5, checked_at=harness.now + 5),
+    )
+    await harness.sweeper._apply_wait_outcome(
+        stale_item,
+        HostWaitProbeOutcome(wait_id="wait-a", status="ended", detail="process_exited"),
+        parent.id,
+    )
+    labels = harness.store.get_conversation(child.id).labels
+    replacement = decode_wait_spec(labels)
+    assert replacement is not None and replacement.id == "wait-b"
+    replacement_state = decode_wait_state(labels)
+    assert replacement_state is not None
+    assert replacement_state.id == "wait-b"
+    assert replacement_state.status == "waiting"
+    assert harness.calls == []
+
+
+async def test_ended_wait_stays_frozen_when_host_disconnects(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    host_id = "10000000000000000000000000000004"
+    child = _append_marker(harness, _wait_child(harness, parent, host_id=host_id))
+    spec = _wait_spec(child, host_id=host_id)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(
+            child,
+            spec,
+            now=harness.now - 10,
+            status="ended",
+            since=harness.now - 10,
+            checked_at=harness.now - 10,
+        ),
+    )
+    harness.sweeper._host_registry = SimpleNamespace(
+        get=lambda _host, workspace_id=None: None,
+        host_supports_wait_probe=lambda _host, workspace_id=None: False,
+    )
+    await harness.sweeper._tick()
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.status == "ended"
+    assert harness.calls == []
+
+
+async def test_cross_replica_wait_reports_probe_error_not_unsupported(
+    harness: _Harness,
+) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    host_id = "10000000000000000000000000000005"
+    child = _append_marker(harness, _wait_child(harness, parent, host_id=host_id))
+    spec = _wait_spec(child, host_id=host_id)
+    child = _set_wait(harness, child, spec, _wait_state(child, spec, now=harness.now))
+    harness.sweeper._host_registry = SimpleNamespace(
+        get=lambda _host, workspace_id=None: None,
+        host_supports_wait_probe=lambda _host, workspace_id=None: False,
+    )
+    probe_hosts: list[str | None] = []
+
+    async def probe(requests: Any, **kwargs: Any) -> list[HostWaitProbeOutcome]:
+        probe_hosts.append(kwargs.get("host_id"))
+        return [
+            HostWaitProbeOutcome(
+                wait_id=request.wait_id,
+                status="probe_error",
+                detail="host on another replica",
+            )
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    assert probe_hosts == [host_id]
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None
+    assert state.status == "probe_error"
+    assert state.detail == "host on another replica"
+    assert harness.calls == []
+
+
+@pytest.mark.parametrize("gate", ["disabled", "card"])
+async def test_wait_delivery_respects_settings_and_open_cards(
+    harness: _Harness, gate: str
+) -> None:
+    harness.settings(
+        enabled=gate != "disabled",
+        minGapSeconds=0,
+        mergeWindowSeconds=1800,
+        repeatSeconds=0,
+    )
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    child = _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(
+            child,
+            spec,
+            now=harness.now - 200,
+            status="ended",
+            since=harness.now - 200,
+            checked_at=harness.now - 200,
+        ),
+    )
+    if gate == "card":
+        pending_elicitations.record_publish(
+            child.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "wait-card",
+                "params": {"async_kind": "question"},
+            },
+        )
+    await harness.sweeper._tick()
+    assert harness.calls == []
+
+    if gate == "disabled":
+        harness.settings(enabled=True)
+    else:
+        pending_elicitations.resolve(child.id, "wait-card")
+    harness.now += 1
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert '"signal": "wait_ended"' in harness.calls[0][1]
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.noticed_signal == "wait_ended"
+
+
+async def test_probe_errors_back_off_then_freeze_probing(harness: _Harness) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    child = _set_wait(harness, child, spec, _wait_state(child, spec, now=harness.now))
+    probe_calls: list[list[str]] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        probe_calls.append([request.wait_id for request in requests])
+        return [
+            HostWaitProbeOutcome(
+                wait_id=request.wait_id,
+                status="probe_error",
+                detail="host_probe_failed",
+            )
+            for request in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    for expected in (1, 2, 3):
+        await harness.sweeper._tick()
+        state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+        assert state is not None
+        assert state.error_count == expected
+        # Errors 1-2 back off exponentially before the third freezes probing.
+        assert state.backoff_exp == expected
+        harness.now += 121
+    assert len(harness.calls) == 1
+    assert '"signal": "wait_probe_error"' in harness.calls[0][1]
+
+    for _ in range(2):
+        await harness.sweeper._tick()
+        harness.now += 121
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None
+    assert state.error_count == 3
+    assert state.backoff_exp == 3
+    assert len(probe_calls) == 3
+
+
+async def test_multi_workspace_sweep_processes_scoped_wait(harness: _Harness) -> None:
+    from omnigent.db.db_models import current_workspace_id
+
+    registry_workspaces: list[int | None] = []
+    probe_workspaces: list[int] = []
+
+    class _ScopedRegistry:
+        def host_supports_wait_probe(self, host_id: str, workspace_id: int | None = None) -> bool:
+            registry_workspaces.append(workspace_id)
+            return host_id == "10000000000000000000000000000006" and workspace_id == 2
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        probe_workspaces.append(current_workspace_id())
+        return [
+            HostWaitProbeOutcome(wait_id=request.wait_id, status="ended", detail="process_exited")
+            for request in requests
+        ]
+
+    harness.sweeper._host_registry = _ScopedRegistry()  # type: ignore[assignment]
+    harness.sweeper._wait_probe_fn = probe
+
+    with workspace_scope(2):
+        harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+        parent = harness.store.create_conversation(title="workspace-two")
+        harness.owned.add(parent.id)
+        child = _append_marker(
+            harness, _wait_child(harness, parent, host_id="10000000000000000000000000000006")
+        )
+        spec = _wait_spec(child, wait_id="w-ws2", host_id="10000000000000000000000000000006")
+        child = _set_wait(
+            harness,
+            child,
+            spec,
+            _wait_state(
+                child,
+                spec,
+                now=harness.now,
+                status="waiting",
+                since=harness.now - 200,
+                checked_at=harness.now - 200,
+            ),
+        )
+    # Tick probes the active wait inside workspace 2, then waits through grace.
+    await harness.sweeper._tick()
+    assert 2 in registry_workspaces
+    assert probe_workspaces == [2]
+    assert harness.calls == []
+
+    harness.now += 181
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert harness.calls[0][0] == parent.id
+    assert '"signal": "wait_ended"' in harness.calls[0][1]
+    with workspace_scope(2):
+        labels = harness.store.get_conversation(child.id).labels
+        parent_labels = harness.store.get_conversation(parent.id).labels
+    state = decode_wait_state(labels)
+    assert state is not None and state.noticed_signal == "wait_ended"
+    assert parent_labels[CHECKIN_LAST_LABEL] == str(harness.now)
+
+
+async def test_tick_deadline_is_shared_across_workspaces(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock_now = [100.0]
+    monkeypatch.setattr(child_idle_module.time, "monotonic", lambda: clock_now[0])
+    harness.sweeper._wait_tick_probe_budget_s = 10.0
+    probed: list[tuple[int, str]] = []
+
+    from omnigent.db.db_models import current_workspace_id
+
+    for ws_id in (1, 2):
+        with workspace_scope(ws_id):
+            harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0)
+            parent = harness.store.create_conversation(title=f"mother-{ws_id}")
+            harness.owned.add(parent.id)
+            child = _append_marker(harness, _wait_child(harness, parent))
+            spec = _wait_spec(child, wait_id=f"w-ws{ws_id}")
+            _set_wait(
+                harness,
+                child,
+                spec,
+                _wait_state(child, spec, now=harness.now, checked_at=harness.now - 200),
+            )
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        ws_id = current_workspace_id()
+        probed.extend((ws_id, r.wait_id) for r in requests)
+        # Exhaust the shared 10 s tick deadline inside the first workspace's batch.
+        clock_now[0] += 15.0
+        return [
+            HostWaitProbeOutcome(wait_id=r.wait_id, status="waiting", detail="process_alive")
+            for r in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    await harness.sweeper._tick()
+    assert len(probed) == 1
+    assert probed[0][0] == 1
+
+
+async def test_routing_errors_do_not_freeze_and_recover_when_host_returns(
+    harness: _Harness,
+) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    host_id = "10000000000000000000000000000007"
+    child = _append_marker(harness, _wait_child(harness, parent, host_id=host_id))
+    spec = _wait_spec(child, wait_id="w-route", host_id=host_id)
+    child = _set_wait(harness, child, spec, _wait_state(child, spec, now=harness.now))
+    harness.sweeper._host_registry = SimpleNamespace(get=lambda _host, workspace_id=None: None)
+    responses: list[tuple[str, str]] = [
+        ("probe_error", "host_offline"),
+        ("probe_error", "host on another replica"),
+        ("probe_error", "host_offline"),
+        ("probe_error", "host_not_found"),
+        ("ended", "process_exited"),
+    ]
+    probe_calls: list[str] = []
+
+    async def probe(requests: Any, **_kwargs: Any) -> list[HostWaitProbeOutcome]:
+        status, detail = responses.pop(0)
+        probe_calls.append(detail)
+        return [
+            HostWaitProbeOutcome(wait_id=r.wait_id, status=status, detail=detail)  # type: ignore[arg-type]
+            for r in requests
+        ]
+
+    harness.sweeper._wait_probe_fn = probe
+    for step_advance in (121, 121, 121, 121):
+        harness.now += step_advance
+        await harness.sweeper._tick()
+    # At error_count == 3 a routing failure is still eligible for recovery, not frozen.
+    assert len(probe_calls) == 4
+    harness.now += 121
+    await harness.sweeper._tick()
+    assert len(probe_calls) == 5
+    state = decode_wait_state(harness.store.get_conversation(child.id).labels)
+    assert state is not None and state.status == "ended"
+    harness.now += 181
+    await harness.sweeper._tick()
+    assert any('"signal": "wait_ended"' in text for _, text in harness.calls)
+
+
+async def test_pre_delivery_fence_and_gate_recheck_drops_stale_and_preserves_valid_waits(
+    harness: _Harness,
+) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+
+    async def run_with_mutation(
+        mode: str,
+    ) -> tuple[Conversation, Conversation, Conversation | None, str | None, list[str]]:
+        local_parent = _wait_parent(harness)
+        delivered: list[str] = []
+        rendered: list[str | None] = []
+        c1 = _append_marker(harness, _wait_child(harness, local_parent, title=f"w1-{mode}"))
+        s1 = _wait_spec(c1, wait_id=f"w1-{mode}")
+        c1 = _set_wait(
+            harness,
+            c1,
+            s1,
+            _wait_state(c1, s1, now=harness.now, status="ended", since=harness.now - 200),
+        )
+        c2: Conversation | None = None
+        if mode == "mixed":
+            c2 = _append_marker(harness, _wait_child(harness, local_parent, title="w2-mixed"))
+            s2 = _wait_spec(c2, wait_id="w2-mixed")
+            c2 = _set_wait(
+                harness,
+                c2,
+                s2,
+                _wait_state(c2, s2, now=harness.now, status="ended", since=harness.now - 200),
+            )
+
+        async def post_checkin(_pid: str, render_text: Any, _claim: str) -> NoticeOutcome:
+            if mode == "clear":
+                harness.store.mutate_label_group(
+                    c1.id,
+                    WAIT_LABEL_PREFIX,
+                    lambda cur: LabelGroupChange(
+                        {}, {k for k in cur if k.startswith(WAIT_LABEL_PREFIX)}
+                    ),
+                )
+            elif mode == "replace":
+                replacement = _wait_spec(c1, wait_id="w-new")
+                harness.store.arm_wait_labels(
+                    c1.id,
+                    encode_wait_spec_labels(replacement)
+                    | {WAIT_META_KEY: encode_wait_meta(replacement)},
+                    expected_cancel_gen=c1.cancel_generation,
+                    expected_archive_rev=c1.archive_revision,
+                )
+            elif mode == "card":
+                pending_elicitations.record_publish(
+                    c1.id,
+                    {
+                        "type": "response.elicitation_request",
+                        "elicitation_id": "midflight-card",
+                        "params": {"message": "Decision"},
+                    },
+                )
+            elif mode == "disabled":
+                harness.settings(
+                    enabled=False, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0
+                )
+            elif mode == "mixed" and c2 is not None:
+                replacement = _wait_spec(c2, wait_id="w2-replacement")
+                harness.store.arm_wait_labels(
+                    c2.id,
+                    encode_wait_spec_labels(replacement)
+                    | {WAIT_META_KEY: encode_wait_meta(replacement)},
+                    expected_cancel_gen=c2.cancel_generation,
+                    expected_archive_rev=c2.archive_revision,
+                )
+            text = await render_text("local")
+            rendered.append(text)
+            if text is None:
+                return "deferred"
+            delivered.append(text)
+            return "accepted"
+
+        sweeper = ChildIdleSweeper(
+            conversation_store=harness.store,
+            permission_store=None,
+            owns_parent=lambda conv: conv.id == local_parent.id,
+            post_notice=harness.post,
+            post_checkin=post_checkin,
+            clock=lambda: harness.now,
+        )
+        sweeper._app = harness.sweeper._app
+        try:
+            await sweeper._tick()
+        finally:
+            pending_elicitations.reset_for_tests()
+            harness.settings(
+                enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0
+            )
+        return local_parent, c1, c2, (rendered[0] if rendered else None), delivered
+
+    # Clear, replace, card, and disabled each abort delivery cleanly without stale wake.
+    for mode in ("clear", "replace", "card", "disabled"):
+        local_parent, c1, _c2, text, sent = await run_with_mutation(mode)
+        assert text is None, mode
+        assert sent == [], mode
+        assert CHECKIN_LAST_LABEL not in harness.store.get_conversation(local_parent.id).labels
+        if mode in ("card", "disabled"):
+            refunded = decode_wait_state(harness.store.get_conversation(c1.id).labels)
+            assert refunded is not None and refunded.noticed_count == 0
+
+    # Mixed: valid wait survives while replaced wait is excluded and its new spec stays intact.
+    _local_parent, _c1, c2, text, sent = await run_with_mutation("mixed")
+    assert text is not None and len(sent) == 1
+    assert "w1-mixed" in text
+    assert "w2-mixed" not in text
+    assert c2 is not None
+    kept_spec = decode_wait_spec(harness.store.get_conversation(c2.id).labels)
+    assert kept_spec is not None and kept_spec.id == "w2-replacement"
+
+
+async def test_unreadable_child_card_index_blocks_wait_delivery(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.settings(enabled=True, minGapSeconds=0, mergeWindowSeconds=1800, repeatSeconds=0)
+    parent = _wait_parent(harness)
+    child = _append_marker(harness, _wait_child(harness, parent))
+    spec = _wait_spec(child)
+    _set_wait(
+        harness,
+        child,
+        spec,
+        _wait_state(child, spec, now=harness.now, status="ended", since=harness.now - 200),
+    )
+
+    def broken_snapshot(_session_id: str) -> Any:
+        raise RuntimeError("card index corrupt")
+
+    monkeypatch.setattr(child_idle_module, "snapshot_for", broken_snapshot)
+    await harness.sweeper._tick()
+    assert harness.calls == []

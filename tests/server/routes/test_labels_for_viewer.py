@@ -13,10 +13,14 @@ artifact capability URLs, so a viewer holding it could forge links.
 
 from __future__ import annotations
 
+from omnigent.entities import Conversation
 from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
+from omnigent.server.routes._sessions.helpers import _child_session_summary_from_conversation
 from omnigent.server.routes._sessions.orchestration import _labels_for_viewer
+from omnigent.session_wait import WAIT_META_KEY, WAIT_SPEC_KEY, WAIT_STATE_KEY
 from omnigent.stores.conversation_store import (
     ARTIFACT_LINK_KEY_LABEL,
+    drop_server_secret_labels,
     muted_label_key,
     pinned_label_key,
 )
@@ -75,3 +79,66 @@ def test_collapses_the_mute_family_to_the_viewers_own_mute() -> None:
     assert _labels_for_viewer(labels, "alice@example.com") == {}
     labels[muted_label_key("alice@example.com")] = "1"
     assert _labels_for_viewer(labels, "alice@example.com") == {"omnigent.muted": "1"}
+
+
+def test_drops_executable_wait_specs_but_keeps_display_metadata_and_state() -> None:
+    """A viewer sees the wait's metadata/state for display, never the spec.
+
+    ``WAIT_SPEC_KEY`` (and its chunked ``WAIT_SPEC_KEY.N`` siblings) names a
+    probed process/file/command, so presenting it would leak an executable
+    record and let a copied snapshot re-seed a wait. The display metadata and
+    the state record are inert and stay.
+    """
+    labels = {
+        WAIT_SPEC_KEY: '{"kind":"process","pid":1}',
+        f"{WAIT_SPEC_KEY}.0": "first chunk",
+        f"{WAIT_SPEC_KEY}.1": "second chunk",
+        WAIT_META_KEY: '{"label":"waiting on build"}',
+        WAIT_STATE_KEY: '{"status":"waiting"}',
+        "kept": "yes",
+    }
+    viewer = _labels_for_viewer(labels, None)
+
+    assert WAIT_SPEC_KEY not in viewer
+    assert not any(k.startswith(f"{WAIT_SPEC_KEY}.") for k in viewer)
+    assert viewer[WAIT_META_KEY] == '{"label":"waiting on build"}'
+    assert viewer[WAIT_STATE_KEY] == '{"status":"waiting"}'
+    assert viewer["kept"] == "yes"
+
+
+def test_drop_server_secret_labels_always_strips_wait_specs() -> None:
+    """The shared boundary helper strips specs so every caller inherits the rule."""
+    labels = {
+        WAIT_SPEC_KEY: '{"kind":"command"}',
+        f"{WAIT_SPEC_KEY}.0": "first chunk",
+        WAIT_META_KEY: "meta",
+        WAIT_STATE_KEY: "state",
+        ARTIFACT_LINK_KEY_LABEL: "signing-secret",
+        "kept": "yes",
+    }
+    assert drop_server_secret_labels(labels) == {
+        WAIT_META_KEY: "meta",
+        WAIT_STATE_KEY: "state",
+        "kept": "yes",
+    }
+
+
+def test_child_session_summary_never_exposes_wait_specs() -> None:
+    """The child rail's summary is built from the shared boundary helper."""
+    conv = Conversation(
+        id="conv_child1",
+        created_at=1,
+        updated_at=2,
+        root_conversation_id="conv_child1",
+        labels={
+            WAIT_SPEC_KEY: '{"kind":"process","pid":1}',
+            f"{WAIT_SPEC_KEY}.0": "first chunk",
+            WAIT_META_KEY: "meta",
+            WAIT_STATE_KEY: "state",
+        },
+    )
+    summary = _child_session_summary_from_conversation(conv, "conv_parent", None)
+    assert WAIT_SPEC_KEY not in summary.labels
+    assert not any(key.startswith(f"{WAIT_SPEC_KEY}.") for key in summary.labels)
+    assert summary.labels[WAIT_META_KEY] == "meta"
+    assert summary.labels[WAIT_STATE_KEY] == "state"

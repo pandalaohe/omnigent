@@ -1063,12 +1063,24 @@ class ColdArchive:
         )
 
         # Read referenced blobs outside the DB transaction.
+        disc_ev_keys = {
+            str(row["full_artifact_key"])
+            for row in raw_rows_by_table.get("discussion_evidence", ())
+            if row.get("full_artifact_key") and row.get("artifact_state") == 2
+        }
+        disc_contrib_keys = {
+            str(row["text_artifact_key"])
+            for row in raw_rows_by_table.get("discussion_contributions", ())
+            if row.get("text_artifact_key") and row.get("artifact_state") == 2
+        }
         blob_keys = sorted(
             {
                 str(row.get("blob_key") or row.get("id"))
                 for row in raw_rows_by_table.get("files", ())
                 if row.get("blob_key") or row.get("id")
             }
+            | disc_ev_keys
+            | disc_contrib_keys
         )
         blobs: list[tuple[str, bytes | None]] = []
         for key in blob_keys:
@@ -2007,6 +2019,19 @@ class ColdArchive:
                     if (row.get("blob_key") or row.get("id"))
                     and self._row_belongs_to_restore_plan("files", row, supplied_for_rec)
                 }
+                for tbl_name, key_field in (
+                    ("discussion_evidence", "full_artifact_key"),
+                    ("discussion_contributions", "text_artifact_key"),
+                ):
+                    for row in typed_rows.get(tbl_name, ()):
+                        key_val = row.get(key_field)
+                        if (
+                            isinstance(key_val, str)
+                            and key_val
+                            and int(row.get("artifact_state") or 0) == 2
+                            and self._row_belongs_to_restore_plan(tbl_name, row, supplied_for_rec)
+                        ):
+                            needed_blob_keys.add(key_val)
                 for key in sorted(needed_blob_keys):
                     blob_bytes = blobs.get(key)
                     if blob_bytes is None:

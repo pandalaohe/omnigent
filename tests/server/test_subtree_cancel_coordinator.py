@@ -33,6 +33,12 @@ from omnigent.server.routes._sessions.common import _SUBAGENT_TERMINAL_STATUS_LA
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.session_collab import AGENT_SESSION_HEADER
 from omnigent.server.subtree_cancel import SubtreeCancelCoordinator
+from omnigent.session_wait import (
+    WAIT_LABEL_PREFIX,
+    WAIT_META_KEY,
+    WAIT_SPEC_KEY,
+    WAIT_STATE_KEY,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -359,6 +365,10 @@ async def test_f7_4_step3_cleanups_and_step5_target_settlement(db_uri: str) -> N
             "omnigent.last_task_error_message": "429",
             CHILD_RESUME_LABEL: "1",
             f"{CHECKIN_LABEL_PREFIX}{FOLLOWUP_PREFIX}f1": "check me",
+            WAIT_SPEC_KEY: '{"kind":"file","path":"/tmp/ready"}',
+            f"{WAIT_SPEC_KEY}.0": "spec chunk",
+            WAIT_META_KEY: '{"label":"waiting"}',
+            WAIT_STATE_KEY: '{"status":"waiting"}',
         },
     )
     assert conv_store.set_runner_id(root.id, "r1")
@@ -507,6 +517,8 @@ async def test_f7_4_step3_cleanups_and_step5_target_settlement(db_uri: str) -> N
     assert child_after.labels.get(_SUBAGENT_TERMINAL_STATUS_LABEL_KEY) == "stopped"
     assert "omnigent.last_task_error_code" not in child_after.labels
     assert "omnigent.last_task_error_message" not in child_after.labels
+    # Step 3 drops every durable wait label so a cancelled target stops probing.
+    assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in child_after.labels)
 
     items = conv_store.list_items(child.id).data
     assert any(

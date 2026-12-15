@@ -96,7 +96,7 @@ from omnigent.stores.task_board_snapshots import (
     is_shadow,
     source_pin,
 )
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, parse_uuid, uuid_to_bytes
 
 _T = TypeVar("_T")
 
@@ -3492,11 +3492,12 @@ class TaskBoardStore:
 
         native_compat_project_ids = sorted(
             {
-                row.project_key
+                parsed
                 for row in rows
                 if row.source_id == NATIVE_SOURCE
                 and row.project_key
                 and "omnigent.ai:group" not in row.body
+                and (parsed := parse_uuid(row.project_key)) is not None
             }
         )
         native_project_names: dict[str, str] = {}
@@ -3528,8 +3529,9 @@ class TaskBoardStore:
                 and "omnigent.ai:group" not in item
             ):
                 compat_group: dict[str, str] = {"id": row.project_key}
-                if row.project_key in native_project_names:
-                    compat_group["name"] = native_project_names[row.project_key]
+                parsed_compat = parse_uuid(row.project_key)
+                if parsed_compat is not None and parsed_compat in native_project_names:
+                    compat_group["name"] = native_project_names[parsed_compat]
                 item["omnigent.ai:group"] = compat_group
                 # Preserve canonical empty series scope when compatibility group mirrors project.
                 item["omnigent.ai:groupId"] = row.group_id

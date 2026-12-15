@@ -374,3 +374,107 @@ def test_antigravity_clamp_fails_closed_for_unknown_and_omitted_model_and_honors
         )
         == "high"
     )
+
+
+def test_codex_persistent_effort_vocab_and_catalog_helpers() -> None:
+    """``persistent`` stays outside global ladders and matches only cataloged Codex models."""
+    from omnigent.calling_defaults import _catalog_efforts
+    from omnigent.server.routes._session_create_validation import validate_session_model_metadata
+    from omnigent.server.session_choice import Link
+    from omnigent.tools.builtins.session_open import SysSessionOpenTool
+    from omnigent.tools.builtins.spawn import SysSessionCreateTool, SysSessionSendTool
+    from omnigent.util.reasoning_effort import (
+        CODEX_NATIVE_EFFORTS,
+        CODEX_PERSISTENT_EFFORT,
+        EFFORT_VALUES,
+        PI_EFFORTS,
+        codex_model_supports_effort,
+        efforts_for_harness,
+        format_supported,
+        validate_effort_for_harness,
+    )
+
+    assert CODEX_PERSISTENT_EFFORT == "persistent"
+    assert CODEX_PERSISTENT_EFFORT not in EFFORT_VALUES
+    assert CODEX_PERSISTENT_EFFORT not in CODEX_NATIVE_EFFORTS
+    assert CODEX_PERSISTENT_EFFORT not in PI_EFFORTS
+    assert efforts_for_harness("codex-native") == CODEX_NATIVE_EFFORTS
+    assert efforts_for_harness("codex") == CODEX_NATIVE_EFFORTS
+    assert format_supported(["low", "persistent", "high"]) == "low, high, persistent"
+
+    catalog = [
+        {
+            "id": "gpt-6.3-astra",
+            "isDefault": True,
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "high"},
+                {"reasoningEffort": "ultra"},
+                {"reasoningEffort": "persistent"},
+            ],
+        },
+        {
+            "id": "gpt-6.2-astra",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "high"},
+                {"reasoningEffort": "xhigh"},
+            ],
+        },
+    ]
+    assert codex_model_supports_effort("gpt-6.3-astra", catalog, "persistent") is True
+    assert codex_model_supports_effort(None, catalog, "persistent") is True
+    assert codex_model_supports_effort("gpt-6.2-astra", catalog, "persistent") is False
+    assert codex_model_supports_effort("gpt-6.3-astra", [], "persistent") is False
+
+    # Calling defaults catalog extraction & writer never admit persistent (including acp:*).
+    from omnigent.calling_defaults import validate_project_calling_defaults
+
+    assert _catalog_efforts(catalog, "gpt-6.3-astra") == {"high", "ultra"}
+    with pytest.raises(Exception, match="calling defaults"):
+        validate_project_calling_defaults(
+            {"host1": {"harnesses": {"acp:cursor": {"effort": "persistent"}}}}
+        )
+
+    # Session choice links never accept persistent.
+    with pytest.raises(ValueError, match="session choice"):
+        Link(agent="codex", model="gpt-6.3-astra", effort="persistent")
+
+    # Harness-level validator only passes persistent when opted in for codex-native.
+    with pytest.raises(ValueError):
+        validate_effort_for_harness("persistent", "codex-native")
+    assert (
+        validate_effort_for_harness("persistent", "codex-native", allow_codex_persistent=True)
+        == "persistent"
+    )
+    for bad_harness in ("codex", "claude-native", "pi", "antigravity-native"):
+        with pytest.raises(ValueError):
+            validate_effort_for_harness("persistent", bad_harness, allow_codex_persistent=True)
+
+    # Metadata validation rejects persistent everywhere except explicit codex-native opt-in.
+    assert validate_session_model_metadata(
+        model_override="gpt-6.3-astra",
+        reasoning_effort="persistent",
+        harness="codex-native",
+        allow_codex_persistent=True,
+    ) == ("gpt-6.3-astra", "persistent")
+    for harness in ("codex-native", "codex", "claude-native", "acp:cursor"):
+        with pytest.raises(Exception, match="invalid reasoning_effort"):
+            validate_session_model_metadata(
+                model_override="gpt-6.3-astra",
+                reasoning_effort="persistent",
+                harness=harness,
+                allow_codex_persistent=False,
+            )
+    with pytest.raises(Exception, match="invalid reasoning_effort"):
+        validate_session_model_metadata(
+            model_override="gpt-6.3-astra",
+            reasoning_effort="persistent",
+            harness="codex",
+            allow_codex_persistent=True,
+        )
+
+    create_props = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+    send_args = SysSessionSendTool({}).get_schema()["function"]["parameters"]["properties"]["args"]
+    open_props = SysSessionOpenTool().get_schema()["function"]["parameters"]["properties"]
+    assert "persistent" in create_props["reasoning_effort"]["enum"]
+    assert "persistent" in send_args["anyOf"][1]["properties"]["reasoning_effort"]["enum"]
+    assert "persistent" in open_props["reasoning_effort"]["enum"]

@@ -197,6 +197,9 @@ def test_builtin_names_size_matches_registry() -> None:
                 "sys_mcp_service_test",
                 "sys_mcp_service_upsert",
                 "sys_mcp_service_delete",
+                # Discussion-mode reserved tools (turn-scoped by runner/tool_dispatch.py).
+                "sys_discussion_contribute",
+                "sys_discussion_moderate",
             }
             | ADVANCED_BROWSER_TOOL_NAMES
         )

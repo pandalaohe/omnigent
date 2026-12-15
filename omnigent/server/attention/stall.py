@@ -71,11 +71,12 @@ def _project_attention_settings(
     owner: str,
     project_id: str | None,
 ) -> ProjectAttentionSettings:
-    if not project_id or project_store is None:
+    normalized = parse_uuid(project_id) if project_id else None
+    if not normalized or project_store is None:
         return ProjectAttentionSettings()
-    project = project_store.get(project_id, user_id=owner)
+    project = project_store.get(normalized, user_id=owner)
     if project is None and owner == RESERVED_USER_LOCAL:
-        project = project_store.get(project_id, user_id=None)
+        project = project_store.get(normalized, user_id=None)
     if project is None:
         return ProjectAttentionSettings()
     raw = (project.config or {}).get("orchestration", {}).get("attention") or {}

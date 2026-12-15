@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from types import MappingProxyType
+from typing import Any
 
 from omnigent.llms.errors import PermanentLLMError
 
@@ -30,6 +31,10 @@ CODEX_EFFORTS = OPENAI_EFFORTS
 # and dispatch clamp incompatible pairs; accept the full vocabulary here so
 # supported ``max``/``ultra`` settings survive harness-level validation.
 CODEX_NATIVE_EFFORTS = EFFORT_VALUES
+# Codex CLI exposes ``persistent`` ("Keep working on long-running tasks")
+# only for selected models (e.g. gpt-6.3-astra) via ``codex-native``; never
+# expose it in ``EFFORT_VALUES``, presets, or non-``codex-native`` harnesses.
+CODEX_PERSISTENT_EFFORT = "persistent"
 OPENAI_AGENTS_EFFORTS = OPENAI_EFFORTS
 GEMINI_EFFORTS = frozenset({"low", "medium", "high"})
 # agy supports xhigh on Gemini 4 Neon / Hydrogen; clamp_antigravity_effort
@@ -153,9 +158,87 @@ def efforts_for_harness(harness: str | None) -> frozenset[str] | None:
 
 def format_supported(values: Iterable[str]) -> str:
     """Return a stable comma-separated supported-values string."""
-    order = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    order = [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        CODEX_PERSISTENT_EFFORT,
+    ]
     values_set = set(values)
     return ", ".join(value for value in order if value in values_set)
+
+
+def codex_catalog_effort_levels(
+    model: str | None,
+    catalog: object,
+    *,
+    allow_default: bool = True,
+) -> list[str] | None:
+    """Return advertised Codex effort strings for *model*, or ``None`` if unavailable.
+
+    Reads ``supportedReasoningEfforts`` or ``supported_reasoning_levels`` from a
+    loaded Codex catalog (list of entries or ``{"models": [...]}`` dict). When
+    *model* is ``None`` and *allow_default* is ``True``, checks the catalog's
+    ``isDefault`` entry (or the lone entry when only one model is advertised).
+    """
+    models = catalog.get("models") if isinstance(catalog, Mapping) else catalog
+    if not isinstance(models, list) or not models:
+        return None
+    from omnigent.models.codex_model_vocabulary import comparable_model_id
+
+    selected: Mapping[str, Any] | None = None
+    if model is None:
+        if not allow_default:
+            return None
+        selected = next(
+            (row for row in models if isinstance(row, Mapping) and row.get("isDefault") is True),
+            None,
+        )
+        if selected is None and len(models) == 1 and isinstance(models[0], Mapping):
+            selected = models[0]
+    else:
+        model_key = comparable_model_id(model)
+        for row in models:
+            if not isinstance(row, Mapping):
+                continue
+            names = (row.get("slug"), row.get("id"), row.get("model"))
+            if any(
+                isinstance(name, str) and (name == model or comparable_model_id(name) == model_key)
+                for name in names
+            ):
+                selected = row
+                break
+    if selected is None:
+        return None
+    raw = selected.get("supportedReasoningEfforts")
+    if not isinstance(raw, list):
+        raw = selected.get("supported_reasoning_levels")
+    if not isinstance(raw, list):
+        return None
+    levels: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item:
+            levels.append(item)
+        elif isinstance(item, Mapping):
+            value = item.get("reasoningEffort", item.get("effort"))
+            if isinstance(value, str) and value:
+                levels.append(value)
+    return levels
+
+
+def codex_model_supports_effort(
+    model: str | None,
+    catalog: object,
+    effort: str,
+) -> bool:
+    """Return ``True`` when *model*'s loaded Codex catalog lists *effort*."""
+    levels = codex_catalog_effort_levels(model, catalog)
+    return levels is not None and effort in levels
 
 
 def unsupported_effort_message(effort: str, provider: str, supported: Iterable[str]) -> str:
@@ -425,7 +508,12 @@ def validate_effort(effort: object, provider: str, supported: Iterable[str] | No
     return effort_str
 
 
-def validate_effort_for_harness(effort: str, harness: str | None) -> str:
+def validate_effort_for_harness(
+    effort: str,
+    harness: str | None,
+    *,
+    allow_codex_persistent: bool = False,
+) -> str:
     """
     Validate an explicitly requested *effort* against the harness's declared family.
 
@@ -437,6 +525,9 @@ def validate_effort_for_harness(effort: str, harness: str | None) -> str:
 
     :param effort: Requested effort, e.g. ``"high"``.
     :param harness: Resolved harness, e.g. ``"claude-native"``.
+    :param allow_codex_persistent: Allow ``"persistent"`` through harness-level
+        validation when ``harness`` resolves to ``"codex-native"`` (callers
+        using this must also verify against the model's Codex catalog).
     :returns: The canonical effort that harness accepts.
     :raises ValueError: If the harness supports no effort override, or
         the value falls outside its vocabulary.
@@ -450,6 +541,8 @@ def validate_effort_for_harness(effort: str, harness: str | None) -> str:
             f"harness {canonical or harness or 'unknown'!r} does not support "
             "a reasoning-effort override"
         )
+    if allow_codex_persistent and (canonical or harness) == "codex-native":
+        supported = supported | {CODEX_PERSISTENT_EFFORT}
     validated = validate_effort(effort, canonical or harness or "unknown", supported)
     assert validated is not None
     return validated

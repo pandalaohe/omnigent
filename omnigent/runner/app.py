@@ -2663,8 +2663,11 @@ def create_runner_app(
     # warned about. Keyed by conversation so a session that switches harnesses
     # warns again for the new pair rather than inheriting the old one's silence.
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
-    # session_id → (spec_entry, routing_available, schemas)
-    _session_builtin_tool_schemas: dict[str, tuple[object | None, bool, list[_JsonObject]]] = {}
+    # session_id → (spec_entry, routing_available, discussion_cap_gen, schemas)
+    _session_builtin_tool_schemas: dict[
+        str, tuple[object | None, bool, int, list[_JsonObject]]
+    ] = {}
+    _session_discussion_capabilities: dict[str, dict[str, Any]] = {}
     # Monotonic per-session invalidation counter (never popped) so an in-flight
     # turn detects a mid-await init or cache reset and rebuilds its built-ins.
     _session_builtin_tool_schemas_epoch: dict[str, int] = {}
@@ -6781,6 +6784,7 @@ def create_runner_app(
         # Clear all desync/turn state so a recreated same-id session starts clean.
         _turn_bind_epoch.pop(session_id, None)
         _turn_identities.pop(session_id, None)
+        _session_discussion_capabilities.pop(session_id, None)
         _recovery_turn_ids.pop(session_id, None)
         _replay_started_item_ids.pop(session_id, None)
         _recovery_blocked_sessions.discard(session_id)
@@ -8519,7 +8523,16 @@ def create_runner_app(
             identity["turn_id"] = f"runner_turn_{uuid.uuid4().hex}"
         if source.get("recovered") is True:
             identity["recovered"] = True
+        raw_disc_cap = source.get("discussion_capability")
+        if isinstance(raw_disc_cap, dict) and isinstance(raw_disc_cap.get("wake_id"), str):
+            if raw_disc_cap["wake_id"]:
+                identity["wake_id"] = raw_disc_cap["wake_id"]
+        _live_response_id.pop(conv_id, None)
         _turn_identities[conv_id] = identity
+        if isinstance(raw_disc_cap, dict) and int(raw_disc_cap.get("generation", 0)) > 0:
+            _session_discussion_capabilities[conv_id] = dict(raw_disc_cap)
+        else:
+            _session_discussion_capabilities.pop(conv_id, None)
         pending_id = body.get("pending_id") if body is not None else None
         if isinstance(pending_id, str):
             _turn_pending_ids[conv_id] = {pending_id}
@@ -8601,6 +8614,7 @@ def create_runner_app(
         """
         _live_response_id.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
+        _session_discussion_capabilities.pop(conv_id, None)
         _admission_history_entries.pop(conv_id, None)
         _agy_running_during_input.discard(conv_id)
         if process_manager is not None:
@@ -9313,7 +9327,12 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
 
-    async def _cancel_inprocess_turn(conv_id: str, *, settle_grace_s: float = 0.0) -> bool:
+    async def _cancel_inprocess_turn(
+        conv_id: str,
+        *,
+        settle_grace_s: float = 0.0,
+        expected_turn_epoch: int | None = None,
+    ) -> bool:
         """Request cancellation and report whether a live turn was found."""
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
         # the None sentinel — driven by the AP request's consumption of
@@ -9324,6 +9343,8 @@ def create_runner_app(
             return False
         target = _active_turns.get(conv_id)
         turn_epoch = _turn_bind_epoch.get(conv_id, 0)
+        if expected_turn_epoch is not None and turn_epoch != expected_turn_epoch:
+            return False
         if isinstance(target, asyncio.Task) and target.done():
             # A done Task is a corpse, not a live turn. Leaving it wedges every
             # ``conv in _active_turns`` liveness check (the buffer gate would strand
@@ -9347,10 +9368,47 @@ def create_runner_app(
         if isinstance(target, asyncio.Task):
             if settle_grace_s > 0:
                 await asyncio.wait({target}, timeout=settle_grace_s)
-            await _cancel_active_turn(conv_id, expected_task=target)
+            if expected_turn_epoch is None or _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
+                await _cancel_active_turn(conv_id, expected_task=target)
         return True
 
-    async def _interrupt_session_turn(session_id: str) -> Response:
+    async def _interrupt_session_turn(
+        session_id: str,
+        *,
+        expected_turn_id: str | None = None,
+        expected_input_id: str | None = None,
+        expected_response_id: str | None = None,
+        expected_wake_id: str | None = None,
+    ) -> Response:
+        # Compare-and-interrupt (#2): refuse to interrupt a subsequent turn.
+        has_expectation = (
+            expected_turn_id is not None
+            or expected_input_id is not None
+            or expected_response_id is not None
+            or expected_wake_id is not None
+        )
+
+        def _turn_identity_matches() -> bool:
+            active_identity = _turn_identities.get(session_id) or {}
+            active_response = _live_response_id.get(session_id)
+            if expected_turn_id is not None and active_identity.get("turn_id") != expected_turn_id:
+                return False
+            if (
+                expected_input_id is not None
+                and active_identity.get("input_id") != expected_input_id
+            ):
+                return False
+            if expected_wake_id is not None and active_identity.get("wake_id") != expected_wake_id:
+                return False
+            if expected_response_id is not None and active_response != expected_response_id:
+                return False
+            return True
+
+        if not _turn_identity_matches():
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
+        expected_epoch = _turn_bind_epoch.get(session_id) if has_expectation else None
         # A Claude pane parked on a question may otherwise appear idle.
         prompt_pending = session_id in _claude_prompt_waiters
         _recovery_blocked_sessions.add(session_id)
@@ -9363,8 +9421,14 @@ def create_runner_app(
         codex_startup_stopped = _native_interrupt_runner.take_codex_startup_stop(session_id)
         if response is not None:
             return response
+        if has_expectation and not _turn_identity_matches():
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
         if await _cancel_inprocess_turn(
-            session_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+            session_id,
+            settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S,
+            expected_turn_epoch=expected_epoch,
         ):
             await _settle_codex_native_stop(session_id)
             return Response(status_code=204)
@@ -11955,10 +12019,16 @@ def create_runner_app(
         # a plugin harness may accept efforts this registry has never heard of.
         _reasoning = _turn_reasoning(conv, msg_body)
         if _reasoning is not None:
-            from omnigent.util.reasoning_effort import efforts_for_harness, format_supported
+            from omnigent.util.reasoning_effort import (
+                CODEX_PERSISTENT_EFFORT,
+                efforts_for_harness,
+                format_supported,
+            )
 
             _effort = _reasoning["effort"]
             _supported = efforts_for_harness(harness_name)
+            if _supported is not None and harness_name == "codex-native":
+                _supported = _supported | {CODEX_PERSISTENT_EFFORT}
             if _supported is None or _effort in _supported:
                 harness_body["reasoning"] = _reasoning
             else:
@@ -12035,15 +12105,42 @@ def create_runner_app(
                 conv, spec_cache_generation
             )
 
+        _raw_disc_cap = msg_body.get("discussion_capability")
+        _turn_disc_cap = (
+            dict(_raw_disc_cap)
+            if isinstance(_raw_disc_cap, dict)
+            else _session_discussion_capabilities.get(conv)
+        )
+        _disc_cap_gen = (
+            int(_turn_disc_cap.get("generation", 0)) if isinstance(_turn_disc_cap, dict) else 0
+        )
+        _eph_block: str | None = None
+        if isinstance(_turn_disc_cap, dict):
+            _eph = _turn_disc_cap.get("ephemeral_evidence")
+            _eph_entries = (
+                list(_eph.values())
+                if isinstance(_eph, dict)
+                else _eph
+                if isinstance(_eph, list)
+                else []
+            )
+            _eph_lines = [
+                f"- {ev.get('id', '?')}: {ev.get('title', '')} — {ev.get('excerpt', '')}"
+                for ev in _eph_entries
+                if isinstance(ev, dict)
+            ]
+            if _eph_lines:
+                _eph_block = "## Ephemeral Discussion Evidence (turn-only context)\n" + "\n".join(
+                    _eph_lines
+                )
+
         async def _ensure_session_builtin_tool_schemas(
             *,
             check_routing: bool,
             fallback: list[_JsonObject] | None = None,
         ) -> tuple[list[_JsonObject], int | None]:
-            # Built-in schemas depend on the effective spec, init flags, and
-            # process routing answer. Fencing writes by epoch, spec identity,
-            # and spec_cache_generation keeps a concurrent init or reset from
-            # dropping built-ins or caching a superseded spec's surface.
+            # Built-in schemas depend on the effective spec, init flags,
+            # process routing answer, and active turn discussion capability generation.
             builtin_tools: list[_JsonObject] = list(fallback) if fallback is not None else []
             for _ in range(3):
                 epoch_before = _session_builtin_tool_schemas_epoch.get(conv, 0)
@@ -12053,14 +12150,16 @@ def create_runner_app(
                     cached_entry is not None
                     and cached_entry[0] is cached_spec_entry
                     and (not check_routing or cached_entry[1] == routing_now)
+                    and cached_entry[2] == _disc_cap_gen
                 ):
-                    return list(cached_entry[2]), epoch_before
+                    return list(cached_entry[3]), epoch_before
 
                 built: list[_JsonObject] = []
                 build_succeeded = True
                 if cached_spec is not None:
                     _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
                     try:
+                        from omnigent.runner.tool_dispatch import discussions_flag_enabled
                         from omnigent.tools.manager import (
                             ToolManager,
                         )
@@ -12077,6 +12176,9 @@ def create_runner_app(
                             os_env_schema_only=True,
                             skill_registry=_tmgr_registry,
                             terminal_access_requests_enabled=server_client is not None,
+                            discussions_enabled=bool(
+                                discussions_flag_enabled(resource_registry) and _disc_cap_gen > 0
+                            ),
                         )
                         built.extend(_tmgr.get_tool_schemas())
                     except (
@@ -12101,6 +12203,7 @@ def create_runner_app(
                         _session_builtin_tool_schemas[conv] = (
                             cached_spec_entry,
                             routing_now,
+                            _disc_cap_gen,
                             list(builtin_tools),
                         )
                     return builtin_tools, epoch_before
@@ -12162,6 +12265,8 @@ def create_runner_app(
             sync_terminal_access_state(conv, allow_terminals=_session_allow_terminals[conv])
 
         from omnigent.runner.tool_dispatch import (
+            discussions_flag_enabled,
+            filter_discussion_tool_schemas,
             filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
@@ -12174,6 +12279,11 @@ def create_runner_app(
         _spec_tools = filter_terminal_tool_schemas(
             _spec_tools,
             enabled=_turn_allow_terminals,
+        )
+        _spec_tools = filter_discussion_tool_schemas(
+            _spec_tools,
+            enabled=discussions_flag_enabled(resource_registry),
+            capability=_turn_disc_cap,
         )
         # Request-driven harnesses should not advertise browser tools when no
         # renderer is subscribed. Native harnesses ignore this per-turn list
@@ -12213,6 +12323,19 @@ def create_runner_app(
             else:
                 harness_body.pop("instructions", None)
                 harness_body.pop("instruction_parts", None)
+        if _eph_block:
+            _base_instr = str(harness_body.get("instructions") or "")
+            harness_body["instructions"] = (
+                f"{_base_instr}\n\n{_eph_block}" if _base_instr else _eph_block
+            )
+            if is_acp_harness(harness_name):
+                _parts = harness_body.get("instruction_parts")
+                if isinstance(_parts, list):
+                    _parts.append({"kind": "per_request", "text": _eph_block})
+                else:
+                    harness_body["instruction_parts"] = [
+                        {"kind": "per_request", "text": _eph_block}
+                    ]
         if merged_tools:
             harness_body["tools"] = merged_tools
         _spec_names = {
@@ -13749,6 +13872,19 @@ def create_runner_app(
                                                         else None
                                                     ),
                                                     permission_tiers=permission_tiers,
+                                                    discussion_capability=(
+                                                        cast(
+                                                            dict[str, Any],
+                                                            body.get("discussion_capability"),
+                                                        )
+                                                        if isinstance(
+                                                            body.get("discussion_capability"),
+                                                            dict,
+                                                        )
+                                                        else _session_discussion_capabilities.get(
+                                                            conv_id
+                                                        )
+                                                    ),
                                                 )
                                             )
                                         )
@@ -15928,7 +16064,29 @@ def create_runner_app(
                         _cond.notify_all()
 
         if body_type == "interrupt":
-            control_response = await _interrupt_session_turn(conversation_id)
+            control_response = await _interrupt_session_turn(
+                conversation_id,
+                expected_turn_id=(
+                    body.get("expected_turn_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_turn_id"), str)
+                    else None
+                ),
+                expected_input_id=(
+                    body.get("expected_input_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_input_id"), str)
+                    else None
+                ),
+                expected_response_id=(
+                    body.get("expected_response_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_response_id"), str)
+                    else None
+                ),
+                expected_wake_id=(
+                    body.get("expected_wake_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_wake_id"), str)
+                    else None
+                ),
+            )
             await _settle_control_input(body, control_response)
             return control_response
 

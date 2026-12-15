@@ -141,6 +141,7 @@ import {
   type DragEndEvent,
   type DragStartEvent,
   MeasuringStrategy,
+  type Modifier,
   MouseSensor,
   closestCenter,
   pointerWithin,
@@ -1588,11 +1589,12 @@ function SidebarImpl({
   const scrimRef = useRef<HTMLButtonElement>(null);
   const [closeSwipeProgress, setCloseSwipeProgress] = useState<number | null>(null);
   const [openSwipeProgress, setOpenSwipeProgress] = useState<number | null>(null);
+  const [reorderDragging, setReorderDragging] = useState(false);
   const mobileLayout = useIsMobileViewport();
   // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
   // the chat instead of over it.
   const sideBySide = useIsSideBySideSidebarViewport();
-  const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
+  const closeSwipeEnabled = open && mobileLayout && dragProgress == null && !reorderDragging;
   const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
   useSidebarSwipeToOpen({
     enabled: openSwipeEnabled,
@@ -2225,7 +2227,7 @@ function SidebarImpl({
                   markScrolling();
                 }}
                 className={cn(
-                  "relative flex-1 overflow-y-auto px-2 pt-4 pb-3",
+                  "relative flex-1 overflow-y-auto overflow-x-hidden touch-pan-y overscroll-x-none px-2 pt-4 pb-3 max-md:pt-1.5 max-md:pb-2",
                   SIDEBAR_ROW_MOBILE_INSET,
                   // Reserve the gutter even when the list fits, so neither the thumb
                   // nor a section collapsing out of overflow reflows the rows.
@@ -2264,6 +2266,7 @@ function SidebarImpl({
                     onDeselectAll={deselectAll}
                     onExitSelectionMode={exitSelectionMode}
                     getVisibleIdsRef={getVisibleIdsRef}
+                    onReorderDraggingChange={setReorderDragging}
                   />
                 ) : (
                   <p role="status" className="px-2 py-1 text-muted-foreground text-sm">
@@ -2297,6 +2300,11 @@ type ProjectHeaderDrag = ReturnType<typeof useSortable>;
 const SIDEBAR_MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } };
 const SIDEBAR_TOUCH_SENSOR_OPTIONS = { activationConstraint: { delay: 250, tolerance: 8 } };
 const SIDEBAR_DRAG_MEASURING = { droppable: { strategy: MeasuringStrategy.Always } };
+const restrictToVerticalAxis: Modifier = ({ transform }) => ({
+  ...transform,
+  x: 0,
+});
+const SIDEBAR_VERTICAL_DRAG_MODIFIERS: Modifier[] = [restrictToVerticalAxis];
 
 /**
  * One project folder. Fetches its own sessions server-side (`?project=`) so it
@@ -2700,12 +2708,16 @@ function ProjectFolder({
     );
   }
 
+  const hasSessions = Boolean(draftRow) || display.rows.length > 0;
+  const compactEmptyOnMobile =
+    expanded && !hasSessions && !loadingFirstPage && !query.isError && !archived && !placeholder;
+
   return (
     <div
       ref={setNodeRef}
       className={cn(
         "relative rounded-[var(--radius-otto-sm)] transition-colors duration-200 ease-[var(--ease-otto)]",
-        expanded && "mb-2",
+        expanded && (compactEmptyOnMobile ? "md:mb-2" : "mb-2"),
         // Subtle background tint on drag-over — no border, no shadow. A
         // favorites copy only reorders, so it doesn't take the file highlight.
         favoriteItem === undefined && isOver && DROP_TARGET_HIGHLIGHT,
@@ -2815,6 +2827,7 @@ function ProjectFolder({
             )
           }
           indentRows
+          compactEmptyOnMobile={compactEmptyOnMobile}
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions
@@ -2822,6 +2835,7 @@ function ProjectFolder({
                 projectId={projectId}
                 onNavigate={onRowClick}
                 onSelectTarget={onSelectNewSessionTarget}
+                showNewSessionOnMobile={compactEmptyOnMobile}
                 actions={orderedMenuActions}
               />
             )
@@ -3082,6 +3096,7 @@ interface ConversationListProps {
   onDeselectAll: () => void;
   onExitSelectionMode: () => void;
   getVisibleIdsRef: RefObject<() => string[]>;
+  onReorderDraggingChange?: (dragging: boolean) => void;
 }
 
 // A project folder and the rows it holds. The sidebar resolves each layout
@@ -3265,6 +3280,7 @@ function ConversationList({
   onDeselectAll,
   onExitSelectionMode,
   getVisibleIdsRef,
+  onReorderDraggingChange,
 }: ConversationListProps) {
   const serverInfo = useServerInfo();
   const grids = useGridSessions();
@@ -4211,6 +4227,15 @@ function ConversationList({
     canDetachNest: boolean;
     canMoveProject: boolean;
   } | null>(null);
+  const isReordering =
+    activeDrag !== null ||
+    draggedProject !== null ||
+    draggedSection !== null ||
+    draggedFavorite !== null;
+  useEffect(() => {
+    onReorderDraggingChange?.(isReordering);
+  }, [isReordering, onReorderDraggingChange]);
+  useEffect(() => () => onReorderDraggingChange?.(false), [onReorderDraggingChange]);
   // Mouse: a small drag threshold so a plain click still navigates / opens the
   // kebab. Touch: a press-and-hold delay so scrolling the list isn't hijacked
   // into a drag. Project headers also support keyboard sorting.
@@ -5702,6 +5727,7 @@ function ConversationList({
         {pollingArchivePrompt.dialog}
         <DndContext
           sensors={sensors}
+          modifiers={isMobile ? SIDEBAR_VERTICAL_DRAG_MODIFIERS : undefined}
           collisionDetection={(args) => {
             const activeType = args.active.data.current?.type;
             const isProjectDrag = activeType === "project-order";
@@ -5789,6 +5815,49 @@ function ConversationList({
                 collisionRect,
                 droppableContainers:
                   isProjectDrag && !hasProjectsSection ? folderContainers : droppableContainers,
+              });
+            }
+            if (isSectionDrag) {
+              const direct = pointerWithin({ ...args, droppableContainers });
+              if (direct.length > 0) return direct;
+              const { x, y } = args.pointerCoordinates;
+              const sidebar = scrollContainerRef.current?.getBoundingClientRect();
+              if (
+                sidebar &&
+                sidebar.width > 0 &&
+                (x < sidebar.left - 24 || x > sidebar.right + 48)
+              ) {
+                return [];
+              }
+              const wrappers =
+                scrollContainerRef.current?.querySelectorAll<HTMLElement>("[data-section-id]");
+              if (wrappers) {
+                for (const wrapper of wrappers) {
+                  const sectionId = wrapper.getAttribute("data-section-id");
+                  if (!sectionId) continue;
+                  const rect = wrapper.getBoundingClientRect();
+                  if (rect.height > 0 && y >= rect.top && y <= rect.bottom) {
+                    const hit = droppableContainers.find((c) => c.data.current?.id === sectionId);
+                    if (hit) {
+                      return [{ id: hit.id, data: { droppableContainer: hit, value: 0 } }];
+                    }
+                  }
+                }
+              }
+              const rects = droppableContainers
+                .map((c) => args.droppableRects.get(c.id))
+                .filter((r) => r != null);
+              if (
+                rects.length === 0 ||
+                y < Math.min(...rects.map((r) => r.top)) - 12 ||
+                y > Math.max(...rects.map((r) => r.bottom)) + 12
+              ) {
+                return [];
+              }
+              return closestCenter({
+                ...args,
+                collisionRect: { left: x, right: x, top: y, bottom: y, width: 0, height: 0 },
+                droppableContainers,
               });
             }
             if (!isProjectDrag) {
@@ -6731,6 +6800,7 @@ function ConversationList({
           {createPortal(
             <DragOverlay
               dropAnimation={null}
+              modifiers={isMobile ? SIDEBAR_VERTICAL_DRAG_MODIFIERS : undefined}
               className="pointer-events-none"
               style={dragOrigin.current}
             >
@@ -6935,6 +7005,7 @@ function SectionHeader({
   onRename,
   contextMenu,
   contextMenuDisabled,
+  hideToggleOnMobile,
 }: {
   headerDrag?: ProjectHeaderDrag;
   title: string;
@@ -6974,6 +7045,8 @@ function SectionHeader({
   contextMenu?: ReactNode;
   /** Suppresses the header context menu while another interaction owns it. */
   contextMenuDisabled?: boolean;
+  /** Hides the independent expand/collapse toggle on mobile when the folder is known empty. */
+  hideToggleOnMobile?: boolean;
 }) {
   const showsMarker = collapsed && (marker != null || backgroundActivityCount > 0);
   // The muted bell shares the collapsed badge's trailing slot and layout.
@@ -7009,8 +7082,20 @@ function SectionHeader({
       }
       {...headerDrag?.attributes}
       aria-disabled={undefined}
-      // Touch retains scrolling and long-press menus, which include move actions.
+      // Mouse + touch hold to drag section/project headers without stealing taps on controls/toggle.
       onMouseDown={(event) => headerDrag?.listeners?.onMouseDown?.(event)}
+      onTouchStart={(event) => {
+        if (
+          headerDrag &&
+          !headerDrag.attributes["aria-disabled"] &&
+          event.currentTarget.contains(event.target as Node) &&
+          !(event.target as Element).closest(
+            icon ? "[data-header-controls], [data-section-toggle]" : "[data-header-controls]",
+          )
+        ) {
+          headerDrag.listeners?.onTouchStart?.(event);
+        }
+      }}
       onKeyDown={(event) => {
         const arrowExpands =
           event.key === "ArrowRight" ? true : event.key === "ArrowLeft" ? false : null;
@@ -7052,8 +7137,9 @@ function SectionHeader({
         headerDrag &&
           !headerDrag.attributes["aria-disabled"] &&
           cn("cursor-pointer active:cursor-grab", headerDrag.isDragging && "cursor-grab"),
-        headerDrag?.isDragging && "opacity-40",
-        contextMenu && "select-none [-webkit-touch-callout:none]",
+        headerDrag?.isDragging && "opacity-40 touch-none",
+        (contextMenu || (headerDrag && !headerDrag.attributes["aria-disabled"])) &&
+          "select-none [-webkit-touch-callout:none]",
         icon
           ? cn(
               SIDEBAR_ROW,
@@ -7192,7 +7278,10 @@ function SectionHeader({
             if (event.detail > 0) event.currentTarget.blur();
             onToggleCollapsed();
           }}
-          className="-translate-y-1/2 absolute top-1/2 left-1 z-10 flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className={cn(
+            "-translate-y-1/2 absolute top-1/2 left-1 z-10 flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            hideToggleOnMobile && "max-md:hidden",
+          )}
         >
           <ChevronRightIcon
             className={cn("size-3.5 transition-transform", !collapsed && "rotate-90")}
@@ -7671,6 +7760,7 @@ function ConversationSection({
   bodyMaxHeight,
   reorderGroup,
   listRef,
+  compactEmptyOnMobile,
 }: {
   headerDrag?: ProjectHeaderDrag;
   title?: string;
@@ -7749,6 +7839,8 @@ function ConversationSection({
   reorderGroup?: string;
   /** The rows list, for a project folder's Show more slide. */
   listRef?: RefObject<HTMLUListElement | null>;
+  /** Keeps expanded empty project folders to a single row on mobile. */
+  compactEmptyOnMobile?: boolean;
 }) {
   const { showGoalSessionMarkers } = useSessionNavigationPreferences();
   const pinnedSet = new Set(pinnedConversationIds);
@@ -7840,6 +7932,7 @@ function ConversationSection({
             headerDrag={headerDrag}
             contextMenu={headerContextMenu}
             contextMenuDisabled={selectionMode}
+            hideToggleOnMobile={compactEmptyOnMobile}
           />
           {(headerAction || persistentHeaderAction) && (
             // The pointer-events gate lives on this OUTER positioned box: CSS
@@ -7892,7 +7985,12 @@ function ConversationSection({
         <div
           ref={bodyRef}
           data-testid="sidebar-section-body"
-          className={cn("pt-1", bodyMaxHeight != null && "overflow-y-auto")}
+          className={cn(
+            "pt-1",
+            bodyMaxHeight != null &&
+              "overflow-y-auto overflow-x-hidden touch-pan-y overscroll-x-none",
+            compactEmptyOnMobile && (hasRows ?? rows.length > 0) === false && "max-md:hidden",
+          )}
           style={bodyMaxHeight != null ? { maxHeight: bodyMaxHeight } : undefined}
         >
           {(hasRows ?? rows.length > 0) === false && emptyMessage ? (
@@ -9994,14 +10092,17 @@ function ConversationRowImpl({
         }
       }}
       onTouchStart={(event) => {
-        if (event.currentTarget.contains(event.target as Node)) {
+        if (
+          event.currentTarget.contains(event.target as Node) &&
+          !(event.target as Element).closest("button")
+        ) {
           dragListeners?.onTouchStart?.(event);
         }
       }}
       className={cn(
         "group relative",
         familyIndented && "ml-6",
-        isDragging && "opacity-40",
+        isDragging && "opacity-40 touch-none",
         isNestTarget && DROP_TARGET_HIGHLIGHT,
       )}
       data-sibling-session={familyIndented || undefined}
@@ -10574,12 +10675,14 @@ function ProjectFolderActions({
   projectId,
   onNavigate,
   onSelectTarget,
+  showNewSessionOnMobile = false,
   actions,
 }: {
   projectName: string;
   projectId: string | null;
   onNavigate: (e: MouseEvent<HTMLAnchorElement>) => void;
   onSelectTarget: () => void;
+  showNewSessionOnMobile?: boolean;
   actions: ProjectFolderMenuActions;
 }) {
   return (
@@ -10592,7 +10695,10 @@ function ProjectFolderActions({
             size="icon-xs"
             aria-label={`New session in ${projectName}`}
             data-testid="project-new-session"
-            className="hidden text-muted-foreground md:flex"
+            className={cn(
+              "text-muted-foreground",
+              showNewSessionOnMobile ? "flex" : "hidden md:flex",
+            )}
           >
             <Link
               to={`/?project=${encodeURIComponent(projectName)}`}

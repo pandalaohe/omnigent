@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -116,6 +117,7 @@ class ToolIntent:
     command_delete_paths: tuple[str, ...] = ()
     target_text: str = ""
     upload_paths: tuple[ResolvedPath, ...] = ()
+    read_check_paths: tuple[ResolvedPath, ...] = ()
     recursive_read_paths: tuple[str, ...] = ()
     command_read_only: bool = False
     command_uncertain: bool = False
@@ -1171,6 +1173,99 @@ def _adapt_unbound_call(
             action = validate_child_checkin_arguments(arguments)
             kind = ToolKind.READ if action == "read" else ToolKind.OTHER
             return ToolIntent(kind, name, digest, context)
+        if name == "sys_session_wait":
+            from omnigent.tools.builtins.session_wait import validate_session_wait_arguments
+
+            action = validate_session_wait_arguments(arguments)
+            if action == "read":
+                return ToolIntent(ToolKind.READ, name, digest, context)
+            kind = arguments.get("kind")
+            if action == "clear" or kind == "manual":
+                return ToolIntent(ToolKind.OTHER, name, digest, context)
+            if kind == "process":
+                exit_file = arguments.get("exit_file")
+                if not isinstance(exit_file, str):
+                    return ToolIntent(ToolKind.OTHER, name, digest, context)
+                resolved, bound_text, alternate = _bind_file_target(exit_file, context)
+                return ToolIntent(
+                    ToolKind.OTHER,
+                    name,
+                    digest,
+                    context,
+                    target=resolved,
+                    source=alternate,
+                    target_text=bound_text,
+                    read_check_paths=tuple(p for p in (resolved, alternate) if p is not None),
+                )
+            if kind == "file":
+                path = arguments.get("path")
+                if not isinstance(path, str):
+                    return ToolIntent(ToolKind.OTHER, name, digest, context)
+                base = context
+                raw_cwd = arguments.get("cwd")
+                if isinstance(raw_cwd, str) and raw_cwd:
+                    with contextlib.suppress(OSError, RuntimeError, ValueError):
+                        resolved_cwd = _resolve(raw_cwd, context)
+                        if resolved_cwd.kind == "directory":
+                            base = replace(context, cwd=resolved_cwd.path)
+                resolved, bound_text, alternate = _bind_file_target(path, base)
+                return ToolIntent(
+                    ToolKind.OTHER,
+                    name,
+                    digest,
+                    context,
+                    target=resolved,
+                    source=alternate,
+                    target_text=bound_text,
+                    read_check_paths=tuple(p for p in (resolved, alternate) if p is not None),
+                )
+            argv = arguments.get("argv")
+            if not isinstance(argv, list):
+                return ToolIntent(ToolKind.OTHER, name, digest, context)
+            words = [word for word in argv if isinstance(word, str)]
+            command = (
+                subprocess.list2cmdline(words)
+                if context.platform == "windows"
+                else shlex.join(words)
+            )
+            command_context = context
+            target = None
+            command_opaque = False
+            cwd_confirmed = True
+            opaque_detail = ""
+            raw_cwd = arguments.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd:
+                try:
+                    resolved_cwd = _resolve(raw_cwd, context)
+                    if resolved_cwd.kind != "directory":
+                        raise ValueError("Wait cwd must be a confirmed directory")
+                    target = resolved_cwd
+                    command_context = replace(context, cwd=resolved_cwd.path)
+                    if context.platform == "windows":
+                        drive = ntpath.splitdrive(resolved_cwd.path)[0]
+                        if len(drive) == 2:
+                            command_context = replace(
+                                command_context,
+                                drive_cwds={
+                                    **context.drive_cwds,
+                                    drive.upper(): resolved_cwd.path,
+                                },
+                            )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    command_opaque = True
+                    cwd_confirmed = False
+                    opaque_detail = str(exc)
+            return ToolIntent(
+                ToolKind.EXEC,
+                name,
+                digest,
+                command_context,
+                command=command,
+                target=target,
+                command_opaque=command_opaque,
+                cwd_confirmed=cwd_confirmed,
+                detail=opaque_detail,
+            )
         if name == "sys_schedule":
             from omnigent.tools.builtins.schedule import validate_schedule_arguments
 
@@ -4769,6 +4864,39 @@ def _unknown_edit_target_is_ambiguous_or_critical(path: str, *, windows: bool) -
     return _critical_target(path)
 
 
+def _sensitive_path_ask(
+    intent: ToolIntent,
+    candidates: tuple[ResolvedPath, ...],
+    *,
+    verb: str,
+    protected_reason: str,
+    credential_reason: str,
+) -> TierDecision | None:
+    """Ask when a tool touches a critical, key-bearing or protected path."""
+    from omnigent.permission_tiers.pi_light import _is_key_material
+
+    windows = intent.context.platform == "windows"
+    sep = "\\" if windows else "/"
+    for candidate in candidates:
+        if candidate.kind == "unknown":
+            if _unknown_edit_target_is_ambiguous_or_critical(candidate.path, windows=windows):
+                return TierDecision(Verdict.ASK, f"{verb} a critical path requires approval")
+            continue
+        if _key_name(candidate.path.rpartition(sep)[2]) or _is_key_material(candidate.path):
+            return TierDecision(
+                Verdict.ASK,
+                _credential_refusal(credential_reason, candidate.path),
+                "credential-path",
+            )
+        if candidate.path in intent.protected_exact_paths or any(
+            _under(candidate.path, prefix, windows) for prefix in intent.protected_prefix_paths
+        ):
+            return TierDecision(
+                Verdict.ASK, f"{protected_reason}: {candidate.path}", "protected-path"
+            )
+    return None
+
+
 def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -> TierDecision:
     """Pure decision: default allow, severe set asks under auto, unclassifiable allows+logs."""
     try:
@@ -4797,30 +4925,22 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
         windows = context.platform == "windows"
         target = intent.target
         # Severe-set routing under auto: always ASK, never DENY.
-        if intent.upload_paths and tier == "auto":
-            sep = "\\" if windows else "/"
-            for candidate in intent.upload_paths:
-                if candidate.kind == "unknown":
-                    if _unknown_edit_target_is_ambiguous_or_critical(
-                        candidate.path, windows=windows
-                    ):
-                        return TierDecision(
-                            Verdict.ASK, "Uploading a critical path requires approval"
-                        )
+        if tier == "auto":
+            for verb, candidates in (
+                ("Uploading", intent.upload_paths),
+                ("Reading", intent.read_check_paths),
+            ):
+                if not candidates:
                     continue
-                if _key_name(candidate.path.rpartition(sep)[2]):
-                    return TierDecision(
-                        Verdict.ASK,
-                        _credential_refusal(credential_reason, candidate.path),
-                        "credential-path",
-                    )
-                if candidate.path in intent.protected_exact_paths or any(
-                    _under(candidate.path, prefix, windows)
-                    for prefix in intent.protected_prefix_paths
-                ):
-                    return TierDecision(
-                        Verdict.ASK, f"{protected_reason}: {candidate.path}", "protected-path"
-                    )
+                refused = _sensitive_path_ask(
+                    intent,
+                    candidates,
+                    verb=verb,
+                    protected_reason=protected_reason,
+                    credential_reason=credential_reason,
+                )
+                if refused is not None:
+                    return refused
         if intent.kind == ToolKind.EDIT and target is not None and tier == "auto":
             for bound_target in (
                 p for p in (target, intent.source) if p is not None and p.kind != "unknown"

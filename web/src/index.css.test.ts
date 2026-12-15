@@ -1334,9 +1334,9 @@ describe("index.css body text tokens", () => {
       expect(mobileMap).not.toContain("--mobile-ui-font-size: calc(");
     });
 
-    it("keeps the desktop and mobile defaults distinct", () => {
+    it("keeps the mobile default aligned with desktop at 14px", () => {
       expect(UI_FONT_SIZE_DEFAULT).toBe(14);
-      expect(UI_FONT_SIZE_MOBILE_DEFAULT).toBe(15);
+      expect(UI_FONT_SIZE_MOBILE_DEFAULT).toBe(14);
     });
 
     it("routes inherited body text through the same effective token", () => {

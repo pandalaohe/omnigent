@@ -158,6 +158,7 @@ from omnigent.session_recovery import (
     is_native_recovery_echo,
     reject_recovery_labels,
 )
+from omnigent.session_wait import WAIT_LABEL_PREFIX, WAIT_STATE_KEY, decode_wait_spec
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
@@ -1144,6 +1145,17 @@ def _fetch_labels(
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
 
 
+def _delete_wait_labels(session: Session, conversation_id: str) -> None:
+    """Drop every durable wait label from one conversation in this transaction."""
+    session.execute(
+        delete(SqlConversationLabel).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key.startswith(WAIT_LABEL_PREFIX, autoescape=True),
+        )
+    )
+
+
 def _transfer_checkin_labels(session: Session, old_id: str, new_id: str, stamp: int) -> None:
     """Move durable check-in state while preserving the successor's overrides."""
     source = {
@@ -1161,6 +1173,10 @@ def _transfer_checkin_labels(session: Session, old_id: str, new_id: str, stamp: 
     updates: dict[str, str] = {}
     for key, value in source.items():
         if key == FOLLOWUP_NEXT_KEY or (has_instructions and key.startswith(INSTRUCTIONS_PREFIX)):
+            continue
+        # Wait specs are executable and bound to the old session's process,
+        # so they die with it instead of following the work to the successor.
+        if key.startswith(WAIT_LABEL_PREFIX):
             continue
         if key.startswith(FOLLOWUP_PREFIX):
             if key in target:
@@ -3101,6 +3117,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
             _upsert_labels(session, conversation_id, stable_updates, stamp)
+            if closing:
+                # A closed session cannot keep waiting on a process or file;
+                # clear the specs so no probe outlives the close.
+                _delete_wait_labels(session, conversation_id)
             if self._conv_engine is self._engine:
                 self.search_index.sync_metadata_in_tx(
                     session, current_workspace_id(), conversation_id
@@ -3260,6 +3280,120 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .tuples()
                 .all()
             )
+
+    def list_active_workspace_ids(self) -> list[int]:
+        """Scan every workspace that holds at least one non-archived conversation."""
+        with self._conv_session("list_active_workspace_ids") as session:
+            rows = session.scalars(
+                select(SqlConversation.workspace_id)
+                .where(SqlConversation.archived.is_(False))
+                .distinct()
+                .order_by(SqlConversation.workspace_id)
+            ).all()
+        return [int(row) for row in rows]
+
+    def arm_wait_labels(
+        self,
+        conversation_id: str,
+        upserts: Mapping[str, str],
+        *,
+        expected_cancel_gen: int,
+        expected_archive_rev: int,
+    ) -> bool:
+        """Replace a session's wait labels only while its archive fence holds."""
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            statement = select(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                statement = statement.with_for_update()
+            row = session.scalar(statement)
+            if row is None:
+                return False
+            current_labels = _fetch_labels(session, conversation_id)
+            if (
+                row.archived
+                or row.cancel_generation != expected_cancel_gen
+                or row.archive_revision != expected_archive_rev
+                or is_session_closed(current_labels, row.title)
+            ):
+                return False
+            _delete_wait_labels(session, conversation_id)
+            _upsert_prepared_labels(session, conversation_id, dict(upserts), now_epoch())
+            return True
+
+        return run_write_transaction(self._conv_session_immediate, "arm_wait_labels", write)
+
+    def mutate_wait_state_fenced(
+        self,
+        conversation_id: str,
+        *,
+        expected_spec_id: str,
+        expected_cancel_gen: int,
+        expected_archive_rev: int,
+        expected_host_id: str | None = None,
+        check_host_id: bool = False,
+        resolved_host_id: str | None = None,
+        expected_settled_pos: int | None = None,
+        expected_state_raw: str | None,
+        new_state_raw: str | None,
+        clear_on_stale: bool = True,
+    ) -> Literal["ok", "replaced", "stale", "conflict"]:
+        """Compare-and-set a wait state record inside the session's write fence."""
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> Literal["ok", "replaced", "stale", "conflict"]:
+            statement = select(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                statement = statement.with_for_update()
+            row = session.scalar(statement)
+            if row is None:
+                return "stale"
+            current_labels = _fetch_labels(session, conversation_id)
+            spec = decode_wait_spec(current_labels)
+            # A newer spec superseded this observer; never clear the new wait.
+            if spec is None or spec.id != expected_spec_id:
+                return "replaced"
+            stale = (
+                row.archived
+                or is_session_closed(current_labels, row.title)
+                or row.cancel_generation != expected_cancel_gen
+                or row.archive_revision != expected_archive_rev
+                or (expected_settled_pos is not None and row.next_position != expected_settled_pos)
+                or (check_host_id and expected_host_id != resolved_host_id)
+            )
+            if stale:
+                if clear_on_stale:
+                    _delete_wait_labels(session, conversation_id)
+                return "stale"
+            if current_labels.get(WAIT_STATE_KEY) != expected_state_raw:
+                return "conflict"
+            if new_state_raw is None:
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == WAIT_STATE_KEY,
+                    )
+                )
+            else:
+                _upsert_prepared_labels(
+                    session,
+                    conversation_id,
+                    {WAIT_STATE_KEY: new_state_raw},
+                    now_epoch(),
+                )
+            return "ok"
+
+        return run_write_transaction(
+            self._conv_session_immediate, "mutate_wait_state_fenced", write
+        )
 
     def compare_and_set_label(
         self,
@@ -7837,7 +7971,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         items: list[NewConversationItem],
         *,
-        while_label: str | None = None,
+        while_label: str | tuple[str, str] | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -7942,14 +8076,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             if while_label is not None:
                 from omnigent.stores.conversation_store import ConversationLabelConditionFailed
 
+                label_key, expected_value = (
+                    while_label if isinstance(while_label, tuple) else (while_label, None)
+                )
                 present = session.scalar(
-                    select(SqlConversationLabel.key).where(
+                    select(SqlConversationLabel.value).where(
                         SqlConversationLabel.workspace_id == workspace_id,
                         SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key == while_label,
+                        SqlConversationLabel.key == label_key,
                     )
                 )
-                if present is None:
+                if present is None or (expected_value is not None and present != expected_value):
                     raise ConversationLabelConditionFailed
 
             stable_ids = list(
@@ -10572,6 +10709,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             for row in archive_targets:
                 if archived is None:
                     continue
+                if archived:
+                    # An archived session's probes must not keep running; drop
+                    # the waits for the root and every cascade target in this
+                    # same transaction as the archive transition.
+                    _delete_wait_labels(ap_sess, row.id)
                 if archived is False and row.archived:
                     try:
                         _assert_conversation_restore_admits(
@@ -10791,6 +10933,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if archived is not None and (not conditional_archive or ap_changed):
                 if set_labels:
                     _upsert_labels(ap_sess, row.id, set_labels, now)
+                    if set_labels.get(CLOSED_LABEL_KEY) == "true":
+                        _delete_wait_labels(ap_sess, row.id)
                 if remove_labels:
                     ap_sess.execute(
                         delete(SqlConversationLabel).where(
@@ -10821,6 +10965,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
                 _upsert_labels(ap_sess, conversation_id, label_updates, now)
+                if label_updates.get(CLOSED_LABEL_KEY) == "true":
+                    _delete_wait_labels(ap_sess, conversation_id)
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now
@@ -14774,6 +14920,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         preserve_host_binding: str | None = None,
         retention_guard: Any | None = None,
+        deleted_blob_keys_out: set[str] | None = None,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -14855,6 +15002,18 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise RetentionGuardError(
                 "split_database",
                 "Guarded retention deletion requires a single shared database.",
+            )
+
+        if retention_guard is None:
+            from omnigent.server.session_archive_tables import preflight_discussion_delete_guards
+
+            def preflight_discussions(meta_sess: Session) -> None:
+                preflight_discussion_delete_guards(meta_sess, current_workspace_id(), expected_ids)
+
+            run_write_transaction(
+                self._session_immediate,
+                "delete_conversation_discussion_preflight",
+                preflight_discussions,
             )
 
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str], bool] | None:
@@ -14990,6 +15149,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             from omnigent.server.session_archive_tables import (
                 RetentionGuardError,
                 delete_conversation_base_rows,
+                delete_discussion_base_rows,
                 delete_omnigent_base_rows,
                 table_for_name,
             )
@@ -15110,6 +15270,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "Phantom journal entry detected during guarded deletion",
                     )
 
+                delete_discussion_base_rows(
+                    ap_sess,
+                    workspace_id,
+                    subtree_ids,
+                    deleted_blob_keys=retention_guard.deleted_blob_keys,
+                    expected_owned_counts=verified_counts,
+                )
+
                 for host in ap_hosts:
                     task_id = retained_tasks.get(host.host_id)
                     if task_id is not None:
@@ -15184,7 +15352,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .order_by(SqlHost.host_id)
                 .with_for_update()
             ).all()
-            from omnigent.server.session_archive_tables import delete_omnigent_base_rows
+            from omnigent.server.session_archive_tables import (
+                delete_discussion_base_rows,
+                delete_omnigent_base_rows,
+            )
 
             def _live_sessions(candidates: set[str]) -> set[str]:
                 if not candidates:
@@ -15214,6 +15385,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _live_sessions,
                     root_conversation_id=conversation_id,
                     preserve_host_binding=preserve_host_binding,
+                )
+                delete_discussion_base_rows(
+                    session,
+                    current_workspace_id(),
+                    batch_ids,
+                    deleted_blob_keys=deleted_blob_keys_out,
                 )
 
             for host in hosts:

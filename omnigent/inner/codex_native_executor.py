@@ -1828,9 +1828,15 @@ def _model_effort_overrides(config: ExecutorConfig | None) -> dict[str, object]:
     model = config.model
     if isinstance(model, str) and model:
         overrides["model"] = model
+    from omnigent.util.reasoning_effort import CODEX_PERSISTENT_EFFORT
+
     raw_effort = config.extra.get("reasoning_effort")
     try:
-        effort = validate_effort(raw_effort, "codex", CODEX_NATIVE_EFFORTS)
+        effort = validate_effort(
+            raw_effort,
+            "codex",
+            CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
+        )
     except ValueError:
         # A bad effort must not sink the turn — drop it and keep Codex's
         # current effort rather than failing the whole dispatch.

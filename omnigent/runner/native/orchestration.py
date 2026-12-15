@@ -2444,12 +2444,20 @@ async def _codex_native_launch_config(
     ):
         raise RuntimeError(f"Invalid parent_session_id for Codex session {session_id!r}.")
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
-    from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
+    from omnigent.util.reasoning_effort import (
+        CODEX_NATIVE_EFFORTS,
+        CODEX_PERSISTENT_EFFORT,
+        validate_effort,
+    )
 
     reasoning_effort = snapshot.get("reasoning_effort")
     if reasoning_effort is not None:
         try:
-            reasoning_effort = validate_effort(reasoning_effort, "codex", CODEX_NATIVE_EFFORTS)
+            reasoning_effort = validate_effort(
+                reasoning_effort,
+                "codex",
+                CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
+            )
         except ValueError:
             # An effort codex cannot take must not sink the launch: keep the
             # configured default, as the per-turn override does.

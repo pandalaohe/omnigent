@@ -187,8 +187,11 @@ from omnigent.startup_protocol import (
 )
 from omnigent.util.reasoning_effort import (
     CODEX_NATIVE_EFFORTS,
+    CODEX_PERSISTENT_EFFORT,
     EFFORT_ORDER,
     clamp_effort_for_model,
+    codex_catalog_effort_levels,
+    codex_model_supports_effort,
     effort_for_model_switch,
 )
 
@@ -969,26 +972,19 @@ def clamp_codex_effort_for_model(
     effort = clamp_effort_for_model(effort, model)
     if effort is None or model is None:
         return effort
-    entry = _codex_model_catalog_entry(catalog, model)
-    if entry is None:
+    advertised = codex_catalog_effort_levels(model, catalog, allow_default=False)
+    if not advertised:
         return effort
-    levels = entry.get("supportedReasoningEfforts", entry.get("supported_reasoning_levels"))
-    if not isinstance(levels, list):
-        return effort
-    advertised = [
-        level.get("reasoningEffort", level.get("effort"))
-        for level in levels
-        if isinstance(level, dict)
-    ]
+    clamp_order = (*EFFORT_ORDER, CODEX_PERSISTENT_EFFORT)
     supported = [
         value
-        for value in EFFORT_ORDER
+        for value in clamp_order
         if value in advertised and clamp_effort_for_model(value, model) == value
     ]
-    if not supported or effort in supported or effort not in EFFORT_ORDER:
+    if not supported or effort in supported or effort not in clamp_order:
         return effort
-    target = EFFORT_ORDER.index(effort)
-    resolved = min(supported, key=lambda value: abs(EFFORT_ORDER.index(value) - target))
+    target = clamp_order.index(effort)
+    resolved = min(supported, key=lambda value: abs(clamp_order.index(value) - target))
     log_once(
         _logger,
         logging.INFO,
@@ -2529,7 +2525,7 @@ def _refresh_probe_codex_home(home: Path, source_home: Path, route_identity: str
         source_home,
         minimal_config=True,
         refresh_minimal_config=True,
-        supported_efforts=CODEX_NATIVE_EFFORTS,
+        supported_efforts=CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
     )
     # A custom catalog replaces Codex's built-in choices, including visibility.
     picker_config = _codex_picker_config(source_home)
@@ -3770,7 +3766,7 @@ class CodexNativeAppServer:
             catalog_config_overrides=self.config_overrides,
             catalog_profile=self.config_profile,
             catalog_codex_version=codex_version,
-            supported_efforts=CODEX_NATIVE_EFFORTS,
+            supported_efforts=CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
             minimal_config=minimal_config,
         )
         compose_profile_instructions = _materialize_codex_profile_for_start(
@@ -3802,8 +3798,27 @@ class CodexNativeAppServer:
             _pin_codex_config_service_tier(self.codex_home, self.service_tier)
         effective_model = self.pinned_model or read_codex_home_config_model(self.codex_home)
         requested_effort = self.pinned_effort or read_codex_home_config_effort(self.codex_home)
+        if (
+            requested_effort == CODEX_PERSISTENT_EFFORT
+            and effective_model is not None
+            and not codex_model_supports_effort(effective_model, catalog, CODEX_PERSISTENT_EFFORT)
+            and self.codex_path is not None
+        ):
+            catalog = await asyncio.to_thread(
+                read_codex_model_catalog,
+                self.codex_path,
+                config_source,
+                timeout=_MODEL_MIGRATION_CATALOG_TIMEOUT_SECONDS,
+            )
         effective_effort = clamp_codex_effort_for_model(requested_effort, effective_model, catalog)
-        if effective_effort and (self.pinned_effort or effective_effort != requested_effort):
+        if effective_effort == CODEX_PERSISTENT_EFFORT and (
+            not effective_model
+            or not codex_model_supports_effort(effective_model, catalog, CODEX_PERSISTENT_EFFORT)
+        ):
+            effective_effort = None
+            if read_codex_home_config_effort(self.codex_home) == CODEX_PERSISTENT_EFFORT:
+                _pin_codex_config_effort(self.codex_home, "high", effective_model)
+        elif effective_effort and (self.pinned_effort or effective_effort != requested_effort):
             _pin_codex_config_effort(self.codex_home, effective_effort, effective_model)
         _sync_codex_developer_instructions(
             self.codex_home,
