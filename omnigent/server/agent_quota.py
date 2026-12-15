@@ -3492,7 +3492,9 @@ class AgentQuotaService:
         from omnigent.runtime.instruction_layers import quota_product_for_harness
         from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
         from omnigent.server.session_choice import (
+            ChoiceRequest,
             active_on,
+            build_pool_state_summary,
             codex_route_pool,
             ordered_links,
             paused_summary,
@@ -3501,6 +3503,16 @@ class AgentQuotaService:
 
         choice = collab.session_choice
         host_caps = self._host_capabilities(context.owner_id, context.host_id)
+        host_row = (
+            self.host_store.get_host(context.host_id)
+            if self.host_store is not None and context.host_id
+            else None
+        )
+        is_detail_visible = (
+            requester_id is None
+            or requester_id == context.owner_id
+            or (host_row is not None and getattr(host_row, "user_id", None) == requester_id)
+        )
         pools = []
         products: dict[str, str | None] = {}
 
@@ -3551,6 +3563,36 @@ class AgentQuotaService:
                 session_choice_payload["paused"] = paused_items
             if paused_agents:
                 session_choice_payload["paused_agents"] = paused_agents
+        if context.host_id:
+            readings = self.pool_readings(
+                QuotaContext(context.owner_id, context.host_id), now=now, record_evidence=False
+            )
+            floors = (
+                self.preferences.choice_floor_off(context.owner_id)
+                if self.preferences is not None
+                else {}
+            )
+            pool_state_req = ChoiceRequest(
+                owner=context.owner_id,
+                host=context.host_id,
+                products=products,
+                provider_groups=groups,
+                quota_tiers=tiers,
+            )
+            session_choice_payload["pool_state"] = [
+                entry.payload()
+                if is_detail_visible
+                else {**entry.payload(), "group": None, "live_route": None}
+                for entry in build_pool_state_summary(
+                    choice,
+                    pool_state_req,
+                    readings,
+                    {},
+                    floors,
+                    {},
+                    now=now,
+                )
+            ]
         payload: dict[str, Any] = {
             "tiers": asdict(tiers),
             "agents": agents_payload,
@@ -3573,7 +3615,11 @@ class AgentQuotaService:
                 raw_native_codex_ts=raw_native_codex_ts,
             )
             pools_payload = {
-                pool_id: {**asdict(pool_quota), "routes": routes}
+                pool_id: (
+                    {**asdict(pool_quota), "routes": routes}
+                    if is_detail_visible
+                    else asdict(pool_quota)
+                )
                 for pool_id, (pool_quota, routes, _) in catalog.items()
             }
             active_codex_pool = (
@@ -6278,50 +6324,69 @@ class AgentQuotaService:
                     ):
                         continue
                 rejections[product] = _source_rejection_text(observation)
-            return quota_line(quotas, tiers, now=now, source_rejections=rejections) or ""
-        from omnigent.models.model_reference import canonical_pool
-
-        line_quotas = {k: v for k, v in quotas.items() if k != "codex"}
-        line_rejections = {
-            product: _source_rejection_text(observation)
-            for product, observation in raw_rejections.values()
-            if product is not None and product != "codex"
-        }
-        pool_rejections = {
-            canonical_pool(account_id, groups): _source_rejection_text(observation)
-            for account_id, (_, observation) in raw_rejections.items()
-        }
-        default_pool, catalog = self._codex_route_pools_info(
-            context,
-            choice,
-            tiers,
-            collab,
-            groups,
-            now,
-            accounts=accounts,
-            storage_available=storage_available,
-            raw_native_codex=raw_native_codex,
-            raw_native_codex_ts=raw_native_codex_ts,
-        )
-        if context.product == "codex":
-            active_pool = self._resolve_session_codex_pool(context, choice, groups, default_pool)
-            label = f"codex ({active_pool})" if active_pool else "codex"
-            if "codex" in quotas:
-                line_quotas[label] = quotas["codex"]
-            if active_pool and active_pool in pool_rejections:
-                line_rejections[label] = pool_rejections[active_pool]
+            base_line = quota_line(quotas, tiers, now=now, source_rejections=rejections) or ""
         else:
-            any_codex_source = any(
-                has_source or pool_id in pool_rejections
-                for pool_id, (_, _, has_source) in catalog.items()
+            from omnigent.models.model_reference import canonical_pool
+
+            line_quotas = {k: v for k, v in quotas.items() if k != "codex"}
+            line_rejections = {
+                product: _source_rejection_text(observation)
+                for product, observation in raw_rejections.values()
+                if product is not None and product != "codex"
+            }
+            pool_rejections = {
+                canonical_pool(account_id, groups): _source_rejection_text(observation)
+                for account_id, (_, observation) in raw_rejections.items()
+            }
+            default_pool, catalog = self._codex_route_pools_info(
+                context,
+                choice,
+                tiers,
+                collab,
+                groups,
+                now,
+                accounts=accounts,
+                storage_available=storage_available,
+                raw_native_codex=raw_native_codex,
+                raw_native_codex_ts=raw_native_codex_ts,
             )
-            if any_codex_source:
-                for pool_id, (pool_quota, _, _) in catalog.items():
-                    label = f"codex ({pool_id})"
-                    line_quotas[label] = pool_quota
-                    if pool_id in pool_rejections:
-                        line_rejections[label] = pool_rejections[pool_id]
-        return quota_line(line_quotas, tiers, now=now, source_rejections=line_rejections) or ""
+            if context.product == "codex":
+                active_pool = self._resolve_session_codex_pool(
+                    context, choice, groups, default_pool
+                )
+                label = f"codex ({active_pool})" if active_pool else "codex"
+                if "codex" in quotas:
+                    line_quotas[label] = quotas["codex"]
+                if active_pool and active_pool in pool_rejections:
+                    line_rejections[label] = pool_rejections[active_pool]
+            else:
+                any_codex_source = any(
+                    has_source or pool_id in pool_rejections
+                    for pool_id, (_, _, has_source) in catalog.items()
+                )
+                if any_codex_source:
+                    for pool_id, (pool_quota, _, _) in catalog.items():
+                        label = f"codex ({pool_id})"
+                        line_quotas[label] = pool_quota
+                        if pool_id in pool_rejections:
+                            line_rejections[label] = pool_rejections[pool_id]
+            base_line = (
+                quota_line(line_quotas, tiers, now=now, source_rejections=line_rejections) or ""
+            )
+        if not context.host_id:
+            return base_line
+        group_tags: list[str] = []
+        scoped_readings = self.pool_readings(
+            QuotaContext(context.owner_id, context.host_id), now=now, record_evidence=False
+        )
+        for view in scoped_readings.values():
+            if view.group is not None and view.freshness in {"fresh", "old"}:
+                pick = view.group.pick or "-"
+                group_tags.append(f"[{view.id}: {pick} {view.group.usable}/{view.group.total}]")
+        if not group_tags:
+            return base_line
+        tag_text = " ".join(group_tags)
+        return f"{base_line} {tag_text}" if base_line else tag_text
 
     def context_session_choice_line(self, context: QuotaContext) -> str:
         from omnigent.server.session_choice import active_on, generated_line

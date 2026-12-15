@@ -4352,3 +4352,128 @@ def test_resolve_quota_route_model_adapter_precedence_and_hold_recovery(db_uri):
     assert claimed_res.claim_source == "router"
     assert claimed_res.view is not None and claimed_res.view.id == "gemini"
     assert claimed_res.hold_state == "cleared"
+
+
+@pytest.mark.asyncio
+async def test_agent_quota_payload_pool_state_visibility_and_context_line_group_summary(
+    request, db_uri
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.usage.contract import UsageReportV2
+
+    app = request.getfixturevalue("auth_app")
+    service = app.state.agent_quota_service
+    service.preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    app.state.user_preferences_store = service.preferences
+    _make_user(db_uri, OWNER, is_admin=False)
+    reader = "reader@example.test"
+    _make_user(db_uri, reader, is_admin=False)
+    service.host_store.upsert_on_connect(HOST, "TMB", OWNER)
+    root = service.conversations.create_conversation(host_id=HOST, workspace="/opt/work/project")
+    service.permissions.grant(OWNER, root.id, 4)
+    service.permissions.grant(reader, root.id, 1)
+
+    now = time.time()
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 32.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report_account(
+        OWNER,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}],
+                    "pick": "codex-pro",
+                },
+            }
+        ),
+        now=now,
+    )
+    service.preferences.replace_session_choice(
+        OWNER,
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [[{"links": [{"agent": "codex", "meter": "codex-router"}]}]],
+                }
+            },
+            "limitRules": [],
+            "codexRoutePools": {"official": "codex-router"},
+        },
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    service.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(
+                owner=OWNER,
+                hello=SimpleNamespace(capabilities=(), codex_rate_limits=None),
+                codex_relay_route=(
+                    time.monotonic(),
+                    LiveRoute("official", ("official", "krill"), now),
+                ),
+            )
+            if hid == HOST
+            else None
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        owner_resp = await client.get(
+            f"/v1/sessions/{root.id}/agent-quota", headers=_headers(OWNER)
+        )
+        assert owner_resp.status_code == 200, owner_resp.text
+        owner_data = owner_resp.json()
+        assert owner_data["session_choice"]["pools"] == ["codex-router"]
+        owner_ps = owner_data["session_choice"]["pool_state"]
+        assert any(
+            e["pool"] == "codex-router"
+            and e["group"] is not None
+            and e["group"]["pick"] == "codex-pro"
+            for e in owner_ps
+        )
+        assert owner_data["harnesses"]["codex"]["pools"]["codex-router"]["routes"] == ["official"]
+
+        reader_resp = await client.get(
+            f"/v1/sessions/{root.id}/agent-quota", headers=_headers(reader)
+        )
+        assert reader_resp.status_code == 200, reader_resp.text
+        reader_data = reader_resp.json()
+        reader_ps = reader_data["session_choice"]["pool_state"]
+        assert any(
+            e["pool"] == "codex-router" and e["group"] is None and e["live_route"] is None
+            for e in reader_ps
+        )
+        assert "routes" not in reader_data["harnesses"]["codex"]["pools"]["codex-router"]
+
+    ctx_line = service.context_line(QuotaContext(OWNER, HOST))
+    assert "codex-pro 1/1" in ctx_line
