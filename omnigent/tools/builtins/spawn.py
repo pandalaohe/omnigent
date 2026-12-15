@@ -388,7 +388,7 @@ def _build_sys_session_send_schema(
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": "Offline/not-ready wait s; 0=fail; TTL cap.",
+                        "description": "Peer-only: offline/unready wait;0=fail; msg TTL",
                     },
                     "wait_for_reply_seconds": {
                         "type": "integer",
@@ -401,13 +401,13 @@ def _build_sys_session_send_schema(
                         "type": "string",
                         "enum": ["queue", "steer"],
                         "description": (
-                            "Optional delivery mode. 'queue': run as the next "
-                            "turn (wait if a turn is running; never inject "
-                            "mid-turn). 'steer': inject into the currently "
-                            "running turn only — refused with a reason when "
-                            "no turn is running, the harness cannot steer, or "
-                            "input is blocked on a prompt/approval. Omit for "
-                            "default behaviour."
+                            "Optional delivery mode. 'queue': 'steer' refused. "
+                            "'steer': injects into a running turn only; refused "
+                            "with a reason when no turn runs, the harness cannot "
+                            "steer, or input is blocked on a prompt/approval. "
+                            "'queue': run as the next turn (wait if a turn is "
+                            "running; never inject mid-turn). Omit for default "
+                            "behaviour."
                         ),
                     },
                     "plan_step": {
@@ -1485,10 +1485,9 @@ class SysSessionCreateTool(Tool):
                         "plan_step": {
                             "type": "string",
                             "description": (
-                                "Optional plan step ID in your session's journal. "
-                                "When given, Omnigent records a dispatch link from "
-                                "that step to the created session so the Tasks tab "
-                                "tracks its status automatically."
+                                "Optional plan step ID; records a dispatch link "
+                                "from that step to the new session for the "
+                                "Tasks tab."
                             ),
                         },
                     },
