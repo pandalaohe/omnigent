@@ -7733,6 +7733,245 @@
         "title": "GrantPermissionRequest",
         "type": "object"
       },
+      "GroupMemberView": {
+        "properties": {
+          "advisory": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advisory"
+          },
+          "available_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available At"
+          },
+          "deciding_window": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deciding Window"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_pick": {
+            "default": false,
+            "title": "Is Pick",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "account",
+              "inline"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "pace_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pace Pct"
+          },
+          "pick_disagrees": {
+            "default": false,
+            "title": "Pick Disagrees",
+            "type": "boolean"
+          },
+          "remaining_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Pct"
+          },
+          "resets_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resets At"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          },
+          "status": {
+            "enum": [
+              "available",
+              "exhausted",
+              "held",
+              "unread",
+              "disabled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/UsageWindowView"
+            },
+            "title": "Windows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "status"
+        ],
+        "title": "GroupMemberView",
+        "type": "object"
+      },
+      "GroupView": {
+        "properties": {
+          "bucket": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bucket"
+          },
+          "declared_by": {
+            "default": "router",
+            "enum": [
+              "router",
+              "user",
+              "import"
+            ],
+            "title": "Declared By",
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/GroupMemberView"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "next_available_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Available At"
+          },
+          "pick": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pick"
+          },
+          "pick_disagrees": {
+            "default": false,
+            "title": "Pick Disagrees",
+            "type": "boolean"
+          },
+          "pick_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "router",
+                  "soonest_reset"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pick Source"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "total": {
+            "format": "int64",
+            "title": "Total",
+            "type": "integer"
+          },
+          "usable": {
+            "format": "int64",
+            "title": "Usable",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "usable"
+        ],
+        "title": "GroupView",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -15071,6 +15310,57 @@
           "status_label"
         ],
         "title": "ReviewerTestResponse",
+        "type": "object"
+      },
+      "RouteView": {
+        "properties": {
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "source": {
+            "default": "none",
+            "enum": [
+              "router",
+              "account",
+              "passive",
+              "none"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "state": {
+            "default": "unknown",
+            "enum": [
+              "usable",
+              "limited",
+              "stopped",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          }
+        },
+        "title": "RouteView",
         "type": "object"
       },
       "RoutingDecisionData": {
@@ -27461,6 +27751,16 @@
             "title": "Freshness",
             "type": "string"
           },
+          "group": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GroupView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hosts": {
             "items": {
               "$ref": "#/components/schemas/UsageHostView"
@@ -27491,6 +27791,13 @@
               }
             ],
             "title": "Mark"
+          },
+          "member_of": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Member Of",
+            "type": "array"
           },
           "models": {
             "items": {
@@ -27587,6 +27894,16 @@
               }
             ],
             "title": "Renews At"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "source": {
             "anyOf": [
@@ -30978,7 +31295,9 @@
             "items": {
               "enum": [
                 "windows",
-                "balances"
+                "balances",
+                "account_group",
+                "route"
               ],
               "type": "string"
             },
@@ -42228,6 +42547,319 @@
                       },
                       {
                         "properties": {
+                          "account_group": {
+                            "anyOf": [
+                              {
+                                "description": "Optional report-v2 section declaring a router-managed account group.",
+                                "properties": {
+                                  "bucket": {
+                                    "anyOf": [
+                                      {
+                                        "maxLength": 32,
+                                        "minLength": 1,
+                                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Bucket"
+                                  },
+                                  "members": {
+                                    "items": {
+                                      "description": "One member inside an account group declaration.",
+                                      "properties": {
+                                        "account_id": {
+                                          "anyOf": [
+                                            {
+                                              "maxLength": 32,
+                                              "minLength": 1,
+                                              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Account Id"
+                                        },
+                                        "advisory": {
+                                          "anyOf": [
+                                            {
+                                              "maxLength": 128,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Advisory"
+                                        },
+                                        "available": {
+                                          "anyOf": [
+                                            {
+                                              "type": "boolean"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Available"
+                                        },
+                                        "available_at": {
+                                          "anyOf": [
+                                            {
+                                              "anyOf": [
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "integer"
+                                                }
+                                              ],
+                                              "gt": 0
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Available At"
+                                        },
+                                        "inline_id": {
+                                          "anyOf": [
+                                            {
+                                              "maxLength": 64,
+                                              "minLength": 1,
+                                              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Inline Id"
+                                        },
+                                        "label": {
+                                          "anyOf": [
+                                            {
+                                              "maxLength": 64,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Label"
+                                        },
+                                        "windows": {
+                                          "items": {
+                                            "properties": {
+                                              "group": {
+                                                "anyOf": [
+                                                  {
+                                                    "maxLength": 32,
+                                                    "type": "string"
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Group"
+                                              },
+                                              "id": {
+                                                "maxLength": 32,
+                                                "minLength": 1,
+                                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                                "title": "Id",
+                                                "type": "string"
+                                              },
+                                              "kind": {
+                                                "default": "other",
+                                                "enum": [
+                                                  "session",
+                                                  "weekly",
+                                                  "weekly_model",
+                                                  "monthly",
+                                                  "daily",
+                                                  "term",
+                                                  "other"
+                                                ],
+                                                "title": "Kind",
+                                                "type": "string"
+                                              },
+                                              "label": {
+                                                "anyOf": [
+                                                  {
+                                                    "maxLength": 32,
+                                                    "type": "string"
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Label"
+                                              },
+                                              "limit_value": {
+                                                "anyOf": [
+                                                  {
+                                                    "anyOf": [
+                                                      {
+                                                        "type": "number"
+                                                      },
+                                                      {
+                                                        "type": "integer"
+                                                      }
+                                                    ],
+                                                    "ge": 0
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Limit Value"
+                                              },
+                                              "note": {
+                                                "anyOf": [
+                                                  {
+                                                    "maxLength": 64,
+                                                    "type": "string"
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Note"
+                                              },
+                                              "percent_used": {
+                                                "anyOf": [
+                                                  {
+                                                    "anyOf": [
+                                                      {
+                                                        "type": "number"
+                                                      },
+                                                      {
+                                                        "type": "integer"
+                                                      }
+                                                    ],
+                                                    "ge": 0,
+                                                    "le": 100
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Percent Used"
+                                              },
+                                              "resets_at": {
+                                                "anyOf": [
+                                                  {
+                                                    "anyOf": [
+                                                      {
+                                                        "type": "number"
+                                                      },
+                                                      {
+                                                        "type": "integer"
+                                                      }
+                                                    ],
+                                                    "gt": 0
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Resets At"
+                                              },
+                                              "unit": {
+                                                "anyOf": [
+                                                  {
+                                                    "maxLength": 24,
+                                                    "type": "string"
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Unit"
+                                              },
+                                              "used_value": {
+                                                "anyOf": [
+                                                  {
+                                                    "anyOf": [
+                                                      {
+                                                        "type": "number"
+                                                      },
+                                                      {
+                                                        "type": "integer"
+                                                      }
+                                                    ],
+                                                    "ge": 0
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Used Value"
+                                              },
+                                              "window_minutes": {
+                                                "anyOf": [
+                                                  {
+                                                    "exclusiveMinimum": 0,
+                                                    "maximum": 2628000,
+                                                    "type": "integer"
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Window Minutes"
+                                              }
+                                            },
+                                            "required": [
+                                              "id"
+                                            ],
+                                            "title": "UsageWindow",
+                                            "type": "object"
+                                          },
+                                          "maxItems": 4,
+                                          "title": "Windows",
+                                          "type": "array"
+                                        }
+                                      },
+                                      "title": "GroupMember",
+                                      "type": "object"
+                                    },
+                                    "maxItems": 16,
+                                    "minItems": 1,
+                                    "title": "Members",
+                                    "type": "array"
+                                  },
+                                  "pick": {
+                                    "anyOf": [
+                                      {
+                                        "maxLength": 64,
+                                        "minLength": 1,
+                                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Pick"
+                                  }
+                                },
+                                "required": [
+                                  "members"
+                                ],
+                                "title": "AccountGroupSection",
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "activity": {
                             "anyOf": [
                               {
@@ -43243,6 +43875,109 @@
                             ],
                             "title": "Renews At"
                           },
+                          "route": {
+                            "anyOf": [
+                              {
+                                "description": "Optional report-v2 claim binding launches on a route to an account or group.",
+                                "properties": {
+                                  "default_hold_s": {
+                                    "anyOf": [
+                                      {
+                                        "anyOf": [
+                                          {
+                                            "type": "number"
+                                          },
+                                          {
+                                            "type": "integer"
+                                          }
+                                        ],
+                                        "gt": 0,
+                                        "le": 31622400
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Default Hold S"
+                                  },
+                                  "endpoint": {
+                                    "anyOf": [
+                                      {
+                                        "pattern": "^ep-[0-9a-f]{12}$",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Endpoint"
+                                  },
+                                  "host_id": {
+                                    "anyOf": [
+                                      {
+                                        "maxLength": 128,
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Host Id"
+                                  },
+                                  "launcher": {
+                                    "default": false,
+                                    "title": "Launcher",
+                                    "type": "boolean"
+                                  },
+                                  "limit_codes": {
+                                    "items": {
+                                      "maxLength": 64,
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "maxItems": 32,
+                                    "title": "Limit Codes",
+                                    "type": "array"
+                                  },
+                                  "model_prefixes": {
+                                    "items": {
+                                      "maxLength": 128,
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "maxItems": 32,
+                                    "title": "Model Prefixes",
+                                    "type": "array"
+                                  },
+                                  "models": {
+                                    "items": {
+                                      "maxLength": 128,
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "maxItems": 32,
+                                    "title": "Models",
+                                    "type": "array"
+                                  },
+                                  "product": {
+                                    "maxLength": 64,
+                                    "minLength": 1,
+                                    "title": "Product",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "product"
+                                ],
+                                "title": "RouteClaim",
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "schema_version": {
                             "const": 2,
                             "title": "Schema Version",
@@ -44127,6 +44862,319 @@
                   },
                   {
                     "properties": {
+                      "account_group": {
+                        "anyOf": [
+                          {
+                            "description": "Optional report-v2 section declaring a router-managed account group.",
+                            "properties": {
+                              "bucket": {
+                                "anyOf": [
+                                  {
+                                    "maxLength": 32,
+                                    "minLength": 1,
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Bucket"
+                              },
+                              "members": {
+                                "items": {
+                                  "description": "One member inside an account group declaration.",
+                                  "properties": {
+                                    "account_id": {
+                                      "anyOf": [
+                                        {
+                                          "maxLength": 32,
+                                          "minLength": 1,
+                                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Account Id"
+                                    },
+                                    "advisory": {
+                                      "anyOf": [
+                                        {
+                                          "maxLength": 128,
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Advisory"
+                                    },
+                                    "available": {
+                                      "anyOf": [
+                                        {
+                                          "type": "boolean"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Available"
+                                    },
+                                    "available_at": {
+                                      "anyOf": [
+                                        {
+                                          "anyOf": [
+                                            {
+                                              "type": "number"
+                                            },
+                                            {
+                                              "type": "integer"
+                                            }
+                                          ],
+                                          "gt": 0
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Available At"
+                                    },
+                                    "inline_id": {
+                                      "anyOf": [
+                                        {
+                                          "maxLength": 64,
+                                          "minLength": 1,
+                                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Inline Id"
+                                    },
+                                    "label": {
+                                      "anyOf": [
+                                        {
+                                          "maxLength": 64,
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Label"
+                                    },
+                                    "windows": {
+                                      "items": {
+                                        "properties": {
+                                          "group": {
+                                            "anyOf": [
+                                              {
+                                                "maxLength": 32,
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Group"
+                                          },
+                                          "id": {
+                                            "maxLength": 32,
+                                            "minLength": 1,
+                                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                            "title": "Id",
+                                            "type": "string"
+                                          },
+                                          "kind": {
+                                            "default": "other",
+                                            "enum": [
+                                              "session",
+                                              "weekly",
+                                              "weekly_model",
+                                              "monthly",
+                                              "daily",
+                                              "term",
+                                              "other"
+                                            ],
+                                            "title": "Kind",
+                                            "type": "string"
+                                          },
+                                          "label": {
+                                            "anyOf": [
+                                              {
+                                                "maxLength": 32,
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Label"
+                                          },
+                                          "limit_value": {
+                                            "anyOf": [
+                                              {
+                                                "anyOf": [
+                                                  {
+                                                    "type": "number"
+                                                  },
+                                                  {
+                                                    "type": "integer"
+                                                  }
+                                                ],
+                                                "ge": 0
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Limit Value"
+                                          },
+                                          "note": {
+                                            "anyOf": [
+                                              {
+                                                "maxLength": 64,
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Note"
+                                          },
+                                          "percent_used": {
+                                            "anyOf": [
+                                              {
+                                                "anyOf": [
+                                                  {
+                                                    "type": "number"
+                                                  },
+                                                  {
+                                                    "type": "integer"
+                                                  }
+                                                ],
+                                                "ge": 0,
+                                                "le": 100
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Percent Used"
+                                          },
+                                          "resets_at": {
+                                            "anyOf": [
+                                              {
+                                                "anyOf": [
+                                                  {
+                                                    "type": "number"
+                                                  },
+                                                  {
+                                                    "type": "integer"
+                                                  }
+                                                ],
+                                                "gt": 0
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Resets At"
+                                          },
+                                          "unit": {
+                                            "anyOf": [
+                                              {
+                                                "maxLength": 24,
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Unit"
+                                          },
+                                          "used_value": {
+                                            "anyOf": [
+                                              {
+                                                "anyOf": [
+                                                  {
+                                                    "type": "number"
+                                                  },
+                                                  {
+                                                    "type": "integer"
+                                                  }
+                                                ],
+                                                "ge": 0
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Used Value"
+                                          },
+                                          "window_minutes": {
+                                            "anyOf": [
+                                              {
+                                                "exclusiveMinimum": 0,
+                                                "maximum": 2628000,
+                                                "type": "integer"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Window Minutes"
+                                          }
+                                        },
+                                        "required": [
+                                          "id"
+                                        ],
+                                        "title": "UsageWindow",
+                                        "type": "object"
+                                      },
+                                      "maxItems": 4,
+                                      "title": "Windows",
+                                      "type": "array"
+                                    }
+                                  },
+                                  "title": "GroupMember",
+                                  "type": "object"
+                                },
+                                "maxItems": 16,
+                                "minItems": 1,
+                                "title": "Members",
+                                "type": "array"
+                              },
+                              "pick": {
+                                "anyOf": [
+                                  {
+                                    "maxLength": 64,
+                                    "minLength": 1,
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Pick"
+                              }
+                            },
+                            "required": [
+                              "members"
+                            ],
+                            "title": "AccountGroupSection",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "activity": {
                         "anyOf": [
                           {
@@ -45141,6 +46189,109 @@
                           }
                         ],
                         "title": "Renews At"
+                      },
+                      "route": {
+                        "anyOf": [
+                          {
+                            "description": "Optional report-v2 claim binding launches on a route to an account or group.",
+                            "properties": {
+                              "default_hold_s": {
+                                "anyOf": [
+                                  {
+                                    "anyOf": [
+                                      {
+                                        "type": "number"
+                                      },
+                                      {
+                                        "type": "integer"
+                                      }
+                                    ],
+                                    "gt": 0,
+                                    "le": 31622400
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Default Hold S"
+                              },
+                              "endpoint": {
+                                "anyOf": [
+                                  {
+                                    "pattern": "^ep-[0-9a-f]{12}$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Endpoint"
+                              },
+                              "host_id": {
+                                "anyOf": [
+                                  {
+                                    "maxLength": 128,
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "title": "Host Id"
+                              },
+                              "launcher": {
+                                "default": false,
+                                "title": "Launcher",
+                                "type": "boolean"
+                              },
+                              "limit_codes": {
+                                "items": {
+                                  "maxLength": 64,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "maxItems": 32,
+                                "title": "Limit Codes",
+                                "type": "array"
+                              },
+                              "model_prefixes": {
+                                "items": {
+                                  "maxLength": 128,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "maxItems": 32,
+                                "title": "Model Prefixes",
+                                "type": "array"
+                              },
+                              "models": {
+                                "items": {
+                                  "maxLength": 128,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "maxItems": 32,
+                                "title": "Models",
+                                "type": "array"
+                              },
+                              "product": {
+                                "maxLength": 64,
+                                "minLength": 1,
+                                "title": "Product",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "product"
+                            ],
+                            "title": "RouteClaim",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "schema_version": {
                         "const": 2,

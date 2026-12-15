@@ -1402,9 +1402,15 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
             if json.keys() == {"external_session_id"}:
                 patched_external_ids.append(json["external_session_id"])
             else:
+                from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
+
                 assert json.keys() == {"labels"}
-                assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
-                assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
+                if LAUNCHED_ENDPOINT_LABEL in json["labels"]:
+                    assert json["labels"].keys() == {LAUNCHED_ENDPOINT_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_ENDPOINT_LABEL], str)
+                else:
+                    assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:
@@ -1732,9 +1738,15 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
             if json.keys() == {"external_session_id"}:
                 patched_external_ids.append(json["external_session_id"])
             else:
+                from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
+
                 assert json.keys() == {"labels"}
-                assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
-                assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
+                if LAUNCHED_ENDPOINT_LABEL in json["labels"]:
+                    assert json["labels"].keys() == {LAUNCHED_ENDPOINT_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_ENDPOINT_LABEL], str)
+                else:
+                    assert json["labels"].keys() == {LAUNCHED_MODEL_LABEL}
+                    assert isinstance(json["labels"][LAUNCHED_MODEL_LABEL], str)
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:
@@ -7103,3 +7115,93 @@ async def test_auto_create_antigravity_strips_server_mode_and_falls_back_when_au
     )
     assert settings.get("toolPermission") == "request-review"
     assert "agentMode" not in settings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["conflict_409", "timeout"])
+async def test_auto_create_codex_terminal_resolves_profile_endpoint_and_blocks_before_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Profile endpoint admission runs before backend startup and aborts on 409 or timeout."""
+    from types import SimpleNamespace
+
+    import omnigent.harnesses.codex_native.app_server as codex_app_mod
+    from omnigent.runner.native import orchestration as native_orch
+    from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL, endpoint_id
+
+    source_home = tmp_path / "source-codex"
+    source_home.mkdir()
+    profile_url = "https://codex-profile.example.test/v1"
+    (source_home / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+    (source_home / "work.config.toml").write_text(
+        f'model_provider = "work"\n\n[model_providers.work]\nbase_url = "{profile_url}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
+    (tmp_path / "workspace").mkdir()
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.process_registry.reap_codex_native_processes_for_state_dir",
+        lambda _dir: None,
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_executor.populate_codex_skills_from_bundle",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        codex_app_mod,
+        "resolve_native_codex_launch",
+        lambda **_k: codex_app_mod.NativeCodexLaunch([], None, None),
+    )
+
+    started_backends: list[str] = []
+
+    async def fake_start_backend(session_id: str, harness: str, _backend: Any) -> None:
+        started_backends.append(f"{session_id}:{harness}")
+
+    class _FakeServer:
+        workspace_profile = None
+        codex_cli_version = None
+        agent_pid = None
+
+        def __init__(self) -> None:
+            self.env: dict[str, str] = {}
+            self.listen_url: str | None = None
+
+    monkeypatch.setattr(codex_app_mod, "build_codex_native_server", lambda **_k: _FakeServer())
+    monkeypatch.setattr(native_orch, "_start_native_backend", fake_start_backend)
+
+    patched: list[dict[str, Any]] = []
+
+    class _BlockingClient:
+        async def get(self, url: str, **_k: Any) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"id": "s1", "terminal_launch_args": ["--profile", "work"]},
+                request=httpx.Request("GET", url),
+            )
+
+        async def patch(self, url: str, *, json: dict[str, Any], **_k: Any) -> httpx.Response:
+            patched.append(json)
+            if failure_mode == "timeout":
+                raise httpx.ReadTimeout("timed out", request=httpx.Request("PATCH", url))
+            return httpx.Response(409, json={}, request=httpx.Request("PATCH", url))
+
+    expected_exc = httpx.ReadTimeout if failure_mode == "timeout" else RuntimeError
+    with pytest.raises(expected_exc) as exc_info:
+        await _auto_create_codex_terminal(
+            "s1",
+            cast(SessionResourceRegistry, SimpleNamespace(client_surface_env=lambda _sid: {})),
+            lambda _sid, _ev: None,
+            server_client=cast(httpx.AsyncClient, _BlockingClient()),
+        )
+    if failure_mode == "conflict_409":
+        assert "Provider route" in str(exc_info.value)
+
+    assert patched == [{"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint_id(profile_url)}}]
+    assert started_backends == []

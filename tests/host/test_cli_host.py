@@ -88,6 +88,22 @@ def test_host_pid_path_honors_data_dir_at_import(tmp_path: Path) -> None:
     assert result.stdout.strip() == str(tmp_path / "data" / "host.pid")
 
 
+def test_host_id_uses_managed_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
+
+    host_id = "00000000-0000-4000-8000-000000000001"
+    monkeypatch.setenv(HOST_ID_ENV_VAR, host_id)
+    monkeypatch.setenv(HOST_NAME_ENV_VAR, "managed-host")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    result = CliRunner().invoke(cli, ["host", "id", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "host_id": "00000000000040008000000000000001",
+        "name": "managed-host",
+    }
+    assert not (tmp_path / "config.yaml").exists()
+
+
 def test_host_command_registered() -> None:
     """
     Verify that ``host`` is a registered subcommand.

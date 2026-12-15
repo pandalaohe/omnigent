@@ -1477,6 +1477,7 @@ class _ReaderState:
     continuation_tail: _StepKey | None = None
     native_work_observed: bool = False
     turn_error: str | None = None
+    route_response_id: str | None = None
     idle_ticks: int = 0
     last_work_at: float = field(default_factory=lambda: monotonic())
     observation_notice_at: float = float("-inf")
@@ -1779,6 +1780,8 @@ async def _commit_step(
             state.turn_error = None
             state.idle_ticks = 0
             state.last_text = ""
+            if not state.turn_active:
+                state.route_response_id = f"agy-route:{cascade_id}:{key[0]}:{key[1]}:{key[2]}"
         elif (previous_tail := state.continuation_tail or state.closed_reply) is not None:
             trajectory, index, _ = key
             prior_trajectory, prior_index, _ = previous_tail
@@ -1819,6 +1822,7 @@ async def _commit_step(
             cascade_id=cascade_id,
             turn_active=state.turn_active,
             bridge_dir=state.bridge_dir,
+            route_response_id=state.route_response_id,
         )
         # Requests remain unconfirmed until fresh structured response readback.
         await _maybe_emit_model_change(
@@ -2084,6 +2088,14 @@ async def _reconcile_idle_turn(
                 event.data["output"] = "The native helper ended with a tool error."
             if state.turn_error:
                 event.data["output"] = state.turn_error
+            if state.route_response_id is not None:
+                event.data["response_id"] = state.route_response_id
+                if (
+                    event.data["status"] == _STATUS_IDLE
+                    and tail is not None
+                    and _is_assistant_text_close_step(tail)
+                ):
+                    event.data["turn_completed"] = True
         elif state.turn_active and monotonic() - state.last_work_at >= _UNCONFIRMED_TURN_TIMEOUT_S:
             if state.observation_notice_at < state.last_work_at:
                 event = _status_event(_STATUS_RUNNING)
@@ -2106,6 +2118,7 @@ async def _reconcile_idle_turn(
             else None
         )
         state.continuation_tail = None
+        state.route_response_id = None
         if continuation_output is not None:
             await _post_continuation(client, session_id, continuation_output)
         else:
@@ -2650,6 +2663,7 @@ async def _emit_step(
     cascade_id: str,
     turn_active: bool,
     bridge_dir: Path | None = None,
+    route_response_id: str | None = None,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2669,7 +2683,10 @@ async def _emit_step(
     """
     if _is_user_turn_step(step) and not turn_active:
         turn_active = True
-        await _post_event(client, session_id, _status_event(_STATUS_RUNNING))
+        event = _status_event(_STATUS_RUNNING)
+        if route_response_id is not None:
+            event.data["response_id"] = route_response_id
+        await _post_event(client, session_id, event)
 
     user_input_text = None
     if step.get("type") == _TYPE_USER_INPUT and bridge_dir is not None:

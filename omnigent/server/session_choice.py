@@ -42,17 +42,19 @@ from omnigent.router_refusal import (
     format_pool_recovery_message,
     parse_router_refusal,
 )
-from omnigent.runtime.instruction_layers import agent_key_for_harness
+from omnigent.runtime.instruction_layers import agent_key_for_harness, quota_product_for_harness
 from omnigent.server.session_choice_external import (
     ExternalAdmission,
     ExternalAdmissionState,
     PoolAdmissionState,
 )
+from omnigent.usage.route_holds import RouteHolds
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.host.frames import HarnessAdmission
     from omnigent.usage.contract import UsageAccountView, UsageWindowView
+    from omnigent.usage.routes import HarnessRoutes
 
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
@@ -1199,7 +1201,10 @@ def tile_line(
         return replace(
             result, released=floor_off is not None and floor_off_active(floor_off, None, now)
         )
-    if reserve is not None and _pool_readings_expired(reading, now):
+    reserve_expired = reserve is not None and _pool_readings_expired(reading, now)
+    if reserve_expired and (
+        reading.group is None or reading.state not in {"exhausted", "unknown"}
+    ):
         return replace(
             result,
             reason=_STALE_RESERVE_EXPIRED,
@@ -1307,7 +1312,7 @@ def tile_line(
             stale_reason=reading.reason or "stale_report",
         )
 
-    if is_stale:
+    if is_stale and (reading.group is None or reading.state not in {"exhausted", "unknown"}):
         return effective_line if effective_line is not None else result
 
     if effective_line is not None and effective_line.state == "stop":
@@ -1325,7 +1330,22 @@ def tile_line(
         and w.remaining_pct is not None
         and w.remaining_pct <= 0
     ]
-    if not live_balance and (full or not reading.windows):
+    if reading.group is not None:
+        if reading.state == "unknown":
+            return replace(result, reason=reading.reason)
+        if reading.state == "exhausted":
+            base = effective_line if usable and effective_line is not None else result
+            return replace(
+                base,
+                state="exhausted",
+                clears_at=reading.group.next_available_at,
+                read_at=max(
+                    (w._read_at for w in full if w._read_at is not None), default=base.read_at
+                ),
+            )
+        if is_stale:
+            return effective_line if effective_line is not None else result
+    elif not live_balance and (full or not reading.windows):
         base = effective_line if usable and effective_line is not None else result
         return replace(
             base,
@@ -1390,6 +1410,8 @@ class ChoiceRequest:
     launcher_admission: Mapping[str, tuple[HarnessAdmission, str | None]] = field(
         default_factory=dict
     )
+    host_routes: Mapping[str, HarnessRoutes] = field(default_factory=dict)
+    host_capabilities: tuple[str, ...] = ()
     calling_models: Mapping[str, ModelResolution] = field(default_factory=dict)
     pool_admission_blocks: Mapping[str, float] = field(default_factory=dict)
     pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
@@ -1524,11 +1546,12 @@ def candidate_lines(
             route_pools=settings.codex_route_pools,
             product=product,
             groups=request.provider_groups,
+            host_routes=request.host_routes,
+            harness=request.harnesses.get(link.agent_id),
+            host_capabilities=request.host_capabilities,
         )
-        routes = link._bound_routes or tuple(
-            dict.fromkeys((json.dumps([request.host, link.agent_id, pool]), default_route))
-        )
-        readings = readings.for_routes(routes)
+        routes = link._bound_routes or (default_route,)
+        readings = readings.for_routes(routes, pool)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
     effective_raw = raw_pool_override if raw_pool_override is not None else link._bound_raw_pool
     limits = [
@@ -2925,23 +2948,6 @@ class ChoicePlan:
     replacing_lock: DrainLock | None = None
 
 
-def _drain_lock_route(
-    settings: SessionChoice, link: Link, request: ChoiceRequest, pool: str
-) -> str:
-    product = request.products.get(link.agent_id, link.agent_id)
-    configured_pool = pool_of(settings, link, product, request.provider_groups)
-    if pool != configured_pool:
-        return json.dumps([request.host, link.agent_id, pool])
-    return provider_route(
-        request.host,
-        link.agent_id,
-        link.model,
-        route_pools=settings.codex_route_pools,
-        product=product,
-        groups=request.provider_groups,
-    )
-
-
 def plan_choice(
     settings: SessionChoice,
     work_type: str | None,
@@ -3139,11 +3145,34 @@ def plan_choice(
         new_lock = None
         replacing_lock = None
         reason = "First eligible tier, weighted choice" + drop_note
+
+        def drain_route() -> str:
+            product = request.products.get(link.agent_id, link.agent_id)
+            if _host_discovered_provider(
+                link.model,
+                product=product,
+                host_routes=request.host_routes,
+                harness=request.harnesses.get(link.agent_id),
+                host_capabilities=request.host_capabilities,
+            ) is None and pool != pool_of(settings, link, product, request.provider_groups):
+                return json.dumps([request.host, link.agent_id, pool])
+            return provider_route(
+                request.host,
+                link.agent_id,
+                link.model,
+                route_pools=settings.codex_route_pools,
+                product=product,
+                groups=request.provider_groups,
+                host_routes=request.host_routes,
+                harness=request.harnesses.get(link.agent_id),
+                host_capabilities=request.host_capabilities,
+            )
+
         if locked_positions.get(key) == slot:
             reason += f". Continuing to drain {link.model or link.agent_id}"
             existing_lock = locked_locks.get(key)
             if existing_lock is not None:
-                lock_route = _drain_lock_route(settings, link, request, pool)
+                lock_route = drain_route()
                 if existing_lock.pool != pool or existing_lock.route != lock_route:
                     proposed = existing_lock.model_copy(update={"pool": pool, "route": lock_route})
                     new_lock = revalidate_drain_locks(
@@ -3158,7 +3187,7 @@ def plan_choice(
             and saved_link.fallback_mode == "drain"
             and all(closed(earlier) for earlier in row.links[:slot])
         ):
-            lock_route = _drain_lock_route(settings, link, request, pool)
+            lock_route = drain_route()
             proposed = DrainLock(
                 host_id=request.host,
                 work_type=work.id,
@@ -3328,11 +3357,38 @@ class ProviderAttempt:
     response_id: str
     generation: int
     started_at: float
-    pool: str
+    pool: str | None
     route: str
     observed_route: str
     route_pools: Mapping[str, str]
     provider_groups: ProviderGroups
+
+
+def _host_discovered_provider(
+    model: str | None,
+    *,
+    product: str | None = None,
+    host_routes: Mapping[str, HarnessRoutes] | None = None,
+    harness: str | None = None,
+    host_capabilities: Sequence[str] | None = None,
+) -> str | None:
+    prefix, separator, _name = (model or "").partition("/")
+    route_product = (
+        quota_product_for_harness(harness, host_capabilities=host_capabilities) or product
+    )
+    discovered = host_routes.get(route_product or "") if host_routes else None
+    if discovered is None:
+        return None
+    endpoint = discovered.providers.get(prefix if separator else discovered.default_provider)
+    if endpoint is None and route_product == "claude":
+        endpoint = discovered.providers.get(discovered.default_provider)
+    if endpoint is not None:
+        return endpoint
+    if discovered.launcher:
+        return "launcher"
+    if route_product == "codex" and discovered.official and prefix in {"", "openai"}:
+        return "default"
+    return None
 
 
 def provider_route(
@@ -3343,11 +3399,23 @@ def provider_route(
     route_pools: Mapping[str, str] | None = None,
     product: str | None = None,
     groups: ProviderGroups | None = None,
+    host_routes: Mapping[str, HarnessRoutes] | None = None,
+    harness: str | None = None,
+    host_capabilities: Sequence[str] | None = None,
 ) -> str:
     """Use the host's provider binding, shared by models on that provider."""
     prefix, separator, name = (model or "").partition("/")
     pool = route_pools.get(prefix) if route_pools and product == "codex" and name else None
     provider = canonical_pool(pool, groups or {}) if pool else (prefix if separator else "default")
+    discovered = _host_discovered_provider(
+        model,
+        product=product,
+        host_routes=host_routes,
+        harness=harness,
+        host_capabilities=host_capabilities,
+    )
+    if discovered is not None:
+        provider = discovered
     return json.dumps([host, agent, provider])
 
 
@@ -3372,10 +3440,41 @@ class EffectiveQuotaReadings(dict):
         self.now = now
         self.groups = groups
 
-    def for_routes(self, routes: tuple[str, ...]) -> dict:
-        return self.state.quota_readings(
+    def for_routes(self, routes: tuple[str, ...], pool: str) -> dict:
+        from omnigent.usage.contract import UsageAccountView
+
+        result = self.state.quota_readings(
             self.owner, self.raw, self.now, self.groups, routes=routes
         )
+        hold = max(
+            (
+                saved
+                for route in routes
+                if (saved := self.state.route_holds.get(self.owner, route)) is not None
+                and saved.blocks(self.now)
+            ),
+            key=lambda item: (item.state == "stopped", item.observed_at),
+            default=None,
+        )
+        if hold is None:
+            return result
+        base = result.get(pool) or UsageAccountView(
+            id=pool, kind="account", display_name=pool, state="unknown", freshness="none"
+        )
+        result[pool] = base.model_copy(
+            update={
+                "state": "stopped",
+                "reason": hold.code,
+                "mark": {
+                    **(base.mark or {}),
+                    "provider_refusal": {
+                        "observed_at": hold.observed_at,
+                        "resets_at": hold.until or hold.probe_after,
+                    },
+                },
+            }
+        )
+        return result
 
 
 @dataclass(frozen=True)
@@ -3408,6 +3507,7 @@ class ChoiceState:
         ] = {}
         self.refusals: dict[tuple[str, str, str], ProviderRefusal] = {}
         self.provider_attempts: dict[tuple[str, str], ProviderAttempt] = {}
+        self.route_holds = RouteHolds()
         self.provider_recoveries: dict[tuple[str, str, str], float] = {}
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
@@ -3640,9 +3740,22 @@ class ChoiceState:
         route_keys = {canonical_provider_route(route, groups or {}) for route in routes}
         for (user, pool, route), refusal in tuple(self.refusals.items()):
             pool = canonical_pool(pool, groups or {})
-            if route_keys and canonical_provider_route(route, groups or {}) not in route_keys:
+            canon_route = canonical_provider_route(route, groups or {})
+            if route_keys and canon_route not in route_keys:
                 continue
             if user != owner or (refusal.resets_at is not None and refusal.resets_at <= now):
+                continue
+            hold = self.route_holds.get(user, route)
+            if hold is None and canon_route != route:
+                hold = self.route_holds.get(user, canon_route)
+            if self.route_holds.owner_hydrated(user) and (
+                hold is None or hold.state != "stopped" or not hold.active(now)
+            ):
+                continue
+            if hold is not None and (
+                (hold.last_success_at is not None and hold.last_success_at >= refusal.observed_at)
+                or (hold.state != "stopped" and hold.observed_at >= refusal.observed_at)
+            ):
                 continue
             previous = result.get(pool)
             if previous is not None and previous.state == "disabled":

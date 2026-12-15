@@ -42,6 +42,7 @@ from omnigent.host.frames import (
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
     HostAgentSettingsResultFrame,
+    HostAntigravityUsageFrame,
     HostClaudeUsageFrame,
     HostCloneRepositoryResultFrame,
     HostCodexRateLimitsFrame,
@@ -1112,6 +1113,7 @@ async def _receive_loop(
             conn.hello.gateway_inference = (
                 dict(frame.gateway_inference) if frame.gateway_inference is not None else None
             )
+            conn.hello.routes = frame.routes
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
             if on_host_update is not None:
                 try:
@@ -1140,6 +1142,13 @@ async def _receive_loop(
                     host_id,
                     "codex",
                     frame.codex_rate_limits,
+                )
+            continue
+
+        if isinstance(frame, HostAntigravityUsageFrame):
+            if agent_quota_service is not None:
+                agent_quota_service.note_antigravity_usage(
+                    conn.owner or RESERVED_USER_LOCAL, host_id, frame.buckets
                 )
             continue
 

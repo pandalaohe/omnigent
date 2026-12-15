@@ -25,6 +25,7 @@ from omnigent.harness_plugins import native_agents
 from omnigent.quota_pace import accept_snapshot
 from omnigent.server.agent_quota import (
     AgentQuotaService,
+    UsageAccountGroupError,
     UsageAccountLimitError,
     UsagePoolConflictError,
     UsagePoolRelationError,
@@ -626,17 +627,25 @@ def create_agent_quota_router(
         if body.product is not None and body.product not in products:
             await reject_report(owner, account_id)
             raise HTTPException(422, "Unknown coding-agent product")
-        if body.host_id is not None:
-            try:
-                host = (
-                    await asyncio.to_thread(host_store.get_host, body.host_id)
-                    if host_store is not None
-                    else None
-                )
-            except (StatementError, ValueError):
-                host = None
-            if host is None or (auth_provider is not None and host.user_id != owner):
-                raise HTTPException(404, "Host not found")
+        route_claim = body.route if isinstance(body, UsageReportV2) else None
+        if route_claim is not None and route_claim.product not in products:
+            await reject_report(owner, account_id)
+            raise HTTPException(422, "Unknown coding-agent product")
+        for host_to_check in (
+            body.host_id,
+            route_claim.host_id if route_claim is not None else None,
+        ):
+            if host_to_check is not None:
+                try:
+                    host = (
+                        await asyncio.to_thread(host_store.get_host, host_to_check)
+                        if host_store is not None
+                        else None
+                    )
+                except (StatementError, ValueError):
+                    host = None
+                if host is None or (auth_provider is not None and host.user_id != owner):
+                    raise HTTPException(404, "Host not found")
         try:
             outcome = await asyncio.to_thread(
                 service.report_account, owner, account_id, body, now=now, event=event
@@ -645,7 +654,7 @@ def create_agent_quota_router(
             raise HTTPException(503, "Usage storage unavailable; retry later") from None
         except UsagePoolConflictError as exc:
             raise HTTPException(409, str(exc)) from None
-        except UsagePoolRelationError as exc:
+        except (UsagePoolRelationError, UsageAccountGroupError) as exc:
             raise HTTPException(422, str(exc)) from None
         except (UsageAccountLimitError, UsageWriterConflictError) as exc:
             raise HTTPException(409, str(exc)) from None

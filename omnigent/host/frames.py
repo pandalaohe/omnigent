@@ -27,12 +27,13 @@ import re
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import UTC, datetime
 from enum import Enum
 from os import PathLike
-from typing import Any, Literal, NoReturn, cast
+from typing import Annotated, Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from omnigent.codex_rate_limits import validate_codex_rate_limits_snapshot
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
@@ -81,6 +82,7 @@ from omnigent.startup_protocol import (
     host_context_scope_v2,
 )
 from omnigent.usage.contract import UsageReport
+from omnigent.usage.routes import HarnessRoutes, decode_harness_routes
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
@@ -219,7 +221,12 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
 # The server stores ``host.harness_admission`` reports; older servers reject the kind.
 SERVER_CAP_HARNESS_ADMISSION = "harness_admission"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_HARNESS_ADMISSION]
+SERVER_CAP_ANTIGRAVITY_USAGE = "antigravity_usage"
+SERVER_CAPABILITIES: list[str] = [
+    SERVER_CAP_TMUX_READINESS,
+    SERVER_CAP_HARNESS_ADMISSION,
+    SERVER_CAP_ANTIGRAVITY_USAGE,
+]
 
 # Hosts refresh launcher admission reports this often; the server ignores a
 # report older than the max age, so a stalled probe stops steering choices.
@@ -337,6 +344,7 @@ class HostFrameKind(str, Enum):
     HARNESS_ADMISSION = "host.harness_admission"
     CODEX_RATE_LIMITS = "host.codex_rate_limits"
     CLAUDE_USAGE = "host.claude_usage"
+    ANTIGRAVITY_USAGE = "host.antigravity_usage"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
     STOP_RUNNER = "host.stop_runner"
@@ -499,6 +507,7 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    routes: dict[str, HarnessRoutes] = field(default_factory=dict)
 
 
 @dataclass
@@ -594,6 +603,7 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    routes: dict[str, HarnessRoutes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -655,6 +665,32 @@ class HostClaudeUsageFrame:
     """Host's latest Claude plan-usage report, read without a session (opt-in)."""
 
     claude_usage: _JsonObject
+
+
+_MAX_UTC_TIMESTAMP = math.nextafter(
+    datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC).timestamp(), 0.0
+)
+
+
+class AntigravityQuotaWindow(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    percent_used: Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
+    resets_at: Annotated[float, Field(gt=0, le=_MAX_UTC_TIMESTAMP, allow_inf_nan=False)] | None = (
+        None
+    )
+
+
+class AntigravityUsageBuckets(BaseModel):
+    gemini: dict[Literal["5h", "7d"], AntigravityQuotaWindow]
+    claude_gpt: dict[Literal["5h", "7d"], AntigravityQuotaWindow] = Field(alias="claude-gpt")
+
+
+@dataclass
+class HostAntigravityUsageFrame:
+    """A quota-only snapshot of both official Antigravity buckets."""
+
+    buckets: AntigravityUsageBuckets
 
 
 @dataclass
@@ -2406,6 +2442,7 @@ HostFrame = (
     | HostHarnessAdmissionFrame
     | HostCodexRateLimitsFrame
     | HostClaudeUsageFrame
+    | HostAntigravityUsageFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
     | HostStopRunnerFrame
@@ -2579,6 +2616,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **({"platform": frame.platform} if frame.platform is not None else {}),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "routes": {product: asdict(route) for product, route in frame.routes.items()},
                 "interactive_shells": frame.interactive_shells,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
@@ -2634,6 +2672,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "routes": {product: asdict(route) for product, route in frame.routes.items()},
             }
         )
     if isinstance(frame, HostHarnessAdmissionFrame):
@@ -2650,6 +2689,13 @@ def encode_host_frame(frame: HostFrame) -> str:
             {
                 "kind": HostFrameKind.CLAUDE_USAGE.value,
                 "claude_usage": frame.claude_usage,
+            }
+        )
+    if isinstance(frame, HostAntigravityUsageFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.ANTIGRAVITY_USAGE.value,
+                "buckets": frame.buckets.model_dump(mode="json", by_alias=True, exclude_none=True),
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -4004,6 +4050,13 @@ def _decode_known_host_frame(
             if not isinstance(report, dict):
                 raise ValueError("claude usage frame requires a report object")
             return HostClaudeUsageFrame(claude_usage=UsageReport.model_validate(report).stored())
+        case HostFrameKind.ANTIGRAVITY_USAGE:
+            try:
+                return HostAntigravityUsageFrame(
+                    AntigravityUsageBuckets.model_validate(msg.get("buckets"))
+                )
+            except ValidationError:
+                raise ValueError("invalid Antigravity usage frame") from None
         case HostFrameKind.LAUNCH_RUNNER:
             return _decode_launch_runner(msg)
         case HostFrameKind.LAUNCH_RUNNER_RESULT:
@@ -4383,6 +4436,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        routes=decode_harness_routes(msg.get("routes")),
     )
 
 
@@ -4421,6 +4475,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         configured_harnesses=configured_harnesses,
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        routes=decode_harness_routes(msg.get("routes")),
     )
 
 

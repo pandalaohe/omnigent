@@ -207,3 +207,109 @@ def test_v2_figureless_entries_require_partial(extra):
         }
     )
     assert removed.activity[0].removed is True
+
+
+def test_v2_account_group_and_route_claim_validation():
+    from omnigent.usage.contract import AccountGroupSection, GroupMember, RouteClaim
+
+    report = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": 1_999_000,
+            "display_name": "Antigravity · Gemini",
+            "source": "ag-router",
+            "account_group": {
+                "bucket": "gemini",
+                "pick": "gw-a",
+                "members": [
+                    {"account_id": "gw-a", "label": "acc-a", "available": True},
+                    {
+                        "account_id": "gw-b",
+                        "label": "acc-b",
+                        "available": False,
+                        "available_at": 1_999_600,
+                    },
+                ],
+            },
+            "route": {
+                "product": "antigravity",
+                "launcher": True,
+                "host_id": "host-tmb",
+                "models": ["gemini-"],
+                "limit_codes": [],
+                "default_hold_s": 600,
+            },
+        }
+    )
+    assert isinstance(report.account_group, AccountGroupSection)
+    assert report.account_group.pick == "gw-a"
+    assert isinstance(report.route, RouteClaim)
+    assert report.route.launcher is True
+
+    # Null clear keeps the keys in model_fields_set.
+    cleared = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": 1_999_100,
+            "account_group": None,
+            "route": None,
+        }
+    )
+    assert {"account_group", "route"} <= cleared.model_fields_set
+    assert cleared.account_group is None and cleared.route is None
+
+    # Member must set exactly one of account_id or inline_id.
+    with pytest.raises(ValidationError):
+        GroupMember.model_validate({"label": "neither"})
+    with pytest.raises(ValidationError):
+        GroupMember.model_validate({"account_id": "a", "inline_id": "b"})
+
+    # Inline members allow at most 4 windows.
+    with pytest.raises(ValidationError):
+        GroupMember.model_validate(
+            {"inline_id": "in-1", "windows": [_window(f"w{i}") for i in range(5)]}
+        )
+
+    # Duplicate members, pick outside members, or >16 members fail.
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {"members": [{"account_id": "dup"}, {"account_id": "dup"}]}
+        )
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {"pick": "missing", "members": [{"account_id": "only"}]}
+        )
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {"members": [{"account_id": f"m-{i}"} for i in range(17)]}
+        )
+
+    # RouteClaim validates endpoint id format and launcher host_id.
+    for bad_ep in ("http://127.0.0.1:8080", "ep-1234", "EP-0123456789ab", "ep-0123456789ag"):
+        with pytest.raises(ValidationError):
+            RouteClaim.model_validate({"product": "codex", "endpoint": bad_ep})
+    with pytest.raises(ValidationError):
+        RouteClaim.model_validate({"product": "antigravity", "launcher": True})
+
+    valid_ep = RouteClaim.model_validate({"product": "codex", "endpoint": "ep-0123456789ab"})
+    assert valid_ep.endpoint == "ep-0123456789ab"
+
+    # Rejection reports remain status-only.
+    with pytest.raises(ValidationError):
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": 1_999_000,
+                "quota_source_rejection": {},
+                "account_group": None,
+            }
+        )
+    with pytest.raises(ValidationError):
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": 1_999_000,
+                "quota_source_rejection": {},
+                "route": {"product": "codex", "endpoint": "ep-0123456789ab"},
+            }
+        )

@@ -3690,14 +3690,19 @@ class CodexNativeAppServer:
             self._context_closing = False
             await self._start()
 
-    async def _start(self) -> None:
-        """
-        Start the Codex app-server and wait for the socket.
-
-        :returns: None.
-        :raises OmnigentError: ``WORKSPACE_MISSING`` when the session's working
-            directory was removed, e.g. a deleted git worktree.
-        """
+    async def prepare_home_config(
+        self,
+    ) -> tuple[
+        Path,
+        tuple[int, int, int] | None,
+        bool,
+        Path | None,
+        bool,
+        object,
+        str | None,
+        str | None,
+    ]:
+        """Materialize the isolated CODEX_HOME config before endpoint admission."""
         self._skip_launch_registry = False
         self.codex_path = await asyncio.to_thread(
             snapshot_codex_binary, self.codex_path, env=self.env
@@ -3720,42 +3725,19 @@ class CodexNativeAppServer:
         if self.listen_url is None or self.listen_url.startswith("unix://"):
             with contextlib.suppress(FileNotFoundError):
                 self.socket_path.unlink()
-        # Native policy enforcement needs codex's hook-trust protocol
-        # (``currentHash`` / ``trustStatus`` in ``hooks/list``), added in
-        # codex 0.129. Below that the hook can never be trusted, so
-        # registering it would only fail at the trust gate. Probed before
-        # the home is populated: on an unsupported codex no hooks file is
-        # generated at all, so the user's hooks.json must still be
-        # symlinked in rather than left missing. A version we cannot parse
-        # (``None``) is treated as supported so a flaky probe never
-        # silently disables enforcement — a genuine trust failure is then
-        # caught below.
         codex_version = await _native_codex_cli_version(self.codex_path, self.env)
         self.codex_cli_version = codex_version
         policy_hooks_supported = (
             codex_version is None or codex_version >= _MIN_POLICY_HOOK_CODEX_VERSION
         )
-        # When the runner advertises a route-subagent endpoint, the generated
-        # hooks file owns hooks.json, so the user's copy is merged in rather
-        # than symlinked over. The runner advertises it for auto-harness Smart
-        # Routing sessions only, so its presence is also this session class's
-        # signature — see ``ensure_session_router_quietly``.
         router_bridge_dir = codex_router_bridge_dir(self.env)
         if router_bridge_dir is not None:
-            # A CLI too old for the spawn gate gets no routing hooks at all, so
-            # routing no-ops instead of blocking the launch. Everything keyed
-            # off the advertisement below (generated hooks.json, the routed-spawn
-            # tool pre-approvals) then falls back to the plain shape.
             skip_reason = codex_routing_hook_skip_reason(codex_version)
             if skip_reason is not None:
                 _logger.warning("%s", skip_reason)
                 router_bridge_dir = None
         self.router_hooks_registered = router_bridge_dir is not None and policy_hooks_supported
         routed_spawns = router_bridge_dir is not None
-        self.context_catalog_task = asyncio.create_task(
-            self._populate_context_catalog(config_source),
-            name="codex-native-context-catalog",
-        )
         minimal_config = codex_minimal_config_requested()
         mcp_servers = read_codex_mcp_servers(
             config_source,
@@ -3767,9 +3749,6 @@ class CodexNativeAppServer:
         catalog: object = self.model_catalog_rows
         if self.trust_project and self.pinned_model:
             catalog_entry = _codex_model_catalog_entry(catalog, self.pinned_model)
-            # ``model/list`` excludes hidden rows. A selected legacy model may
-            # therefore be absent even from a fresh snapshot. A present row
-            # with malformed migration metadata is also unsafe to trust.
             if catalog_entry is None or _codex_model_upgrade_metadata_is_malformed(catalog_entry):
                 catalog = await asyncio.to_thread(
                     read_codex_model_catalog,
@@ -3778,10 +3757,6 @@ class CodexNativeAppServer:
                     timeout=_MODEL_MIGRATION_CATALOG_TIMEOUT_SECONDS,
                 )
             model_migration_target = _codex_model_upgrade_target(catalog, self.pinned_model)
-        # Off the loop: this copies/symlinks a home AND (on a Smart Routing
-        # session) shells out to ``codex debug models`` with a 10s timeout. Run
-        # inline it stalled every other session sharing this event loop for that
-        # long — which is also why a plain session must never reach the probe.
         await asyncio.to_thread(
             _populate_codex_home_config,
             self.codex_home,
@@ -3804,9 +3779,6 @@ class CodexNativeAppServer:
         if self.trust_project:
             _trust_codex_project(self.codex_home, self.cwd)
         _add_codex_writable_roots(self.codex_home, self.writable_roots)
-        # Write the MCP server config into config.toml so the app-server
-        # discovers it at config load. The -c overrides may not be honored
-        # by `codex app-server`, so we write directly to the file.
         _inject_mcp_server_config(
             self.codex_home,
             self.bridge_dir,
@@ -3862,6 +3834,57 @@ class CodexNativeAppServer:
             env=self.env,
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
+        )
+        prepared = (
+            config_source,
+            codex_version,
+            policy_hooks_supported,
+            router_bridge_dir,
+            minimal_config,
+            catalog,
+            effective_model,
+            effective_effort,
+        )
+        self._prepared_home_config: (
+            tuple[
+                Path,
+                tuple[int, int, int] | None,
+                bool,
+                Path | None,
+                bool,
+                object,
+                str | None,
+                str | None,
+            ]
+            | None
+        ) = prepared
+        return prepared
+
+    async def _start(self) -> None:
+        """
+        Start the Codex app-server and wait for the socket.
+
+        :returns: None.
+        :raises OmnigentError: ``WORKSPACE_MISSING`` when the session's working
+            directory was removed, e.g. a deleted git worktree.
+        """
+        prepared = getattr(self, "_prepared_home_config", None)
+        if prepared is None:
+            prepared = await self.prepare_home_config()
+        self._prepared_home_config = None
+        (
+            config_source,
+            codex_version,
+            policy_hooks_supported,
+            router_bridge_dir,
+            minimal_config,
+            catalog,
+            effective_model,
+            effective_effort,
+        ) = prepared
+        self.context_catalog_task = asyncio.create_task(
+            self._populate_context_catalog(config_source),
+            name="codex-native-context-catalog",
         )
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
@@ -5927,7 +5950,9 @@ async def codex_rollout_model_provider(
         return pinned if pinned is not None else "openai"
 
 
-def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
+def native_codex_launch_base_url(
+    launch: NativeCodexLaunch, *, resolve_shared_config: bool = True
+) -> str | None:
     """Inference base URL a resolved launch pins, or None when it defers to Codex's own login.
 
     Mirrors how the launch is actually applied: the Databricks-profile branch of
@@ -5938,6 +5963,8 @@ def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
 
     :param launch: Resolved native-Codex launch, e.g. one returned by
         :func:`resolve_native_codex_launch`.
+    :param resolve_shared_config: Fall back to the user's source configuration when
+        the launch only pins a provider name. Disable after materializing a profile.
     :returns: The base URL the launch routes through, or ``None`` when the
         launch pins none.
     """
@@ -5963,6 +5990,8 @@ def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
             continue
         if isinstance(base_url, str):
             return base_url
+    if not resolve_shared_config:
+        return None
     # A cli-config entry pins only a provider *name*; its table (with the
     # base_url) lives in the user's shared ~/.codex/config.toml. Read that
     # file to resolve the base URL a cli-config launch actually routes through.
@@ -5972,6 +6001,43 @@ def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
     # overrides empty so Codex uses its own config.toml top-level
     # ``model_provider`` default (a Databricks-wide setup). Resolve that.
     return _config_default_provider_base_url()
+
+
+def native_codex_launched_endpoint(
+    launch: NativeCodexLaunch,
+    codex_home: Path,
+    *,
+    terminal_launch_args: Sequence[str] = (),
+    codex_version: tuple[int, int, int] | None = None,
+) -> str | None:
+    """Identify the endpoint from the effective materialized launch configuration."""
+    from omnigent.usage.routes import codex_routes_from_config, endpoint_id, read_harness_routes
+
+    private_config = codex_home / "config.toml"
+    source_home = _codex_home_config_source_from_env()
+    state_path = codex_home / ".omnigent-config-profile.toml"
+    try:
+        config_profile = codex_config_profile(terminal_launch_args)
+    except ValueError:
+        config_profile = None
+    if private_config.exists():
+        routes = read_harness_routes("codex", codex_home)
+    elif config_profile is not None or state_path.exists():
+        config_path = source_home / "config.toml"
+        rendered = compute_codex_profile_config(
+            config_path, state_path, source_home, config_profile, codex_version=codex_version
+        ).rendered
+        routes = codex_routes_from_config(rendered)
+    else:
+        routes = read_harness_routes("codex", source_home)
+
+    pinned = native_codex_launch_pins_model_provider(launch)
+    provider = _codex_session_meta_pinned_provider(launch) if pinned else routes.default_provider
+    if provider is not None and (endpoint := routes.providers.get(provider)):
+        return endpoint
+    if pinned and (url := native_codex_launch_base_url(launch, resolve_shared_config=False)):
+        return endpoint_id(url)
+    return "default" if provider == "openai" and (pinned or routes.official) else None
 
 
 def _config_default_provider_base_url() -> str | None:

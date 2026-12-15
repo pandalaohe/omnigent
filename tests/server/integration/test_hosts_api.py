@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -787,6 +788,50 @@ async def test_claude_usage_frame_becomes_a_host_tagged_claude_reading(db_uri: s
     assert claude.windows[0].percent_used == 53.0
     assert claude.read_at is not None and claude.read_at < time.time() + 60
     assert [host.host_id for host in claude.hosts] == [_HOST_ID]
+
+
+async def test_antigravity_usage_frame_shows_two_native_accounts(db_uri: str) -> None:
+    service = AgentQuotaService(
+        SqlAlchemyConversationStore(db_uri), None, None, None, HostStore(db_uri)
+    )
+    app, registry, _hs, _cs = _build_host_api_app(db_uri, agent_quota_service=service)
+    comm = await _connect_host(app, registry)
+    resets = int(time.time()) + 3600
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": json.dumps(
+                {
+                    "kind": "host.antigravity_usage",
+                    "buckets": {
+                        "gemini": {
+                            "5h": {
+                                "percent_used": 12,
+                                "resets_at": resets,
+                                "account": "private@example.invalid",
+                            }
+                        },
+                        "claude-gpt": {"7d": {"percent_used": 47, "resets_at": resets}},
+                    },
+                    "host_id": "untrusted-host",
+                }
+            ),
+        }
+    )
+    for _ in range(50):
+        accounts = [
+            a for a in service.overview(RESERVED_USER_LOCAL).accounts if a.product == "antigravity"
+        ]
+        if len(accounts) == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert {a.id: a.windows[0].percent_used for a in accounts} == {
+        f"native:antigravity:{_HOST_ID}:gemini": 12,
+        f"native:antigravity:{_HOST_ID}:claude-gpt": 47,
+    }
+    assert all(a.kind == "native" and a.windows[0].resets_at == resets for a in accounts)
+    assert all([host.host_id for host in a.hosts] == [_HOST_ID] for a in accounts)
+    assert all("private@example.invalid" not in a.model_dump_json() for a in accounts)
 
 
 async def test_claude_usage_frame_at_the_account_cap_keeps_the_tunnel_up(db_uri: str) -> None:

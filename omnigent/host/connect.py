@@ -93,12 +93,15 @@ from omnigent.host.frames import (
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_ANTIGRAVITY_USAGE,
     SERVER_CAP_HARNESS_ADMISSION,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    AntigravityUsageBuckets,
     HarnessAdmission,
     HostAgentSettingsFrame,
     HostAgentSettingsResultFrame,
+    HostAntigravityUsageFrame,
     HostClaudeUsageFrame,
     HostCloneRepositoryFrame,
     HostCodexRateLimitsFrame,
@@ -250,7 +253,13 @@ from omnigent.host.presence import (
 from omnigent.host.resource_sampler import ResourceSampler
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
-from omnigent.host.usage_limits import CACHE_SECONDS, read_usage_limits
+from omnigent.host.usage_limits import (
+    CACHE_SECONDS,
+    ProbeError,
+    antigravity_usage_command,
+    probe_antigravity,
+    read_usage_limits,
+)
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -341,6 +350,7 @@ from omnigent.session_wait import (
     WAIT_PROBE_MAX_COMMAND_BATCH,
     parse_wait_spec,
 )
+from omnigent.usage.routes import HarnessRoutes, read_host_routes
 from omnigent.util.atomic_json import atomic_write_json
 from omnigent.util.console_output import decode_console_output
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
@@ -7008,6 +7018,9 @@ class HostProcess:
                 return matched
 
             agy_acp_harnesses.update(await asyncio.to_thread(_builtin_agy_acp_harnesses))
+        agy_acp_ready = bool(agy_acp_harnesses)
+        route_configured = configured_map | ({"ag-acp": True} if agy_acp_ready else {})
+        routes = await asyncio.to_thread(read_host_routes, route_configured)
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -7045,6 +7058,7 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            routes=routes,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7057,7 +7071,9 @@ class HostProcess:
         # the server is offline. Successful or in-flight work is retained.
         self._ensure_model_options_prewarm()
         self._ws = ws
-        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        readiness_task = asyncio.create_task(
+            self._harness_readiness_loop(ws, routes, agy_acp_ready=agy_acp_ready)
+        )
         rate_limits_task = asyncio.create_task(
             self._codex_rate_limits_loop(ws), name="host-codex-rate-limits"
         )
@@ -7072,6 +7088,12 @@ class HostProcess:
         claude_usage_task = (
             asyncio.create_task(self._claude_usage_loop(ws), name="host-claude-usage")
             if claude_usage_enabled()
+            else None
+        )
+        antigravity_usage_task = (
+            asyncio.create_task(self._antigravity_usage_loop(ws), name="host-antigravity-usage")
+            if SERVER_CAP_ANTIGRAVITY_USAGE in self._server_capabilities
+            and os.environ.get("OMNIGENT_HOST_AG_USAGE") != "0"
             else None
         )
         runaway_task = asyncio.create_task(
@@ -7137,6 +7159,10 @@ class HostProcess:
                 claude_usage_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await claude_usage_task
+            if antigravity_usage_task is not None:
+                antigravity_usage_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await antigravity_usage_task
             runaway_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await runaway_task
@@ -7176,10 +7202,18 @@ class HostProcess:
     async def _harness_readiness_loop(
         self,
         ws: websockets.asyncio.client.ClientConnection,
+        published_routes: dict[str, HarnessRoutes] | None = None,
+        *,
+        agy_acp_ready: bool = False,
     ) -> None:
         """Refresh advisory capabilities without endangering the tunnel."""
         published_configured = self._configured_harnesses
         published_gateway = self._gateway_inference
+        if published_routes is None:
+            published_routes = await asyncio.to_thread(
+                read_host_routes, published_configured or {}
+            )
+        routes = published_routes
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
@@ -7211,8 +7245,13 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            if refresh_full:
+                route_configured = (configured or {}) | ({"ag-acp": True} if agy_acp_ready else {})
+                routes = await asyncio.to_thread(read_host_routes, route_configured)
             if configured is not None and (
-                configured != published_configured or gateway != published_gateway
+                configured != published_configured
+                or gateway != published_gateway
+                or routes != published_routes
             ):
                 await self._send_text(
                     ws,
@@ -7221,11 +7260,13 @@ class HostProcess:
                             configured_harnesses=configured,
                             harness_accounts=self._harness_accounts,
                             gateway_inference=gateway,
+                            routes=routes,
                         )
                     ),
                 )
                 published_configured = configured
                 published_gateway = gateway
+                published_routes = routes
 
     async def _harness_admission_loop(
         self,
@@ -7325,6 +7366,35 @@ class HostProcess:
             except Exception:
                 # A failed read leaves the last report in place on the server.
                 _logger.debug("Claude usage read unavailable", exc_info=True)
+            await asyncio.sleep(CACHE_SECONDS)
+
+    async def _antigravity_usage_loop(
+        self, ws: websockets.asyncio.client.ClientConnection
+    ) -> None:
+        while True:
+            # The headless CLI can read quota even on hosts without a native terminal.
+            if command := antigravity_usage_command():
+                try:
+                    readings = await probe_antigravity(command)
+                    buckets = AntigravityUsageBuckets.model_validate(
+                        {
+                            reading.account: {
+                                window.label: {
+                                    "percent_used": window.percent_used,
+                                    "resets_at": window.resets_at.timestamp()
+                                    if window.resets_at
+                                    else None,
+                                }
+                                for window in reading.windows
+                            }
+                            for reading in readings
+                        }
+                    )
+                    await ws.send(encode_host_frame(HostAntigravityUsageFrame(buckets)))
+                except ProbeError as exc:
+                    _logger.debug("Antigravity usage unavailable: %s", exc)
+                except (ValueError, OSError, ConnectionClosed):
+                    _logger.debug("Antigravity usage could not be published")
             await asyncio.sleep(CACHE_SECONDS)
 
     def _codex_rate_limits_enabled(self) -> bool:
