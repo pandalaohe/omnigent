@@ -754,6 +754,16 @@ async def scoped_choice_diagnostics(
     choice_request = await authorize_agents(app, choice_request)
     now = time.time()
     readings, running, floors = await asyncio.to_thread(inputs, app, settings, choice_request, now)
+    from omnigent.server.session_choice_runtime import with_resolved_quotas
+
+    choice_request = await asyncio.to_thread(
+        with_resolved_quotas,
+        app,
+        settings,
+        choice_request,
+        floors,
+        now,
+    )
     locks = revalidate_drain_locks(settings, saved.locks.values(), saved.revision, project=True)
     paused_items, paused_agents = paused_summary(
         settings, host_id, choice_request.products, choice_request.provider_groups

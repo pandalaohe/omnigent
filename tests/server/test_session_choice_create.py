@@ -8188,3 +8188,152 @@ async def test_choice_revision_persists_in_label_and_flags_stale_children_on_tab
     assert tool_entries[old_id]["stale_choice_revision"] is True
     assert tool_entries[new_id]["choice_revision"] == rev2
     assert tool_entries[new_id]["stale_choice_revision"] is False
+
+
+@pytest.mark.asyncio
+async def test_g10_cxrouter_route_claim_switches_from_outer_krill_and_keeps_queued_bound_pool(
+    choice_env, monkeypatch
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.usage.contract import UsageReportV2
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    codex = await create_test_agent(
+        env.client,
+        name="g10-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["schemaVersion"] = 2
+    env.settings["limitRules"] = []
+    env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
+    env.settings["limits"] = {
+        "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0, "stopPct": 4.0}},
+    }
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "meter": "krill"}
+    env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("cxrouter", ("cxrouter", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+    # krill at 1% (below 4% stop), codex-pro healthy 68%.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "krill",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "card",
+                        "kind": "other",
+                        "percent_used": 99.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 32.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    # Publish active codex-router RouteClaim combining [codex-pro, krill] with pick=codex-pro.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "krill"}],
+                    "pick": "codex-pro",
+                },
+                "route": {
+                    "product": "codex",
+                    "host_id": HOST,
+                    "model_prefixes": ["cxrouter"],
+                },
+            }
+        ),
+        now=now,
+    )
+    res_claimed = await create(env, title="g10-claimed")
+    assert res_claimed.status_code == 201, res_claimed.text
+    sc = res_claimed.json()["session_choice"]
+    assert sc["outcome"] == "pick"
+    assert sc["pool"] == "codex-router"
+    assert "poolLabel" not in sc
+
+    # Expire RouteClaim -> falls back cleanly to QTA-011 / krill stop line.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 10,
+                "source": "cx-router",
+                "route": None,
+                "account_group": None,
+            }
+        ),
+        now=now + 10,
+    )
+    env.settings["workTypes"][0]["ifFull"] = "ask"
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    res_fallback = await create(env, title="g10-fallback-stop")
+    assert res_fallback.status_code == 409, res_fallback.text
+    assert res_fallback.json()["detail"]["skipped"][0]["why"] == "stop"

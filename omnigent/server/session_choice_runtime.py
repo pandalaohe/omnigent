@@ -50,6 +50,7 @@ from omnigent.server.session_choice import (
     SessionChoice,
     Skipped,
     WorkType,
+    _candidate_link,
     _is_codex_harness_for_link,
     _paused_skip,
     _paused_skip_v2,
@@ -90,7 +91,7 @@ from omnigent.server.session_choice_external import (
     route_states,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
-from omnigent.usage.contract import PoolAdmissionObservation
+from omnigent.usage.contract import PoolAdmissionObservation, QuotaResolution
 from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL, RouteHold
 from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
@@ -2258,6 +2259,89 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
     return readings, running, floors
 
 
+def with_resolved_quotas(
+    app: Any,
+    settings: SessionChoice,
+    request: ChoiceRequest,
+    floors: Mapping[str, Any],
+    now: float,
+    *,
+    work_type: str | None = None,
+    extra_links: Iterable[Link] = (),
+) -> ChoiceRequest:
+    """Attach per-candidate QuotaResolution results (route claims + hold recovery)."""
+    service = getattr(app.state, "agent_quota_service", None)
+    resolve_fn = getattr(service, "resolve_quota", None)
+    if service is None or not callable(resolve_fn):
+        return request
+    choice_state = (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
+    host_tiers = settings.hosts.get(request.host, {})
+    links: list[Link] = list(extra_links)
+    if work_type is not None and work_type in host_tiers:
+        for tier in host_tiers[work_type]:
+            for row in tier:
+                links.extend(row.links)
+    else:
+        for wt_tiers in host_tiers.values():
+            for tier in wt_tiers:
+                for row in tier:
+                    links.extend(row.links)
+    if not links:
+        return request
+    member_limits = {
+        **settings.limits,
+        **canonical_pool_values(settings.limits, request.provider_groups),
+    }
+    resolved: dict[tuple[str, str | None], QuotaResolution] = dict(request.quota_resolutions)
+    seen: set[tuple[str, str | None]] = set()
+    for raw_link in links:
+        cand = _candidate_link(settings, raw_link, request)
+        key = (cand.agent_id, cand.model)
+        if key in seen:
+            continue
+        seen.add(key)
+        product = request.products.get(cand.agent_id, cand.agent_id)
+        route = provider_route(
+            request.host,
+            cand.agent_id,
+            cand.model,
+            route_pools=settings.codex_route_pools,
+            product=product,
+            groups=request.provider_groups,
+            host_routes=request.host_routes,
+            harness=request.harnesses.get(cand.agent_id),
+            host_capabilities=request.host_capabilities,
+        )
+        pool = pool_of(settings, cand, product, request.provider_groups)
+        try:
+            provider = json.loads(route)[2]
+        except (ValueError, IndexError, TypeError):
+            provider = "default"
+        is_launcher = provider == "launcher"
+        res = resolve_fn(
+            request.owner,
+            pool,
+            route,
+            now,
+            host_id=request.host,
+            product=product,
+            endpoint=None if provider in {"default", "launcher"} else provider,
+            is_launcher=is_launcher,
+            model=cand.model,
+            member_limits=member_limits,
+            member_floors=floors,
+            work_type_id=work_type,
+            route_holds=None if request.preview else choice_state.route_holds,
+        )
+        if isinstance(res, QuotaResolution):
+            resolved[key] = res
+            if raw_link.model != cand.model:
+                resolved[(raw_link.agent_id, raw_link.model)] = res
+    if resolved == dict(request.quota_resolutions):
+        return request
+    return replace(request, quota_resolutions=resolved)
+
+
 def limit_receipt(
     app,
     settings,
@@ -3127,6 +3211,18 @@ async def admit_create(
             request = replace(request, preview=True)
         elif body.model_override is not None:
             request = replace(request, required_model=body.model_override)
+        request = await asyncio.to_thread(
+            with_resolved_quotas,
+            app,
+            settings,
+            request,
+            floors,
+            now,
+            work_type=None if named else selected_work_type,
+            extra_links=(Link(agent=body.agent_id, model=body.model_override),)
+            if named and body.agent_id
+            else (),
+        )
         try:
             plan = state.select(
                 settings,
@@ -3709,6 +3805,16 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                     ),
                 )
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
+        request = await asyncio.to_thread(
+            with_resolved_quotas,
+            app,
+            settings,
+            request,
+            floors,
+            now,
+            work_type=work.id,
+            extra_links=(link,),
+        )
         running = (
             running.without(session.id)
             if isinstance(running, RunningSnapshot)

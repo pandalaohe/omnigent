@@ -1971,3 +1971,116 @@ def test_windows_for_model_tile_line_and_account_group_view_model_scoping():
         model="gpt-6.2-sol",
     )
     assert grp_empty.group is not None and grp_empty.group.members[0].status == "unread"
+
+
+def test_shared_reserve_helper_matches_floor_off_exempt_and_retained_grace():
+    from omnigent.quota_pace import QuotaTiers
+    from omnigent.server.session_choice import FloorOff, TileLimits
+    from omnigent.usage.account_groups import account_group_view, evaluate_window_reserve
+    from omnigent.usage.contract import (
+        AccountGroupSection,
+        GroupMember,
+        UsageAccountView,
+        UsageWindowView,
+    )
+
+    win_card = UsageWindowView(
+        id="card",
+        kind="other",
+        percent_used=99.0,
+        remaining_pct=1.0,
+        state="low",
+        window_minutes=10080,
+        resets_at=NOW + 86400,
+    )
+    krill_view = UsageAccountView(
+        id="krill",
+        kind="account",
+        display_name="Krill",
+        state="low",
+        freshness="fresh",
+        read_at=NOW - 10,
+        windows=[win_card],
+    )
+    limits = TileLimits.model_validate(
+        {
+            "reserve": {"mode": "total", "window": "card", "pct": 4.0},
+            "reserveExempt": ["debug"],
+        }
+    )
+    decl = AccountGroupSection(
+        members=[GroupMember(account_id="krill"), GroupMember(account_id="official")],
+        pick="official",
+    )
+    official_view = UsageAccountView(
+        id="official",
+        kind="account",
+        display_name="Official",
+        state="ok",
+        freshness="fresh",
+        read_at=NOW - 10,
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                percent_used=32.0,
+                remaining_pct=68.0,
+                state="ok",
+                window_minutes=10080,
+                resets_at=NOW + 86400,
+            )
+        ],
+    )
+    # 1. Normal mode: 1% <= 4% holds krill in both helper and account_group_view.
+    res_held = evaluate_window_reserve(
+        limits,
+        krill_view,
+        NOW,
+        floor_off=None,
+        work_type_id="work",
+    )
+    assert res_held.held is True
+    assert res_held.clears_at == NOW + 86400
+    grp_held = account_group_view(
+        "codex-router",
+        decl,
+        {"krill": krill_view, "official": official_view},
+        router_fresh=True,
+        member_limits={"krill": limits},
+        now=NOW,
+        tiers=QuotaTiers(),
+        work_type_id="work",
+    )
+    by_m = {m.id: m for m in grp_held.group.members}
+    assert by_m["krill"].status == "held"
+    assert by_m["krill"].available_at == NOW + 86400
+
+    # 2. reserve_exempt work type releases warn-line hold on krill.
+    grp_exempt = account_group_view(
+        "codex-router",
+        decl,
+        {"krill": krill_view, "official": official_view},
+        router_fresh=True,
+        member_limits={"krill": limits},
+        now=NOW,
+        tiers=QuotaTiers(),
+        work_type_id="debug",
+    )
+    by_m_ex = {m.id: m for m in grp_exempt.group.members}
+    assert by_m_ex["krill"].status == "available"
+
+    # 3. Active manual floor_off on krill releases warn-line hold too.
+    floor_manual = FloorOff(until="manual")
+    grp_floor = account_group_view(
+        "codex-router",
+        decl,
+        {"krill": krill_view, "official": official_view},
+        router_fresh=True,
+        member_limits={"krill": limits},
+        member_floors={"krill": floor_manual},
+        now=NOW,
+        tiers=QuotaTiers(),
+        work_type_id="work",
+    )
+    by_m_fl = {m.id: m for m in grp_floor.group.members}
+    assert by_m_fl["krill"].status == "available"

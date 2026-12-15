@@ -4196,3 +4196,159 @@ def test_native_windows_annotates_codex_spark_and_claude_weekly_model():
     cl_by_id = {w.id: w for w in cl_windows}
     assert cl_by_id["sonnet-wk"].models == ["claude-sonnet"]
     assert cl_by_id["custom-wk"].models is None
+
+
+def test_resolve_quota_route_model_adapter_precedence_and_hold_recovery(db_uri):
+    import json
+
+    from omnigent.host.frames import AntigravityUsageBuckets
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    service = service_with_store(db_uri)
+    now = time.time()
+    # Native QTA-009 probes on host TMB
+    service.note_antigravity_usage(
+        OWNER,
+        HOST,
+        AntigravityUsageBuckets.model_validate(
+            {
+                "gemini": {
+                    "5h": {"percent_used": 15.0, "resets_at": now + 3600},
+                },
+                "claude-gpt": {
+                    "5h": {"percent_used": 88.0, "resets_at": now + 7200},
+                },
+            }
+        ),
+    )
+    # Without router groups, single user reads QTA-009 native probe by bucket/model.
+    native_res = service.resolve_quota(
+        OWNER,
+        "gemini",
+        route=None,
+        now=now,
+        host_id=HOST,
+        product="antigravity",
+        is_launcher=True,
+        is_official=True,
+        model="gemini-3-pro",
+    )
+    assert native_res.view is not None
+    assert native_res.view.kind == "native"
+    assert native_res.matched_claim is False
+    assert native_res.view.windows[0].remaining_pct == pytest.approx(85.0)
+
+    # Add router-declared gemini group (without route claim yet) + native QTA-009 -> router wins.
+    service.report_account(
+        OWNER,
+        "gw-gem-1",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "ag-router",
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 45.0,
+                        "window_minutes": 300,
+                        "resets_at": now + 1800,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "ag-router",
+                "product": "antigravity",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "gw-gem-1"}],
+                    "pick": "gw-gem-1",
+                    "bucket": "gemini",
+                },
+            }
+        ),
+        now=now,
+    )
+    grp_no_claim = service.resolve_quota(
+        OWNER,
+        "gemini",
+        route=None,
+        now=now,
+        host_id=HOST,
+        product="antigravity",
+        is_launcher=True,
+        model="gemini-3-pro",
+    )
+    assert grp_no_claim.view is not None
+    assert grp_no_claim.view.id == "gemini"
+    assert grp_no_claim.view.group is not None
+    assert grp_no_claim.matched_claim is False
+    assert grp_no_claim.claim_source == "router"
+
+    # Now add explicit RouteClaim on gemini (bucket gemini-) vs claude-gpt (catch-all)
+    # and verify RouteHold recovery ONLY when fresh router claim has usable > 0.
+    holds = RouteHolds()
+    route_key = json.dumps([HOST, "ag", "launcher"])
+    holds.record(
+        OWNER,
+        RouteHold(
+            route=route_key,
+            state="limited",
+            until=now + 600,
+            probe_after=now + 600,
+            code="rate_limit",
+            observed_at=now - 30,
+        ),
+        store=service.snapshot_store,
+    )
+    # RouteClaim arrives later (observed_at > hold.observed_at) with available pick -> clears hold.
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 5,
+                "source": "ag-router",
+                "product": "antigravity",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "gw-gem-1"}],
+                    "pick": "gw-gem-1",
+                    "bucket": "gemini",
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_id": HOST,
+                    "launcher": True,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=now + 5,
+    )
+    claimed_res = service.resolve_quota(
+        OWNER,
+        "claude-gpt",
+        route=route_key,
+        now=now + 5,
+        product="antigravity",
+        model="gemini-3-pro",
+        is_launcher=True,
+        route_holds=holds,
+    )
+    assert claimed_res.matched_claim is True
+    assert claimed_res.claim_source == "router"
+    assert claimed_res.view is not None and claimed_res.view.id == "gemini"
+    assert claimed_res.hold_state == "cleared"

@@ -1135,3 +1135,12 @@ class UsageRequestIngestResult(BaseModel):
     unchanged: int = 0
     hours: int = 0
     rejected: list[UsageRequestRejectedItem] = Field(default_factory=list)
+
+
+class QuotaResolution(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    view: UsageAccountView | None = None
+    matched_claim: bool = False
+    claim_source: Literal["router", "user", "import", "account", "native"] | None = None
+    hold_state: Literal["active", "cleared", "none"] = "none"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -48,7 +47,14 @@ from omnigent.server.session_choice_external import (
     ExternalAdmissionState,
     PoolAdmissionState,
 )
-from omnigent.usage.account_groups import windows_for_model
+from omnigent.usage.account_groups import (
+    RESERVE_GRACE_SECONDS,
+    evaluate_window_reserve,
+    floor_off_active_for,
+    pool_readings_expired,
+    reserve_threshold,
+    windows_for_model,
+)
 from omnigent.usage.contract import PoolScope
 from omnigent.usage.route_holds import RouteHolds
 
@@ -57,6 +63,7 @@ if TYPE_CHECKING:
     from omnigent.host.frames import HarnessAdmission
     from omnigent.usage.contract import (
         PoolAdmissionObservation,
+        QuotaResolution,
         UsageAccountView,
         UsageWindowView,
     )
@@ -976,6 +983,10 @@ def cxrouter_pool_candidates(
         settings, link.model_copy(update={"model": saved}), product
     )
     configured = (configured_pool, configured_raw)
+    claim_res = request.quota_resolutions.get((link.agent_id, link.model))
+    if claim_res is not None and claim_res.matched_claim and claim_res.view is not None:
+        claim_pool = canonical_pool(claim_res.view.id, request.provider_groups)
+        return ((claim_pool, claim_res.view.id),)
     route, separator, name = (link.model or "").partition("/")
     if (
         link._bound_pool is not None
@@ -1096,7 +1107,7 @@ def pool_of_session(
 
 
 def reserve_now(mode: str, pct: float, resets_at: float, now: float) -> float:
-    return pct if mode == "total" else pct * math.ceil(max(0, resets_at - now) / 86400)
+    return reserve_threshold(mode, pct, resets_at, now)
 
 
 @dataclass(frozen=True)
@@ -1106,25 +1117,7 @@ class FloorOff:
 
 
 def floor_off_active(entry: FloorOff, reading: UsageAccountView | None, now: float) -> bool:
-    if entry.until == "manual":
-        return True
-    if not entry.windows or any(reset <= now for reset, _ in entry.windows.values()):
-        return False
-    if reading is None or reading.freshness != "fresh":
-        return True
-    windows = {window.id: window for window in reading.windows}
-    for name, (reset, used) in entry.windows.items():
-        current = windows.get(name)
-        if current is not None and current._is_fresh is False:
-            continue
-        if (
-            current is None
-            or current.past_reset
-            or (current.remaining_pct is not None and 100 - current.remaining_pct <= used - 5)
-            or (current.resets_at is not None and abs(current.resets_at - reset) > 3600)
-        ):
-            return False
-    return True
+    return floor_off_active_for(entry, reading, now)
 
 
 @dataclass(frozen=True)
@@ -1143,26 +1136,12 @@ class TileLine:
     source: str | None = None
 
 
-_RESERVE_GRACE_SECONDS = 15 * 60
+_RESERVE_GRACE_SECONDS = RESERVE_GRACE_SECONDS
 _STALE_RESERVE_EXPIRED = "stale_reserve_expired"
 
 
 def _pool_readings_expired(reading: UsageAccountView, now: float) -> bool:
-    observations = reading._pool_observations
-    if observations is None:
-        # Synthetic views and callers without a pool projection carry only local evidence.
-        fresh = bool(
-            (reading.windows and reading.freshness == "fresh")
-            or (reading.balances and reading.balance_freshness == "fresh")
-        )
-        timestamps = [observed_at for _, observed_at in reading._retained_windows.values()]
-        if reading.windows and reading.read_at is not None:
-            timestamps.append(reading.read_at)
-        if reading.balances and reading.balance_read_at is not None:
-            timestamps.append(reading.balance_read_at)
-        observations = fresh, max(timestamps, default=None)
-    fresh, observed_at = observations
-    return not fresh and observed_at is not None and observed_at + _RESERVE_GRACE_SECONDS <= now
+    return pool_readings_expired(reading, now)
 
 
 def tile_line(
@@ -1173,6 +1152,7 @@ def tile_line(
     *,
     candidate_model: str | None = None,
     candidate_period: str | None = None,
+    work_type_id: str | None = None,
 ) -> TileLine:
     """Evaluate the base quota lines unless the entire pool's evidence has aged out."""
     if reading is not None and reading.state == "disabled":
@@ -1197,125 +1177,60 @@ def tile_line(
         if reading
         else None,
     )
+    decision = evaluate_window_reserve(
+        limits,
+        reading,
+        now,
+        floor_off=floor_off,
+        work_type_id=work_type_id,
+        candidate_model=candidate_model,
+        candidate_period=candidate_period,
+    )
+    released = decision.released
     if reading is None:
-        return replace(
-            result, released=floor_off is not None and floor_off_active(floor_off, None, now)
-        )
-    reserve_expired = reserve is not None and _pool_readings_expired(reading, now)
-    if reserve_expired and (
-        reading.group is None or reading.state not in {"exhausted", "unknown"}
-    ):
+        return replace(result, released=released)
+    if decision.expired:
         return replace(
             result,
             reason=_STALE_RESERVE_EXPIRED,
-            released=floor_off is not None and floor_off_active(floor_off, reading, now),
+            released=released,
         )
-
-    def usable_window(candidate: UsageWindowView | None) -> bool:
-        return bool(
-            reserve
-            and candidate
-            and not candidate.past_reset
-            and candidate.remaining_pct is not None
-            and (candidate.resets_at is None or candidate.resets_at > now)
-            and (
-                reserve.mode == "total"
-                or (candidate.resets_at is not None and (candidate.window_minutes or 0) >= 1440)
-            )
-        )
-
-    def evaluate_reserve(
-        candidate: UsageWindowView,
-        base: TileLine,
-        *,
-        released_flag: bool,
-        stale_reason: str | None = None,
-    ) -> TileLine:
-        assert reserve is not None and candidate.remaining_pct is not None
-        warn_line = (
-            reserve_now(reserve.mode, reserve.pct, candidate.resets_at or now, now)
-            if reserve.pct is not None
-            else None
-        )
-        stop_line = (
-            reserve_now(reserve.mode, reserve.stop_pct, candidate.resets_at or now, now)
-            if reserve.stop_pct is not None
-            else None
-        )
-        enriched = replace(
-            base,
-            remaining_pct=candidate.remaining_pct,
-            resets_at=candidate.resets_at,
-            warn_line_pct=warn_line,
-            stop_line_pct=stop_line,
-            reason=stale_reason if stale_reason is not None else base.reason,
-        )
-
-        def reached(state: Literal["stop", "warn"], pct: float) -> TileLine:
-            assert candidate.remaining_pct is not None and reserve is not None
-            clears = candidate.resets_at
-            if clears is not None and reserve.mode == "daily" and pct > 0:
-                clears = min(
-                    clears,
-                    max(now, clears - (math.ceil(candidate.remaining_pct / pct) - 1) * 86400),
-                )
-            return replace(enriched, state=state, clears_at=clears)
-
-        if not released_flag and stop_line is not None and candidate.remaining_pct <= stop_line:
-            assert reserve.stop_pct is not None
-            return reached("stop", reserve.stop_pct)
-        if not released_flag and warn_line is not None and candidate.remaining_pct <= warn_line:
-            assert reserve.pct is not None
-            return reached("warn", reserve.pct)
-        return replace(enriched, released=released_flag)
-
-    released = floor_off is not None and floor_off_active(floor_off, reading, now)
     filtered_windows, source_has_windows = windows_for_model(
         reading.windows, candidate_model, period=candidate_period
     )
-    if source_has_windows and not filtered_windows:
+    if decision.missing_model_window or (source_has_windows and not filtered_windows):
         return replace(result, reason="no_matching_model_window", released=released)
+    if decision.read_at is not None:
+        result = replace(result, read_at=decision.read_at)
     window = next((w for w in filtered_windows if reserve and w.id == reserve.window), None)
-    if window is not None and window._read_at is not None:
-        result = replace(result, read_at=window._read_at)
     window_is_stale = window is not None and window._is_fresh is False
-    usable = usable_window(window)
-    retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
     window_reset = window is not None and (
         window.past_reset or (window.resets_at is not None and window.resets_at <= now)
-    )
-    retained_usable = (
-        retained
-        if retained is not None
-        and usable_window(retained[0])
-        and (not window_reset or retained[0].resets_at is not None)
-        else None
     )
     is_stale = (
         reading.freshness != "fresh"
         if filtered_windows
         else reading.balance_freshness != "fresh" or not reading.balances
     )
-
     effective_line: TileLine | None = None
-    if usable and not is_stale and not window_is_stale:
-        assert window is not None
-        effective_line = evaluate_reserve(window, result, released_flag=released)
-    elif usable:
-        assert window is not None
-        effective_line = evaluate_reserve(
-            window,
+    if decision.remaining_pct is not None or decision.severity is not None:
+        line_state: Literal["unknown", "ok", "warn", "stop", "exhausted"] = (
+            decision.severity if decision.severity is not None else "unknown"
+        )
+        effective_line = replace(
             result,
-            released_flag=released,
-            stale_reason=reading.reason or "stale_report",
+            state=line_state,
+            remaining_pct=decision.remaining_pct,
+            resets_at=decision.resets_at,
+            warn_line_pct=decision.warn_line_pct,
+            stop_line_pct=decision.stop_line_pct,
+            clears_at=decision.clears_at,
+            released=decision.released,
+            reason=decision.stale_reason if decision.stale_reason is not None else result.reason,
         )
-    elif retained_usable is not None:
-        effective_line = evaluate_reserve(
-            retained_usable[0],
-            replace(result, read_at=retained_usable[1]),
-            released_flag=released,
-            stale_reason=reading.reason or "stale_report",
-        )
+        usable = True
+    else:
+        usable = False
 
     if is_stale and (reading.group is None or reading.state not in {"exhausted", "unknown"}):
         return effective_line if effective_line is not None else result
@@ -1422,6 +1337,9 @@ class ChoiceRequest:
     pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
     pool_refusals: Mapping[str, RouterRefusalInfo] = field(default_factory=dict)
     codex_relay_route: LiveRoute | None = None
+    quota_resolutions: Mapping[tuple[str, str | None], QuotaResolution] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -1531,7 +1449,16 @@ def _readings_for_candidate(
     readings: Mapping[str, UsageAccountView],
     pool: str,
 ) -> Mapping[str, UsageAccountView]:
+    claimed = request.quota_resolutions.get((link.agent_id, link.model))
+    injected_view: UsageAccountView | None = None
+    if claimed is not None and claimed.view is not None:
+        if canonical_pool(claimed.view.id, request.provider_groups) == pool:
+            injected_view = claimed.view
     if not isinstance(readings, EffectiveQuotaReadings):
+        if injected_view is not None:
+            merged = dict(readings)
+            merged[pool] = injected_view
+            return merged
         return readings
     product = request.products.get(link.agent_id, link.agent_id)
     default_route = provider_route(
@@ -1546,7 +1473,21 @@ def _readings_for_candidate(
         host_capabilities=request.host_capabilities,
     )
     routes = link._bound_routes or (default_route,)
-    return readings.for_routes(routes, pool)
+    scoped = readings.for_routes(routes, pool)
+    if injected_view is not None:
+        hold = max(
+            (
+                saved
+                for route in routes
+                if (saved := readings.state.route_holds.get(readings.owner, route)) is not None
+                and saved.blocks(readings.now)
+            ),
+            key=lambda item: (item.state == "stopped", item.observed_at),
+            default=None,
+        )
+        if hold is None:
+            scoped[pool] = injected_view
+    return scoped
 
 
 def _candidate_admission_keys(
