@@ -112,6 +112,7 @@ async def test_cold_start_refreshes_user_mcp_inventory(
     _disable_codex_startup_rpc(monkeypatch)
     server = _test_app_server(tmp_path, private, tmp_path / "bridge", tmp_path)
     await server.start()
+    assert server._prepared_home_config is None
     await server.close()
     assert server.proc is None
     config_path = private / "config.toml"
@@ -155,6 +156,7 @@ async def test_cold_start_removes_all_user_mcps(
     _disable_codex_startup_rpc(monkeypatch)
     server = _test_app_server(tmp_path, private, tmp_path / "bridge", tmp_path)
     await server.start()
+    assert server._prepared_home_config is None
     await server.close()
     if empty_source is None:
         source_config.unlink()

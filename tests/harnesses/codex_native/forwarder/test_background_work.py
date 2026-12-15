@@ -516,6 +516,7 @@ async def test_goal_limit_does_not_repeat_a_failure_the_turn_already_reported(
             "You've hit your usage limit.",
             response_id="codex_turn_1",
             native_turn_generation=1,
+            failure_context={"provider_error_type": "usageLimitExceeded"},
         ),
         _background_work_post(False),
         _goal_state_post("paused"),

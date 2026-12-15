@@ -3854,9 +3854,9 @@ class CodexNativeAppServer:
             directory was removed, e.g. a deleted git worktree.
         """
         prepared = getattr(self, "_prepared_home_config", None)
-        self._prepared_home_config = None
         if prepared is None:
             prepared = await self.prepare_home_config()
+        self._prepared_home_config = None
         (
             config_source,
             codex_version,

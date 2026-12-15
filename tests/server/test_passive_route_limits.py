@@ -779,3 +779,19 @@ def test_retention_preserves_hold_when_probe_after_was_reserved(db_uri) -> None:
     store.write(owner, claimed.storage_key(), claimed.model_dump())
     holds.hydrate(owner, store, now, prune=True, visible=lambda _r: False)
     assert store.read(owner)[claimed.storage_key()]["probe_after"] == now + 600
+
+
+def test_hydrate_route_holds_without_snapshot_store_keeps_local_refusals() -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.session_choice import ProviderRefusal, state_for
+    from omnigent.server.session_choice_runtime import _hydrate_route_holds
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    state = state_for(app)
+    key = ("owner", "other-pool", '["host","agent","route"]')
+    state.refusals[key] = ProviderRefusal("billing_disabled", 100.0, None, "sess", "resp")
+
+    _hydrate_route_holds(app, state, "owner", 101.0)
+
+    assert key in state.refusals

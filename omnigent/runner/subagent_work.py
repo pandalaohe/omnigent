@@ -1010,6 +1010,8 @@ def unregister_subagent_work(
             _provisional_cancelled_subagent_work[child_session_id] = entry
         else:
             _provisional_cancelled_subagent_work.pop(child_session_id, None)
+    if not remember_drained_delivery:
+        _seen_subagent_terminal_ids.pop(child_session_id, None)
     _subagent_work_by_child.pop(child_session_id, None)
     lock = _in_flight_send_locks.get(child_session_id)
     if lock is not None and not lock.locked():
