@@ -159,8 +159,11 @@ _TURN_CONTEXT_DESYNC_CODE = "runner_turn_context_desync"
 # in a "Prompt is too long" → compaction → 240s-timeout loop.
 # Env var name kept for the ops knob; ``<= 0`` disables.
 _DEFAULT_TURN_IDLE_TIMEOUT_S = 3600.0
+_CONFIGURED_TURN_IDLE_TIMEOUT = os.environ.get("HARNESS_TURN_TIMEOUT_S")
 _TURN_IDLE_TIMEOUT_S = float(
-    os.environ.get("HARNESS_TURN_TIMEOUT_S", _DEFAULT_TURN_IDLE_TIMEOUT_S)
+    _DEFAULT_TURN_IDLE_TIMEOUT_S
+    if _CONFIGURED_TURN_IDLE_TIMEOUT is None
+    else _CONFIGURED_TURN_IDLE_TIMEOUT
 )
 
 # Absolute per-turn ceiling on TOTAL turn duration. Progress-aware when
@@ -172,7 +175,10 @@ _TURN_IDLE_TIMEOUT_S = float(
 # wall-clock cap (this constant does not bound active turns); only when
 # the idle watchdog is disabled (``HARNESS_TURN_TIMEOUT_S <= 0``) does
 # this act as a strict wall-clock cap. ``<= 0`` disables.
-_TURN_ABSOLUTE_TIMEOUT_S = float(os.environ.get("HARNESS_TURN_ABSOLUTE_TIMEOUT_S", "10800"))
+_CONFIGURED_TURN_ABSOLUTE_TIMEOUT = os.environ.get("HARNESS_TURN_ABSOLUTE_TIMEOUT_S")
+_TURN_ABSOLUTE_TIMEOUT_S = float(
+    "10800" if _CONFIGURED_TURN_ABSOLUTE_TIMEOUT is None else _CONFIGURED_TURN_ABSOLUTE_TIMEOUT
+)
 
 # Retry only pre-output wedges after confirmed teardown. Replaying a turn
 # with progress can duplicate tool effects; retries never extend the hard cap.
@@ -1127,7 +1133,8 @@ class HarnessApp:
       history for reconciliation) on the subclass instance.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_default_turn_watchdogs: bool = True) -> None:
+        self._use_default_turn_watchdogs = use_default_turn_watchdogs
         # In-flight turns keyed by ``response_id``. Single-entry in
         # practice (AP enforces one in-flight turn per conversation
         # at its REST boundary), but stored as a dict so the route
@@ -2282,6 +2289,11 @@ class HarnessApp:
         """
         idle_timeout = _TURN_IDLE_TIMEOUT_S
         absolute_timeout = _TURN_ABSOLUTE_TIMEOUT_S
+        if not self._use_default_turn_watchdogs:
+            if _CONFIGURED_TURN_IDLE_TIMEOUT is None:
+                idle_timeout = 0.0
+            if _CONFIGURED_TURN_ABSOLUTE_TIMEOUT is None:
+                absolute_timeout = 0.0
         # ``asyncio.timeout(None)`` is a no-op, so ``<= 0`` disables each.
         absolute_wd = asyncio.timeout(absolute_timeout if absolute_timeout > 0 else None)
         attempts = 1 + max(0, _WEDGED_TURN_RECOVERY_RETRIES)

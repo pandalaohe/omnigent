@@ -66,7 +66,7 @@ import subprocess
 import sys
 from asyncio import Event as _AsyncioEvent
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -156,6 +156,13 @@ _ACP_RELAY_APPROVAL_TIMEOUT_SECONDS = 24 * 60 * 60
 ACP_REAP_TIMEOUT_SECONDS = (
     ACP_CANCEL_GRACE_SECONDS + _ACP_TERMINATION_TIMEOUT_SECONDS + _ACP_CLEANUP_HEADROOM_SECONDS
 )
+
+
+def _abort_stdin(process: asyncio.subprocess.Process | None) -> None:
+    stdin = getattr(process, "stdin", None)
+    if stdin is not None and not stdin.is_closing():
+        stdin.transport.abort()
+
 
 # ACP's JSON-RPC schema is agent-owned and extensible; consumers narrow fields
 # before use.
@@ -461,20 +468,21 @@ _INACTIVE_TOOL_STATUSES = frozenset(
 )
 _INACTIVE_SUBAGENT_STATES = frozenset({"idle", "completed", "failed", "cancelled"})
 
-# Idle (time-without-progress) timeout for a prompt turn, in seconds.
-# Some ACP agents stay silent while an external interaction is pending, so
-# this is configurable. Parsing is import-time and fail-loud: a malformed,
-# non-positive, or non-finite value aborts the ACP child at startup.
+# ACP agents can stay silent while a tool runs. Only an explicit setting
+# enables a prompt idle deadline. Invalid settings fail at startup.
 _PROMPT_TIMEOUT_ENV = "HARNESS_ACP_PROMPT_TIMEOUT_S"
 _PROMPT_TIMEOUT_ERR = f"{_PROMPT_TIMEOUT_ENV} must be a positive finite number of seconds"
-try:
-    _PROMPT_TIMEOUT_SECONDS = float(os.environ.get(_PROMPT_TIMEOUT_ENV, "300"))
-except ValueError as exc:
-    raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
-if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
-    raise ValueError(_PROMPT_TIMEOUT_ERR)
+_RAW_PROMPT_TIMEOUT = os.environ.get(_PROMPT_TIMEOUT_ENV)
+_PROMPT_TIMEOUT_SECONDS: float | None = None
+if _RAW_PROMPT_TIMEOUT is not None:
+    try:
+        _PROMPT_TIMEOUT_SECONDS = float(_RAW_PROMPT_TIMEOUT)
+    except ValueError as exc:
+        raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
+    if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
+        raise ValueError(_PROMPT_TIMEOUT_ERR)
 
-# A running tool can be silent for the harness's normal one-hour idle window.
+# When the prompt idle limit is enabled, a running tool gets at least an hour.
 _RUNNING_TOOL_TIMEOUT_SECONDS = 3600.0
 _ACP_IDLE_TRACE_LIMIT = 20
 _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
@@ -482,6 +490,8 @@ _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 # Upper bound for Antigravity background notification and post-prompt waits,
 # matching the harness's one-hour idle window for running tools.
 _AGY_BACKGROUND_WAIT_SECONDS = _RUNNING_TOOL_TIMEOUT_SECONDS
+# Keep read-backfill policy checks bounded when the prompt idle limit is off.
+_AGY_READ_BACKFILL_TIMEOUT_SECONDS = 300.0
 # agy needs time to resume after its notification timer expires.
 _AGY_NOTIFICATION_RESUME_GRACE_SECONDS = 10.0
 # Quiet settle window after Antigravity background work clears, so a follow-up
@@ -672,6 +682,7 @@ def _agy_background_notification_window(
             type(async_after) is int
             and async_after > 0
             and type(notify_after) is int
+            and _PROMPT_TIMEOUT_SECONDS is not None
             and notify_after >= _PROMPT_TIMEOUT_SECONDS
         ):
             # Let agy resume after its notification timer, even if the shell already returned.
@@ -2692,6 +2703,7 @@ class AcpExecutor(Executor):
         self._turn_permission_tier: str | None = None
         self._turn_host_permission_full: bool = False
         self._cancel_grace_deadline: float | None = None
+        self._turn_task: asyncio.Task[object] | None = None
         self._clock: Callable[[], float] | None = clock
         self._poll_interval_s: float = 2.0
         self._post_prompt_wait_active: bool = False
@@ -3297,7 +3309,12 @@ class AcpExecutor(Executor):
                     pending_fut.add_done_callback(
                         lambda fut: fut.exception() if not fut.cancelled() else None
                     )
-            self._context_source.transport_ended(process, generation)
+            # The peer may close stdout while it still holds stdin open. Abort
+            # buffered writes so a caller blocked in drain also observes EOF.
+            try:
+                _abort_stdin(process)
+            finally:
+                self._context_source.transport_ended(process, generation)
 
     async def _read_stdout_unobserved(self) -> None:
         """Continuously read NDJSON lines from the agent's stdout.
@@ -3311,13 +3328,6 @@ class AcpExecutor(Executor):
             while True:
                 raw_line = await self._proc.stdout.readline()
                 if not raw_line:
-                    # EOF — the subprocess exited. Wake in-flight futures so
-                    # run_turn fails fast instead of blocking until idle timeout.
-                    if self._stdout_eof_event is not None:
-                        self._stdout_eof_event.set()
-                    for fut in self._pending.values():
-                        if not fut.done():
-                            fut.set_exception(EOFError("ACP subprocess closed stdout"))
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -3486,7 +3496,16 @@ class AcpExecutor(Executor):
         """Write one newline-terminated JSON message to the agent's stdin."""
         assert self._proc and self._proc.stdin
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
-        async with self._write_lock:
+        # Stalled IPC has a finite budget even when the agent can run silently.
+        async with asyncio.timeout(self._config.init_timeout_s), self._write_lock:
+            if msg.get("method") == _AGENT_METHOD_SESSION_PROMPT:
+                # Stop may be recorded while the prompt is queued for this lock,
+                # before the adapter has forwarded the ACP cancel notification.
+                ctx_cancelled = getattr(executor_turn_context.get(), "cancelled", None)
+                if (isinstance(ctx_cancelled, _AsyncioEvent) and ctx_cancelled.is_set()) or (
+                    self._turn_cancel_event is not None and self._turn_cancel_event.is_set()
+                ):
+                    raise asyncio.CancelledError("ACP prompt cancelled before write")
             self._proc.stdin.write(encoded)
             self._record_prompt_frame("sent", msg)
             await self._proc.stdin.drain()
@@ -6110,7 +6129,8 @@ class AcpExecutor(Executor):
                 try:
                     wrote_bytes = True
                     self._proc.stdin.write(encoded)
-                    await self._proc.stdin.drain()
+                    async with asyncio.timeout(self._config.init_timeout_s):
+                        await self._proc.stdin.drain()
                 except asyncio.CancelledError as exc:
                     if not wrote_bytes:
                         if self._pending_steer is pending_entry:
@@ -7064,7 +7084,11 @@ class AcpExecutor(Executor):
             else (
                 self._post_prompt_deadline
                 if self._post_prompt_deadline is not None
-                else (self._now() + _PROMPT_TIMEOUT_SECONDS if prompt_fut is not None else None)
+                else (
+                    self._now() + (_PROMPT_TIMEOUT_SECONDS or _AGY_READ_BACKFILL_TIMEOUT_SECONDS)
+                    if prompt_fut is not None
+                    else None
+                )
             )
         )
         if active_prompt_id is None or not self._can_backfill_read(
@@ -7917,6 +7941,29 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        """Bind Stop to the active task throughout setup and prompt execution."""
+        self._cancel_grace_deadline = None
+        task = asyncio.current_task()
+        self._turn_task = task
+        try:
+            async with contextlib.aclosing(
+                self._run_turn(messages, tools, system_prompt, config)
+            ) as events:
+                async for event in events:
+                    if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)):
+                        self._turn_task = None
+                    yield event
+        finally:
+            if self._turn_task is task:
+                self._turn_task = None
+
+    async def _run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None,
+    ) -> AsyncGenerator[ExecutorEvent, None]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -8339,7 +8386,6 @@ class AcpExecutor(Executor):
             and config is not None
             and config.extra.get("host_permission_full") is True
         )
-        self._cancel_grace_deadline = None
         is_agy = is_antigravity_acp_command(self._config.command)
         bg_work = _AgyBackgroundWork(session_id) if is_agy else None
         reader_bg_work = _AgyBackgroundWork(session_id) if is_agy else None
@@ -8357,25 +8403,39 @@ class AcpExecutor(Executor):
         permission_requests: dict[asyncio.Task[bool], _AcpJsonObject] = {}
 
         try:
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": _AGENT_METHOD_SESSION_PROMPT,
-                    "params": {
-                        "sessionId": session_id,
-                        "prompt": prompt_blocks,
-                        "_meta": {_META_INPUT_ITEM_ID: input_item_id},
-                    },
-                }
-            )
+            try:
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": _AGENT_METHOD_SESSION_PROMPT,
+                        "params": {
+                            "sessionId": session_id,
+                            "prompt": prompt_blocks,
+                            "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                        },
+                    }
+                )
+            except (ConnectionError, TimeoutError) as exc:
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError from exc
+                message = (
+                    "ACP subprocess closed stdout"
+                    if self._is_stdout_closed()
+                    else f"ACP prompt write failed: {describe_exception(exc)}"
+                )
+                yield ExecutorError(message=message, retryable=True)
+                return
             if sending_browser_guidance:
                 self._browser_guidance_sent = True
             if sending_panel_guidance:
                 self._panel_guidance_sent = True
 
-            tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS)
-            deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+            # An infinite prompt deadline also disables the tool and notification
+            # idle cutoffs below. The transport poll and post-prompt wait stay bounded.
+            prompt_window = _PROMPT_TIMEOUT_SECONDS or math.inf
+            tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS or 0.0)
+            deadline = self._now() + prompt_window
             notification_deadline = deadline
             prompt_tool_calls: set[str] = set()
             unreported_subagent_launches: dict[str, float] = {}
@@ -8402,6 +8462,9 @@ class AcpExecutor(Executor):
             agy_error_notice: TextChunk | None = None
 
             while True:
+                cancel_deadline = self._cancel_grace_deadline
+                if cancel_deadline is not None and self._is_stdout_closed():
+                    raise asyncio.CancelledError("ACP transport closed during Stop")
                 while req_id in self._handed_off_prompts:
                     new_req_id, new_fut, old_resp = self._handed_off_prompts.pop(req_id)
                     old_result = old_resp.get("result", {}) if isinstance(old_resp, dict) else {}
@@ -8411,7 +8474,7 @@ class AcpExecutor(Executor):
                     fut = new_fut
                     prompt_marker_seen = False
                     prompt_wait_declined = False
-                    deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+                    deadline = self._now() + prompt_window
                     notification_deadline = deadline
                     prompt_tool_calls.clear()
                     unreported_subagent_launches.clear()
@@ -8558,6 +8621,9 @@ class AcpExecutor(Executor):
                     if notification is None:
                         continue
                 else:
+                    if cancel_deadline is not None and loop.time() >= cancel_deadline:
+                        # The adapter reaps the executor on cancellation without a prompt reply.
+                        raise asyncio.CancelledError("ACP agent did not confirm Stop")
                     if not self._queue.empty():
                         notification = self._queue.get_nowait()
                     else:
@@ -8575,7 +8641,9 @@ class AcpExecutor(Executor):
                             max(running_tool_deadlines.values(), default=deadline),
                         )
                         remaining = effective_deadline - now
-                        if permission_requests:
+                        if cancel_deadline is not None:
+                            remaining = cancel_deadline - loop.time()
+                        elif permission_requests:
                             # A pending card pauses the prompt idle clock.
                             remaining = max(remaining, self._poll_interval_s)
                         elif remaining <= 0:
@@ -8837,7 +8905,7 @@ class AcpExecutor(Executor):
                         )
 
                 # Inbound message = progress; reset the idle deadline.
-                deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+                deadline = self._now() + prompt_window
 
             prompt_stop_reason = (
                 prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None
@@ -8945,6 +9013,14 @@ class AcpExecutor(Executor):
             code="server_error",
         )
 
+    def resumes_after_interrupt(self) -> bool:
+        # Keep the ACP session when the current prompt acknowledges Stop.
+        return True
+
+    def waits_for_turn_end_on_interrupt(self) -> bool:
+        # ACP owns its cancellation grace in the running turn and during reap.
+        return False
+
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
 
@@ -8952,24 +9028,38 @@ class AcpExecutor(Executor):
         ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
         Best-effort: a no-op (returns ``False``) if there's no live session.
         """
-        if self._proc is None or self._proc.returncode is not None or self._session_id is None:
+        if self._turn_task is not None and self._turn_cancel_event is None:
+            # Setup is in flight, but no session/prompt has been sent to cancel.
+            self._turn_task.cancel()
+            return True
+        proc = self._proc
+        if proc is None or proc.returncode is not None or self._session_id is None:
             return False
+        # Start the grace before the cancel write, which may itself be blocked.
+        # Duplicate interrupts share the original deadline, even during reap.
+        if self._cancel_grace_deadline is None:
+            self._cancel_grace_deadline = (
+                asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+            )
+        deadline = self._cancel_grace_deadline
         if self._turn_cancel_event is not None:
             self._turn_cancel_event.set()
+            self._wake_turn()
         try:
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": _CLIENT_NOTIFICATION_SESSION_CANCEL,
-                    "params": {"sessionId": self._session_id},
-                }
-            )
-            # Duplicate interrupts share the original deadline, even during reap.
-            if self._cancel_grace_deadline is None:
-                self._cancel_grace_deadline = (
-                    asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+            async with asyncio.timeout_at(deadline):
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": _CLIENT_NOTIFICATION_SESSION_CANCEL,
+                        "params": {"sessionId": self._session_id},
+                    }
                 )
             return True
+        except TimeoutError:
+            # A blocked cancel can be queued behind a blocked prompt write. Closing
+            # that pipe releases both and the cancelled turn retires the executor.
+            _abort_stdin(proc)
+            return False
         except Exception as exc:  # noqa: BLE001
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
             return False
@@ -9257,8 +9347,11 @@ class AcpExecutor(Executor):
             self._mcp.close()
         if self._reader_task:
             self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._reader_task
+            except Exception:
+                logger.warning("ACP stdout reader failed during teardown", exc_info=True)
             self._reader_task = None
         if self._stderr_task:
             self._stderr_task.cancel()
