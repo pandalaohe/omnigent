@@ -983,10 +983,6 @@ def cxrouter_pool_candidates(
         settings, link.model_copy(update={"model": saved}), product
     )
     configured = (configured_pool, configured_raw)
-    claim_res = request.quota_resolutions.get((link.agent_id, link.model))
-    if claim_res is not None and claim_res.matched_claim and claim_res.view is not None:
-        claim_pool = canonical_pool(claim_res.view.id, request.provider_groups)
-        return ((claim_pool, claim_res.view.id),)
     route, separator, name = (link.model or "").partition("/")
     if (
         link._bound_pool is not None
@@ -1449,11 +1445,15 @@ def _readings_for_candidate(
     readings: Mapping[str, UsageAccountView],
     pool: str,
 ) -> Mapping[str, UsageAccountView]:
+    product = request.products.get(link.agent_id, link.agent_id)
+    configured_pool = pool_of(settings, link, product, request.provider_groups)
     claimed = request.quota_resolutions.get((link.agent_id, link.model))
     injected_view: UsageAccountView | None = None
     clear_native = claimed is not None and claimed.view is None
     if claimed is not None and claimed.view is not None:
-        if canonical_pool(claimed.view.id, request.provider_groups) == pool:
+        if (claimed.matched_claim and pool == configured_pool) or canonical_pool(
+            claimed.view.id, request.provider_groups
+        ) == pool:
             injected_view = claimed.view
     if not isinstance(readings, EffectiveQuotaReadings):
         if injected_view is not None or clear_native:
@@ -1518,6 +1518,8 @@ def _candidate_admission_keys(
         reading = scoped.get(pool)
         if reading is not None:
             keys.append(reading.id)
+            if reading.group is not None and reading.group.pick:
+                keys.append(reading.group.pick)
     return tuple(dict.fromkeys(keys))
 
 
@@ -1576,6 +1578,25 @@ def candidate_lines(
                 settings, link.agent_id, request.host, link.model, request.provider_groups
             )[0]
         )
+    reading = readings.get(pool)
+    effective_floor = floor_off.get(pool)
+    if reading is not None and reading.group is not None:
+        pick_id = reading.group.pick
+        if pick_id and floor_off.get(pick_id) is not None:
+            effective_floor = floor_off[pick_id]
+        group_member_ids = {m.id for m in reading.group.members}
+        if limits[0].reserve is not None and (
+            pool in group_member_ids
+            or (effective_raw is not None and effective_raw in group_member_ids)
+            or (
+                pick_id is not None
+                and _pool_limits_for(
+                    settings, link, product, request.provider_groups, pool=pick_id
+                ).reserve
+                == limits[0].reserve
+            )
+        ):
+            limits[0] = limits[0].model_copy(update={"reserve": None})
     effective_model = _effective_model(settings, link, request)
     resolved_period = candidate_period(request, link.agent_id, effective_model)
     return tuple(
@@ -1583,8 +1604,8 @@ def candidate_lines(
             cap,
             tile_line(
                 cap,
-                readings.get(pool),
-                floor_off.get(pool),
+                reading,
+                effective_floor,
                 now,
                 candidate_model=effective_model,
                 candidate_period=resolved_period,
@@ -2803,6 +2824,8 @@ def _pool_scope_fields(
                     scope = limits.scope
                     break
     source_host = reading.source_host if reading is not None else None
+    if scope is None and reading is not None:
+        scope = getattr(reading, "_pool_scope", None)
     if scope is not None:
         return scope.mode, scope.host_id, source_host
     return None, None, source_host
@@ -3017,7 +3040,10 @@ def build_pool_state_summary(
     for work in works:
         tiers = host_tiers.get(work.id, ())
         locked_positions: dict[DrainLockKey, int] = {}
-        if drain_locks:
+        if request.pin is not None:
+            preset = next((p for p in settings.presets if p.id == request.pin), None)
+            tiers = ((Row(preset=preset.id, links=preset.links),),) if preset else ()
+        elif drain_locks:
             scoped_locks = (
                 lock
                 for lock in drain_locks.values()

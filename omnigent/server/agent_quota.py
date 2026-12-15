@@ -397,22 +397,22 @@ def _account_visible_for_host(
         return True, None
     rec_host = record.get("host_id") if isinstance(record.get("host_id"), str) else None
     declared_hosts = _declared_record_hosts(record)
+    windows_host = ((record.get("sections") or {}).get("windows") or {}).get("host_id")
+    effective_rec_host = (
+        windows_host if isinstance(windows_host, str) and windows_host else rec_host
+    )
     if scope is not None and scope.mode == "exclusive":
         if host_id != scope.host_id:
             return False, None
         if declared_hosts is not None:
             return (host_id in declared_hosts), None
-        if rec_host is not None and rec_host != scope.host_id:
+        if effective_rec_host is not None and effective_rec_host != scope.host_id:
             return False, None
         return True, None
     if declared_hosts is not None:
         if host_id not in declared_hosts:
             return False, None
         return True, None
-    windows_host = ((record.get("sections") or {}).get("windows") or {}).get("host_id")
-    effective_rec_host = (
-        windows_host if isinstance(windows_host, str) and windows_host else rec_host
-    )
     if scope is not None and scope.mode == "shared":
         if effective_rec_host is not None and effective_rec_host != host_id:
             return True, effective_rec_host
@@ -2853,9 +2853,14 @@ class AgentQuotaService:
                         if snapshot is not None:
                             candidates.setdefault(agent.key, []).append(deepcopy(snapshot))
             for key, record in self._accounts.items():
-                if key[:2] != (workspace, context.owner_id):
+                if key[:2] != (workspace, context.owner_id) or _record_is_archived(record):
                     continue
-                rec_host = record.get("host_id")
+                windows_host = ((record.get("sections") or {}).get("windows") or {}).get("host_id")
+                rec_host = (
+                    windows_host
+                    if isinstance(windows_host, str) and windows_host
+                    else record.get("host_id")
+                )
                 if (
                     not all_hosts
                     and context.host_id is not None
@@ -2871,7 +2876,7 @@ class AgentQuotaService:
                 if key[:2] != (workspace, context.owner_id):
                     continue
                 if key[3] == "claude":
-                    if not all_hosts and context.host_id is not None and key[2] == context.host_id:
+                    if all_hosts or (context.host_id is not None and key[2] == context.host_id):
                         snap = record.get("snapshot")
                         if isinstance(snap, dict) and isinstance(
                             snap.get("captured_at"), (int, float)
@@ -4256,9 +4261,10 @@ class AgentQuotaService:
         for account_id, _ in sorted(account_records):
             if target_ids is not None and account_id not in target_ids:
                 continue
-            all_views[account_id] = (
-                eval_view(account_id, set(), for_member=False) or leaf_views[account_id]
-            )
+            view = eval_view(account_id, set(), for_member=False) or leaf_views[account_id]
+            if account_scopes and account_id in account_scopes:
+                view._pool_scope = account_scopes[account_id]
+            all_views[account_id] = view
         sorted_members = {aid: sorted(groups) for aid, groups in member_of_map.items()}
         return all_views, sorted_members
 
@@ -4965,11 +4971,25 @@ class AgentQuotaService:
                 for key, record in self._display.items()
                 if key[:2] == (workspace, owner)
             ]
+        has_merged_claude = any(
+            aid != "claude"
+            and rec.get("product") == "claude"
+            and not _record_is_archived(rec)
+            and not _record_is_windowless_attachment(rec)
+            for aid, rec in all_owner_records
+        )
         account_records = [
             (aid, record)
             for aid, record in all_owner_records
             if not _record_is_windowless_attachment(record)
             and (include_archived or not _record_is_archived(record))
+            and (
+                include_archived
+                or not has_merged_claude
+                or aid != "claude"
+                or _has_active_account_group(record) is not None
+                or bool((record.get("report") or {}).get("route"))
+            )
             and (
                 not record.get("quota_source_only")
                 or _silent_account(record, now)

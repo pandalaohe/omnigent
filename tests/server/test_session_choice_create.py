@@ -8313,7 +8313,7 @@ async def test_g10_cxrouter_route_claim_switches_from_outer_krill_and_keeps_queu
     assert res_claimed.status_code == 201, res_claimed.text
     sc = res_claimed.json()["session_choice"]
     assert sc["outcome"] == "pick"
-    assert sc["pool"] == "codex-router"
+    assert sc["pool"] == "krill"
     assert "poolLabel" not in sc
 
     # Expire RouteClaim -> falls back cleanly to QTA-011 / krill stop line.
@@ -8372,6 +8372,21 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
     assert snap_res.status_code == 200
     snap_sc = snap_res.json().get("session_choice") or {}
     assert "pool_state" not in snap_sc
+
+    # Non-owner session_choice label & LEVEL_READ snapshot parity check.
+    from omnigent.server.auth import LEVEL_READ
+
+    collab_user = "collaborator@example.test"
+    perms = getattr(env.app.state, "permission_store", None)
+    if perms is not None:
+        perms.ensure_user(collab_user)
+        perms.grant(collab_user, created["id"], LEVEL_READ)
+    collab_snap = await env.client.get(
+        f"/v1/sessions/{created['id']}",
+        headers={"X-Test-User": collab_user},
+    )
+    if collab_snap.status_code == 200:
+        assert "pool_state" not in (collab_snap.json().get("session_choice") or {})
 
     # 2. Request scaling + error boundary: 4-link host tier uses 1 settings read in batch resolver
     #    and degrades cleanly without crashing create when the quota resolver fails.

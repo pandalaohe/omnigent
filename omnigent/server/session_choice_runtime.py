@@ -2303,16 +2303,20 @@ def with_resolved_quotas(
                 continue
             seen.add(key)
             product = request.products.get(cand.agent_id, cand.agent_id)
-            route = provider_route(
-                request.host,
-                cand.agent_id,
-                cand.model,
-                route_pools=settings.codex_route_pools,
-                product=product,
-                groups=request.provider_groups,
-                host_routes=request.host_routes,
-                harness=request.harnesses.get(cand.agent_id),
-                host_capabilities=request.host_capabilities,
+            route = (
+                cand._bound_routes[0]
+                if cand._bound_routes
+                else provider_route(
+                    request.host,
+                    cand.agent_id,
+                    cand.model,
+                    route_pools=settings.codex_route_pools,
+                    product=product,
+                    groups=request.provider_groups,
+                    host_routes=request.host_routes,
+                    harness=request.harnesses.get(cand.agent_id),
+                    host_capabilities=request.host_capabilities,
+                )
             )
             pool = pool_of(settings, cand, product, request.provider_groups)
             try:
@@ -3820,10 +3824,15 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             harness=request.harnesses.get(link.agent_id),
             host_capabilities=request.host_capabilities,
         )
-        if str(json.loads(live_route)[2]).startswith("ep-"):
+        if isinstance(bound_route, str):
+            routes = (
+                (bound_route, live_route)
+                if live_route != bound_route and str(json.loads(live_route)[2]).startswith("ep-")
+                else (bound_route,)
+            )
+            object.__setattr__(link, "_bound_routes", routes)
+        elif str(json.loads(live_route)[2]).startswith("ep-"):
             object.__setattr__(link, "_bound_routes", (live_route,))
-        elif isinstance(bound_route, str):
-            object.__setattr__(link, "_bound_routes", (bound_route,))
         if isinstance(bound_pool, str) and bound_pool:
             different_pool = pool_of(
                 settings, link, product, request.provider_groups

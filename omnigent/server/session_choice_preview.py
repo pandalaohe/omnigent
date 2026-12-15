@@ -824,76 +824,77 @@ async def scoped_choice_diagnostics(
             settings_revision=saved.revision,
         )
         choice = plan.choice
-        selection = dict(choice.payload())
-        # Display only: the relay's live route, never the selector's pool.
-        pool_label = relay_pool_label(
-            settings, choice, choice_request, codex_relay_route(app, owner, host_id)
-        )
-        if pool_label is not None:
-            selection["poolLabel"] = pool_label
-        if choice.link is not None:
-            selected_receipt = await asyncio.to_thread(
-                limit_receipt,
-                app,
-                settings,
-                saved.revision,
-                choice.link,
-                choice_request,
-                running,
-                now,
-                pool_override=choice.pool,
-                raw_pool_override=choice.raw_pool,
+        if not summary_only:
+            selection = dict(choice.payload())
+            # Display only: the relay's live route, never the selector's pool.
+            pool_label = relay_pool_label(
+                settings, choice, choice_request, codex_relay_route(app, owner, host_id)
             )
-            selection.update(selected_receipt)
-            resolved_row = {
-                "work_type": choice.work_type,
-                "tier": choice.tier,
-                "preset": choice.preset if choice.preset is not None else pin,
-                "agent": choice.link.agent_id,
-                "model": choice.link.model,
-                "effort": choice.link.effort,
-                "pool": choice.pool,
-                **(
-                    {"permissionTier": choice.link.permission_tier}
-                    if choice.link.permission_tier is not None
-                    else {}
-                ),
-                **selected_receipt,
-            }
-        selection["skipped"] = [
-            {
-                **item.payload(),
-                **await asyncio.to_thread(
+            if pool_label is not None:
+                selection["poolLabel"] = pool_label
+            if choice.link is not None:
+                selected_receipt = await asyncio.to_thread(
                     limit_receipt,
                     app,
                     settings,
                     saved.revision,
-                    item.link,
+                    choice.link,
                     choice_request,
                     running,
                     now,
-                    pool_override=item.pool,
-                    raw_pool_override=item.raw_pool,
-                ),
-                "lines": [
-                    asdict(line)
-                    for _, line in (
-                        item.lines
-                        or candidate_lines(
-                            settings,
-                            item.link,
-                            choice_request,
-                            readings,
-                            floors,
-                            now,
-                            pool_override=item.pool,
-                            raw_pool_override=item.raw_pool,
+                    pool_override=choice.pool,
+                    raw_pool_override=choice.raw_pool,
+                )
+                selection.update(selected_receipt)
+                resolved_row = {
+                    "work_type": choice.work_type,
+                    "tier": choice.tier,
+                    "preset": choice.preset if choice.preset is not None else pin,
+                    "agent": choice.link.agent_id,
+                    "model": choice.link.model,
+                    "effort": choice.link.effort,
+                    "pool": choice.pool,
+                    **(
+                        {"permissionTier": choice.link.permission_tier}
+                        if choice.link.permission_tier is not None
+                        else {}
+                    ),
+                    **selected_receipt,
+                }
+            selection["skipped"] = [
+                {
+                    **item.payload(),
+                    **await asyncio.to_thread(
+                        limit_receipt,
+                        app,
+                        settings,
+                        saved.revision,
+                        item.link,
+                        choice_request,
+                        running,
+                        now,
+                        pool_override=item.pool,
+                        raw_pool_override=item.raw_pool,
+                    ),
+                    "lines": [
+                        asdict(line)
+                        for _, line in (
+                            item.lines
+                            or candidate_lines(
+                                settings,
+                                item.link,
+                                choice_request,
+                                readings,
+                                floors,
+                                now,
+                                pool_override=item.pool,
+                                raw_pool_override=item.raw_pool,
+                            )
                         )
-                    )
-                ],
-            }
-            for item in choice.skipped
-        ]
+                    ],
+                }
+                for item in choice.skipped
+            ]
         available = choice.outcome == "pick"
         reason = choice.reason
 

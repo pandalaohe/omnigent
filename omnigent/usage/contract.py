@@ -679,6 +679,7 @@ class UsageAccountView(BaseModel):
     route: RouteView | None = None
     _retained_windows: dict[str, tuple[UsageWindowView, float]] = PrivateAttr(default_factory=dict)
     _pool_observations: tuple[bool, float | None] | None = PrivateAttr(default=None)
+    _pool_scope: PoolScope | None = PrivateAttr(default=None)
 
 
 UsageAttentionReason = Literal["over_90", "over_70", "fast_pace", "stale_report", "rejected"]

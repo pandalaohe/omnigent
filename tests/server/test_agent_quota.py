@@ -5133,4 +5133,69 @@ async def test_round1_fixes_host_validation_archival_safety_f1_parent_and_claude
     perm_store.grant(owner, other_owned.id, LEVEL_OWNER)
     other_payload = service.payload(other_owned, requester_id=owner, choice_state=state_for(app))
     assert other_payload["agents"]["claude"]["state"] == "unknown"
+
+    # 5. F2 section-host provenance + F4 legacy claude row hiding with history preserved.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "64")
+    second_owned_host = "d" * 32
+    host_store.upsert_on_connect(second_owned_host, "Second Owned", owner)
+    service.report_account(
+        owner,
+        "scoped-win-acct",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 11,
+                "fresh_until": NOW + 3600,
+                "product": "codex",
+                "host_id": owned_host,
+                "windows": usage_report().stored()["windows"],
+            }
+        ),
+        now=NOW + 11,
+    )
+    service.report_account(
+        owner,
+        "scoped-win-acct",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 12,
+                "host_id": second_owned_host,
+            }
+        ),
+        now=NOW + 12,
+    )
+    assert (
+        service.resolve_quota(
+            owner,
+            "scoped-win-acct",
+            None,
+            NOW + 12,
+            host_id=second_owned_host,
+        ).view
+        is None
+    )
+
+    service.report_account(
+        owner,
+        "claude",
+        UsageReportV2.model_validate(
+            usage_report().stored() | {"schema_version": 2, "product": "claude"}
+        ),
+        now=NOW + 11,
+    )
+    service.report_account(
+        owner,
+        "claude-max",
+        UsageReportV2.model_validate(
+            usage_report().stored() | {"schema_version": 2, "product": "claude"}
+        ),
+        now=NOW + 12,
+    )
+    active_ids = {acct.id for acct in service.overview(owner, now=NOW + 12).accounts}
+    assert "claude-max" in active_ids and "claude" not in active_ids
+    with_history_ids = {
+        acct.id for acct in service.overview(owner, now=NOW + 12, include_archived=True).accounts
+    }
+    assert "claude" in with_history_ids
     _ = PoolScope(mode="shared")
