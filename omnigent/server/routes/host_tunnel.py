@@ -42,6 +42,7 @@ from omnigent.host.frames import (
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
     HostAgentSettingsResultFrame,
+    HostAntigravityUsageFrame,
     HostClaudeUsageFrame,
     HostCloneRepositoryResultFrame,
     HostCodexRateLimitsFrame,
@@ -1140,6 +1141,13 @@ async def _receive_loop(
                     host_id,
                     "codex",
                     frame.codex_rate_limits,
+                )
+            continue
+
+        if isinstance(frame, HostAntigravityUsageFrame):
+            if agent_quota_service is not None:
+                agent_quota_service.note_antigravity_usage(
+                    conn.owner or RESERVED_USER_LOCAL, host_id, frame.buckets
                 )
             continue
 

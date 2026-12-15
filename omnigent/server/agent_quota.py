@@ -26,6 +26,7 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import run_write_transaction
 from omnigent.entities import Conversation
+from omnigent.host.frames import AntigravityUsageBuckets
 from omnigent.quota_pace import (
     AgentQuota,
     QuotaTiers,
@@ -1094,6 +1095,40 @@ class AgentQuotaService:
         if accept_snapshot(snapshot.get("captured_at"), now=now):
             self._note_display(owner, host_id, product, snapshot, now=now, project=False)
 
+    def note_antigravity_usage(
+        self, owner: str, host_id: str, buckets: AntigravityUsageBuckets
+    ) -> None:
+        """Store each official bucket in its own display slot for this authenticated host."""
+        now = time.time()
+        with self._lock:
+            for bucket, label, windows in (
+                ("gemini", "Gemini", buckets.gemini),
+                ("claude-gpt", "Claude/GPT", buckets.claude_gpt),
+            ):
+                self._note_display_locked(
+                    owner,
+                    host_id,
+                    f"antigravity:{bucket}",
+                    {
+                        "captured_at": now,
+                        "display_name": f"Antigravity ({label})",
+                        "windows": [
+                            {
+                                "id": label,
+                                "label": label,
+                                "kind": "session" if label == "5h" else "weekly",
+                                "duration_mins": 300 if label == "5h" else 10080,
+                                "used_percent": window.percent_used,
+                                "resets_at": window.resets_at,
+                            }
+                            for label, window in windows.items()
+                        ],
+                    },
+                    now=now,
+                    project=False,
+                    replace_empty=True,
+                )
+
     def _note_display(
         self,
         owner: str,
@@ -1104,74 +1139,94 @@ class AgentQuotaService:
         now: float,
         project: bool,
     ) -> None:
+        with self._lock:
+            self._note_display_locked(
+                owner,
+                host_id,
+                product,
+                snapshot,
+                now=now,
+                project=project,
+            )
+
+    def _note_display_locked(
+        self,
+        owner: str,
+        host_id: str | None,
+        product: str,
+        snapshot: dict[str, Any],
+        *,
+        now: float,
+        project: bool,
+        replace_empty: bool = False,
+    ) -> None:
         key = (current_workspace_id(), owner, host_id, product)
         captured = float(snapshot["captured_at"])
-        with self._lock:
-            previous = self._display.get(key)
-            if previous is not None and captured < float(previous.get("last_attempt_at") or 0):
-                return
-            windows = _native_windows(snapshot, product)
-            if windows:
-                marks = dict((previous or {}).get("reset_marks") or {})
-                for window in windows:
-                    span = window_start(window, now)
-                    if span is not None:
-                        start, length = span
-                        marks[window.id] = next_mark(marks.get(window.id), start, length)
-                record = {
-                    "schema_version": 1,
-                    "snapshot": deepcopy(snapshot),
-                    "product": product,
-                    "host_id": host_id,
-                    "project_snapshot": project,
-                    "read_at": captured,
-                    "reserve_read_at": _reserve_read_at(previous or {}, captured, now),
-                    "last_attempt_at": captured,
-                    "last_attempt_status": "available",
-                    "fresh_until": snapshot.get("fresh_until"),
-                    "pinned_window": snapshot.get("pinned_period")
-                    or (previous or {}).get("pinned_window"),
-                    "reset_marks": marks,
-                    "report_log": list((previous or {}).get("report_log") or []),
-                }
-                if previous is not None and isinstance(previous.get("last_windows"), dict):
-                    record["last_windows"] = deepcopy(previous["last_windows"])
-                elif (
-                    previous is not None
-                    and isinstance(previous.get("snapshot"), dict)
-                    and isinstance(previous.get("read_at"), (int, float))
-                    and not isinstance(previous.get("read_at"), bool)
-                ):
-                    prev_native = _map_native_weekly_window(
-                        _native_windows(previous["snapshot"], product), product, "7d"
-                    )
-                    _record_last_windows(record, prev_native, float(previous["read_at"]), now)
-                _record_last_windows(
-                    record, _map_native_weekly_window(windows, product, "7d"), captured, now
+        previous = self._display.get(key)
+        if previous is not None and captured < float(previous.get("last_attempt_at") or 0):
+            return
+        windows = _native_windows(snapshot, product)
+        if windows or replace_empty:
+            marks = dict((previous or {}).get("reset_marks") or {})
+            for window in windows:
+                span = window_start(window, now)
+                if span is not None:
+                    start, length = span
+                    marks[window.id] = next_mark(marks.get(window.id), start, length)
+            record = {
+                "schema_version": 1,
+                "snapshot": deepcopy(snapshot),
+                "product": product,
+                "host_id": host_id,
+                "project_snapshot": project,
+                "read_at": captured,
+                "reserve_read_at": _reserve_read_at(previous or {}, captured, now),
+                "last_attempt_at": captured,
+                "last_attempt_status": "available",
+                "fresh_until": snapshot.get("fresh_until"),
+                "pinned_window": snapshot.get("pinned_period")
+                or (previous or {}).get("pinned_window"),
+                "reset_marks": marks,
+                "report_log": list((previous or {}).get("report_log") or []),
+            }
+            if previous is not None and isinstance(previous.get("last_windows"), dict):
+                record["last_windows"] = deepcopy(previous["last_windows"])
+            elif (
+                previous is not None
+                and isinstance(previous.get("snapshot"), dict)
+                and isinstance(previous.get("read_at"), (int, float))
+                and not isinstance(previous.get("read_at"), bool)
+            ):
+                prev_native = _map_native_weekly_window(
+                    _native_windows(previous["snapshot"], product), product, "7d"
                 )
-            else:
-                record = deepcopy(previous) or {
-                    "schema_version": 1,
-                    "snapshot": None,
-                    "product": product,
-                    "host_id": host_id,
-                    "project_snapshot": project,
-                    "read_at": None,
-                    "fresh_until": None,
-                    "pinned_window": None,
-                    "reset_marks": {},
-                    "report_log": [],
-                }
-                record["last_attempt_at"] = captured
-                record["last_attempt_status"] = "unavailable"
-            self._display[key] = record
-            if project:
-                record["routing_snapshot"] = deepcopy(snapshot)
-                record["project_snapshot"] = True
-            else:
-                record["routing_snapshot"] = deepcopy((previous or {}).get("routing_snapshot"))
-                record["project_snapshot"] = record["routing_snapshot"] is not None
-            self._dirty[(key[0], owner, self._agent_key(product, host_id))] = record
+                _record_last_windows(record, prev_native, float(previous["read_at"]), now)
+            _record_last_windows(
+                record, _map_native_weekly_window(windows, product, "7d"), captured, now
+            )
+        else:
+            record = deepcopy(previous) or {
+                "schema_version": 1,
+                "snapshot": None,
+                "product": product,
+                "host_id": host_id,
+                "project_snapshot": project,
+                "read_at": None,
+                "fresh_until": None,
+                "pinned_window": None,
+                "reset_marks": {},
+                "report_log": [],
+            }
+            record["last_attempt_at"] = captured
+            record["last_attempt_status"] = "unavailable"
+        self._display[key] = record
+        if project:
+            record["routing_snapshot"] = deepcopy(snapshot)
+            record["project_snapshot"] = True
+        else:
+            record["routing_snapshot"] = deepcopy((previous or {}).get("routing_snapshot"))
+            record["project_snapshot"] = record["routing_snapshot"] is not None
+        self._dirty[(key[0], owner, self._agent_key(product, host_id))] = record
 
     @staticmethod
     def _agent_key(product: str, host_id: str | None) -> str:
@@ -3969,8 +4024,23 @@ class AgentQuotaService:
                     linked.add("codex")
             else:
                 linked.add(prod)
-        native_products = {"claude", "codex", *(product for _, product, _ in display_records)}
         accounts: list[UsageAccountView] = []
+        native_products = {"claude", "codex"}
+        for host_id, product, record in display_records:
+            if product.startswith("antigravity:"):
+                bucket = product.removeprefix("antigravity:")
+                accounts.append(
+                    self._native_account(
+                        "antigravity",
+                        [(host_id, product, record)],
+                        tiers,
+                        settings,
+                        now,
+                        account_id=f"native:antigravity:{host_id}:{bucket}",
+                    )
+                )
+            else:
+                native_products.add(product)
         for product in sorted(native_products - linked):
             records = [item for item in display_records if item[1] == product]
             native_id = (
