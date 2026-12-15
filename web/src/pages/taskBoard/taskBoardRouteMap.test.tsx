@@ -2,7 +2,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { RouteMap } from "./TaskBoardRouteMap";
+import { RouteMap, RouteHubContext, useRouteHubPanel } from "./TaskBoardRouteMap";
+import { useBoardSidePanel } from "./SidePanel";
+import type { ReactNode } from "react";
 import type { BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import { DAY } from "./taskBoardRouteData";
@@ -29,6 +31,15 @@ const card = (uid: string, group: string, extra: Partial<BoardTask> = {}): Board
   "omnigent.ai:group": { id: group, name: `Group ${group}` },
   ...extra,
 });
+function WithHubPanel({ children }: { children: ReactNode }) {
+  const panel = useRouteHubPanel(useBoardSidePanel());
+  return (
+    <RouteHubContext.Provider value={panel}>
+      {children}
+      {panel.active && <div ref={panel.setOutlet} />}
+    </RouteHubContext.Provider>
+  );
+}
 function board(
   tasks: BoardTask[],
   path = "/",
@@ -42,23 +53,25 @@ function board(
   return (
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={[path]}>
-        <RouteMap
-          now={settings.now ?? now}
-          sessions={settings.sessions ?? []}
-          tasks={tasks}
-          allTasks={settings.allTasks}
-          sources={[
-            { id: "work", name: "Work", source: null },
-            { id: "archive", name: "Archive", source: null },
-          ]}
-          aliases={{}}
-          mode={settings.mode ?? "order"}
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
+        <WithHubPanel>
+          <RouteMap
+            now={settings.now ?? now}
+            sessions={settings.sessions ?? []}
+            tasks={tasks}
+            allTasks={settings.allTasks}
+            sources={[
+              { id: "work", name: "Work", source: null },
+              { id: "archive", name: "Archive", source: null },
+            ]}
+            aliases={{}}
+            mode={settings.mode ?? "order"}
+            onMode={() => {}}
+            focus={[]}
+            onFocus={() => {}}
+            onSelect={() => {}}
+            scheduled={[]}
+          />
+        </WithHubPanel>
       </MemoryRouter>
     </QueryClientProvider>
   );
@@ -258,7 +271,7 @@ it.each(["missing", "hidden"])(
   },
 );
 
-it("keeps each expanded child clickable where vertical links overlap", () => {
+it("keeps each expanded child clickable where vertical links overlap", async () => {
   const linked = [
     card("parent", "root", live),
     ...Array.from({ length: 8 }, (_, i) =>
@@ -270,6 +283,7 @@ it("keeps each expanded child clickable where vertical links overlap", () => {
   ];
   const view = render(board(linked));
   fireEvent.click(screen.getByRole("button", { name: "8 child tasks" }));
+  await screen.findByRole("region", { name: "Child tasks" });
   const paths = Array.from(view.container.querySelectorAll(".rt-edge-hit"));
   expect(paths).toHaveLength(8);
   const segments = paths.map((path) =>
@@ -314,7 +328,7 @@ it("draws only the two ends of a long link until it is focused, and explains bot
   expect(view.container.querySelector(".rt-panel")).toBeNull();
 });
 
-it("counts open cross-series children once without hiding dependencies or completed children", () => {
+it("counts open cross-series children once without hiding dependencies or completed children", async () => {
   const parent = card("parent", "root", live);
   const child = (uid: string, group: string, extra: Partial<BoardTask> = {}) =>
     card(uid, group, { ...live, relatedTo: { parent: { relation: { parent: true } } }, ...extra });
@@ -340,8 +354,12 @@ it("counts open cross-series children once without hiding dependencies or comple
   fireEvent.focus(badge);
   expect(view.container.querySelector(".rt-hub-edge")).toBeInTheDocument();
   fireEvent.click(badge);
-  expect(screen.getByRole("region", { name: "Child tasks" })).toHaveTextContent("Card child-0");
-  expect(view.container.querySelectorAll(".rt-hub-groups section")).toHaveLength(7);
+  expect(await screen.findByRole("region", { name: "Child tasks" })).toHaveTextContent(
+    "Card child-0",
+  );
+  expect(screen.getByRole("region", { name: "Child tasks" }).querySelectorAll("ul")).toHaveLength(
+    1,
+  );
   const grouped = [parent, card("neighbor", "root", live), ...seven, child("eighth", "work-0")];
   view.rerender(board(grouped, "/", { mode: "time" }));
   expect(view.container.querySelector(".rt-capsule")).toBeVisible();

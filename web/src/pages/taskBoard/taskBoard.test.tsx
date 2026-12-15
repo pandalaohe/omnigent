@@ -50,12 +50,13 @@ vi.mock("@/lib/host", async (importOriginal) => ({
 const clients: QueryClient[] = [];
 const sockets: { send: ReturnType<typeof vi.fn>; onmessage?: (event: { data: string }) => void }[] =
   [];
-function renderBoard() {
+function renderBoard(historyControls?: React.ReactNode) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
+        {historyControls}
         <TaskBoardRoute />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -1743,6 +1744,83 @@ it("defaults to Overview with one task request and opens Timeline as a board tab
   expect(screen.getByRole("radio", { name: "Timeline" })).toBeChecked();
   fireEvent.click(screen.getByRole("radio", { name: "Overview" }));
   expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
+});
+
+it("opens the child count as a readable project list in the side panel and returns from a child", async () => {
+  enableBoard("timeline");
+  const updated = new Date(Date.now() - 3600000).toISOString();
+  const root = "0123456789abcdef0123456789abcdef";
+  const parent = {
+    uid: "parent",
+    title: "Publish report",
+    "omnigent.ai:source": "tracker",
+    updated,
+  };
+  const children = Array.from({ length: 9 }, (_, index) => ({
+    uid: `item-${index}@${root}`,
+    title: `Review totals ${index}`,
+    updated,
+    "omnigent.ai:source": "tracker",
+    "omnigent.ai:group": { id: "team-" + (index % 3) },
+    relatedTo: { parent: { relation: { parent: true } } },
+  }));
+  function HistoryControls() {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate(1)}>
+        Browser forward
+      </button>
+    );
+  }
+  const nextParent = {
+    ...parent,
+    uid: "second",
+    title: "Follow up",
+    "omnigent.ai:group": { id: "follow-up" },
+  };
+  const other = children.slice(0, 8).map((task, index) => ({
+    ...task,
+    uid: "other-" + index,
+    title: "Follow-up " + index,
+    relatedTo: { second: { relation: { parent: true } } },
+  }));
+  report([parent, ...children, nextParent, ...other]);
+  renderBoard(<HistoryControls />);
+  const badge = await screen.findByRole("button", { name: "9 child tasks" });
+  fireEvent.click(badge);
+  const list = await screen.findByRole("region", { name: "Child tasks" });
+  expect(list.innerHTML).not.toContain(root);
+  const panel = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(panel).toContainElement(list);
+  expect(list.querySelectorAll("ul")).toHaveLength(1);
+  expect(list.querySelectorAll("time")).toHaveLength(9);
+  expect(within(list).getByText("Example tracker")).toBeVisible();
+  const scroll = panel.querySelector(".tb-side-panel-body")!;
+  scroll.scrollTop = 185;
+  fireEvent.click(within(list).getByRole("button", { name: /Review totals 7/ }));
+  expect(
+    await within(panel).findByRole("region", { name: "Details: Review totals 7" }),
+  ).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: "Back in details" }));
+  expect(await within(panel).findByRole("region", { name: "Child tasks" })).toBeVisible();
+  expect(within(panel).getByRole("button", { name: /Review totals 7/ })).toHaveFocus();
+  expect(panel.querySelector(".tb-side-panel-body")?.scrollTop).toBe(185);
+  const forward = screen.getByRole("button", { name: "Browser forward" });
+  fireEvent.click(forward);
+  await within(panel).findByRole("region", { name: "Details: Review totals 7" });
+  fireEvent.click(within(panel).getByRole("button", { name: "Back in details" }));
+  expect(await within(panel).findByRole("button", { name: /Review totals 7/ })).toHaveFocus();
+  expect(panel.querySelector(".tb-side-panel-body")?.scrollTop).toBe(185);
+  fireEvent.click(forward);
+  await within(panel).findByRole("region", { name: "Details: Review totals 7" });
+  const second = screen.getByRole("button", { name: "8 child tasks" });
+  fireEvent.click(second);
+  const secondList = await screen.findByRole("region", { name: "Child tasks" });
+  expect(within(secondList).getByRole("button", { name: /Follow-up 3/ })).toBeVisible();
+  fireEvent.click(forward);
+  expect(within(secondList).getByRole("button", { name: /Follow-up 3/ })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Close details panel" }));
+  await waitFor(() => expect(second).toHaveFocus());
 });
 
 it("follows a connected task through the current card and keeps the selected time window", async () => {

@@ -11,12 +11,14 @@ export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>, s
   const layers = useTaskBoardLayers(search);
   const { item, openPanel, closePanel } = layers;
   const opener = useRef<HTMLElement | null>(null);
+  const openingSelection = useRef<string | undefined>(undefined);
   const [pinned, setPinned] = useState(false);
-  const open = (id: string, trigger?: HTMLElement) => {
+  const open = (id: string, trigger?: HTMLElement, selection?: string) => {
+    openingSelection.current = selection;
     if (!item || (trigger && !pinned))
       opener.current =
         trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    openPanel(id, "page");
+    openPanel(id, "page", selection);
   };
   // The narrow panel covers the entire board. Keep focus off covered controls.
   useLayoutEffect(() => {
@@ -35,6 +37,10 @@ export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>, s
   }, [item, returnFocus]);
   const wasOpen = useRef(item !== null);
   useLayoutEffect(() => {
+    // Replacing a child list rewinds through the map before pushing the new list.
+    // Do not restore or discard its trigger during that intermediate render.
+    if (openingSelection.current && !item) return;
+    openingSelection.current = undefined;
     const closed = wasOpen.current && item === null;
     wasOpen.current = item !== null;
     if (!closed) return;
@@ -51,7 +57,7 @@ export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>, s
     }
     if (target?.isConnected && !target.closest("[hidden]")) target.focus({ preventScroll: true });
     if (document.activeElement !== target) returnFocus?.current?.focus({ preventScroll: true });
-  }, [item, returnFocus]);
+  }, [item, layers.selection, returnFocus]);
   return {
     ...layers,
     item,

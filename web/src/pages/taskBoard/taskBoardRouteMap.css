@@ -608,23 +608,6 @@
   font-size: 11px;
   color: var(--muted-foreground);
 }
-.rt-hub-counts {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin: 8px 0;
-}
-.rt-hub-counts > span {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-}
-.rt-hub-counts .rt-symbol {
-  width: 14px;
-  height: 14px;
-  border-width: 2px;
-}
 .rt-relation-facts > div {
   padding: 6px 0;
   border-top: 1px solid var(--rt-line2);
@@ -916,31 +899,92 @@
   overflow: hidden;
   margin: 0;
 }
-.rt-hub-groups {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 14px;
-  margin-top: 14px;
+/* Keep the high-contrast station labels and links behind the panel out of the list. */
+.tb-page:has(.tb-route-map) + .tb-side-panel {
+  background: var(--card-solid);
 }
-.rt-hub-groups > section {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px;
-}
-.rt-hub-groups h4 {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  font-size: 13px;
+.rt-children h3 {
+  font-size: 1rem;
   font-weight: 650;
 }
-.rt-hub-groups h4 small {
-  margin-left: auto;
-  color: var(--muted-foreground);
+.rt-children h4 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 5px;
 }
-.rt-hub-groups > section > small {
+.rt-children h4 span {
+  min-width: 0;
+  max-width: 85%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--foreground);
+  background: var(--secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.rt-children h4 small,
+.rt-children time {
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.rt-children ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.rt-children li + li {
+  border-top: 1px solid var(--border);
+}
+.rt-children button {
+  display: grid;
+  grid-template-columns: 9px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  padding: 10px 8px;
+  text-align: left;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.rt-children button:is(:hover, :focus-visible) {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+.rt-child-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.rt-children time {
+  text-align: right;
+  max-width: 11ch;
+}
+.rt-child-state {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted-foreground);
+}
+.rt-child-state[data-state="running"] {
+  background: var(--tb-good, #26956d);
+}
+.rt-child-state:is([data-state="failed"], [data-state="stopped"]) {
+  background: var(--destructive);
+}
+.rt-child-state:is([data-state="user"], [data-state="blocked"]) {
+  background: var(--tb-warn, #d4972a);
+}
+.rt-child-state:is([data-state="queued"], [data-state="scheduled"]) {
+  border: 2px solid var(--muted-foreground);
+  background: transparent;
 }
 .rt-bullet.round {
   width: 27px;

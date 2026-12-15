@@ -2,6 +2,8 @@ import { Segmented } from "@/components/ui/segmented";
 import { boardSourceColors } from "./taskBoardVisual";
 import {
   Fragment,
+  createContext,
+  useContext,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -66,6 +68,7 @@ import {
   mapRelations,
   mapScene,
   routeAttention,
+  routeActivityMoment,
   routeClosureMoment,
   routeMoment,
   routeQueued,
@@ -95,7 +98,9 @@ import type { TimelineTarget } from "./TaskBoardTimeline";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { formatDate, formatNumber, t } from "./taskBoardText";
-import { boardMoment } from "./taskBoardPresentation";
+import { activityName, boardMoment } from "./taskBoardPresentation";
+import { createPortal } from "react-dom";
+import type { useBoardSidePanel } from "./SidePanel";
 import "./taskBoardRouteMap.css";
 
 interface MapProps {
@@ -180,6 +185,7 @@ export function TaskBoardRouteMap({
         <div role="status">{t("board.loading")}</div>
       ) : query.data && (!incomplete || tasks.length > 0) ? (
         <RouteMap
+          projectNames={projects}
           allTasks={query.data.tasks}
           tasks={tasks}
           sources={sources}
@@ -204,9 +210,10 @@ export function TaskBoardRouteMap({
 
 const emptyCaches: Record<string, SourceCache> = {};
 
-type OpenPanel =
-  | { kind: "cluster"; lane: string; tasks: BoardTask[] }
-  | { kind: "hub"; lane: string; task: BoardTask };
+interface OpenPanel {
+  lane: string;
+  tasks: BoardTask[];
+}
 /** Hover keeps identities only; each render resolves them against the current scene. */
 interface Hover {
   node?: string;
@@ -486,7 +493,129 @@ function RelationFacts({
     </div>
   );
 }
+// The map already owns the scoped, live task snapshot. Mount its list in the
+// board's fixed panel without a second query or a copy of the selected tasks.
+const childrenPanel = "timeline:children";
+interface ChildPosition {
+  id: string;
+  top: number;
+}
+export function useRouteHubPanel(panel: ReturnType<typeof useBoardSidePanel>) {
+  const [outlet, setOutlet] = useState<HTMLDivElement | null>(null);
+  const parent = panel.item === childrenPanel ? panel.selection : undefined;
+  const active = parent !== undefined;
+  const [position, setPosition] = useState<ChildPosition | null>(null);
+  return {
+    active,
+    outlet,
+    setOutlet,
+    parent: active ? parent : null,
+    open(task: BoardTask, trigger: HTMLButtonElement) {
+      if (active && parent === taskIdentity(task)) {
+        panel.close();
+        return;
+      }
+      setPosition(null);
+      panel.open(childrenPanel, trigger, taskIdentity(task));
+    },
+    select(id: string) {
+      setPosition({ id, top: outlet?.parentElement?.scrollTop ?? 0 });
+      panel.openNested(id);
+    },
+    position,
+  };
+}
+
+export const RouteHubContext = createContext<ReturnType<typeof useRouteHubPanel> | null>(null);
+
+function HubChildren({
+  tasks,
+  members,
+  stateOf,
+  projectNames,
+  sourceNames,
+  select,
+  position,
+}: {
+  tasks: BoardTask[];
+  members: Set<string>;
+  stateOf: StateOf;
+  projectNames?: ReadonlyMap<string, string | null>;
+  sourceNames: Record<string, string>;
+  select: (id: string) => void;
+  position: ChildPosition | null;
+}) {
+  const selected = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!position || !selected.current) return;
+    const body = selected.current.closest(".tb-side-panel-body");
+    if (body) body.scrollTop = position.top;
+    selected.current.focus({ preventScroll: true });
+  }, [position]);
+  const projects = new Map<string, BoardTask[]>();
+  for (const task of tasks) {
+    if (!members.has(taskIdentity(task))) continue;
+    const key = taskScopeProjectKey(task);
+    const children = projects.get(key) ?? [];
+    children.push(task);
+    projects.set(key, children);
+  }
+  return (
+    <section className="rt-children" aria-label={t("routes.hubTitle")}>
+      <h3>{t("routes.hubCount", { count: members.size })}</h3>
+      {[...projects].map(([project, children]) => {
+        const source = children[0]["omnigent.ai:source"];
+        const label = projectNames?.get(project);
+        const name =
+          activityName(
+            label !== project && label !== source ? label : undefined,
+            sourceNames[source] !== source ? sourceNames[source] : undefined,
+          ) ?? t("tag.noProject");
+        return (
+          <section key={project}>
+            <h4>
+              <span>{name}</span>
+              <small>{formatNumber(children.length)}</small>
+            </h4>
+            <ul>
+              {children.map((task) => {
+                const state = stateOf(task);
+                const at = task.updated ? Date.parse(task.updated) : routeActivityMoment(task);
+                return (
+                  <li key={taskIdentity(task)}>
+                    <button
+                      type="button"
+                      ref={position?.id === taskIdentity(task) ? selected : undefined}
+                      onClick={() => select(taskIdentity(task))}
+                    >
+                      <span className="rt-child-state" data-state={state} title={stateName(state)}>
+                        <span className="sr-only">{stateName(state)}</span>
+                      </span>
+                      <span className="rt-child-title">
+                        {activityName(
+                          task.title,
+                          task["omnigent.ai:sourceDisplay"]?.identity?.label,
+                        ) ?? t("task.untitled")}
+                      </span>
+                      {at !== undefined && Number.isFinite(at) ? (
+                        <time dateTime={new Date(at).toISOString()}>{boardMoment(at)}</time>
+                      ) : (
+                        <span>—</span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        );
+      })}
+    </section>
+  );
+}
+
 interface RouteProps {
+  projectNames?: ReadonlyMap<string, string | null>;
   allTasks?: BoardTask[];
   sessions: BoardSession[];
   tasks: BoardTask[];
@@ -508,6 +637,7 @@ interface RouteProps {
 export function RouteMap({
   sessions,
   tasks: suppliedTasks,
+  projectNames,
   allTasks,
   sources: suppliedSources,
   aliases,
@@ -610,13 +740,9 @@ export function RouteMap({
   const open = useMemo<OpenPanel | null>(() => {
     if (!selection) return null;
     const byId = new Map(tasks.map((task) => [taskIdentity(task), task]));
-    if (selection.kind === "hub") {
-      const task = byId.get(taskIdentity(selection.task));
-      return task && hubs.has(taskIdentity(task)) ? { ...selection, task } : null;
-    }
     const updated = selection.tasks.flatMap((task) => byId.get(taskIdentity(task)) ?? []);
     return updated.length ? { ...selection, tasks: updated } : null;
-  }, [selection, tasks, hubs]);
+  }, [selection, tasks]);
   const mapRef = useRef<HTMLDivElement>(null),
     overviewRef = useRef<HTMLDivElement>(null),
     axisRef = useRef<HTMLDivElement>(null),
@@ -1184,7 +1310,9 @@ export function RouteMap({
       }));
   }, [model, width]);
   const openEdge = currentEdge(model.edges, connection?.id) ?? null;
-  const openHub = open?.kind === "hub" ? taskIdentity(open.task) : null;
+  const panel = useContext(RouteHubContext);
+  const openHub = panel?.parent ?? null;
+  const members = openHub ? hubs.get(openHub) : undefined;
   useLayoutEffect(() => {
     if (!connection) return;
     if (!openEdge || !connection.anchor.isConnected) setConnection(null);
@@ -1199,12 +1327,7 @@ export function RouteMap({
       });
     }
   }, [connection, openEdge]);
-  const panelTasks =
-    open?.kind === "cluster"
-      ? open.tasks
-      : open?.kind === "hub"
-        ? tasks.filter((task) => hubs.get(taskIdentity(open.task))?.has(taskIdentity(task)))
-        : [];
+  const panelTasks = open?.tasks ?? [];
   const overview = useMemo(
       () =>
         mapOverview(
@@ -1254,7 +1377,7 @@ export function RouteMap({
         to = Math.max(...times) + 40 * 60_000;
       moveWindow({ from, to: Math.max(to, from + MIN_SPAN) }, true);
     } else {
-      setOpen({ kind: "cluster", lane: node.lane, tasks: node.tasks });
+      setOpen({ lane: node.lane, tasks: node.tasks });
       setPanelPage(0);
     }
     hoverStore.set({ hover: null });
@@ -1555,10 +1678,10 @@ export function RouteMap({
           top: panelLane.top + panelLane.height,
         }}
       >
-        <section aria-label={t(open.kind === "hub" ? "routes.hubTitle" : "routes.clusterTitle")}>
+        <section aria-label={t("routes.clusterTitle")}>
           <header>
             <b>
-              {t(open.kind === "hub" ? "routes.hubCount" : "routes.stops", {
+              {t("routes.stops", {
                 count: panelTasks.length,
               })}
             </b>
@@ -1566,84 +1689,28 @@ export function RouteMap({
               <XIcon size={16} />
             </button>
           </header>
-          {open.kind === "hub" && (
-            <div className="rt-hub-groups">
-              {groups.map((group) => {
-                const members = hubs.get(taskIdentity(open.task));
-                const children = group.tasks.filter((task) => members?.has(taskIdentity(task)));
-                if (!children.length) return null;
-                return (
-                  <section key={group.id}>
-                    <h4 style={badgeStyle(group.color)}>
-                      <i className="rt-bullet">{group.badge || sourceBadge(group.source)}</i>
-                      {sourceName(group.source)} · {group.name}
-                      <small>{children.length}</small>
-                    </h4>
-                    <div className="rt-hub-counts">
-                      {[
-                        "stopped",
-                        "scheduled",
-                        "shelved",
-                        "running",
-                        "user",
-                        "failed",
-                        "queued",
-                        "blocked",
-                        "held",
-                        "done",
-                        "ready",
-                      ].map((state) => {
-                        const count = children.filter((task) => stateOf(task) === state).length;
-                        return count ? (
-                          <span key={state}>
-                            <i className={`rt-symbol rt-${state}`} />
-                            {stateName(state)} {count}
-                          </span>
-                        ) : null;
-                      })}
-                    </div>
-                    <ul>
-                      {children.map((task) => (
-                        <li key={taskIdentity(task)}>
-                          <button type="button" onClick={() => selectPanelTask(task)}>
-                            <code>
-                              {task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task.uid}
-                            </code>
-                            <span>{taskTitle(task)}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </section>
-                );
-              })}
-            </div>
-          )}
-          {open.kind === "cluster" && (
-            <>
-              <ul>
-                {panelTasks
-                  .slice(
-                    Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1)) * 12,
-                    (Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1)) + 1) *
-                      12,
-                  )
-                  .map((task) => (
-                    <li key={taskIdentity(task)}>
-                      <button type="button" onClick={() => selectPanelTask(task)}>
-                        <code>{task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task.uid}</code>
-                        <span>{taskTitle(task)}</span>
-                      </button>
-                    </li>
-                  ))}
-              </ul>
-              <BoardPager
-                page={Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1))}
-                pages={Math.ceil(panelTasks.length / 12)}
-                onChange={setPanelPage}
-              />
-            </>
-          )}
+          <ul>
+            {panelTasks
+              .slice(
+                Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1)) * 12,
+                (Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1)) + 1) * 12,
+              )
+              .map((task) => (
+                <li key={taskIdentity(task)}>
+                  <button type="button" onClick={() => selectPanelTask(task)}>
+                    {task["omnigent.ai:sourceDisplay"]?.identity?.key && (
+                      <code>{task["omnigent.ai:sourceDisplay"].identity.key}</code>
+                    )}
+                    <span>{taskTitle(task)}</span>
+                  </button>
+                </li>
+              ))}
+          </ul>
+          <BoardPager
+            page={Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1))}
+            pages={Math.ceil(panelTasks.length / 12)}
+            onChange={setPanelPage}
+          />
         </section>
       </div>
     ) : null;
@@ -2580,15 +2647,11 @@ export function RouteMap({
                               onMouseLeave={() => hoverStore.set({ hub: null })}
                               onFocus={() => hoverStore.set({ hub: taskIdentity(parent) })}
                               onBlur={() => hoverStore.set({ hub: null })}
-                              onClick={() => {
-                                setOpen((current) =>
-                                  current?.kind === "hub" &&
-                                  taskIdentity(current.task) === taskIdentity(parent)
-                                    ? null
-                                    : { kind: "hub", lane: node.lane, task: parent },
-                                );
-                                hoverStore.set({ hover: null });
-                                setPanelPage(0);
+                              aria-expanded={openHub === taskIdentity(parent)}
+                              onClick={(event) => {
+                                setOpen(null);
+                                panel?.open(parent, event.currentTarget);
+                                hoverStore.set({ hover: null, hub: null });
                               }}
                             >
                               {hubs.get(taskIdentity(parent))!.size}
@@ -2780,6 +2843,24 @@ export function RouteMap({
           setOpen(null);
         }}
       />
+      {panel?.active &&
+        panel.outlet &&
+        createPortal(
+          members ? (
+            <HubChildren
+              tasks={tasks}
+              members={members}
+              stateOf={stateOf}
+              projectNames={projectNames}
+              sourceNames={aliases}
+              select={panel.select}
+              position={panel.position}
+            />
+          ) : (
+            <p>{t("sidePanel.missing")}</p>
+          ),
+          panel.outlet,
+        )}
       {!phone && !openEdge && (
         <RouteTooltip store={hoverStore} nodes={model.nodes} edges={model.edges} tasks={tasks} />
       )}

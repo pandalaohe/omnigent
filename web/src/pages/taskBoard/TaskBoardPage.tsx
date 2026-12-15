@@ -103,6 +103,7 @@ import {
 import { splitStoppedSessions, useSessionHoldClock, useStoppedSessions } from "./taskBoardLiveness";
 import { isMovingBoardSession, type SessionScope } from "./taskBoardSessionData";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
+import { RouteHubContext, useRouteHubPanel } from "./TaskBoardRouteMap";
 import { BoardTabState, useBoardTabMemory, useBoardTabState } from "./taskBoardTabState";
 import { BOARD_OPEN_ITEM_PARAM, BoardLayers } from "./taskBoardLayers";
 import { useBoardKeyboard } from "./boardKeyboard";
@@ -216,6 +217,7 @@ function TaskBoardContent({
   const pageHeader = useRef<HTMLElement>(null);
   const detailReturnTarget = useRef<HTMLDivElement>(null);
   const sidePanel = useBoardSidePanel(detailReturnTarget, boardFilters.search);
+  const routeHub = useRouteHubPanel(sidePanel);
   const panelOpen = sidePanel.item !== null;
   const stoppedPanel = sidePanel.item === "overview:stopped";
   const { tabRoutes, tabScroll } = memory;
@@ -1042,11 +1044,12 @@ function TaskBoardContent({
         className={`tb-side-panel-layout ${appearance.dark ? "dark" : ""}`}
         style={appearance.style}
       >
-        {board}
+        <RouteHubContext.Provider value={routeHub}>{board}</RouteHubContext.Provider>
         <SidePanel
           controller={sidePanel}
           title={t("sidePanel.title")}
           onStep={(direction) => {
+            if (routeHub.active) return;
             if (panelSessionId) {
               const visible = [
                 ...new Set(
@@ -1067,7 +1070,9 @@ function TaskBoardContent({
             }
           }}
         >
-          {stoppedPanel ? (
+          {isTimeline && routeHub.active ? (
+            <div ref={routeHub.setOutlet} />
+          ) : stoppedPanel ? (
             <TaskBoardStoppedList
               {...stoppedList}
               onSelectTask={({ source, uid }) =>
