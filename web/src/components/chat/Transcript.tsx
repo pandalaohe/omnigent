@@ -58,10 +58,16 @@ import {
 import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
 import { searchSessionItems } from "@/lib/sessionsApi";
 import { ChatFindBar, useChatFindHighlight } from "./ChatFindBar";
+import { useChatHistory } from "./useChatHistory";
+import { ConversationScopeContext } from "./conversationScope";
+import { HistoryDivider } from "./HistoryDivider";
+import { SegmentFiles } from "./SegmentFiles";
+import type { Segment } from "@/lib/sessionLineage";
 import {
   type ChatFindReveal,
   ChatFindRevealContext,
   findLoadedThreadMatches,
+  historyOrigin,
   mergeUnloadedServerMatches,
   stepThreadFindIndex,
 } from "./threadFind";
@@ -586,9 +592,23 @@ function TranscriptImpl({
     [],
   );
 
+  const history = useChatHistory(
+    scroller,
+    messageId,
+    ensureItemVisible,
+    visibleTranscriptBubbles,
+    hideSessionMessages,
+    display.streamBubbles,
+  );
+  const combined = useMemo(
+    () =>
+      history.prefix.length ? [...history.prefix, ...display.streamBubbles] : display.streamBubbles,
+    [history.prefix, display.streamBubbles],
+  );
   const chatFind = useChatFind({
     conversationId: display.conversationId,
-    bubbles: display.streamBubbles,
+    bubbles: combined,
+    loadWindow: history.chat ? history.findWindow : undefined,
     hasMoreHistory: display.hasMoreHistory,
     loadingMoreHistory: display.loadingMoreHistory,
     scrollToBubbleKey: ensureBubbleKeyVisible,
@@ -628,6 +648,7 @@ function TranscriptImpl({
   // The bottom pin's growth check, run by the list when a mounted row grows.
   const bottomPinRef = useRef<(() => void) | null>(null);
   useMessageDeepLink(conversationId ?? null, {
+    loadWindow: history.chat ? history.loadWindow : undefined,
     root: scroller?.el,
     ensureMessageVisible: ensureItemVisible,
     ready: display.conversationId === conversationId && !!scroller?.el && !!scrollToItemRef.current,
@@ -637,10 +658,7 @@ function TranscriptImpl({
     rangeNonce: spacerMeasureNonce,
   });
 
-  const lastAssistantIndex = useMemo(
-    () => liveCandidateAssistantIndex(display.streamBubbles),
-    [display.streamBubbles],
-  );
+  const lastAssistantIndex = useMemo(() => liveCandidateAssistantIndex(combined), [combined]);
 
   // Message steps: the registry's chords with quick_pick_palette, which leave Ctrl+Alt+Shift+↑/↓
   // to session steps off macOS; otherwise any Cmd+Alt+↑/↓ (Ctrl+Alt on Windows and Linux).
@@ -714,11 +732,40 @@ function TranscriptImpl({
             <ScrollToBottomOnSend nonce={sendScrollNonce} />
             <KeepBottomOnResize pinRef={bottomPinRef} />
             <ConversationScrollRefBridge onScroller={setScroller} />
-            <HistoryAutoLoader
-              scrollElement={scroller?.el ?? null}
-              rowCount={display.streamBubbles.length}
-            />
-            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
+            {!history.chat && (
+              <HistoryAutoLoader
+                scrollElement={scroller?.el ?? null}
+                rowCount={display.streamBubbles.length}
+              />
+            )}
+            {history.busy && <HistoryLoadingIndicator />}
+            {history.gap && !history.prefix.length && (
+              <button type="button" onClick={() => void history.read("newer")}>
+                Load intervening messages
+              </button>
+            )}
+            {history.chat && history.canRead && !history.busy && !history.error && (
+              <button
+                type="button"
+                className="mx-auto text-sm text-muted-foreground underline"
+                onClick={() => void history.read("older")}
+              >
+                Load earlier messages
+              </button>
+            )}
+            {history.error && (
+              <button type="button" onClick={history.retry}>
+                Retry loading history
+              </button>
+            )}
+            {history.boundary && !history.canRead && (
+              <p className="text-center text-sm text-muted-foreground">
+                {history.boundary === "truncated"
+                  ? "Earlier history is truncated."
+                  : "Earlier history is unavailable."}
+              </p>
+            )}
+            {combined.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
               ) : (
@@ -741,7 +788,10 @@ function TranscriptImpl({
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
                 <ChatFindRevealContext.Provider value={messageReveal ?? chatFind.reveal}>
                   <VirtualBubbleList
-                    bubbles={display.streamBubbles}
+                    bubbles={combined}
+                    dividers={history.dividers}
+                    gapAfter={history.gap ? history.prefix.at(-1) : undefined}
+                    onFillGap={() => void history.read("newer")}
                     scrollEl={scroller?.el ?? null}
                     lastAssistantIndex={lastAssistantIndex}
                     showsWorking={display.replyLive}
@@ -783,7 +833,7 @@ function TranscriptImpl({
               conversationId={display.conversationId}
               blockCount={display.blockCount}
               committedUserIds={display.committedUserIds}
-              anchorBubbles={display.streamBubbles}
+              anchorBubbles={combined}
               hasCommittedAnchor={display.hasCommittedAnchor}
               topGapPx={display.hasTasks ? 16 : undefined}
               measureRef={spacerMeasureRef}
@@ -797,23 +847,40 @@ function TranscriptImpl({
             bubbles={display.streamBubbles}
             messageNav={nav}
           />
-          <ConversationScrollButton
-            className={
-              isMobileViewport
-                ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
-                : undefined
-            }
-          />
+          {history.prefix.length > 0 ? (
+            <button
+              type="button"
+              className={cn(
+                "absolute left-1/2 z-10 -translate-x-1/2 rounded-full border bg-background px-3 py-1.5 text-sm shadow-sm hover:bg-muted",
+                isMobileViewport
+                  ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
+                  : "bottom-4",
+              )}
+              onClick={history.latest}
+            >
+              Back to latest
+            </button>
+          ) : (
+            <ConversationScrollButton
+              className={
+                isMobileViewport
+                  ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
+                  : undefined
+              }
+            />
+          )}
         </Conversation>
         {/* Constant-height scrollbar. Sibling of Conversation so it escapes the
         chat-scroll-fade mask. */}
         <TranscriptScrollbar scroller={scroller} topInset={display.hasTasks ? 12 : undefined} />
         {/* Hover the top edge to reveal a pill that loads all older history. */}
-        <JumpToTopButton
-          containerEl={containerEl}
-          scroller={scroller}
-          hasMoreHistory={display.hasMoreHistory}
-        />
+        {!history.chat && (
+          <JumpToTopButton
+            containerEl={containerEl}
+            scroller={scroller}
+            hasMoreHistory={display.hasMoreHistory}
+          />
+        )}
         {/* Too-many-tabs and sandbox-launch warnings, siblings of Conversation. */}
         <FloatingBannerStack>
           {chatFind.open && display.conversationId && (
@@ -1132,6 +1199,9 @@ export function pinUntilSettled(
 
 export function VirtualBubbleList({
   bubbles,
+  dividers,
+  gapAfter,
+  onFillGap,
   scrollEl,
   lastAssistantIndex,
   showsWorking,
@@ -1145,6 +1215,9 @@ export function VirtualBubbleList({
   pinRef,
 }: {
   bubbles: Bubble[];
+  dividers?: ReadonlyMap<Bubble, Segment>;
+  gapAfter?: Bubble;
+  onFillGap?: () => void;
   scrollEl: HTMLElement | null;
   lastAssistantIndex: number;
   showsWorking: boolean;
@@ -1855,6 +1928,46 @@ export function VirtualBubbleList({
     onGeometryChange({ scrollToItem, scrollToBubbleKey, activeTurnId, rangeNonce });
   }, [onGeometryChange, scrollToItem, scrollToBubbleKey, activeTurnId, rangeNonce]);
 
+  const renderRow = (bubble: Bubble, index: number) => {
+    const origin = historyOrigin.get(bubble);
+    if (!origin) {
+      const current = (
+        <BubbleView
+          bubble={bubble}
+          isLastAssistant={index === lastAssistantIndex}
+          showsWorking={showsWorking && index === lastAssistantIndex}
+          actionsPersistent={
+            index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
+          }
+        />
+      );
+      return conversationId ? (
+        <SegmentFiles sessionId={conversationId}>{current}</SegmentFiles>
+      ) : (
+        current
+      );
+    }
+    const divider = dividers?.get(bubble);
+    return (
+      <div data-history-origin={origin}>
+        <ConversationScopeContext.Provider value={origin}>
+          <SegmentFiles sessionId={origin}>
+            <BubbleView bubble={bubble} readOnly sessionId={origin} recoveryDisabled />
+          </SegmentFiles>
+        </ConversationScopeContext.Provider>
+        {divider && <HistoryDivider segment={divider} />}
+        {bubble === gapAfter && (
+          <button
+            type="button"
+            className="mx-auto my-4 block text-sm underline"
+            onClick={onFillGap}
+          >
+            Load intervening messages
+          </button>
+        )}
+      </div>
+    );
+  };
   if (disableVirtualization) {
     // Same wrapper and keyed rows as the virtualized list, so mounted rows keep
     // their DOM nodes and the reader's selection survives into native find.
@@ -1862,14 +1975,7 @@ export function VirtualBubbleList({
       <div className="flex w-full flex-col" style={{ rowGap: ROW_GAP_PX }}>
         {bubbles.map((bubble, index) => (
           <div key={rowKey(bubble)} data-bubble-key={rowKey(bubble)} className="relative">
-            <BubbleView
-              bubble={bubble}
-              isLastAssistant={index === lastAssistantIndex}
-              showsWorking={showsWorking && index === lastAssistantIndex}
-              actionsPersistent={
-                index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
-              }
-            />
+            {renderRow(bubble, index)}
           </div>
         ))}
       </div>
@@ -1901,14 +2007,7 @@ export function VirtualBubbleList({
             ref={measureRow}
             className="relative"
           >
-            <BubbleView
-              bubble={bubble}
-              isLastAssistant={item.index === lastAssistantIndex}
-              showsWorking={showsWorking && item.index === lastAssistantIndex}
-              actionsPersistent={
-                item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
-              }
-            />
+            {renderRow(bubble, item.index)}
           </div>
         );
       })}
@@ -1926,6 +2025,7 @@ const EMPTY_SERVER_ITEMS: readonly ConversationItem[] = [];
  */
 export function useChatFind({
   conversationId,
+  loadWindow,
   bubbles,
   hasMoreHistory,
   loadingMoreHistory,
@@ -1934,6 +2034,7 @@ export function useChatFind({
 }: {
   conversationId: string | null | undefined;
   bubbles: readonly Bubble[];
+  loadWindow?: (id: string) => void;
   hasMoreHistory: boolean;
   loadingMoreHistory: boolean;
   scrollToBubbleKey: (key: string) => boolean;
@@ -2121,7 +2222,8 @@ export function useChatFind({
       !loadingMoreHistory &&
       !historyLoadError
     ) {
-      triggerLoadMoreHistory(false);
+      if (loadWindow && activeMatch?.kind === "unloaded") loadWindow(activeMatch.itemId);
+      else triggerLoadMoreHistory(false);
     }
   }, [
     open,
@@ -2136,6 +2238,8 @@ export function useChatFind({
     scrollToBubbleKey,
     scrollToItem,
     triggerLoadMoreHistory,
+    loadWindow,
+    activeMatch,
   ]);
 
   const openFind = useCallback((returnFocusTo?: HTMLElement | null) => {

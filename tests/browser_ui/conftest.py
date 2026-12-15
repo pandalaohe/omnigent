@@ -259,6 +259,28 @@ def browser_contract(
         ("/v1/agent-controls", agent_controls_snapshot(None)),
         (
             re.compile(
+                rf"^{re.escape(browser_base_url)}/v1/sessions/[^/?]+/lineage\?direction=newer$"
+            ),
+            lambda request: {
+                "segments": [
+                    {
+                        "id": unquote(urlparse(request.url).path.split("/")[-2]),
+                        "created_at": 0,
+                        "updated_at": 0,
+                        "pinned": False,
+                        "edge_committed_at": None,
+                        "tier": "hot",
+                        "handover": None,
+                    }
+                ],
+                "older_cursor": None,
+                "newer_cursor": None,
+                "older_boundary": None,
+                "boundary": None,
+            },
+        ),
+        (
+            re.compile(
                 rf"^{re.escape(browser_base_url)}/v1/sessions/[^/]+/auto-rotation(?:\?.*)?$"
             ),
             {

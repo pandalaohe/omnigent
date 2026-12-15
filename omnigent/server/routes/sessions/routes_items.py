@@ -90,6 +90,7 @@ from omnigent.server.schemas import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 _subagent_reconcile_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceScopedCache()
 _native_lazy_reconcile_after: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
@@ -547,6 +548,22 @@ def register_items_routes(
         )
         if conv is None:
             raise _session_not_found()
+
+        # Existing assistant share links use the response id. Resolve it to
+        # a persisted message before applying the exclusive item cursors.
+        if not parse_uuid(anchor_id) or not await asyncio.to_thread(
+            conversation_store.get_item, session_id, anchor_id
+        ):
+            messages = await asyncio.to_thread(
+                conversation_store.list_items,
+                session_id,
+                response_id=anchor_id,
+                type="message",
+                order="desc",
+                limit=1,
+            )
+            if messages.data:
+                anchor_id = messages.data[0].id
 
         older_page, newer_page = await asyncio.gather(
             asyncio.to_thread(

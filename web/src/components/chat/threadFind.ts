@@ -181,6 +181,14 @@ export function markdownToSearchableText(markdown: string): string {
 
 /** Stable React key per bubble, shared by `chatBubbleParts` and find indexing. */
 export function bubbleKey(bubble: Bubble): string {
+  const origin = historyOrigin.get(bubble);
+  return origin ? `${origin}:${localBubbleKey(bubble)}` : localBubbleKey(bubble);
+}
+
+// Historical rows can have the same item and response ids as the live segment.
+export const historyOrigin = new WeakMap<Bubble, string>();
+
+function localBubbleKey(bubble: Bubble): string {
   // Prefer stableKey (the optimistic temp id) for promoted user bubbles
   // so the key holds steady across the optimistic→committed swap on
   // `session.input.consumed` — a changing key remounts the node (flink).

@@ -38,6 +38,29 @@ afterEach(() => {
 });
 
 describe("ParentSessionsSettings", () => {
+  it("keeps continuity on by default and saves it independently of automatic rotation", async () => {
+    localStorage.setItem("omnigent:session-collab", JSON.stringify({ autoRotationCompactions: 8 }));
+    const view = renderParentSettings();
+    const continuity = () =>
+      screen.getByRole("switch", { name: "Continuous chat across rotation" });
+    expect(continuity()).toBeChecked();
+    fireEvent.click(continuity());
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(queueAcknowledgedPatchMock).toHaveBeenCalledWith(
+      "session_collab",
+      expect.objectContaining({
+        autoRotationEnabled: false,
+        autoRotationCompactions: 8,
+        continuousChatAcrossRotation: false,
+      }),
+      expect.any(AbortSignal),
+    );
+    view.unmount();
+    renderParentSettings();
+    expect(continuity()).not.toBeChecked();
+  });
+
   it("loads defaults, shows pending until the server acknowledges the PATCH, then shows Saved without dropping sibling preferences", async () => {
     let acknowledgePatch!: () => void;
     queueAcknowledgedPatchMock.mockReturnValueOnce(

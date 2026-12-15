@@ -1215,6 +1215,7 @@ function useCopyMessageLink(messageId: string | null): {
   handleCopyLink: () => void;
 } {
   const [isLinkCopied, setIsLinkCopied] = useState(false);
+  const source = useScopedConversationId();
   const timeoutRef = useRef<number>(0);
   const isMobile = useIsMobileViewport();
 
@@ -1222,7 +1223,7 @@ function useCopyMessageLink(messageId: string | null): {
 
   const handleCopyLink = useCallback(() => {
     if (!messageId || isLinkCopied) return;
-    copyText(buildMessageDeepLink(messageId)).then(
+    copyText(buildMessageDeepLink(messageId, undefined, source)).then(
       () => {
         setIsLinkCopied(true);
         window.clearTimeout(timeoutRef.current);
@@ -1235,7 +1236,7 @@ function useCopyMessageLink(messageId: string | null): {
         console.warn("Failed to copy message link", error);
       },
     );
-  }, [messageId, isLinkCopied, isMobile]);
+  }, [messageId, isLinkCopied, isMobile, source]);
 
   return { isLinkCopied, handleCopyLink };
 }

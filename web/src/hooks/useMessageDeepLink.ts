@@ -56,6 +56,7 @@ export function useMessageDeepLinkChatView(conversationId: string | null): void 
 }
 
 interface MessageDeepLinkOptions {
+  loadWindow?: (messageId: string) => void;
   root?: ParentNode;
   /** Mount a loaded message that is outside the virtualized window. */
   ensureMessageVisible?: (messageId: string) => boolean;
@@ -71,6 +72,7 @@ export function useMessageDeepLink(
   conversationId: string | null,
   {
     ensureMessageVisible,
+    loadWindow,
     ready = true,
     pendingElicitationReady = false,
     onElicitationLocated,
@@ -127,6 +129,10 @@ export function useMessageDeepLink(
       observer.observe(root, { childList: true, subtree: true });
       return () => observer.disconnect();
     }
+    if (loadWindow) {
+      loadWindow(messageId);
+      return;
+    }
     if (historyFailed && request && attemptedPage.current !== key) {
       attemptedPage.current = key;
       void useChatStore.getState().loadMoreHistory(undefined, { force: true });
@@ -157,6 +163,7 @@ export function useMessageDeepLink(
     historyGeneration,
     flashUserMessage,
     ensureMessageVisible,
+    loadWindow,
     rangeNonce,
     root,
   ]);

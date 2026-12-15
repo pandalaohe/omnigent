@@ -12,8 +12,15 @@ export const MESSAGE_REQUEST_PARAM = "message_request";
  * @param messageId - Stable message id (user ``itemId`` or assistant ``responseId``).
  * @param href - Current location; defaults to ``window.location.href``.
  */
-export function buildMessageDeepLink(messageId: string, href?: string): string {
+export function buildMessageDeepLink(
+  messageId: string,
+  href?: string,
+  source?: string | null,
+): string {
   const url = new URL(href ?? window.location.href);
+  if (source && /\/c\/[^/]+\/?$/.test(url.pathname)) {
+    url.pathname = url.pathname.replace(/\/c\/[^/]+\/?$/, `/c/${encodeURIComponent(source)}`);
+  }
   url.searchParams.set(MESSAGE_QUERY_PARAM, messageId);
   return url.toString();
 }

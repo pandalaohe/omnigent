@@ -18,6 +18,7 @@ type SaveState = "idle" | "pending" | "saved" | "failed";
 
 interface ParentSessionsDraft {
   autoRotationEnabled: boolean;
+  continuousChatAcrossRotation: boolean;
   autoRotationCompactions: string;
   autoRotationRemainingPct: string;
 }
@@ -25,6 +26,7 @@ interface ParentSessionsDraft {
 function draftFromPreferences(preferences: SessionCollabPreferences): ParentSessionsDraft {
   return {
     autoRotationEnabled: preferences.autoRotationEnabled,
+    continuousChatAcrossRotation: preferences.continuousChatAcrossRotation,
     autoRotationCompactions: String(preferences.autoRotationCompactions),
     autoRotationRemainingPct: String(preferences.autoRotationRemainingPct),
   };
@@ -116,7 +118,7 @@ export function ParentSessionsSettings() {
     const seq = ++saveSeqRef.current;
 
     const nextDraft: ParentSessionsDraft = {
-      autoRotationEnabled: draft.autoRotationEnabled,
+      ...draft,
       autoRotationCompactions: String(compactions),
       autoRotationRemainingPct: String(remainingPct),
     };
@@ -130,6 +132,7 @@ export function ParentSessionsSettings() {
         {
           ...readSessionCollabPreferences(),
           autoRotationEnabled: draft.autoRotationEnabled,
+          continuousChatAcrossRotation: draft.continuousChatAcrossRotation,
           autoRotationCompactions: compactions,
           autoRotationRemainingPct: remainingPct,
         },
@@ -169,6 +172,19 @@ export function ParentSessionsSettings() {
             setSaveState("idle");
           }}
           data-testid="parent-sessions-auto-rotation-switch"
+        />
+      </SettingRow>
+
+      <SettingRow label={t("continuousChatLabel")} hint={t("continuousChatHint")}>
+        <Switch
+          aria-label={t("continuousChatLabel")}
+          checked={draft.continuousChatAcrossRotation}
+          onCheckedChange={(checked) => {
+            clearPendingSave();
+            setDraft((current) => ({ ...current, continuousChatAcrossRotation: checked }));
+            setError(null);
+            setSaveState("idle");
+          }}
         />
       </SettingRow>
 

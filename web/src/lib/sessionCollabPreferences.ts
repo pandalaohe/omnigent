@@ -40,6 +40,7 @@ export interface SessionCollabPreferences {
   quotaPeriods: Record<string, string>;
   quotaPeriodRules: { agent: string; model?: string; period: string }[];
   autoRotationEnabled: boolean;
+  continuousChatAcrossRotation: boolean;
   autoRotationCompactions: number;
   autoRotationRemainingPct: number;
 }
@@ -107,6 +108,7 @@ export const SESSION_COLLAB_DEFAULTS: SessionCollabPreferences = {
   quotaPeriods: {},
   quotaPeriodRules: [],
   autoRotationEnabled: false,
+  continuousChatAcrossRotation: true,
   autoRotationCompactions: 4,
   autoRotationRemainingPct: 25,
 };
@@ -237,6 +239,10 @@ function normalizePreferences(value: unknown): SessionCollabPreferences {
     autoRotationEnabled: normalizeBoolean(
       raw.autoRotationEnabled,
       SESSION_COLLAB_DEFAULTS.autoRotationEnabled,
+    ),
+    continuousChatAcrossRotation: normalizeBoolean(
+      raw.continuousChatAcrossRotation,
+      SESSION_COLLAB_DEFAULTS.continuousChatAcrossRotation,
     ),
     autoRotationCompactions: normalizeInteger(
       raw.autoRotationCompactions,

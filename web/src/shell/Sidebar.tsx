@@ -4,6 +4,7 @@ import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { WORKTREE_LIST_POLL_MS } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
 import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
+import { HistoryIndicators } from "./HistoryIndicators";
 import {
   useNestedSessionDrafts,
   withNestedSessionDrafts,
@@ -3378,7 +3379,12 @@ function ConversationList({
   const draftIds = useSessionDraftIds(statusView);
   const startingId = useStartingConversationId(statusView);
   const mutedProjects = useMutedProjects();
-  const { conversationId: activeId } = useParams<{ conversationId: string }>();
+  const { conversationId: openedId } = useParams<{ conversationId: string }>();
+  const activeId = useChatStore((s) =>
+    s.continuousRoute && s.continuousRoute.openedId === openedId
+      ? s.continuousRoute.activeId
+      : openedId,
+  );
   const activeRouteKey = activeId ?? "";
   const activeSessionHydrating = useChatStore((s) => {
     if (!activeId || isTempConvId(activeId)) return false;
@@ -9866,6 +9872,9 @@ function ConversationRowImpl({
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
         </span>
+        {!conversation.archived && conversation.labels?.["omnigent.succeeds"] && (
+          <HistoryIndicators id={conversation.id} />
+        )}
         {projectLabel && (
           <span
             data-testid="conversation-project-label"

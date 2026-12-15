@@ -2148,7 +2148,11 @@ export async function searchSessionItems(
 export async function fetchSessionItemsWindow(
   sessionId: string,
   anchorId: string,
-  { before = 30, after = 30 }: { before?: number; after?: number } = {},
+  {
+    before = 30,
+    after = 30,
+    signal,
+  }: { before?: number; after?: number; signal?: AbortSignal } = {},
 ): Promise<SessionItemsWindow> {
   const params = new URLSearchParams({
     anchor_id: anchorId,
@@ -2157,6 +2161,7 @@ export async function fetchSessionItemsWindow(
   });
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/items/window?${params}`,
+    { signal },
   );
   const payload = await readJsonOrThrow<{
     data: ConversationItem[];
@@ -2189,20 +2194,23 @@ export async function fetchSessionItemsPage(
   sessionId: string,
   {
     olderThan,
+    newerThan,
     limit = SESSION_HISTORY_PAGE_SIZE,
     signal,
-  }: { olderThan?: string; limit?: number; signal?: AbortSignal } = {},
+  }: { olderThan?: string; newerThan?: string | null; limit?: number; signal?: AbortSignal } = {},
 ): Promise<SessionItemsPage> {
-  const params = new URLSearchParams({ limit: String(limit), order: "desc" });
+  const forward = newerThan !== undefined;
+  const params = new URLSearchParams({ limit: String(limit), order: forward ? "asc" : "desc" });
   // "Older than the cursor" within a descending scan = items after it.
   if (olderThan) params.set("after", olderThan);
+  if (newerThan) params.set("after", newerThan);
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
     { signal },
   );
   const page = await readJsonOrThrow<SessionItemsResponseWire>(res);
   // Server returns newest-first; reverse to chronological for rendering.
-  return { items: [...page.data].reverse(), hasMore: page.has_more };
+  return { items: forward ? page.data : [...page.data].reverse(), hasMore: page.has_more };
 }
 
 /**
