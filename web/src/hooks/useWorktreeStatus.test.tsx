@@ -160,6 +160,34 @@ describe("useWorktreeStatus", () => {
     expect(result.current.data).toBeUndefined();
   });
 
+  it("retains prior status while refetching when keepPreviousWhileFetching is enabled, and still clears on error", async () => {
+    const { wrapper } = setup();
+    const { result } = renderHook(
+      () => useWorktreeStatus("one", { keepPreviousWhileFetching: true }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.data?.own.state).toBe("clean"));
+    let fail!: (error: Error) => void;
+    fetchMock.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    );
+    let refresh!: Promise<unknown>;
+    act(() => {
+      refresh = result.current.refetch();
+    });
+    await waitFor(() => expect(result.current.isFetching).toBe(true));
+    expect(result.current.data?.own.state).toBe("clean");
+    await act(async () => {
+      fail(new Error("offline"));
+      await refresh;
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+  });
+
   it("keys a session's cache by server identity and generation", async () => {
     const { wrapper } = setup();
     const { result, rerender } = renderHook(() => useWorktreeStatus("one"), { wrapper });

@@ -165,20 +165,26 @@ export const WORKTREE_ACTIVE_POLL_MS = 25_000;
 /** Poll for a mark on every list row: each read walks that row's sub-agent tree on its host. */
 export const WORKTREE_LIST_POLL_MS = 5 * 60_000;
 
+export function worktreeStatusQueryKey(sessionId: string | null | undefined) {
+  const serverId = isTempConvId(sessionId) ? null : (sessionId ?? null);
+  const server = getOmnigentServerIdentity() ?? "unidentified";
+  const generation = getOmnigentHostGeneration();
+  return ["session-worktree-status", server, generation, serverId] as const;
+}
+
 export function useWorktreeStatus(
   sessionId: string | null | undefined,
-  options?: { enabled?: boolean; pollMs?: number },
+  options?: { enabled?: boolean; pollMs?: number; keepPreviousWhileFetching?: boolean },
 ) {
   const info = useServerInfo();
   const serverId = isTempConvId(sessionId) ? null : (sessionId ?? null);
   const supported =
     info !== "loading" && "worktree_status" in info && info.worktree_status === true;
   const enabled = supported && Boolean(serverId) && (options?.enabled ?? true);
-  const server = getOmnigentServerIdentity() ?? "unidentified";
-  const generation = getOmnigentHostGeneration();
-  const queryKey = ["session-worktree-status", server, generation, serverId] as const;
+  const queryKey = worktreeStatusQueryKey(sessionId);
   const authPaused = useAuthPollingRecovery(queryKey, enabled);
   const pollMs = options?.pollMs ?? WORKTREE_ACTIVE_POLL_MS;
+  const keepPrevious = options?.keepPreviousWhileFetching === true;
   const query = useQuery({
     queryKey,
     queryFn:
@@ -199,8 +205,9 @@ export function useWorktreeStatus(
   return {
     ...query,
     supported,
-    // React Query retains previous data after a failed refetch. A live safety
-    // mark must never reuse a previous clean read as an archive-safe signal.
-    data: enabled && !query.isError && !query.isFetching ? query.data : undefined,
+    // React Query retains previous data after a failed refetch. Safety callers
+    // must never reuse a stale clean read; display-only marks may keep the last
+    // successful state while a background refetch is in flight.
+    data: enabled && !query.isError && (keepPrevious || !query.isFetching) ? query.data : undefined,
   };
 }

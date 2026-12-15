@@ -5275,3 +5275,211 @@ def test_tasks_tab_rendering_layout(
     expect(panel.get_by_test_id("tasks-row").nth(7)).to_have_attribute("data-step-id", "fetch")
     folded.click()
     expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_sidebar_worktree_mark_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    browser_contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "features": {},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "worktree_status": True,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    running_id = f"{1:032x}"
+    keep_warm_id = f"{2:032x}"
+    dirty_id = f"{3:032x}"
+    local_id = f"{4:032x}"
+    clean_id = f"{5:032x}"
+    sessions = [
+        {
+            "id": running_id,
+            "object": "conversation",
+            "title": "Running feature branch",
+            "created_at": 100,
+            "updated_at": 500,
+            "status": "running",
+            "git_branch": "feature/running",
+            "worktree": "/opt/work/sample-app/worktrees/running",
+            "labels": {},
+            "permission_level": None,
+        },
+        {
+            "id": keep_warm_id,
+            "object": "conversation",
+            "title": "Keep-warm agent",
+            "created_at": 90,
+            "updated_at": 400,
+            "status": "idle",
+            "keep_warm": {
+                "state": "on",
+                "episode": {"pings": 2, "cost_usd": 0.01, "estimated": False},
+                "total": {"pings": 2, "cost_usd": 0.01, "estimated": False},
+            },
+            "git_branch": "feature/keep-warm",
+            "worktree": "/opt/work/sample-app/worktrees/keep-warm",
+            "labels": {},
+            "permission_level": None,
+        },
+        {
+            "id": dirty_id,
+            "object": "conversation",
+            "title": "Stopped dirty tree",
+            "created_at": 80,
+            "updated_at": 300,
+            "status": "idle",
+            "git_branch": "feature/dirty",
+            "worktree": "/opt/work/sample-app/worktrees/dirty",
+            "labels": {},
+            "permission_level": None,
+        },
+        {
+            "id": local_id,
+            "object": "conversation",
+            "title": "Stopped ignored local",
+            "created_at": 70,
+            "updated_at": 200,
+            "status": "idle",
+            "git_branch": "feature/local",
+            "worktree": "/opt/work/sample-app/worktrees/local",
+            "labels": {},
+            "permission_level": None,
+        },
+        {
+            "id": clean_id,
+            "object": "conversation",
+            "title": "Stopped clean tmp",
+            "created_at": 60,
+            "updated_at": 100,
+            "status": "idle",
+            "git_branch": "feature/clean",
+            "worktree": "/opt/work/sample-app/worktrees/clean",
+            "labels": {},
+            "permission_level": None,
+        },
+    ]
+
+    def list_sessions(request: Request) -> dict[str, Any]:
+        params = parse_qs(urlparse(request.url).query)
+        rows = [] if "pinned" in params else sessions
+        return {
+            "object": "list",
+            "data": rows,
+            "first_id": rows[0]["id"] if rows else None,
+            "last_id": rows[-1]["id"] if rows else None,
+            "has_more": False,
+        }
+
+    worktree_requests: list[str] = []
+    responded_ids: set[str] = set()
+    states_by_id = {
+        running_id: "dirty",
+        keep_warm_id: "local",
+        dirty_id: "dirty",
+        local_id: "local",
+        clean_id: "clean",
+    }
+
+    def worktree_status_reply(request: Request) -> dict[str, Any]:
+        match = re.search(r"/v1/sessions/([^/]+)/worktree-status", urlparse(request.url).path)
+        assert match is not None
+        sid = match.group(1)
+        worktree_requests.append(sid)
+        responded_ids.add(sid)
+        st = states_by_id.get(sid, "clean")
+        return {
+            "own": {
+                "state": st,
+                "reason": "source changes"
+                if st == "dirty"
+                else "local files"
+                if st == "local"
+                else None,
+                "path": f"/opt/work/sample-app/worktrees/{sid}",
+                "branch": f"feature/{sid[:6]}",
+                "merged": False,
+                "merge_target": "main",
+                "files": [
+                    {"path": "tmp/", "status": "!!", "kind": "rebuildable"},
+                ]
+                if st == "clean"
+                else [
+                    {"path": "notes.local.md", "status": "!!", "kind": "local"},
+                ]
+                if st == "local"
+                else [
+                    {"path": "src/app.ts", "status": " M", "kind": "source"},
+                ],
+            },
+            "aggregate": {"state": st, "reason": None},
+            "blockers": [],
+            "session_count": 1,
+        }
+
+    browser_contract.json("/v1/sessions", list_sessions)
+    browser_contract.json(
+        re.compile(r"/v1/sessions/[0-9a-f]{32}/items(?:\?.*)?$"),
+        list_payload([]),
+    )
+    browser_contract.json(
+        re.compile(r"/v1/sessions/[0-9a-f]{32}/worktree-status(?:\?.*)?$"),
+        worktree_status_reply,
+    )
+
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url)
+    if width < 768:
+        page.get_by_role("button", name="Open sidebar", exact=True).click()
+    sidebar = page.get_by_role("complementary", name="Conversations")
+    expect(sidebar.get_by_text("Stopped dirty tree", exact=True)).to_be_visible()
+    dirty_row = sidebar.locator(f'li[data-sidebar-session-id="{dirty_id}"]')
+    expect(dirty_row.locator('[data-worktree-state="dirty"]')).to_be_visible()
+    for _ in range(40):
+        if {dirty_id, local_id, clean_id}.issubset(responded_ids):
+            break
+        page.wait_for_timeout(50)
+    assert {dirty_id, local_id, clean_id}.issubset(responded_ids)
+
+    for hidden_id in (running_id, keep_warm_id, local_id, clean_id):
+        row = sidebar.locator(f'li[data-sidebar-session-id="{hidden_id}"]')
+        expect(row).to_be_visible()
+        expect(row.locator("[data-worktree-state]")).to_have_count(0)
+    assert running_id not in worktree_requests
+    assert keep_warm_id not in worktree_requests
+
+    sidebar.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    shots = Path(output_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    assert_layout(sidebar, f"sidebar-worktree-mark-{width}", shots)
+    page.screenshot(path=str(shots / f"sidebar-worktree-mark-{width}.png"), full_page=False)

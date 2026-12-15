@@ -26,6 +26,7 @@ export const DEFAULT_REBUILDABLE_PATHS = [
   "build/",
   ".next/",
   "coverage/",
+  "tmp/",
 ];
 
 function defaultPreference(ask = true): ArchiveWorktreePreference {
