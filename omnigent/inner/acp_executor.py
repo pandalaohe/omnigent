@@ -66,7 +66,7 @@ import subprocess
 import sys
 from asyncio import Event as _AsyncioEvent
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -156,6 +156,13 @@ _ACP_RELAY_APPROVAL_TIMEOUT_SECONDS = 24 * 60 * 60
 ACP_REAP_TIMEOUT_SECONDS = (
     ACP_CANCEL_GRACE_SECONDS + _ACP_TERMINATION_TIMEOUT_SECONDS + _ACP_CLEANUP_HEADROOM_SECONDS
 )
+
+
+def _abort_stdin(process: asyncio.subprocess.Process | None) -> None:
+    stdin = getattr(process, "stdin", None)
+    if stdin is not None and not stdin.is_closing():
+        stdin.transport.abort()
+
 
 # ACP's JSON-RPC schema is agent-owned and extensible; consumers narrow fields
 # before use.
@@ -2696,6 +2703,7 @@ class AcpExecutor(Executor):
         self._turn_permission_tier: str | None = None
         self._turn_host_permission_full: bool = False
         self._cancel_grace_deadline: float | None = None
+        self._turn_task: asyncio.Task[object] | None = None
         self._clock: Callable[[], float] | None = clock
         self._poll_interval_s: float = 2.0
         self._post_prompt_wait_active: bool = False
@@ -3303,10 +3311,10 @@ class AcpExecutor(Executor):
                     )
             # The peer may close stdout while it still holds stdin open. Abort
             # buffered writes so a caller blocked in drain also observes EOF.
-            stdin = getattr(process, "stdin", None)
-            if stdin is not None:
-                stdin.transport.abort()
-            self._context_source.transport_ended(process, generation)
+            try:
+                _abort_stdin(process)
+            finally:
+                self._context_source.transport_ended(process, generation)
 
     async def _read_stdout_unobserved(self) -> None:
         """Continuously read NDJSON lines from the agent's stdout.
@@ -7925,6 +7933,29 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        """Bind Stop to the active task throughout setup and prompt execution."""
+        self._cancel_grace_deadline = None
+        task = asyncio.current_task()
+        self._turn_task = task
+        try:
+            async with contextlib.aclosing(
+                self._run_turn(messages, tools, system_prompt, config)
+            ) as events:
+                async for event in events:
+                    if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)):
+                        self._turn_task = None
+                    yield event
+        finally:
+            if self._turn_task is task:
+                self._turn_task = None
+
+    async def _run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None,
+    ) -> AsyncGenerator[ExecutorEvent, None]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -8347,7 +8378,6 @@ class AcpExecutor(Executor):
             and config is not None
             and config.extra.get("host_permission_full") is True
         )
-        self._cancel_grace_deadline = None
         is_agy = is_antigravity_acp_command(self._config.command)
         bg_work = _AgyBackgroundWork(session_id) if is_agy else None
         reader_bg_work = _AgyBackgroundWork(session_id) if is_agy else None
@@ -8975,6 +9005,10 @@ class AcpExecutor(Executor):
             code="server_error",
         )
 
+    def resumes_after_interrupt(self) -> bool:
+        # Keep the ACP session when the current prompt acknowledges Stop.
+        return True
+
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
 
@@ -8982,6 +9016,10 @@ class AcpExecutor(Executor):
         ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
         Best-effort: a no-op (returns ``False``) if there's no live session.
         """
+        if self._turn_task is not None and self._turn_cancel_event is None:
+            # Setup is in flight, but no session/prompt has been sent to cancel.
+            self._turn_task.cancel()
+            return True
         proc = self._proc
         if proc is None or proc.returncode is not None or self._session_id is None:
             return False
@@ -9008,8 +9046,7 @@ class AcpExecutor(Executor):
         except TimeoutError:
             # A blocked cancel can be queued behind a blocked prompt write. Closing
             # that pipe releases both and the cancelled turn retires the executor.
-            if proc.stdin is not None:
-                proc.stdin.transport.abort()
+            _abort_stdin(proc)
             return False
         except Exception as exc:  # noqa: BLE001
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
@@ -9298,8 +9335,11 @@ class AcpExecutor(Executor):
             self._mcp.close()
         if self._reader_task:
             self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._reader_task
+            except Exception:
+                logger.warning("ACP stdout reader failed during teardown", exc_info=True)
             self._reader_task = None
         if self._stderr_task:
             self._stderr_task.cancel()

@@ -204,8 +204,10 @@ async def test_acp_app_only_uses_explicit_harness_watchdogs(
 
 
 @pytest.mark.asyncio
-async def test_acp_app_stop_ends_prompt_without_cancel_reply(
+@pytest.mark.parametrize("timing", ["silent", "late-update", "pre-prompt", "acknowledged"])
+async def test_acp_app_stop_completes_and_reaps_unconfirmed_turns(
     monkeypatch: pytest.MonkeyPatch,
+    timing: str,
 ) -> None:
     from omnigent.inner import acp_executor
 
@@ -217,47 +219,81 @@ async def test_acp_app_stop_ends_prompt_without_cancel_reply(
     closed = asyncio.Event()
     close = AsyncMock(side_effect=closed.set)
     monkeypatch.setattr(executor, "close", close)
-    monkeypatch.setattr(acp_harness, "_build_acp_executor", lambda _extension: executor)
+    factory = Mock(return_value=executor)
+    monkeypatch.setattr(acp_harness, "_build_acp_executor", factory)
 
     prompt_sent = asyncio.Event()
+    setting_up = asyncio.Event()
+    finish_setup = asyncio.Event()
     methods: list[str] = []
+
+    async def sync_tools() -> None:
+        setting_up.set()
+        await finish_setup.wait()
+
+    if timing == "pre-prompt":
+        monkeypatch.setattr(executor, "_sync_session_mcp_tools", sync_tools)
 
     async def send(message: dict) -> None:
         methods.append(message["method"])
         if message["method"] == "session/prompt":
             prompt_sent.set()
+            if timing == "acknowledged" and methods.count("session/prompt") == 2:
+                executor._pending[message["id"]].set_result({"result": {"stopReason": "end_turn"}})
+        elif timing == "late-update" and methods.count("session/cancel") == 1:
+            executor._queue.put_nowait(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Late update"},
+                        },
+                    },
+                }
+            )
+        elif timing == "acknowledged" and executor._active_prompt_future is not None:
+            executor._active_prompt_future.set_result({"result": {"stopReason": "cancelled"}})
 
     monkeypatch.setattr(executor, "_send", send)
     app = acp_harness.create_app()
     app.state.conversation_id = "conv_acp"
     endpoint = "/v1/sessions/conv_acp/events"
     transport = httpx.ASGITransport(app=app)
+    body = {
+        "type": "message",
+        "role": "user",
+        "model": "test-agent",
+        "content": [{"type": "input_text", "text": "Build"}],
+    }
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        turn = asyncio.create_task(
-            client.post(
-                endpoint,
-                json={
-                    "type": "message",
-                    "role": "user",
-                    "model": "test-agent",
-                    "content": [{"type": "input_text", "text": "Build"}],
-                },
-            )
-        )
+        turn = asyncio.create_task(client.post(endpoint, json=body))
         try:
-            await asyncio.wait_for(prompt_sent.wait(), timeout=5.0)
+            started = setting_up if timing == "pre-prompt" else prompt_sent
+            await asyncio.wait_for(started.wait(), timeout=5.0)
             interrupt = await client.post(endpoint, json={"type": "interrupt"})
             assert interrupt.status_code == 204
+            finish_setup.set()
             response = await asyncio.wait_for(turn, timeout=5.0)
             assert "event: response.cancelled" in response.text
-            assert "session/cancel" in methods
+            if timing == "pre-prompt":
+                assert "session/prompt" not in methods
+            else:
+                assert "session/cancel" in methods
+            if timing == "acknowledged":
+                follow_up = await asyncio.wait_for(client.post(endpoint, json=body), timeout=5.0)
+                assert "event: response.completed" in follow_up.text
+                factory.assert_called_once()
         finally:
             if not turn.done():
                 turn.cancel()
                 await asyncio.gather(turn, return_exceptions=True)
 
-    # A session that ignored Stop must be retired before it can be reused.
-    await asyncio.wait_for(closed.wait(), timeout=5.0)
+    if timing == "acknowledged":
+        assert not closed.is_set()
+    else:
+        await asyncio.wait_for(closed.wait(), timeout=5.0)
 
 
 def test_prompt_timeout_malformed_value_fails_loud() -> None:

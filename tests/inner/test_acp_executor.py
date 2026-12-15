@@ -1925,7 +1925,7 @@ async def test_interrupt_aborts_stdin_when_cancel_write_stalls(
 ) -> None:
     monkeypatch.setattr(acp_executor_module, "ACP_CANCEL_GRACE_SECONDS", 0.05)
     executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False))
-    stdin = Mock()
+    stdin = Mock(is_closing=Mock(return_value=False))
     executor._proc = Mock(returncode=None, stdin=stdin)
     executor._session_id = "s1"
     waiting = asyncio.Event()
@@ -6876,6 +6876,39 @@ async def test_agy_prompt_write_ends_when_stdout_closes() -> None:
             proc.kill()
         await proc.wait()
         await executor._reader_task
+
+
+@pytest.mark.asyncio
+async def test_stop_reaps_agent_with_backpressured_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_executor_module, "ACP_CANCEL_GRACE_SECONDS", 0.05)
+    command = shlex.join([sys.executable, "-c", "import time; time.sleep(30)"])
+    executor = AcpExecutor(AcpAgentConfig(command=command, omnigent_mcp=False))
+    await executor._start_process()
+    proc = executor._proc
+    assert proc is not None and proc.stdin is not None
+    executor._initialized = True
+    executor._session_id = "s1"
+    turn = asyncio.create_task(
+        _collect_events(
+            executor.run_turn([{"role": "user", "content": "x" * (1024 * 1024)}], [], "")
+        )
+    )
+    try:
+        async with asyncio.timeout(5.0):
+            while proc.stdin.transport.get_write_buffer_size() == 0:
+                await asyncio.sleep(0.01)
+        assert not await asyncio.wait_for(executor.interrupt_session("s1"), timeout=5.0)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5.0)
+        await asyncio.wait_for(executor.close(), timeout=10.0)
+        assert proc.returncode is not None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        if not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
 
 
 @pytest.mark.asyncio
