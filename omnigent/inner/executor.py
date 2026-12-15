@@ -939,6 +939,10 @@ class Executor:
         """
         return False
 
+    def waits_for_turn_end_on_interrupt(self) -> bool:
+        """Whether the interrupt request waits for the current turn to end."""
+        return self.resumes_after_interrupt()
+
     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:  # noqa: ARG002 — default no-op; subclasses override to support live queueing
         """Send a new user message to a live session without interrupting it, if supported.
 

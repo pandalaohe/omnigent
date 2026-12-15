@@ -9017,6 +9017,10 @@ class AcpExecutor(Executor):
         # Keep the ACP session when the current prompt acknowledges Stop.
         return True
 
+    def waits_for_turn_end_on_interrupt(self) -> bool:
+        # ACP owns its cancellation grace in the running turn and during reap.
+        return False
+
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
 

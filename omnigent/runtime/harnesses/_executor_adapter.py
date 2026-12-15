@@ -863,16 +863,16 @@ class ExecutorAdapter(HarnessApp):
         """Cancel the turn and stop the inner executor's in-flight generation.
 
         Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
-        generation stops even when the run loop is blocked awaiting the first token. When the
-        executor keeps its native session, waits for the turn to end so the next turn cannot
-        reach a session that is still running; an unconfirmed stop drops the executor at once
-        and reaps it in the background, so the response stays within the runner's deadline.
+        generation stops even when the run loop is blocked awaiting the first token. For
+        executors that wait at the interrupt boundary, confirm the turn has ended before
+        replying. An unconfirmed stop drops the executor and reaps it in the background
+        so the response stays within the runner's deadline.
         """
         response = await super()._handle_interrupt_event()
         executor = self._executor
         if executor is None:
             return response
-        if not executor.resumes_after_interrupt():
+        if not executor.waits_for_turn_end_on_interrupt():
             await executor.interrupt_session(self._session_key)
             return response
         turn_finished = self._turn_finished
