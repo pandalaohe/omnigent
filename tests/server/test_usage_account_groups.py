@@ -446,7 +446,8 @@ def test_s3_heartbeat_only_report_keeps_group_live_past_seven_days(db_uri):
 
 
 @pytest.mark.asyncio
-async def test_s3_cap_refusal_keeps_member_absent_and_group_counts(db_uri):
+async def test_s3_cap_refusal_keeps_member_absent_and_group_counts(db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     app, _, _ = _setup_app(
         db_uri, auth_provider=UnifiedAuthProvider(source="header", local_single_user=False)
     )
@@ -1486,7 +1487,8 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
     assert status["provider_usage_limits"] is None
 
 
-def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri):
+def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     service = service_with_store(db_uri)
     later = NOW + 8 * 86400
     # 2. Sticky group (member active at day 8, group last pushed day 0) counts toward 32 cap.
@@ -1863,3 +1865,387 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
     calls = 0
     assert service.resolve_quota_view(scale_owner, "target-pool", None, NOW) is not None
     assert calls == 1
+
+
+def test_windows_for_model_tile_line_and_account_group_view_model_scoping():
+    from omnigent.quota_pace import QuotaTiers
+    from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.usage.account_groups import account_group_view, windows_for_model
+    from omnigent.usage.contract import (
+        AccountGroupSection,
+        GroupMember,
+        UsageAccountView,
+        UsageWindowView,
+    )
+
+    shared_7d = UsageWindowView(
+        id="codex-secondary",
+        kind="weekly",
+        percent_used=40.0,
+        remaining_pct=60.0,
+        window_minutes=10080,
+        resets_at=NOW + 86400,
+        state="ok",
+    )
+    spark_5h = UsageWindowView(
+        id="codex_spark-primary",
+        kind="session",
+        percent_used=100.0,
+        remaining_pct=0.0,
+        window_minutes=300,
+        resets_at=NOW + 3600,
+        state="exhausted",
+        models=["codex-spark", "codex_spark"],
+    )
+    account = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Codex Pro",
+        product="codex",
+        state="exhausted",
+        deciding_window="codex_spark-primary",
+        freshness="fresh",
+        read_at=NOW,
+        windows=[shared_7d, spark_5h],
+    )
+    filtered, had_any = windows_for_model(account.windows, "cxrouter/gpt-6.2-sol")
+    assert had_any is True
+    assert [w.id for w in filtered] == ["codex-secondary"]
+
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "window": "codex-secondary", "stopPct": 4.0}}
+    )
+    assert (
+        tile_line(limits, account, None, NOW, candidate_model="cxrouter/gpt-6.2-sol").state == "ok"
+    )
+    assert (
+        tile_line(limits, account, None, NOW, candidate_model="gpt-5.3-codex-spark").state
+        == "exhausted"
+    )
+
+    decl = AccountGroupSection(members=[GroupMember(account_id="codex-pro")], pick="codex-pro")
+    grp_other = account_group_view(
+        "codex-router",
+        decl,
+        {"codex-pro": account},
+        router_fresh=True,
+        now=NOW,
+        tiers=QuotaTiers(),
+        model="gpt-6.2-sol",
+    )
+    assert grp_other.state == "ok"
+    assert grp_other.group is not None and grp_other.group.members[0].status == "available"
+
+    grp_spark = account_group_view(
+        "codex-router",
+        decl,
+        {"codex-pro": account},
+        router_fresh=True,
+        now=NOW,
+        tiers=QuotaTiers(),
+        model="gpt-5.3-codex-spark",
+    )
+    assert grp_spark.state == "exhausted"
+    assert grp_spark.group is not None and grp_spark.group.members[0].status == "exhausted"
+
+    # Only spark window exists -> other model evaluates unknown, never exhausted.
+    spark_only = account.model_copy(
+        update={
+            "state": "ok",
+            "windows": [
+                spark_5h.model_copy(
+                    update={"percent_used": 0.0, "remaining_pct": 100.0, "state": "ok"}
+                )
+            ],
+        }
+    )
+    empty_proj = tile_line(TileLimits(), spark_only, None, NOW, candidate_model="gpt-6.2-sol")
+    assert (empty_proj.state, empty_proj.reason) == ("unknown", "no_matching_model_window")
+    grp_empty = account_group_view(
+        "codex-router",
+        decl,
+        {"codex-pro": spark_only},
+        router_fresh=True,
+        now=NOW,
+        tiers=QuotaTiers(),
+        model="gpt-6.2-sol",
+    )
+    assert grp_empty.group is not None and grp_empty.group.members[0].status == "unread"
+
+
+def test_shared_reserve_helper_matches_floor_off_exempt_and_retained_grace():
+    from omnigent.quota_pace import QuotaTiers
+    from omnigent.server.session_choice import FloorOff, TileLimits
+    from omnigent.usage.account_groups import account_group_view, evaluate_window_reserve
+    from omnigent.usage.contract import (
+        AccountGroupSection,
+        GroupMember,
+        UsageAccountView,
+        UsageWindowView,
+    )
+
+    win_card = UsageWindowView(
+        id="card",
+        kind="other",
+        percent_used=99.0,
+        remaining_pct=1.0,
+        state="low",
+        window_minutes=10080,
+        resets_at=NOW + 86400,
+    )
+    krill_view = UsageAccountView(
+        id="krill",
+        kind="account",
+        display_name="Krill",
+        state="low",
+        freshness="fresh",
+        read_at=NOW - 10,
+        windows=[win_card],
+    )
+    limits = TileLimits.model_validate(
+        {
+            "reserve": {"mode": "total", "window": "card", "pct": 4.0},
+            "reserveExempt": ["debug"],
+        }
+    )
+    decl = AccountGroupSection(
+        members=[GroupMember(account_id="krill"), GroupMember(account_id="official")],
+        pick="official",
+    )
+    official_view = UsageAccountView(
+        id="official",
+        kind="account",
+        display_name="Official",
+        state="ok",
+        freshness="fresh",
+        read_at=NOW - 10,
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                percent_used=32.0,
+                remaining_pct=68.0,
+                state="ok",
+                window_minutes=10080,
+                resets_at=NOW + 86400,
+            )
+        ],
+    )
+    # 1. Normal mode: 1% <= 4% holds krill in both helper and account_group_view.
+    res_held = evaluate_window_reserve(
+        limits,
+        krill_view,
+        NOW,
+        floor_off=None,
+        work_type_id="work",
+    )
+    assert res_held.held is True
+    assert res_held.clears_at == NOW + 86400
+    grp_held = account_group_view(
+        "codex-router",
+        decl,
+        {"krill": krill_view, "official": official_view},
+        router_fresh=True,
+        member_limits={"krill": limits},
+        now=NOW,
+        tiers=QuotaTiers(),
+        work_type_id="work",
+    )
+    by_m = {m.id: m for m in grp_held.group.members}
+    assert by_m["krill"].status == "held"
+    assert by_m["krill"].available_at == NOW + 86400
+
+    # 2. reserve_exempt work type releases warn-line hold on krill.
+    grp_exempt = account_group_view(
+        "codex-router",
+        decl,
+        {"krill": krill_view, "official": official_view},
+        router_fresh=True,
+        member_limits={"krill": limits},
+        now=NOW,
+        tiers=QuotaTiers(),
+        work_type_id="debug",
+    )
+    by_m_ex = {m.id: m for m in grp_exempt.group.members}
+    assert by_m_ex["krill"].status == "available"
+
+    # 3. Active manual floor_off on krill releases warn-line hold too.
+    floor_manual = FloorOff(until="manual")
+    grp_floor = account_group_view(
+        "codex-router",
+        decl,
+        {"krill": krill_view, "official": official_view},
+        router_fresh=True,
+        member_limits={"krill": limits},
+        member_floors={"krill": floor_manual},
+        now=NOW,
+        tiers=QuotaTiers(),
+        work_type_id="work",
+    )
+    by_m_fl = {m.id: m for m in grp_floor.group.members}
+    assert by_m_fl["krill"].status == "available"
+
+
+def test_f2_multihost_unified_group_host_picks_and_route_host_ids(db_uri):
+    from pydantic import ValidationError
+
+    from omnigent.usage.contract import AccountGroupSection, RouteClaim
+
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {
+                "hosts": ["tmb", "hds"],
+                "host_picks": {"tmb": "unknown-member"},
+                "members": [{"account_id": "gw-tr1"}],
+            }
+        )
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {
+                "hosts": ["tmb"],
+                "host_picks": {"hds": "gw-tr1"},
+                "members": [{"account_id": "gw-tr1"}],
+            }
+        )
+    multi_claim = RouteClaim.model_validate(
+        {"product": "antigravity", "host_ids": ["tmb", "hds", "tmb"], "launcher": True}
+    )
+    assert multi_claim.host_ids == ["tmb", "hds"]
+
+    service = service_with_store(db_uri)
+    win = [
+        {
+            "id": "weekly",
+            "kind": "weekly",
+            "percent_used": 25.0,
+            "window_minutes": 10080,
+            "resets_at": NOW + 86400,
+        }
+    ]
+    for mid, host in (("gw-tr1", "tmb"), ("gw-tr2", "hds")):
+        service.report_account(
+            OWNER,
+            mid,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "fresh_until": NOW + 3600,
+                    "product": "antigravity",
+                    "host_id": host,
+                    "source": "ag-router",
+                    "windows": win,
+                }
+            ),
+            now=NOW,
+        )
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "antigravity",
+                "host_id": "tmb",
+                "source": "ag-router",
+                "account_group": {
+                    "bucket": "gemini",
+                    "hosts": ["tmb", "hds"],
+                    "host_picks": {"tmb": "gw-tr1", "hds": "gw-tr2"},
+                    "members": [{"account_id": "gw-tr1"}, {"account_id": "gw-tr2"}],
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_ids": ["tmb", "hds"],
+                    "launcher": True,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=NOW,
+    )
+
+    tmb_readings = service.pool_readings(QuotaContext(OWNER, "tmb"), now=NOW)
+    hds_readings = service.pool_readings(QuotaContext(OWNER, "hds"), now=NOW)
+    other_readings = service.pool_readings(QuotaContext(OWNER, "other-host"), now=NOW)
+    assert tmb_readings["gemini"].group is not None
+    assert tmb_readings["gemini"].group.pick == "gw-tr1"
+    assert hds_readings["gemini"].group is not None
+    assert hds_readings["gemini"].group.pick == "gw-tr2"
+    assert hds_readings["gemini"].source_host is None
+    assert "gemini" not in other_readings
+
+    res_tmb = service.resolve_quota(
+        OWNER,
+        "gemini",
+        None,
+        NOW,
+        host_id="tmb",
+        product="antigravity",
+        model="gemini-3-pro",
+        is_launcher=True,
+    )
+    res_hds = service.resolve_quota(
+        OWNER,
+        "gemini",
+        None,
+        NOW,
+        host_id="hds",
+        product="antigravity",
+        model="gemini-3-pro",
+        is_launcher=True,
+    )
+    assert res_tmb.matched_claim is True and res_tmb.view is not None
+    assert res_tmb.view.group is not None and res_tmb.view.group.pick == "gw-tr1"
+    assert res_hds.matched_claim is True and res_hds.view is not None
+    assert res_hds.view.group is not None and res_hds.view.group.pick == "gw-tr2"
+
+
+def test_m4_retained_reserve_respects_model_and_period_filter():
+    from omnigent.server.session_choice import TileLimits
+    from omnigent.usage.account_groups import evaluate_window_reserve
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
+
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "pct": 10, "stopPct": 5, "window": "7d"}}
+    )
+    spark_retained = UsageWindowView(
+        id="7d",
+        kind="weekly_model",
+        label="GPT-5.3-Codex-Spark 7d",
+        state="tight",
+        remaining_pct=1.0,
+        window_minutes=10080,
+        resets_at=NOW + 86400,
+        models=["gpt-5.3-codex-spark"],
+    )
+    reading = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Codex Pro",
+        state="ok",
+        freshness="old",
+        read_at=NOW - 4000,
+        windows=[
+            UsageWindowView(
+                id="5h",
+                kind="session",
+                label="5h",
+                state="ok",
+                remaining_pct=80.0,
+                window_minutes=300,
+                resets_at=NOW + 3600,
+            )
+        ],
+    )
+    reading._retained_windows["7d"] = (spark_retained, float(NOW - 3000))
+
+    decision = evaluate_window_reserve(
+        limits,
+        reading,
+        NOW,
+        candidate_model="gpt-5",
+    )
+    assert decision.held is False

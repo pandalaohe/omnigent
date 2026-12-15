@@ -359,7 +359,8 @@ async def test_import_over_500_rows_and_section_ordering(db_uri, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_import_owner_scope_and_account_limit(db_uri):
+async def test_import_owner_scope_and_account_limit(db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     service = service_with_store(db_uri)
     app = FastAPI()
     app.include_router(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -48,12 +47,27 @@ from omnigent.server.session_choice_external import (
     ExternalAdmissionState,
     PoolAdmissionState,
 )
+from omnigent.usage.account_groups import (
+    RESERVE_GRACE_SECONDS,
+    evaluate_window_reserve,
+    floor_off_active_for,
+    pool_readings_expired,
+    reserve_threshold,
+    windows_for_model,
+)
+from omnigent.usage.contract import PoolScope
 from omnigent.usage.route_holds import RouteHolds
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.host.frames import HarnessAdmission
-    from omnigent.usage.contract import UsageAccountView, UsageWindowView
+    from omnigent.usage.contract import (
+        PoolAdmissionObservation,
+        QuotaResolution,
+        UsageAccountView,
+        UsageWindowView,
+    )
+    from omnigent.usage.route_holds import RouteHold
     from omnigent.usage.routes import HarnessRoutes
 
 CHOICE_LABEL = "omnigent.session_choice"
@@ -216,6 +230,7 @@ class TileLimits(_DocumentModel):
     reserve: Reserve | None = None
     reserve_exempt: tuple[Identifier, ...] = ()
     max_running: NonNegativeInt | None = None
+    scope: PoolScope | None = None
 
 
 class ReservePatch(_DocumentModel):
@@ -979,6 +994,9 @@ def cxrouter_pool_candidates(
         settings, link.model_copy(update={"model": saved}), product
     )
     configured = (configured_pool, configured_raw)
+    claim_res = request.quota_resolutions.get((link.agent_id, link.model))
+    if claim_res is not None and claim_res.matched_claim:
+        return (configured,)
     route, separator, name = (link.model or "").partition("/")
     if (
         link._bound_pool is not None
@@ -1099,7 +1117,7 @@ def pool_of_session(
 
 
 def reserve_now(mode: str, pct: float, resets_at: float, now: float) -> float:
-    return pct if mode == "total" else pct * math.ceil(max(0, resets_at - now) / 86400)
+    return reserve_threshold(mode, pct, resets_at, now)
 
 
 @dataclass(frozen=True)
@@ -1109,25 +1127,7 @@ class FloorOff:
 
 
 def floor_off_active(entry: FloorOff, reading: UsageAccountView | None, now: float) -> bool:
-    if entry.until == "manual":
-        return True
-    if not entry.windows or any(reset <= now for reset, _ in entry.windows.values()):
-        return False
-    if reading is None or reading.freshness != "fresh":
-        return True
-    windows = {window.id: window for window in reading.windows}
-    for name, (reset, used) in entry.windows.items():
-        current = windows.get(name)
-        if current is not None and current._is_fresh is False:
-            continue
-        if (
-            current is None
-            or current.past_reset
-            or (current.remaining_pct is not None and 100 - current.remaining_pct <= used - 5)
-            or (current.resets_at is not None and abs(current.resets_at - reset) > 3600)
-        ):
-            return False
-    return True
+    return floor_off_active_for(entry, reading, now)
 
 
 @dataclass(frozen=True)
@@ -1146,26 +1146,12 @@ class TileLine:
     source: str | None = None
 
 
-_RESERVE_GRACE_SECONDS = 15 * 60
+_RESERVE_GRACE_SECONDS = RESERVE_GRACE_SECONDS
 _STALE_RESERVE_EXPIRED = "stale_reserve_expired"
 
 
 def _pool_readings_expired(reading: UsageAccountView, now: float) -> bool:
-    observations = reading._pool_observations
-    if observations is None:
-        # Synthetic views and callers without a pool projection carry only local evidence.
-        fresh = bool(
-            (reading.windows and reading.freshness == "fresh")
-            or (reading.balances and reading.balance_freshness == "fresh")
-        )
-        timestamps = [observed_at for _, observed_at in reading._retained_windows.values()]
-        if reading.windows and reading.read_at is not None:
-            timestamps.append(reading.read_at)
-        if reading.balances and reading.balance_read_at is not None:
-            timestamps.append(reading.balance_read_at)
-        observations = fresh, max(timestamps, default=None)
-    fresh, observed_at = observations
-    return not fresh and observed_at is not None and observed_at + _RESERVE_GRACE_SECONDS <= now
+    return pool_readings_expired(reading, now)
 
 
 def tile_line(
@@ -1173,6 +1159,10 @@ def tile_line(
     reading: UsageAccountView | None,
     floor_off: FloorOff | None,
     now: float,
+    *,
+    candidate_model: str | None = None,
+    candidate_period: str | None = None,
+    work_type_id: str | None = None,
 ) -> TileLine:
     """Evaluate the base quota lines unless the entire pool's evidence has aged out."""
     if reading is not None and reading.state == "disabled":
@@ -1197,120 +1187,60 @@ def tile_line(
         if reading
         else None,
     )
+    decision = evaluate_window_reserve(
+        limits,
+        reading,
+        now,
+        floor_off=floor_off,
+        work_type_id=work_type_id,
+        candidate_model=candidate_model,
+        candidate_period=candidate_period,
+    )
+    released = decision.released
     if reading is None:
-        return replace(
-            result, released=floor_off is not None and floor_off_active(floor_off, None, now)
-        )
-    reserve_expired = reserve is not None and _pool_readings_expired(reading, now)
-    if reserve_expired and (
-        reading.group is None or reading.state not in {"exhausted", "unknown"}
-    ):
+        return replace(result, released=released)
+    if decision.expired:
         return replace(
             result,
             reason=_STALE_RESERVE_EXPIRED,
-            released=floor_off is not None and floor_off_active(floor_off, reading, now),
+            released=released,
         )
-
-    def usable_window(candidate: UsageWindowView | None) -> bool:
-        return bool(
-            reserve
-            and candidate
-            and not candidate.past_reset
-            and candidate.remaining_pct is not None
-            and (candidate.resets_at is None or candidate.resets_at > now)
-            and (
-                reserve.mode == "total"
-                or (candidate.resets_at is not None and (candidate.window_minutes or 0) >= 1440)
-            )
-        )
-
-    def evaluate_reserve(
-        candidate: UsageWindowView,
-        base: TileLine,
-        *,
-        released_flag: bool,
-        stale_reason: str | None = None,
-    ) -> TileLine:
-        assert reserve is not None and candidate.remaining_pct is not None
-        warn_line = (
-            reserve_now(reserve.mode, reserve.pct, candidate.resets_at or now, now)
-            if reserve.pct is not None
-            else None
-        )
-        stop_line = (
-            reserve_now(reserve.mode, reserve.stop_pct, candidate.resets_at or now, now)
-            if reserve.stop_pct is not None
-            else None
-        )
-        enriched = replace(
-            base,
-            remaining_pct=candidate.remaining_pct,
-            resets_at=candidate.resets_at,
-            warn_line_pct=warn_line,
-            stop_line_pct=stop_line,
-            reason=stale_reason if stale_reason is not None else base.reason,
-        )
-
-        def reached(state: Literal["stop", "warn"], pct: float) -> TileLine:
-            assert candidate.remaining_pct is not None and reserve is not None
-            clears = candidate.resets_at
-            if clears is not None and reserve.mode == "daily" and pct > 0:
-                clears = min(
-                    clears,
-                    max(now, clears - (math.ceil(candidate.remaining_pct / pct) - 1) * 86400),
-                )
-            return replace(enriched, state=state, clears_at=clears)
-
-        if not released_flag and stop_line is not None and candidate.remaining_pct <= stop_line:
-            assert reserve.stop_pct is not None
-            return reached("stop", reserve.stop_pct)
-        if not released_flag and warn_line is not None and candidate.remaining_pct <= warn_line:
-            assert reserve.pct is not None
-            return reached("warn", reserve.pct)
-        return replace(enriched, released=released_flag)
-
-    released = floor_off is not None and floor_off_active(floor_off, reading, now)
-    window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
-    if window is not None and window._read_at is not None:
-        result = replace(result, read_at=window._read_at)
+    filtered_windows, source_has_windows = windows_for_model(
+        reading.windows, candidate_model, period=candidate_period
+    )
+    if decision.missing_model_window or (source_has_windows and not filtered_windows):
+        return replace(result, reason="no_matching_model_window", released=released)
+    if decision.read_at is not None:
+        result = replace(result, read_at=decision.read_at)
+    window = next((w for w in filtered_windows if reserve and w.id == reserve.window), None)
     window_is_stale = window is not None and window._is_fresh is False
-    usable = usable_window(window)
-    retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
     window_reset = window is not None and (
         window.past_reset or (window.resets_at is not None and window.resets_at <= now)
     )
-    retained_usable = (
-        retained
-        if retained is not None
-        and usable_window(retained[0])
-        and (not window_reset or retained[0].resets_at is not None)
-        else None
-    )
     is_stale = (
         reading.freshness != "fresh"
-        if reading.windows
+        if filtered_windows
         else reading.balance_freshness != "fresh" or not reading.balances
     )
-
     effective_line: TileLine | None = None
-    if usable and not is_stale and not window_is_stale:
-        assert window is not None
-        effective_line = evaluate_reserve(window, result, released_flag=released)
-    elif usable:
-        assert window is not None
-        effective_line = evaluate_reserve(
-            window,
+    if decision.remaining_pct is not None or decision.severity is not None:
+        line_state: Literal["unknown", "ok", "warn", "stop", "exhausted"] = (
+            decision.severity if decision.severity is not None else "unknown"
+        )
+        effective_line = replace(
             result,
-            released_flag=released,
-            stale_reason=reading.reason or "stale_report",
+            state=line_state,
+            remaining_pct=decision.remaining_pct,
+            resets_at=decision.resets_at,
+            warn_line_pct=decision.warn_line_pct,
+            stop_line_pct=decision.stop_line_pct,
+            clears_at=decision.clears_at,
+            released=decision.released,
+            reason=decision.stale_reason if decision.stale_reason is not None else result.reason,
         )
-    elif retained_usable is not None:
-        effective_line = evaluate_reserve(
-            retained_usable[0],
-            replace(result, read_at=retained_usable[1]),
-            released_flag=released,
-            stale_reason=reading.reason or "stale_report",
-        )
+        usable = True
+    else:
+        usable = False
 
     if is_stale and (reading.group is None or reading.state not in {"exhausted", "unknown"}):
         return effective_line if effective_line is not None else result
@@ -1323,7 +1253,7 @@ def tile_line(
     )
     full = [
         w
-        for w in reading.windows
+        for w in filtered_windows
         if not w.past_reset
         and w._is_fresh is not False
         and (w.resets_at is None or w.resets_at > now)
@@ -1345,7 +1275,7 @@ def tile_line(
             )
         if is_stale:
             return effective_line if effective_line is not None else result
-    elif not live_balance and (full or not reading.windows):
+    elif not live_balance and (full or not source_has_windows):
         base = effective_line if usable and effective_line is not None else result
         return replace(
             base,
@@ -1417,6 +1347,9 @@ class ChoiceRequest:
     pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
     pool_refusals: Mapping[str, RouterRefusalInfo] = field(default_factory=dict)
     codex_relay_route: LiveRoute | None = None
+    quota_resolutions: Mapping[tuple[str, str | None], QuotaResolution] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -1519,6 +1452,119 @@ def rule_limits(
     return limits, fields
 
 
+def _readings_for_candidate(
+    settings: SessionChoice,
+    link: Link,
+    request: ChoiceRequest,
+    readings: Mapping[str, UsageAccountView],
+    pool: str,
+) -> Mapping[str, UsageAccountView]:
+    product = request.products.get(link.agent_id, link.agent_id)
+    configured_pool = pool_of(settings, link, product, request.provider_groups)
+    claimed = request.quota_resolutions.get((link.agent_id, link.model))
+    injected_view: UsageAccountView | None = None
+    m_prefix, m_sep, _ = (link.model or "").partition("/")
+    proxied_link = bool(m_sep and m_prefix and m_prefix != product)
+    native_pool_target = (
+        pool == product
+        or pool in {"codex", "claude", "antigravity", "gemini", "claude-gpt"}
+        or pool.startswith("native:")
+    )
+    clear_native = (
+        claimed is not None and claimed.view is None and proxied_link and native_pool_target
+    )
+    if claimed is not None and claimed.view is not None:
+        if (
+            (claimed.matched_claim or claimed.claim_source == "native") and pool == configured_pool
+        ) or canonical_pool(claimed.view.id, request.provider_groups) == pool:
+            injected_view = claimed.view
+    if not isinstance(readings, EffectiveQuotaReadings):
+        if injected_view is not None or clear_native:
+            merged = dict(readings)
+            if injected_view is not None:
+                merged[pool] = injected_view
+            else:
+                merged.pop(pool, None)
+            return merged
+        return readings
+    product = request.products.get(link.agent_id, link.agent_id)
+    default_route = provider_route(
+        request.host,
+        link.agent_id,
+        link.model,
+        route_pools=settings.codex_route_pools,
+        product=product,
+        groups=request.provider_groups,
+        host_routes=request.host_routes,
+        harness=request.harnesses.get(link.agent_id),
+        host_capabilities=request.host_capabilities,
+    )
+    routes = link._bound_routes or (default_route,)
+    source_readings = (
+        EffectiveQuotaReadings(
+            {key: value for key, value in readings.raw.items() if key != pool},
+            readings.state,
+            readings.owner,
+            readings.now,
+            readings.groups,
+        )
+        if clear_native
+        else readings
+    )
+    scoped = source_readings.for_routes(routes, pool)
+    if injected_view is not None:
+        hold = max(
+            (
+                saved
+                for route in routes
+                if (saved := readings.state.route_holds.get(readings.owner, route)) is not None
+                and saved.blocks(readings.now)
+            ),
+            key=lambda item: (item.state == "stopped", item.observed_at),
+            default=None,
+        )
+        if hold is None:
+            scoped[pool] = injected_view
+    return scoped
+
+
+def _candidate_admission_keys(
+    settings: SessionChoice,
+    link: Link,
+    request: ChoiceRequest,
+    readings: Mapping[str, UsageAccountView] | None,
+    pool: str | None,
+    raw_pool: str | None = None,
+) -> tuple[str, ...]:
+    if not pool:
+        return ()
+    product = request.products.get(link.agent_id, link.agent_id)
+    keys: list[str] = [pool]
+    if raw_pool:
+        keys.append(raw_pool)
+    if product and link.model:
+        keys.append(f"{product}:{link.model}")
+    if readings is not None:
+        scoped = _readings_for_candidate(settings, link, request, readings, pool)
+        reading = scoped.get(pool)
+        if reading is not None:
+            keys.append(reading.id)
+            if reading.group is not None and reading.group.pick:
+                keys.append(reading.group.pick)
+    return tuple(dict.fromkeys(keys))
+
+
+def _matched_admission_block_key(
+    request: ChoiceRequest,
+    keys: Sequence[str],
+    now: float,
+) -> str | None:
+    for key in keys:
+        if request.pool_admission_blocks.get(key, 0) > now:
+            return key
+    return None
+
+
 def candidate_lines(
     settings,
     link,
@@ -1538,20 +1584,7 @@ def candidate_lines(
         if pool_override is not None
         else pool_of(settings, link, product, request.provider_groups)
     )
-    if isinstance(readings, EffectiveQuotaReadings):
-        default_route = provider_route(
-            request.host,
-            link.agent_id,
-            link.model,
-            route_pools=settings.codex_route_pools,
-            product=product,
-            groups=request.provider_groups,
-            host_routes=request.host_routes,
-            harness=request.harnesses.get(link.agent_id),
-            host_capabilities=request.host_capabilities,
-        )
-        routes = link._bound_routes or (default_route,)
-        readings = readings.for_routes(routes, pool)
+    readings = _readings_for_candidate(settings, link, request, readings, pool)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
     effective_raw = raw_pool_override if raw_pool_override is not None else link._bound_raw_pool
     limits = [
@@ -1576,8 +1609,40 @@ def candidate_lines(
                 settings, link.agent_id, request.host, link.model, request.provider_groups
             )[0]
         )
+    reading = readings.get(pool)
+    effective_floor = floor_off.get(pool)
+    if reading is not None and reading.group is not None:
+        pick_id = reading.group.pick
+        if pick_id and floor_off.get(pick_id) is not None:
+            effective_floor = floor_off[pick_id]
+        group_member_ids = {m.id for m in reading.group.members}
+        if limits[0].reserve is not None and (
+            pool in group_member_ids
+            or (effective_raw is not None and effective_raw in group_member_ids)
+            or (
+                pick_id is not None
+                and _pool_limits_for(
+                    settings, link, product, request.provider_groups, pool=pick_id
+                ).reserve
+                == limits[0].reserve
+            )
+        ):
+            limits[0] = limits[0].model_copy(update={"reserve": None})
+    effective_model = _effective_model(settings, link, request)
+    resolved_period = candidate_period(request, link.agent_id, effective_model)
     return tuple(
-        (cap, tile_line(cap, readings.get(pool), floor_off.get(pool), now)) for cap in limits
+        (
+            cap,
+            tile_line(
+                cap,
+                reading,
+                effective_floor,
+                now,
+                candidate_model=effective_model,
+                candidate_period=resolved_period,
+            ),
+        )
+        for cap in limits
     )
 
 
@@ -1890,9 +1955,21 @@ def _evaluate_pool_candidate(
     pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, tuple[tuple[TileLimits, TileLine], ...]]:
     product = request.products.get(link.agent_id, link.agent_id)
+    admission_keys = _candidate_admission_keys(settings, link, request, readings, pool, raw_pool)
     if include_admission_and_cooldown:
-        if request.pool_admission_blocks.get(pool, 0) > now:
-            return pool_block_skip(link, pool, request, cooldowns, now, raw_pool=raw_pool), ()
+        if _matched_admission_block_key(request, admission_keys, now) is not None:
+            return (
+                pool_block_skip(
+                    link,
+                    pool,
+                    request,
+                    cooldowns,
+                    now,
+                    raw_pool=raw_pool,
+                    admission_keys=admission_keys,
+                ),
+                (),
+            )
     if include_request_exclude and pool in {
         canonical_pool(value, request.provider_groups) for value in request.exclude
     }:
@@ -1981,7 +2058,14 @@ def _evaluate_pool_candidate(
     if include_admission_and_cooldown:
         if (
             router_skip := pool_block_skip(
-                link, pool, request, cooldowns, now, raw_pool=raw_pool, lines=lines
+                link,
+                pool,
+                request,
+                cooldowns,
+                now,
+                raw_pool=raw_pool,
+                lines=lines,
+                admission_keys=admission_keys,
             )
         ) is not None:
             return router_skip, lines
@@ -1992,6 +2076,53 @@ def _evaluate_pool_candidate(
                 lines,
             )
     return None, lines
+
+
+def _v2_cap_skip(
+    settings: SessionChoice,
+    link: Link,
+    request: ChoiceRequest,
+    running: Mapping[str, tuple[str, ...]],
+    now: float,
+    *,
+    pool: str,
+    raw_pool: str | None,
+    lines: tuple[tuple[TileLimits, TileLine], ...],
+) -> Skipped | None:
+    if settings.schema_version != 2:
+        return None
+    caps = resolve_binding_caps(
+        settings.limit_rules,
+        agent=link.agent_id,
+        host=request.host,
+        model=link.model,
+        groups=request.provider_groups,
+    )
+    evaluated = evaluate_binding_caps(caps, running, request.provider_groups)
+    if not evaluated:
+        return None
+    tightest = evaluated[0]
+    if tightest.blocked:
+        return Skipped(
+            link,
+            "busy",
+            now,
+            tightest.running_ids or (),
+            rule_id=tightest.cap.rule_id,
+            pool=pool,
+            raw_pool=raw_pool,
+            lines=lines,
+        )
+    if tightest.running_ids is None:
+        return Skipped(
+            link,
+            "count_unavailable",
+            rule_id=tightest.cap.rule_id,
+            pool=pool,
+            raw_pool=raw_pool,
+            lines=lines,
+        )
+    return None
 
 
 def _evaluate_candidate_limits(
@@ -2098,47 +2229,19 @@ def _evaluate_candidate_limits(
             pool_caps=pool_caps,
         )
         if failure is None:
-            if check_running and not user_named and settings.schema_version == 2:
-                caps = resolve_binding_caps(
-                    settings.limit_rules,
-                    agent=link.agent_id,
-                    host=request.host,
-                    model=link.model,
-                    groups=request.provider_groups,
+            if check_running and not user_named:
+                cap_skip = _v2_cap_skip(
+                    settings,
+                    link,
+                    request,
+                    running,
+                    now,
+                    pool=pool,
+                    raw_pool=raw_pool,
+                    lines=lines,
                 )
-                evaluated = evaluate_binding_caps(caps, running, request.provider_groups)
-                if evaluated:
-                    tightest = evaluated[0]
-                    if tightest.blocked:
-                        return (
-                            Skipped(
-                                link,
-                                "busy",
-                                now,
-                                tightest.running_ids or (),
-                                rule_id=tightest.cap.rule_id,
-                                pool=pool,
-                                raw_pool=raw_pool,
-                                lines=lines,
-                            ),
-                            pool,
-                            raw_pool,
-                            lines,
-                        )
-                    if tightest.running_ids is None:
-                        return (
-                            Skipped(
-                                link,
-                                "count_unavailable",
-                                rule_id=tightest.cap.rule_id,
-                                pool=pool,
-                                raw_pool=raw_pool,
-                                lines=lines,
-                            ),
-                            pool,
-                            raw_pool,
-                            lines,
-                        )
+                if cap_skip is not None:
+                    return cap_skip, pool, raw_pool, lines
             return None, pool, raw_pool, lines
         if index + 1 < len(candidates) and failure.why in {"stop", "exhausted", "reserve"}:
             continue
@@ -2583,6 +2686,766 @@ def active_on(settings: SessionChoice, host: str) -> bool:
     return settings.enabled and bool(settings.work_types) and bool(settings.hosts.get(host))
 
 
+PoolAdmissionStateLiteral = Literal[
+    "admitted",
+    "reserve",
+    "stop",
+    "exhausted",
+    "unavailable",
+    "held",
+    "paused",
+    "busy",
+    "unknown",
+]
+PoolSourceLiteral = Literal[
+    "router_group",
+    "user_group",
+    "import_group",
+    "native",
+    "account",
+    "live_route",
+    "pool_admission",
+    "passive_hold",
+    "none",
+]
+
+_FAILURE_TO_ADMISSION: dict[str, PoolAdmissionStateLiteral] = {
+    "reserve": "reserve",
+    "stop": "stop",
+    "exhausted": "exhausted",
+    "paused": "paused",
+    "busy": "busy",
+    "pool_unavailable": "unavailable",
+    "cooldown": "unavailable",
+    "excluded": "unavailable",
+    "identity_unavailable": "unavailable",
+    "model_unavailable": "unavailable",
+    "count_unavailable": "unavailable",
+    "above_caller": "unavailable",
+    "same_family": "unavailable",
+}
+
+
+@dataclass(frozen=True)
+class PoolStateEntry:
+    host: str
+    pool: str
+    admission: PoolAdmissionStateLiteral
+    remaining_pct: float | None = None
+    window: str | None = None
+    warn_line_pct: float | None = None
+    stop_line_pct: float | None = None
+    resets_at: float | None = None
+    clears_at: float | None = None
+    source: PoolSourceLiteral = "none"
+    pool_scope: Literal["shared", "exclusive"] | None = None
+    exclusive_host: str | None = None
+    source_host: str | None = None
+    read_at: float | None = None
+    age_s: float | None = None
+    freshness: Literal["fresh", "old", "none"] = "none"
+    group: Mapping[str, Any] | None = None
+    models: tuple[str, ...] = ()
+    pool_admission: Mapping[str, Any] | None = None
+    live_route: Mapping[str, Any] | None = None
+    reason: str | None = None
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "host": self.host,
+            "pool": self.pool,
+            "admission": self.admission,
+            "remaining_pct": self.remaining_pct,
+            "window": self.window,
+            "warn_line_pct": self.warn_line_pct,
+            "stop_line_pct": self.stop_line_pct,
+            "resets_at": self.resets_at,
+            "clears_at": self.clears_at,
+            "source": self.source,
+            "pool_scope": self.pool_scope,
+            "exclusive_host": self.exclusive_host,
+            "source_host": self.source_host,
+            "read_at": self.read_at,
+            "age_s": self.age_s,
+            "freshness": self.freshness,
+            "group": dict(self.group) if self.group is not None else None,
+            "models": list(self.models),
+            "pool_admission": dict(self.pool_admission)
+            if self.pool_admission is not None
+            else None,
+            "live_route": dict(self.live_route) if self.live_route is not None else None,
+            **({"reason": self.reason} if self.reason is not None else {}),
+        }
+
+
+def _reading_window_for(
+    reading: UsageAccountView | None,
+    window_id: str | None,
+) -> UsageWindowView | None:
+    if reading is None or not reading.windows:
+        return None
+    if window_id:
+        match = next((w for w in reading.windows if w.id == window_id), None)
+        if match is not None:
+            return match
+    if reading.deciding_window:
+        match = next((w for w in reading.windows if w.id == reading.deciding_window), None)
+        if match is not None:
+            return match
+    return next((w for w in reading.windows if w.remaining_pct is not None), reading.windows[0])
+
+
+_GROUP_SOURCE_MAP: dict[str, PoolSourceLiteral] = {
+    "router": "router_group",
+    "user": "user_group",
+    "import": "import_group",
+}
+
+
+def _entry_source(
+    reading: UsageAccountView | None,
+    *,
+    has_admission_block: bool,
+    has_live_route: bool,
+    has_hold: bool,
+) -> PoolSourceLiteral:
+    if reading is not None:
+        if reading.group is not None:
+            return _GROUP_SOURCE_MAP.get(reading.group.declared_by, "router_group")
+        return "native" if reading.kind == "native" else "account"
+    if has_admission_block:
+        return "pool_admission"
+    if has_live_route:
+        return "live_route"
+    if has_hold:
+        return "passive_hold"
+    return "none"
+
+
+def _group_summary(reading: UsageAccountView | None) -> dict[str, Any] | None:
+    if reading is None or reading.group is None:
+        return None
+    return {
+        "id": reading.id,
+        "pick": reading.group.pick,
+        "pick_source": reading.group.pick_source,
+        "usable": reading.group.usable,
+        "total": reading.group.total,
+        "next_available_at": reading.group.next_available_at,
+    }
+
+
+def _pool_scope_fields(
+    settings: SessionChoice | None,
+    pool: str,
+    raw_pool: str | None,
+    reading: UsageAccountView | None,
+    groups: ProviderGroups,
+) -> tuple[Literal["shared", "exclusive"] | None, str | None, str | None]:
+    scope: PoolScope | None = None
+    if settings is not None:
+        for candidate_key in (raw_pool, pool):
+            if candidate_key and (limits := settings.limits.get(candidate_key)) is not None:
+                if limits.scope is not None:
+                    scope = limits.scope
+                    break
+        if scope is None:
+            for key, limits in settings.limits.items():
+                if limits.scope is not None and canonical_pool(key, groups) == pool:
+                    scope = limits.scope
+                    break
+    source_host = reading.source_host if reading is not None else None
+    if scope is None and reading is not None:
+        scope = getattr(reading, "_pool_scope", None)
+    if scope is not None:
+        return scope.mode, scope.host_id, source_host
+    return None, None, source_host
+
+
+def _matching_pool_admission(
+    observations: Sequence[PoolAdmissionObservation],
+    host: str,
+    keys: Sequence[str],
+) -> dict[str, Any] | None:
+    key_set = set(keys)
+    for obs in observations:
+        obs_host = getattr(obs, "host", host)
+        if obs_host == host and obs.pool in key_set:
+            retry_at = getattr(obs, "retry_at", None)
+            observed_at = getattr(obs, "observed_at", None)
+            valid_until = getattr(obs, "valid_until", None)
+            return {
+                "state": obs.admission,
+                "retry_at": retry_at.timestamp() if retry_at is not None else None,
+                "observed_at": observed_at.timestamp() if observed_at is not None else None,
+                "valid_until": valid_until.timestamp() if valid_until is not None else None,
+            }
+    return None
+
+
+def _matching_hold_until(
+    route: str,
+    route_holds: Sequence[RouteHold],
+    now: float,
+) -> tuple[float | None, str | None]:
+    for hold in route_holds:
+        if hold.route == route and hold.blocks(now):
+            return hold.until or hold.probe_after, hold.code
+    return None, None
+
+
+def _parse_route_key(route: str) -> tuple[str | None, str | None, str | None]:
+    try:
+        parsed = json.loads(route)
+    except ValueError:
+        return None, None, None
+    if isinstance(parsed, list) and len(parsed) == 3:
+        return (
+            parsed[0] if isinstance(parsed[0], str) else None,
+            parsed[1] if isinstance(parsed[1], str) else None,
+            parsed[2] if isinstance(parsed[2], str) else None,
+        )
+    return None, None, None
+
+
+def _advisory_pool_entries(
+    settings: SessionChoice | None,
+    request: ChoiceRequest,
+    readings: Mapping[str, UsageAccountView],
+    now: float,
+    *,
+    pool_admissions: Sequence[PoolAdmissionObservation],
+    route_holds: Sequence[RouteHold],
+) -> tuple[PoolStateEntry, ...]:
+    groups = request.provider_groups
+    entries: list[PoolStateEntry] = []
+    seen_pools: set[str] = set()
+    holds_by_product: dict[str, tuple[float | None, str | None]] = {}
+    for hold in route_holds:
+        if not hold.blocks(now):
+            continue
+        hold_host, hold_agent, _ = _parse_route_key(hold.route)
+        if hold_host not in (None, request.host) or not hold_agent:
+            continue
+        holds_by_product[hold_agent] = (hold.until or hold.probe_after, hold.code)
+        product = request.products.get(hold_agent, hold_agent)
+        if product and product != hold_agent:
+            holds_by_product[product] = (hold.until or hold.probe_after, hold.code)
+
+    for pool_key in sorted(readings):
+        reading = readings[pool_key]
+        seen_pools.add(pool_key)
+        win = _reading_window_for(reading, None)
+        hold_until, hold_code = holds_by_product.get(
+            reading.product or pool_key, holds_by_product.get(pool_key, (None, None))
+        )
+        admission: PoolAdmissionStateLiteral
+        clears_at: float | None = None
+        if hold_until is not None or reading.state == "stopped":
+            admission = "held"
+            clears_at = hold_until or (reading.mark or {}).get("provider_refusal", {}).get(
+                "resets_at"
+            )
+        elif reading.state == "exhausted":
+            admission = "exhausted"
+            clears_at = (
+                reading.group.next_available_at if reading.group is not None else None
+            ) or (win.resets_at if win is not None else None)
+        elif reading.state == "unknown":
+            admission = "unknown"
+        else:
+            admission = "admitted"
+        pool_scope, exclusive_host, source_host = _pool_scope_fields(
+            settings, pool_key, None, reading, groups
+        )
+        read_at = reading.read_at
+        age_s = max(0.0, now - read_at) if read_at is not None else reading.age_s
+        entries.append(
+            PoolStateEntry(
+                host=request.host,
+                pool=pool_key,
+                admission=admission,
+                remaining_pct=win.remaining_pct if win is not None else None,
+                window=win.id if win is not None else reading.deciding_window,
+                resets_at=win.resets_at if win is not None else None,
+                clears_at=clears_at,
+                source=_entry_source(
+                    reading,
+                    has_admission_block=False,
+                    has_live_route=False,
+                    has_hold=hold_until is not None,
+                ),
+                pool_scope=pool_scope,
+                exclusive_host=exclusive_host,
+                source_host=source_host,
+                read_at=read_at,
+                age_s=age_s,
+                freshness=reading.freshness,
+                group=_group_summary(reading),
+                pool_admission=_matching_pool_admission(
+                    pool_admissions, request.host, (pool_key,)
+                ),
+                reason=hold_code or reading.reason,
+            )
+        )
+
+    for hold in route_holds:
+        if not hold.blocks(now):
+            continue
+        hold_host, hold_agent, provider = _parse_route_key(hold.route)
+        if hold_host not in (None, request.host) or not hold_agent:
+            continue
+        product = request.products.get(hold_agent, hold_agent)
+        if (product and product in seen_pools) or hold_agent in seen_pools:
+            continue
+        pool_name = (
+            f"{hold_agent}:{provider}" if provider and provider != "default" else hold_agent
+        )
+        if pool_name in seen_pools:
+            continue
+        seen_pools.add(pool_name)
+        entries.append(
+            PoolStateEntry(
+                host=request.host,
+                pool=pool_name,
+                admission="held",
+                clears_at=hold.until or hold.probe_after,
+                source="passive_hold",
+                source_host=request.host,
+                read_at=hold.observed_at,
+                age_s=max(0.0, now - hold.observed_at),
+                freshness="fresh",
+                reason=hold.code,
+            )
+        )
+    return tuple(entries)
+
+
+def build_pool_state_summary(
+    settings: SessionChoice | None,
+    request: ChoiceRequest,
+    readings: Mapping[str, UsageAccountView],
+    running: Mapping[str, tuple[str, ...]] | RunningSnapshot,
+    floor_off: Mapping[str, FloorOff],
+    cooldowns: Mapping[str, float],
+    *,
+    now: float,
+    work_type: str | None = None,
+    drain_locks: Mapping[DrainLockKey, DrainLock] | None = None,
+    settings_revision: str = "",
+    pool_admissions: Sequence[PoolAdmissionObservation] = (),
+    route_holds: Sequence[RouteHold] = (),
+) -> tuple[PoolStateEntry, ...]:
+    """Build one normalized PoolStateEntry summary matching selector evaluations."""
+    if settings is None or not active_on(settings, request.host):
+        return _advisory_pool_entries(
+            settings,
+            request,
+            readings,
+            now,
+            pool_admissions=pool_admissions,
+            route_holds=route_holds,
+        )
+
+    host_tiers = settings.hosts.get(request.host, {})
+    if work_type is not None:
+        resolved_work, _ = resolve_work_type(settings, work_type)
+        works = (resolved_work,) if host_tiers.get(resolved_work.id) else ()
+    else:
+        works = tuple(wt for wt in settings.work_types if host_tiers.get(wt.id))
+    if not works:
+        return _advisory_pool_entries(
+            settings,
+            request,
+            readings,
+            now,
+            pool_admissions=pool_admissions,
+            route_holds=route_holds,
+        )
+
+    groups = request.provider_groups
+    collected: dict[tuple[Any, ...], PoolStateEntry] = {}
+    models_by_key: dict[tuple[Any, ...], list[str]] = {}
+    ordered_keys: list[tuple[Any, ...]] = []
+
+    for work in works:
+        tiers = host_tiers.get(work.id, ())
+        locked_positions: dict[DrainLockKey, int] = {}
+        if request.pin is not None:
+            preset = next((p for p in settings.presets if p.id == request.pin), None)
+            tiers = ((Row(preset=preset.id, links=preset.links),),) if preset else ()
+        elif drain_locks:
+            scoped_locks = (
+                lock
+                for lock in drain_locks.values()
+                if (lock.host_id, lock.work_type) == (request.host, work.id)
+            )
+            for lock_key, lock in revalidate_drain_locks(
+                settings, scoped_locks, settings_revision
+            ).items():
+                slot = drain_position(tiers[lock_key[2]][lock_key[3]], lock.saved_link)
+                if slot is not None:
+                    locked_positions[lock_key] = slot
+
+        for tier_index, tier in enumerate(tiers):
+            for position, row in enumerate(tier):
+                key = (request.host, work.id, tier_index, position)
+                locked = locked_positions.get(key)
+                slots = range(len(row.links))
+                order = (
+                    slots
+                    if locked is None
+                    else (locked, *(slot for slot in slots if slot != locked))
+                )
+                for slot in order:
+                    link = _candidate_link(settings, row.links[slot], request)
+                    product = request.products.get(link.agent_id, link.agent_id)
+                    candidates = cxrouter_pool_candidates(settings, link, request)
+                    for pool, raw_pool in candidates:
+                        route = provider_route(
+                            request.host,
+                            link.agent_id,
+                            link.model,
+                            route_pools=settings.codex_route_pools,
+                            product=product,
+                            groups=groups,
+                            host_routes=request.host_routes,
+                            harness=request.harnesses.get(link.agent_id),
+                            host_capabilities=request.host_capabilities,
+                        )
+                        scoped = _readings_for_candidate(settings, link, request, readings, pool)
+                        reading = scoped.get(pool)
+                        admission_keys = _candidate_admission_keys(
+                            settings, link, request, readings, pool, raw_pool
+                        )
+                        admission_dict = _matching_pool_admission(
+                            pool_admissions, request.host, admission_keys
+                        )
+                        hold_until, hold_code = _matching_hold_until(route, route_holds, now)
+
+                        failure: Skipped | None = None
+                        lines: tuple[tuple[TileLimits, TileLine], ...] = ()
+                        from omnigent.project_agent_blocks import normalize_block_id
+
+                        if (
+                            link.agent_id in request.blocked
+                            or normalize_block_id(link.agent_id) in request.blocked
+                        ):
+                            failure = Skipped(
+                                link, "blocked_for_project", pool=pool, raw_pool=raw_pool
+                            )
+                        elif link.agent_id in request.unavailable:
+                            failure = Skipped(link, "unavailable", pool=pool, raw_pool=raw_pool)
+                        else:
+                            if link.agent_id in request.routing_host_unready:
+                                catalog = (request.managed_models or {}).get(link.agent_id)
+                                res_meta = link._model_resolution
+                                if not (
+                                    catalog
+                                    and res_meta is not None
+                                    and res_meta.outcome == "mapped"
+                                    and res_meta.model in catalog
+                                ):
+                                    failure = Skipped(
+                                        link, "unavailable", pool=pool, raw_pool=raw_pool
+                                    )
+                            if (
+                                failure is None
+                                and (
+                                    until := (request.link_exclusions or {}).get(link.agent_id, 0)
+                                )
+                                > now
+                            ):
+                                failure = Skipped(
+                                    link, "excluded", until, pool=pool, raw_pool=raw_pool
+                                )
+                            elif failure is None:
+                                paused_v2 = _paused_skip_v2(settings, link, request, running)
+                                if paused_v2 is not None:
+                                    failure = replace(paused_v2, pool=pool, raw_pool=raw_pool)
+                                elif (
+                                    len(candidates) == 1
+                                    and _legacy_max_running(
+                                        settings,
+                                        link,
+                                        product,
+                                        groups,
+                                        pool_override=pool,
+                                        raw_pool_override=raw_pool,
+                                    )
+                                    == 0
+                                ):
+                                    failure = Skipped(link, "paused", pool=pool, raw_pool=raw_pool)
+                                else:
+                                    failure, lines = _evaluate_pool_candidate(
+                                        settings,
+                                        work,
+                                        link,
+                                        request,
+                                        readings,
+                                        running,
+                                        floor_off,
+                                        cooldowns,
+                                        now,
+                                        pool=pool,
+                                        raw_pool=raw_pool,
+                                        include_admission_and_cooldown=True,
+                                        include_request_exclude=True,
+                                        check_running=True,
+                                    )
+                                    if failure is None:
+                                        failure = _v2_cap_skip(
+                                            settings,
+                                            link,
+                                            request,
+                                            running,
+                                            now,
+                                            pool=pool,
+                                            raw_pool=raw_pool,
+                                            lines=lines,
+                                        )
+                        if not lines:
+                            lines = candidate_lines(
+                                settings,
+                                link,
+                                request,
+                                readings,
+                                floor_off,
+                                now,
+                                pool_override=pool,
+                                raw_pool_override=raw_pool,
+                            )
+
+                        chosen_cap: TileLimits | None = None
+                        chosen_line: TileLine | None = None
+                        for cap, line in lines:
+                            if failure is not None and (
+                                (failure.why == "stop" and line.state == "stop")
+                                or (failure.why == "exhausted" and line.state == "exhausted")
+                                or (failure.why == "reserve" and line.state == "warn")
+                            ):
+                                chosen_cap, chosen_line = cap, line
+                                break
+                        if chosen_line is None and lines:
+                            chosen_cap, chosen_line = max(
+                                lines,
+                                key=lambda pair: (
+                                    pair[1].stop_line_pct is not None
+                                    or pair[1].warn_line_pct is not None,
+                                    pair[1].remaining_pct is not None,
+                                    pair[0].reserve is not None,
+                                ),
+                            )
+
+                        if failure is not None:
+                            admission: PoolAdmissionStateLiteral = _FAILURE_TO_ADMISSION.get(
+                                failure.why, "unavailable"
+                            )
+                            if (
+                                failure.why == "stop"
+                                and reading is not None
+                                and reading.state == "stopped"
+                                and hold_until is not None
+                            ):
+                                admission = "held"
+                            clears_at = failure.clears_at or failure.until
+                        elif hold_until is not None:
+                            admission = "held"
+                            clears_at = hold_until
+                        else:
+                            admission = "admitted"
+                            clears_at = chosen_line.clears_at if chosen_line else None
+
+                        window_name = (
+                            chosen_line.window
+                            if chosen_line is not None and chosen_line.window
+                            else (
+                                chosen_cap.reserve.window
+                                if chosen_cap is not None and chosen_cap.reserve is not None
+                                else (reading.deciding_window if reading is not None else None)
+                            )
+                        )
+                        win = _reading_window_for(reading, window_name)
+                        remaining_pct = (
+                            chosen_line.remaining_pct
+                            if chosen_line is not None and chosen_line.remaining_pct is not None
+                            else (win.remaining_pct if win is not None else None)
+                        )
+                        resets_at = (
+                            chosen_line.resets_at
+                            if chosen_line is not None and chosen_line.resets_at is not None
+                            else (win.resets_at if win is not None else None)
+                        )
+                        warn_line_pct = (
+                            chosen_line.warn_line_pct
+                            if chosen_line is not None and chosen_line.warn_line_pct is not None
+                            else (
+                                chosen_cap.reserve.pct
+                                if chosen_cap is not None
+                                and chosen_cap.reserve is not None
+                                and chosen_cap.reserve.mode == "total"
+                                else None
+                            )
+                        )
+                        stop_line_pct = (
+                            chosen_line.stop_line_pct
+                            if chosen_line is not None and chosen_line.stop_line_pct is not None
+                            else (
+                                chosen_cap.reserve.stop_pct
+                                if chosen_cap is not None
+                                and chosen_cap.reserve is not None
+                                and chosen_cap.reserve.mode == "total"
+                                else None
+                            )
+                        )
+                        read_at = (
+                            chosen_line.read_at
+                            if chosen_line is not None and chosen_line.read_at is not None
+                            else (reading.read_at if reading is not None else None)
+                        )
+                        age_s = (
+                            max(0.0, now - read_at)
+                            if read_at is not None
+                            else (reading.age_s if reading is not None else None)
+                        )
+                        freshness: Literal["fresh", "old", "none"] = (
+                            reading.freshness if reading is not None else "none"
+                        )
+                        pool_scope, exclusive_host, source_host = _pool_scope_fields(
+                            settings, pool, raw_pool, reading, groups
+                        )
+                        live_route = (
+                            {
+                                "route": request.codex_relay_route.route,
+                                "at": request.codex_relay_route.at,
+                            }
+                            if product == "codex" and request.codex_relay_route is not None
+                            else None
+                        )
+                        effective_cap = _legacy_max_running(
+                            settings,
+                            link,
+                            product,
+                            groups,
+                            pool_override=pool,
+                            raw_pool_override=raw_pool,
+                        )
+                        if settings.schema_version == 2:
+                            v2_caps = resolve_binding_caps(
+                                settings.limit_rules,
+                                agent=link.agent_id,
+                                host=request.host,
+                                model=link.model,
+                                groups=groups,
+                            )
+                            if v2_caps:
+                                effective_cap = min(cap_item.max_running for cap_item in v2_caps)
+
+                        reason = (
+                            (chosen_line.reason if chosen_line is not None else None)
+                            or hold_code
+                            or (reading.reason if reading is not None else None)
+                        )
+                        coalesce_key = (
+                            pool,
+                            route,
+                            admission,
+                            remaining_pct,
+                            window_name,
+                            warn_line_pct,
+                            stop_line_pct,
+                            clears_at,
+                            effective_cap,
+                        )
+                        if coalesce_key not in collected:
+                            ordered_keys.append(coalesce_key)
+                            models_by_key[coalesce_key] = []
+                            collected[coalesce_key] = PoolStateEntry(
+                                host=request.host,
+                                pool=pool,
+                                admission=admission,
+                                remaining_pct=remaining_pct,
+                                window=window_name,
+                                warn_line_pct=warn_line_pct,
+                                stop_line_pct=stop_line_pct,
+                                resets_at=resets_at,
+                                clears_at=clears_at,
+                                source=_entry_source(
+                                    reading,
+                                    has_admission_block=admission_dict is not None
+                                    and admission_dict.get("state") == "unavailable",
+                                    has_live_route=live_route is not None,
+                                    has_hold=hold_until is not None,
+                                ),
+                                pool_scope=pool_scope,
+                                exclusive_host=exclusive_host,
+                                source_host=source_host,
+                                read_at=read_at,
+                                age_s=age_s,
+                                freshness=freshness,
+                                group=_group_summary(reading),
+                                pool_admission=admission_dict,
+                                live_route=live_route,
+                                reason=reason,
+                            )
+                        model_name = link.model
+                        if model_name and model_name not in models_by_key[coalesce_key]:
+                            models_by_key[coalesce_key].append(model_name)
+
+    return tuple(replace(collected[key], models=tuple(models_by_key[key])) for key in ordered_keys)
+
+
+def _format_compact_age(age_s: float) -> str:
+    seconds = max(0, int(age_s))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def format_pools_line(
+    host_label: str,
+    entries: Sequence[PoolStateEntry],
+    *,
+    stale_children: Sequence[str] = (),
+) -> str:
+    """Format one compact single-line summary of candidate pool state for mother check-ins."""
+    if not entries and not stale_children:
+        return ""
+    tokens: list[str] = []
+    for entry in entries:
+        parts = [f"{entry.pool}={entry.admission}"]
+        if entry.remaining_pct is not None:
+            parts.append(f"{entry.remaining_pct:g}%")
+        if entry.window:
+            parts.append(entry.window)
+        bracket: list[str] = []
+        if entry.group is not None:
+            pick = entry.group.get("pick") or "-"
+            usable = entry.group.get("usable", 0)
+            total = entry.group.get("total", 0)
+            bracket.append(f"{pick} {usable}/{total}")
+        if entry.age_s is not None:
+            bracket.append(_format_compact_age(entry.age_s))
+        elif entry.freshness == "old":
+            bracket.append("old")
+        if entry.pool_scope == "exclusive" and entry.exclusive_host:
+            bracket.append(f"excl:{entry.exclusive_host}")
+        if bracket:
+            parts.append(f"[{', '.join(bracket)}]")
+        tokens.append(" ".join(parts))
+    suffix = f" stale_rev=[{', '.join(stale_children)}]" if stale_children else ""
+    body = "; ".join(tokens)
+    if suffix and body:
+        return f"Pools ({host_label}): {body};{suffix}"
+    if suffix:
+        return f"Pools ({host_label}):{suffix}"
+    return f"Pools ({host_label}): {body}"
+
+
 _WORK_TYPE_HINT_GROUPS = (
     ("Design", (("design", "new direction"), ("small-design", "one slice"))),
     ("Build", (("implementation", "approved work"), ("mechanical", "specified fix"))),
@@ -2786,13 +3649,25 @@ def evaluate_candidate_link(
             raw_pool,
             (),
         )
-    if len(candidates) == 1 and request.pool_admission_blocks.get(pool, 0) > now:
-        return (
-            pool_block_skip(link, pool, request, cooldowns, now, raw_pool=raw_pool),
-            pool,
-            raw_pool,
-            (),
+    if len(candidates) == 1:
+        admission_keys = _candidate_admission_keys(
+            settings, _candidate_link(settings, link, request), request, readings, pool, raw_pool
         )
+        if _matched_admission_block_key(request, admission_keys, now) is not None:
+            return (
+                pool_block_skip(
+                    link,
+                    pool,
+                    request,
+                    cooldowns,
+                    now,
+                    raw_pool=raw_pool,
+                    admission_keys=admission_keys,
+                ),
+                pool,
+                raw_pool,
+                (),
+            )
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2901,13 +3776,18 @@ def pool_block_skip(
     *,
     raw_pool: str | None = None,
     lines: tuple[tuple[TileLimits, TileLine], ...] = (),
+    admission_keys: Sequence[str] | None = None,
 ) -> Skipped | None:
     """Return a structured skip when pool admission or a router cooldown blocks *pool*."""
     if not pool:
         return None
-    if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
-        refusal = request.pool_refusals.get(pool)
-        retry_at = request.pool_admission_retry_at.get(pool)
+    keys = admission_keys or ((pool, raw_pool) if raw_pool else (pool,))
+    if (matched_key := _matched_admission_block_key(request, keys, now)) is not None:
+        valid_until = request.pool_admission_blocks[matched_key]
+        refusal = request.pool_refusals.get(matched_key) or request.pool_refusals.get(pool)
+        retry_at = request.pool_admission_retry_at.get(matched_key)
+        if retry_at is None and matched_key != pool:
+            retry_at = request.pool_admission_retry_at.get(pool)
         if retry_at is None and refusal is not None:
             retry_at = refusal.clears_at
         account = refusal.earliest_candidate if refusal is not None else None
@@ -2918,7 +3798,7 @@ def pool_block_skip(
             until=valid_until,
             clears_at=retry_at,
             earliest_candidate=account,
-            display_pool=(refusal.pool if refusal and refusal.pool else None) or pool,
+            display_pool=(refusal.pool if refusal and refusal.pool else None) or matched_key,
             raw_pool=raw_pool,
             lines=lines,
         )

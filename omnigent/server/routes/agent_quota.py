@@ -631,21 +631,33 @@ def create_agent_quota_router(
         if route_claim is not None and route_claim.product not in products:
             await reject_report(owner, account_id)
             raise HTTPException(422, "Unknown coding-agent product")
-        for host_to_check in (
+        account_group = body.account_group if isinstance(body, UsageReportV2) else None
+        declared_hosts: list[str] = []
+        for candidate_host in (
             body.host_id,
             route_claim.host_id if route_claim is not None else None,
+            *(route_claim.host_ids if route_claim is not None else ()),
+            *(account_group.hosts if account_group is not None else ()),
+            *(account_group.host_picks.keys() if account_group is not None else ()),
+            (
+                account_group.scope.host_id
+                if account_group is not None and account_group.scope is not None
+                else None
+            ),
         ):
-            if host_to_check is not None:
-                try:
-                    host = (
-                        await asyncio.to_thread(host_store.get_host, host_to_check)
-                        if host_store is not None
-                        else None
-                    )
-                except (StatementError, ValueError):
-                    host = None
-                if host is None or (auth_provider is not None and host.user_id != owner):
-                    raise HTTPException(404, "Host not found")
+            if candidate_host is not None and candidate_host not in declared_hosts:
+                declared_hosts.append(candidate_host)
+        for host_to_check in declared_hosts:
+            try:
+                host = (
+                    await asyncio.to_thread(host_store.get_host, host_to_check)
+                    if host_store is not None
+                    else None
+                )
+            except (StatementError, ValueError):
+                host = None
+            if host is None or (auth_provider is not None and host.user_id != owner):
+                raise HTTPException(404, "Host not found")
         try:
             outcome = await asyncio.to_thread(
                 service.report_account, owner, account_id, body, now=now, event=event
@@ -667,12 +679,14 @@ def create_agent_quota_router(
         return Response(status_code=204)
 
     @router.get("/me/usage", response_model=UsageOverview)
-    async def read_usage(request: Request) -> Response:
+    async def read_usage(request: Request, include_archived: bool = False) -> Response:
         require_usage()
         from fastapi.responses import JSONResponse
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        overview = await asyncio.to_thread(service.overview, owner)
+        overview = await asyncio.to_thread(
+            service.overview, owner, include_archived=include_archived
+        )
         from omnigent.server.session_choice import state_for
 
         effective = state_for(request.app).quota_readings(
@@ -688,6 +702,22 @@ def create_agent_quota_router(
             ),
             headers={"Cache-Control": "private, no-store"},
         )
+
+    @router.post("/me/usage/accounts/{account_id}/archive", status_code=204)
+    async def archive_usage_account(
+        request: Request,
+        account_id: str,
+        reason: str | None = Query(default=None, max_length=128),
+    ) -> Response:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if _ACCOUNT_ID.fullmatch(account_id) is None:
+            raise HTTPException(422, "Invalid usage account id")
+        archived = await asyncio.to_thread(
+            service.archive_account, owner, account_id, reason=reason
+        )
+        if not archived:
+            raise HTTPException(404, "Usage account not found")
+        return Response(status_code=204)
 
     @router.delete("/me/usage/accounts/{account_id}", status_code=204)
     async def delete_usage_account(request: Request, account_id: str) -> Response:
@@ -1254,12 +1284,39 @@ def create_agent_quota_router(
         conversation = await asyncio.to_thread(service.conversations.get_conversation, session_id)
         if conversation is None:
             raise HTTPException(404, "Session not found")
+        from omnigent.server.session_choice import peek_state_for
+        from omnigent.server.session_choice_runtime import resolved_pool_state_for_session
+        from omnigent.server.session_collab import collab_owner_for
+
+        requester = user or RESERVED_USER_LOCAL
+        choice_state = peek_state_for(request.app)
+        pool_state_override = None
+        if choice_state is not None:
+            owner = collab_owner_for(conversation, service.conversations, service.permissions)
+            host_row = (
+                service.host_store.get_host(conversation.host_id)
+                if service.host_store is not None and conversation.host_id
+                else None
+            )
+            detail_visible = requester == owner or (
+                host_row is not None and getattr(host_row, "user_id", None) == requester
+            )
+            if detail_visible:
+                pool_state_override = await resolved_pool_state_for_session(
+                    request.app,
+                    conversation,
+                    owner=owner,
+                )
+
         payload = await asyncio.to_thread(
             service.payload,
             conversation,
-            requester_id=user or RESERVED_USER_LOCAL,
+            requester_id=requester,
             agent_store=getattr(request.app.state, "agent_store", None),
             agent_cache=getattr(request.app.state, "agent_cache", None),
+            choice_state=choice_state,
+            pool_state=pool_state_override,
+            include_pool_state=True,
         )
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 

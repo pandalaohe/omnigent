@@ -3400,6 +3400,17 @@
             "title": "Busy",
             "type": "boolean"
           },
+          "choice_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice Revision"
+          },
           "created_at": {
             "description": "Unix epoch timestamp of child creation.",
             "format": "int64",
@@ -3631,6 +3642,11 @@
             ],
             "description": "Sub-agent instance name, the suffix of `title` after the first `\":\"`, e.g. `\"auth\"`. `None` if `title` is `None` or missing a colon.",
             "title": "Session Name"
+          },
+          "stale_choice_revision": {
+            "default": false,
+            "title": "Stale Choice Revision",
+            "type": "boolean"
           },
           "sub_agent_name": {
             "anyOf": [
@@ -27928,6 +27944,17 @@
             ],
             "title": "Source At"
           },
+          "source_host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Host"
+          },
           "source_type": {
             "anyOf": [
               {
@@ -30230,6 +30257,20 @@
               }
             ],
             "title": "Limit Value"
+          },
+          "models": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Models"
           },
           "note": {
             "anyOf": [
@@ -38437,6 +38478,16 @@
               ],
               "title": "Caller Id"
             }
+          },
+          {
+            "in": "query",
+            "name": "summary_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Summary Only",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -41838,6 +41889,18 @@
     "/v1/me/usage": {
       "get": {
         "operationId": "read_usage_v1_me_usage_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -41848,6 +41911,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read Usage"
@@ -42359,7 +42432,8 @@
                             "default": "available",
                             "enum": [
                               "available",
-                              "unavailable"
+                              "unavailable",
+                              "archived"
                             ],
                             "title": "Status",
                             "type": "string"
@@ -42430,6 +42504,23 @@
                                     }
                                   ],
                                   "title": "Limit Value"
+                                },
+                                "models": {
+                                  "anyOf": [
+                                    {
+                                      "items": {
+                                        "maxLength": 64,
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      "maxItems": 32,
+                                      "type": "array"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "title": "Models"
                                 },
                                 "note": {
                                   "anyOf": [
@@ -42565,6 +42656,30 @@
                                       }
                                     ],
                                     "title": "Bucket"
+                                  },
+                                  "host_picks": {
+                                    "additionalProperties": {
+                                      "maxLength": 64,
+                                      "minLength": 1,
+                                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+                                      "type": "string"
+                                    },
+                                    "propertyNames": {
+                                      "maxLength": 128,
+                                      "minLength": 1
+                                    },
+                                    "title": "Host Picks",
+                                    "type": "object"
+                                  },
+                                  "hosts": {
+                                    "items": {
+                                      "maxLength": 128,
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "maxItems": 64,
+                                    "title": "Hosts",
+                                    "type": "array"
                                   },
                                   "members": {
                                     "items": {
@@ -42719,6 +42834,23 @@
                                                 ],
                                                 "title": "Limit Value"
                                               },
+                                              "models": {
+                                                "anyOf": [
+                                                  {
+                                                    "items": {
+                                                      "maxLength": 64,
+                                                      "minLength": 1,
+                                                      "type": "string"
+                                                    },
+                                                    "maxItems": 32,
+                                                    "type": "array"
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  }
+                                                ],
+                                                "title": "Models"
+                                              },
                                               "note": {
                                                 "anyOf": [
                                                   {
@@ -42847,6 +42979,44 @@
                                       }
                                     ],
                                     "title": "Pick"
+                                  },
+                                  "scope": {
+                                    "anyOf": [
+                                      {
+                                        "description": "Pool host-visibility scope: 'shared' across hosts or 'exclusive' to one host_id.",
+                                        "properties": {
+                                          "hostId": {
+                                            "anyOf": [
+                                              {
+                                                "maxLength": 128,
+                                                "minLength": 1,
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Hostid"
+                                          },
+                                          "mode": {
+                                            "enum": [
+                                              "shared",
+                                              "exclusive"
+                                            ],
+                                            "title": "Mode",
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "mode"
+                                        ],
+                                        "title": "PoolScope",
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   }
                                 },
                                 "required": [
@@ -43571,6 +43741,20 @@
                             "gt": 0,
                             "title": "Observed At"
                           },
+                          "parent_account_id": {
+                            "anyOf": [
+                              {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "title": "Parent Account Id"
+                          },
                           "pinned_window": {
                             "anyOf": [
                               {
@@ -43639,19 +43823,18 @@
                                           "type": "string"
                                         },
                                         "pool": {
-                                          "enum": [
-                                            "gemini",
-                                            "claude-gpt",
-                                            "gemini-hds",
-                                            "claude-gpt-hds"
-                                          ],
+                                          "maxLength": 128,
+                                          "minLength": 1,
+                                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
                                           "title": "Pool",
                                           "type": "string"
                                         },
                                         "reason": {
                                           "anyOf": [
                                             {
-                                              "const": "agrouter-exhausted",
+                                              "maxLength": 64,
+                                              "minLength": 1,
+                                              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
                                               "type": "string"
                                             },
                                             {
@@ -43925,6 +44108,16 @@
                                     ],
                                     "title": "Host Id"
                                   },
+                                  "host_ids": {
+                                    "items": {
+                                      "maxLength": 128,
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "maxItems": 64,
+                                    "title": "Host Ids",
+                                    "type": "array"
+                                  },
                                   "launcher": {
                                     "default": false,
                                     "title": "Launcher",
@@ -44017,7 +44210,8 @@
                             "default": "available",
                             "enum": [
                               "available",
-                              "unavailable"
+                              "unavailable",
+                              "archived"
                             ],
                             "title": "Status",
                             "type": "string"
@@ -44088,6 +44282,23 @@
                                     }
                                   ],
                                   "title": "Limit Value"
+                                },
+                                "models": {
+                                  "anyOf": [
+                                    {
+                                      "items": {
+                                        "maxLength": 64,
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      "maxItems": 32,
+                                      "type": "array"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "title": "Models"
                                 },
                                 "note": {
                                   "anyOf": [
@@ -44674,7 +44885,8 @@
                         "default": "available",
                         "enum": [
                           "available",
-                          "unavailable"
+                          "unavailable",
+                          "archived"
                         ],
                         "title": "Status",
                         "type": "string"
@@ -44745,6 +44957,23 @@
                                 }
                               ],
                               "title": "Limit Value"
+                            },
+                            "models": {
+                              "anyOf": [
+                                {
+                                  "items": {
+                                    "maxLength": 64,
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "maxItems": 32,
+                                  "type": "array"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "title": "Models"
                             },
                             "note": {
                               "anyOf": [
@@ -44880,6 +45109,30 @@
                                   }
                                 ],
                                 "title": "Bucket"
+                              },
+                              "host_picks": {
+                                "additionalProperties": {
+                                  "maxLength": 64,
+                                  "minLength": 1,
+                                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+                                  "type": "string"
+                                },
+                                "propertyNames": {
+                                  "maxLength": 128,
+                                  "minLength": 1
+                                },
+                                "title": "Host Picks",
+                                "type": "object"
+                              },
+                              "hosts": {
+                                "items": {
+                                  "maxLength": 128,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "maxItems": 64,
+                                "title": "Hosts",
+                                "type": "array"
                               },
                               "members": {
                                 "items": {
@@ -45034,6 +45287,23 @@
                                             ],
                                             "title": "Limit Value"
                                           },
+                                          "models": {
+                                            "anyOf": [
+                                              {
+                                                "items": {
+                                                  "maxLength": 64,
+                                                  "minLength": 1,
+                                                  "type": "string"
+                                                },
+                                                "maxItems": 32,
+                                                "type": "array"
+                                              },
+                                              {
+                                                "type": "null"
+                                              }
+                                            ],
+                                            "title": "Models"
+                                          },
                                           "note": {
                                             "anyOf": [
                                               {
@@ -45162,6 +45432,44 @@
                                   }
                                 ],
                                 "title": "Pick"
+                              },
+                              "scope": {
+                                "anyOf": [
+                                  {
+                                    "description": "Pool host-visibility scope: 'shared' across hosts or 'exclusive' to one host_id.",
+                                    "properties": {
+                                      "hostId": {
+                                        "anyOf": [
+                                          {
+                                            "maxLength": 128,
+                                            "minLength": 1,
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ],
+                                        "title": "Hostid"
+                                      },
+                                      "mode": {
+                                        "enum": [
+                                          "shared",
+                                          "exclusive"
+                                        ],
+                                        "title": "Mode",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode"
+                                    ],
+                                    "title": "PoolScope",
+                                    "type": "object"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
                               }
                             },
                             "required": [
@@ -45886,6 +46194,20 @@
                         "gt": 0,
                         "title": "Observed At"
                       },
+                      "parent_account_id": {
+                        "anyOf": [
+                          {
+                            "maxLength": 32,
+                            "minLength": 1,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Parent Account Id"
+                      },
                       "pinned_window": {
                         "anyOf": [
                           {
@@ -45954,19 +46276,18 @@
                                       "type": "string"
                                     },
                                     "pool": {
-                                      "enum": [
-                                        "gemini",
-                                        "claude-gpt",
-                                        "gemini-hds",
-                                        "claude-gpt-hds"
-                                      ],
+                                      "maxLength": 128,
+                                      "minLength": 1,
+                                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
                                       "title": "Pool",
                                       "type": "string"
                                     },
                                     "reason": {
                                       "anyOf": [
                                         {
-                                          "const": "agrouter-exhausted",
+                                          "maxLength": 64,
+                                          "minLength": 1,
+                                          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
                                           "type": "string"
                                         },
                                         {
@@ -46240,6 +46561,16 @@
                                 ],
                                 "title": "Host Id"
                               },
+                              "host_ids": {
+                                "items": {
+                                  "maxLength": 128,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "maxItems": 64,
+                                "title": "Host Ids",
+                                "type": "array"
+                              },
                               "launcher": {
                                 "default": false,
                                 "title": "Launcher",
@@ -46332,7 +46663,8 @@
                         "default": "available",
                         "enum": [
                           "available",
-                          "unavailable"
+                          "unavailable",
+                          "archived"
                         ],
                         "title": "Status",
                         "type": "string"
@@ -46403,6 +46735,23 @@
                                 }
                               ],
                               "title": "Limit Value"
+                            },
+                            "models": {
+                              "anyOf": [
+                                {
+                                  "items": {
+                                    "maxLength": 64,
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "maxItems": 32,
+                                  "type": "array"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "title": "Models"
                             },
                             "note": {
                               "anyOf": [
@@ -46550,6 +46899,55 @@
           }
         },
         "summary": "Report Usage Account"
+      }
+    },
+    "/v1/me/usage/accounts/{account_id}/archive": {
+      "post": {
+        "operationId": "archive_usage_account_v1_me_usage_accounts__account_id__archive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Archive Usage Account"
       }
     },
     "/v1/me/usage/accounts/{account_id}/import": {

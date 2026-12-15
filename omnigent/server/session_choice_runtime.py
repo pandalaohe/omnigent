@@ -8,12 +8,12 @@ import json
 import logging
 import math
 import time
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import HTTPException
 
@@ -52,12 +52,15 @@ from omnigent.server.session_choice import (
     SessionChoice,
     Skipped,
     WorkType,
+    _candidate_link,
     _is_codex_harness_for_link,
     _paused_skip,
     _paused_skip_v2,
     _pool_limits_for,
     active_on,
+    build_pool_state_summary,
     candidate_lines,
+    candidate_period,
     canonical_provider_route,
     check_candidate_limits,
     codex_route_pool,
@@ -91,7 +94,7 @@ from omnigent.server.session_choice_external import (
     route_states,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
-from omnigent.usage.contract import PoolAdmissionObservation
+from omnigent.usage.contract import PoolAdmissionObservation, QuotaResolution
 from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL, RouteHold
 from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
@@ -784,7 +787,11 @@ def relay_pool_label(
 
 
 def choice_labels(
-    choice: Choice, pool_route: str, pool_label: str | None = None
+    choice: Choice,
+    pool_route: str,
+    pool_label: str | None = None,
+    *,
+    choice_revision: str | None = None,
 ) -> dict[str, str]:
     payload = {**choice.payload(), "poolRoute": pool_route}
     if choice.raw_pool is not None and choice.raw_pool != choice.pool:
@@ -792,6 +799,9 @@ def choice_labels(
     # Display only: the relay's live route, never the selector's pool.
     if pool_label is not None:
         payload["poolLabel"] = pool_label
+    effective_rev = choice_revision or choice.saved_revision
+    if effective_rev is not None:
+        payload["choice_revision"] = effective_rev
     return _payload_labels(payload)
 
 
@@ -799,8 +809,11 @@ def _payload_labels(payload: dict[str, Any]) -> dict[str, str]:
     from omnigent.server.json_labels import encode_json_labels
     from omnigent.server.model_resolution import resolution_labels
 
+    metadata: dict[str, Any] = {"pool": payload.get("pool")}
+    if payload.get("choice_revision") is not None:
+        metadata["choice_revision"] = payload["choice_revision"]
     return {
-        **encode_json_labels(CHOICE_LABEL, payload, metadata={"pool": payload.get("pool")}),
+        **encode_json_labels(CHOICE_LABEL, payload, metadata=metadata),
         **resolution_labels(payload.get("notes", [])),
     }
 
@@ -810,6 +823,25 @@ def choice_record(session: Conversation) -> dict[str, Any] | None:
 
     record = decode_json_labels(session.labels, CHOICE_LABEL)
     return record if isinstance(record, dict) else None
+
+
+def choice_revision_for(session: Conversation) -> str | None:
+    record = choice_record(session)
+    if record is not None:
+        rev = record.get("choice_revision") or record.get("savedRevision")
+        if isinstance(rev, str) and rev:
+            return rev
+    raw = session.labels.get(CHOICE_LABEL)
+    if isinstance(raw, str) and raw:
+        try:
+            meta = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(meta, dict):
+            rev = meta.get("choice_revision") or meta.get("savedRevision")
+            if isinstance(rev, str) and rev:
+                return rev
+    return None
 
 
 class ProviderRouteLimited(HTTPException):
@@ -2230,6 +2262,160 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
     return readings, running, floors
 
 
+def with_resolved_quotas(
+    app: Any,
+    settings: SessionChoice,
+    request: ChoiceRequest,
+    floors: Mapping[str, Any],
+    now: float,
+    *,
+    work_type: str | None = None,
+    extra_links: Iterable[Link] = (),
+) -> ChoiceRequest:
+    """Attach per-candidate QuotaResolution results via one request-scoped snapshot."""
+    service = getattr(app.state, "agent_quota_service", None)
+    batch_fn = getattr(service, "resolve_quotas_batch", None)
+    resolve_fn = getattr(service, "resolve_quota", None)
+    if service is None or (not callable(batch_fn) and not callable(resolve_fn)):
+        return request
+    try:
+        choice_state = (
+            (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
+        )
+        host_tiers = settings.hosts.get(request.host, {})
+        links: list[Link] = []
+        if work_type is not None and work_type in host_tiers:
+            for tier in host_tiers[work_type]:
+                for row in tier:
+                    links.extend(row.links)
+        else:
+            for wt_tiers in host_tiers.values():
+                for tier in wt_tiers:
+                    for row in tier:
+                        links.extend(row.links)
+        for preset in settings.presets:
+            links.extend(preset.links)
+        links.extend(extra_links)
+        if not links:
+            return request
+        member_limits = {
+            **settings.limits,
+            **canonical_pool_values(settings.limits, request.provider_groups),
+        }
+        queries: list[dict[str, Any]] = []
+        query_meta: list[tuple[tuple[str, str | None], Link, Link]] = []
+        seen: set[tuple[str, str | None]] = set()
+        for raw_link in links:
+            cand = _candidate_link(settings, raw_link, request)
+            key = (cand.agent_id, cand.model)
+            if key in seen:
+                continue
+            seen.add(key)
+            product = request.products.get(cand.agent_id, cand.agent_id)
+            route = (
+                cand._bound_routes[0]
+                if cand._bound_routes
+                else provider_route(
+                    request.host,
+                    cand.agent_id,
+                    cand.model,
+                    route_pools=settings.codex_route_pools,
+                    product=product,
+                    groups=request.provider_groups,
+                    host_routes=request.host_routes,
+                    harness=request.harnesses.get(cand.agent_id),
+                    host_capabilities=request.host_capabilities,
+                )
+            )
+            pool = pool_of(settings, cand, product, request.provider_groups)
+            try:
+                provider = json.loads(route)[2]
+            except (ValueError, IndexError, TypeError):
+                provider = "default"
+            is_launcher = provider == "launcher"
+            m_prefix, m_sep, _ = (cand.model or "").partition("/")
+            route_prefix = m_prefix if m_sep else None
+            host_route = (request.host_routes or {}).get(product) if product else None
+            official_provider = provider == "default" or (
+                product == "antigravity" and provider == "launcher"
+            )
+            host_official = (
+                (host_route.official or (product == "antigravity" and host_route.launcher))
+                if host_route is not None
+                else True
+            )
+            is_official = bool(
+                product and official_provider and route_prefix in {None, product} and host_official
+            )
+            queries.append(
+                {
+                    "pool": pool,
+                    "route": route,
+                    "product": product,
+                    "endpoint": None if provider in {"default", "launcher"} else provider,
+                    "is_launcher": is_launcher,
+                    "is_official": is_official,
+                    "model": cand.model,
+                    "candidate_period": candidate_period(request, cand.agent_id, cand.model),
+                }
+            )
+            query_meta.append((key, raw_link, cand))
+        route_holds = None if request.preview else choice_state.route_holds
+        results: list[Any]
+        if callable(batch_fn):
+            results = list(
+                cast(
+                    Iterable[Any],
+                    batch_fn(
+                        request.owner,
+                        queries,
+                        now,
+                        host_id=request.host,
+                        member_limits=member_limits,
+                        member_floors=floors,
+                        work_type_id=work_type,
+                        route_holds=route_holds,
+                    ),
+                )
+            )
+        elif callable(resolve_fn):
+            resolve_call = cast(Callable[..., Any], resolve_fn)
+            results = [
+                resolve_call(
+                    request.owner,
+                    q["pool"],
+                    q["route"],
+                    now,
+                    host_id=request.host,
+                    product=q["product"],
+                    endpoint=q["endpoint"],
+                    is_launcher=q["is_launcher"],
+                    is_official=q["is_official"],
+                    model=q["model"],
+                    candidate_period=q.get("candidate_period"),
+                    member_limits=member_limits,
+                    member_floors=floors,
+                    work_type_id=work_type,
+                    route_holds=route_holds,
+                )
+                for q in queries
+            ]
+        else:
+            return request
+        resolved: dict[tuple[str, str | None], QuotaResolution] = dict(request.quota_resolutions)
+        for (key, raw_link, cand), res in zip(query_meta, results, strict=True):
+            if isinstance(res, QuotaResolution):
+                resolved[key] = res
+                if raw_link.model != cand.model:
+                    resolved[(raw_link.agent_id, raw_link.model)] = res
+        if resolved == dict(request.quota_resolutions):
+            return request
+        return replace(request, quota_resolutions=resolved)
+    except Exception:
+        _logger.warning("Session quota resolution unavailable", exc_info=True)
+        return request
+
+
 def limit_receipt(
     app,
     settings,
@@ -2321,6 +2507,7 @@ class CreateChoice:
     inherit_default_effort: bool = False
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
     pool_label: str | None = None
+    pool_state: list[dict[str, Any]] = field(default_factory=list)
 
     async def default_effort(
         self, app: Any, project_config: dict | None, harness: str | None, model: str | None
@@ -2392,7 +2579,16 @@ class CreateChoice:
             if agent_key_for_harness(canonicalize_harness(harness) or harness) == "codex"
             else None
         )
-        return {**choice_labels(self.choice, self.pool_route, label), SLOT_LABEL: marker}
+        return {
+            **choice_labels(
+                self.choice,
+                self.pool_route,
+                label,
+                choice_revision=self.choice.saved_revision
+                or getattr(self.snapshot, "revision", None),
+            ),
+            SLOT_LABEL: marker,
+        }
 
 
 def _first_named_chain_link(
@@ -3061,10 +3257,49 @@ async def admit_create(
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
         request = await authorize_agents(app, request)
 
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        can_see_pool_state = (user_id or RESERVED_USER_LOCAL) == owner
+
+        def _pool_state_payload() -> list[dict[str, Any]]:
+            summary_work = None if named else selected_work_type
+            cooldowns_map = state.cooldowns_for(
+                owner, now, host=host, groups=request.provider_groups
+            )
+            return [
+                entry.payload()
+                for entry in build_pool_state_summary(
+                    settings,
+                    request,
+                    readings,
+                    running,
+                    floors,
+                    cooldowns_map,
+                    now=now,
+                    work_type=summary_work,
+                    drain_locks={} if named else snapshot.locks,
+                    settings_revision=revision,
+                    pool_admissions=state.pool_admission.active(owner, now, host=host),
+                    route_holds=state.route_holds.active_for(owner, now),
+                )
+            ]
+
         if named:
             request = replace(request, preview=True)
         elif body.model_override is not None:
             request = replace(request, required_model=body.model_override)
+        request = await asyncio.to_thread(
+            with_resolved_quotas,
+            app,
+            settings,
+            request,
+            floors,
+            now,
+            work_type=None if named else selected_work_type,
+            extra_links=(Link(agent=body.agent_id, model=body.model_override),)
+            if named and body.agent_id
+            else (),
+        )
         try:
             plan = state.select(
                 settings,
@@ -3329,6 +3564,7 @@ async def admit_create(
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
+                        **({"pool_state": _pool_state_payload()} if can_see_pool_state else {}),
                     },
                 )
             warnings = tuple(
@@ -3369,6 +3605,22 @@ async def admit_create(
                         pool_override=item.pool,
                         raw_pool_override=item.raw_pool,
                     ),
+                    "lines": [
+                        asdict(line)
+                        for _, line in (
+                            item.lines
+                            or candidate_lines(
+                                settings,
+                                item.link,
+                                request,
+                                readings,
+                                floors,
+                                now,
+                                pool_override=item.pool,
+                                raw_pool_override=item.raw_pool,
+                            )
+                        )
+                    ],
                 }
                 for item in choice.skipped
             ]
@@ -3381,6 +3633,7 @@ async def admit_create(
                     "code": "session_choice_ask",
                     **payload,
                     "savedRevision": revision,
+                    **({"pool_state": _pool_state_payload()} if can_see_pool_state else {}),
                     **({"eligible_work_types": eligible_work_types} if require_work_type else {}),
                     **({"paused": True} if all_paused_ask else {}),
                 },
@@ -3543,7 +3796,59 @@ async def admit_create(
                 if body.host_type != "managed" and inherited_snapshot is None
                 else None
             ),
+            pool_state=_pool_state_payload(),
         )
+
+
+async def resolved_pool_state_for_session(
+    app: Any,
+    session: Conversation,
+    *,
+    owner: str,
+    now: float | None = None,
+) -> list[dict[str, Any]] | None:
+    """Build pool_state summary with full live selector inputs when choice is configured."""
+    from omnigent.runner.routing import routing_host_id
+
+    host = routing_host_id(session, app.state.conversation_store)
+    if not host:
+        return None
+    choice_state = peek_state_for(app)
+    if choice_state is None:
+        return None
+    try:
+        settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
+    except HTTPException:
+        return None
+    check_now = time.time() if now is None else now
+    request = await context_request(app, owner, host, settings, session, load_controls=True)
+    readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, check_now)
+    request = await authorize_agents(app, request)
+    request = await asyncio.to_thread(
+        with_resolved_quotas,
+        app,
+        settings,
+        request,
+        floors,
+        check_now,
+    )
+    cooldowns_map = choice_state.cooldowns_for(
+        owner, check_now, host=host, groups=request.provider_groups
+    )
+    entries = build_pool_state_summary(
+        settings,
+        request,
+        readings,
+        running,
+        floors,
+        cooldowns_map,
+        now=check_now,
+        drain_locks=snapshot.locks,
+        settings_revision=snapshot.revision,
+        pool_admissions=choice_state.pool_admission.active(owner, check_now, host=host),
+        route_holds=choice_state.route_holds.active_for(owner, check_now),
+    )
+    return [entry.payload() for entry in entries]
 
 
 _release_retry_slot: ContextVar[list[float] | None] = ContextVar(
@@ -3652,10 +3957,15 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             harness=request.harnesses.get(link.agent_id),
             host_capabilities=request.host_capabilities,
         )
-        if str(json.loads(live_route)[2]).startswith("ep-"):
+        if isinstance(bound_route, str):
+            routes = (
+                (bound_route, live_route)
+                if live_route != bound_route and str(json.loads(live_route)[2]).startswith("ep-")
+                else (bound_route,)
+            )
+            object.__setattr__(link, "_bound_routes", routes)
+        elif str(json.loads(live_route)[2]).startswith("ep-"):
             object.__setattr__(link, "_bound_routes", (live_route,))
-        elif isinstance(bound_route, str):
-            object.__setattr__(link, "_bound_routes", (bound_route,))
         if isinstance(bound_pool, str) and bound_pool:
             different_pool = pool_of(
                 settings, link, product, request.provider_groups
@@ -3689,6 +3999,16 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                     ),
                 )
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
+        request = await asyncio.to_thread(
+            with_resolved_quotas,
+            app,
+            settings,
+            request,
+            floors,
+            now,
+            work_type=work.id,
+            extra_links=(link,),
+        )
         running = (
             running.without(session.id)
             if isinstance(running, RunningSnapshot)

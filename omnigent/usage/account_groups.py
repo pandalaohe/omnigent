@@ -20,21 +20,130 @@ from omnigent.usage.contract import (
 
 # Nominal lengths for named periods a source reports without window_minutes.
 KIND_MINUTES = {"daily": 1440, "weekly": 10080, "weekly_model": 10080, "monthly": 43200}
+RESERVE_GRACE_SECONDS = 15 * 60
 
 MemberStatus = Literal["available", "exhausted", "held", "unread", "disabled"]
 
 
-def quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
-    """Return used percentage and period duration in seconds for pace calculation."""
-    used = window.percent_used
-    if used is None and window.used_value is not None and window.limit_value:
-        used = max(0.0, min(100.0, window.used_value / window.limit_value * 100))
-    minutes = window.window_minutes or KIND_MINUTES.get(window.kind)
+def _window_duration_inputs(
+    percent_used: float | None,
+    used_value: float | None,
+    limit_value: float | None,
+    window_minutes: int | None,
+    kind: str,
+    resets_at: float | None,
+    now: float,
+) -> tuple[float | None, float]:
+    used = percent_used
+    if used is None and used_value is not None and limit_value:
+        used = max(0.0, min(100.0, used_value / limit_value * 100))
+    minutes = window_minutes or KIND_MINUTES.get(kind)
     if minutes:
         return used, float(minutes) * 60
-    if used is not None and used >= 100 and window.resets_at is not None:
-        return used, max(1.0, float(window.resets_at) - now)
+    if used is not None and used >= 100 and resets_at is not None:
+        return used, max(1.0, float(resets_at) - now)
     return used, 0.0
+
+
+def quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
+    """Return used percentage and period duration in seconds for pace calculation."""
+    return _window_duration_inputs(
+        window.percent_used,
+        window.used_value,
+        window.limit_value,
+        window.window_minutes,
+        window.kind,
+        window.resets_at,
+        now,
+    )
+
+
+def model_matches(target_model: str, prefix: str) -> bool:
+    """Return whether normalized *target_model* matches *prefix* or a trailing token."""
+    norm_prefix = prefix.strip().lower()
+    if not norm_prefix:
+        return False
+    return (
+        target_model == norm_prefix
+        or target_model.startswith(norm_prefix)
+        or target_model.endswith((f"-{norm_prefix}", f"_{norm_prefix}"))
+    )
+
+
+def _period_matches(window: UsageWindowView, period: str) -> bool:
+    needle = period.strip()
+    if not needle:
+        return False
+    return (
+        window.id == needle
+        or window.id.partition(" (")[0] == needle
+        or (window.label or "").partition(" (")[0] == needle
+    )
+
+
+def windows_for_model(
+    windows: Sequence[UsageWindowView],
+    model: str | None,
+    *,
+    period: str | None = None,
+) -> tuple[list[UsageWindowView], bool]:
+    """Filter *windows* for *model*/*period* while always preserving shared hard limits."""
+    source_had_any = bool(windows)
+    if not source_had_any:
+        return [], False
+    from omnigent.models.model_override import canonical_model_spelling
+
+    target_model = ""
+    if model:
+        _, sep, remainder = model.strip().partition("/")
+        raw_model = remainder if sep and remainder else model.strip()
+        target_model = canonical_model_spelling(raw_model).lower()
+    filtered = [
+        w
+        for w in windows
+        if (w.models and target_model and any(model_matches(target_model, p) for p in w.models))
+        or (not w.models and w.kind != "weekly_model")
+        or (period is not None and _period_matches(w, period))
+    ]
+    return filtered, True
+
+
+def _recompute_filtered_quota(
+    windows: Sequence[UsageWindowView],
+    *,
+    fresh: bool,
+    now: float,
+    tiers: QuotaTiers,
+    deciding: str | None,
+) -> tuple[str, str | None, float | None]:
+    if not fresh:
+        return "unknown", deciding, None
+    quota_windows = [
+        Window(
+            w.id,
+            *_window_duration_inputs(
+                w.percent_used,
+                w.used_value,
+                w.limit_value,
+                w.window_minutes,
+                w.kind,
+                w.resets_at,
+                now,
+            ),
+            w.resets_at,
+            w._read_at or now,
+        )
+        for w in windows
+        if w._is_fresh is not False
+    ]
+    effective_deciding = (
+        deciding
+        if deciding is not None
+        and any(w.id == deciding or w.id.partition(" (")[0] == deciding for w in windows)
+        else None
+    )
+    quota = agent_quota(quota_windows, tiers, now, deciding_period=effective_deciding)
+    return quota.state, quota.deciding_window, quota.pace_pct
 
 
 def build_window_views(
@@ -121,6 +230,7 @@ def build_window_views(
                 limit_value=None if past_reset else window.limit_value,
                 unit=window.unit,
                 note=window.note,
+                models=list(window.models) if window.models else None,
                 past_reset=past_reset,
             )
         )
@@ -175,49 +285,252 @@ def _deciding_window(
     return next((w for w in windows if not w.past_reset), None)
 
 
-def _reserve_held_until(
-    windows: Sequence[UsageWindowView], limit: Any, now: float
-) -> tuple[bool, float | None]:
-    reserve = getattr(limit, "reserve", None)
-    if reserve is None:
-        return False, None
-    window = next(
-        (
-            item
-            for item in windows
-            if item.id == reserve.window and not item.past_reset and item.remaining_pct is not None
-        ),
-        None,
+def reserve_threshold(mode: str, pct: float, resets_at: float, now: float) -> float:
+    return (
+        float(pct)
+        if mode == "total"
+        else float(pct) * math.ceil(max(0.0, resets_at - now) / 86400)
     )
-    if window is None or window.remaining_pct is None:
-        return False, None
-    if window.resets_at is not None and window.resets_at <= now:
-        return False, None
-    effective_minutes = (
-        window.window_minutes
-        if window.window_minutes is not None
-        else KIND_MINUTES.get(window.kind, 0)
-    )
-    if reserve.mode != "total" and (window.resets_at is None or effective_minutes < 1440):
-        return False, None
-    floor_pct = reserve.stop_pct if reserve.pct is None else reserve.pct
-    if floor_pct is None:
-        return False, None
-    resets_at = window.resets_at
-    needed = (
-        float(floor_pct)
-        if reserve.mode == "total"
-        else float(floor_pct) * math.ceil(max(0.0, (resets_at or now) - now) / 86400)
-    )
-    if window.remaining_pct > needed:
-        return False, None
-    clears = resets_at
-    if clears is not None and reserve.mode == "daily" and floor_pct > 0:
-        clears = min(
-            clears,
-            max(now, clears - (math.ceil(window.remaining_pct / float(floor_pct)) - 1) * 86400),
+
+
+def floor_off_active_for(entry: Any, reading: UsageAccountView | None, now: float) -> bool:
+    if entry is None:
+        return False
+    if getattr(entry, "until", None) == "manual":
+        return True
+    entry_windows = getattr(entry, "windows", None) or {}
+    if not entry_windows or any(reset <= now for reset, _ in entry_windows.values()):
+        return False
+    if reading is None or reading.freshness != "fresh":
+        return True
+    windows = {window.id: window for window in reading.windows}
+    for name, (reset, used) in entry_windows.items():
+        current = windows.get(name)
+        if current is not None and current._is_fresh is False:
+            continue
+        if (
+            current is None
+            or current.past_reset
+            or (current.remaining_pct is not None and 100 - current.remaining_pct <= used - 5)
+            or (current.resets_at is not None and abs(current.resets_at - reset) > 3600)
+        ):
+            return False
+    return True
+
+
+def pool_readings_expired(reading: UsageAccountView, now: float) -> bool:
+    observations = reading._pool_observations
+    if observations is None:
+        fresh = bool(
+            (reading.windows and reading.freshness == "fresh")
+            or (reading.balances and reading.balance_freshness == "fresh")
         )
-    return True, clears
+        timestamps = [observed_at for _, observed_at in reading._retained_windows.values()]
+        if reading.windows and reading.read_at is not None:
+            timestamps.append(reading.read_at)
+        if reading.balances and reading.balance_read_at is not None:
+            timestamps.append(reading.balance_read_at)
+        observations = fresh, max(timestamps, default=None)
+    fresh, observed_at = observations
+    return not fresh and observed_at is not None and observed_at + RESERVE_GRACE_SECONDS <= now
+
+
+@dataclass(frozen=True)
+class WindowReserveDecision:
+    held: bool = False
+    severity: Literal["stop", "warn"] | None = None
+    clears_at: float | None = None
+    remaining_pct: float | None = None
+    resets_at: float | None = None
+    warn_line_pct: float | None = None
+    stop_line_pct: float | None = None
+    released: bool = False
+    expired: bool = False
+    missing_model_window: bool = False
+    window_id: str | None = None
+    read_at: float | None = None
+    stale_reason: str | None = None
+
+
+def evaluate_window_reserve(
+    limit: Any,
+    reading: UsageAccountView | None,
+    now: float,
+    *,
+    floor_off: Any = None,
+    work_type_id: str | None = None,
+    candidate_model: str | None = None,
+    candidate_period: str | None = None,
+    windows_override: Sequence[UsageWindowView] | None = None,
+) -> WindowReserveDecision:
+    """Evaluate reserve/stop thresholds, retained-window grace, and floors uniformly."""
+    reserve = getattr(limit, "reserve", None)
+    released = floor_off_active_for(floor_off, reading, now)
+    if reading is None:
+        return WindowReserveDecision(
+            released=released,
+            window_id=reserve.window if reserve is not None else None,
+        )
+    if reserve is not None and pool_readings_expired(reading, now):
+        if reading.group is None or reading.state not in {"exhausted", "unknown"}:
+            return WindowReserveDecision(
+                released=released,
+                expired=True,
+                window_id=reserve.window,
+                read_at=reading.read_at if reading.windows else reading.balance_read_at,
+            )
+
+    raw_windows = list(windows_override) if windows_override is not None else list(reading.windows)
+    filtered_windows, source_has_windows = windows_for_model(
+        raw_windows, candidate_model, period=candidate_period
+    )
+    if source_has_windows and not filtered_windows:
+        return WindowReserveDecision(
+            released=released,
+            missing_model_window=True,
+            window_id=reserve.window if reserve is not None else None,
+        )
+
+    def usable_window(candidate: UsageWindowView | None) -> bool:
+        if reserve is None or candidate is None or candidate.past_reset:
+            return False
+        if candidate.remaining_pct is None:
+            return False
+        if candidate.resets_at is not None and candidate.resets_at <= now:
+            return False
+        minutes = (
+            candidate.window_minutes
+            if candidate.window_minutes is not None
+            else KIND_MINUTES.get(candidate.kind, 0)
+        )
+        return reserve.mode == "total" or (candidate.resets_at is not None and minutes >= 1440)
+
+    window = (
+        next((w for w in filtered_windows if w.id == reserve.window), None)
+        if reserve is not None
+        else None
+    )
+    raw_retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
+    if raw_retained is not None and (candidate_model is not None or candidate_period is not None):
+        filtered_ret, _ = windows_for_model(
+            [raw_retained[0]], candidate_model, period=candidate_period
+        )
+        retained = raw_retained if filtered_ret else None
+    else:
+        retained = raw_retained
+    window_reset = window is not None and (
+        window.past_reset or (window.resets_at is not None and window.resets_at <= now)
+    )
+    retained_usable = (
+        retained
+        if retained is not None
+        and usable_window(retained[0])
+        and (not window_reset or retained[0].resets_at is not None)
+        else None
+    )
+    read_at = (
+        window._read_at
+        if window is not None and window._read_at is not None
+        else (reading.read_at if reading.windows else reading.balance_read_at)
+    )
+
+    candidate: UsageWindowView | None = None
+    stale_reason: str | None = None
+    is_stale = (
+        reading.freshness != "fresh"
+        if filtered_windows
+        else reading.balance_freshness != "fresh" or not reading.balances
+    )
+    window_is_stale = window is not None and window._is_fresh is False
+    if usable_window(window) and not is_stale and not window_is_stale:
+        candidate = window
+    elif usable_window(window):
+        candidate = window
+        stale_reason = reading.reason or "stale_report"
+    elif retained_usable is not None:
+        candidate = retained_usable[0]
+        read_at = retained_usable[1]
+        stale_reason = reading.reason or "stale_report"
+
+    if reserve is None or candidate is None or candidate.remaining_pct is None:
+        return WindowReserveDecision(
+            released=released,
+            window_id=reserve.window if reserve is not None else None,
+            read_at=read_at,
+        )
+
+    warn_line = (
+        reserve_threshold(reserve.mode, reserve.pct, candidate.resets_at or now, now)
+        if reserve.pct is not None
+        else None
+    )
+    stop_line = (
+        reserve_threshold(reserve.mode, reserve.stop_pct, candidate.resets_at or now, now)
+        if reserve.stop_pct is not None
+        else None
+    )
+    exempt = set(getattr(limit, "reserve_exempt", ()) or ())
+    warn_exempt = work_type_id is not None and work_type_id in exempt
+
+    def clears_for(pct_floor: float) -> float | None:
+        assert candidate is not None and candidate.remaining_pct is not None
+        clears = candidate.resets_at
+        if clears is not None and reserve.mode == "daily" and pct_floor > 0:
+            clears = min(
+                clears,
+                max(
+                    now,
+                    clears - (math.ceil(candidate.remaining_pct / float(pct_floor)) - 1) * 86400,
+                ),
+            )
+        return clears
+
+    if not released and stop_line is not None and candidate.remaining_pct <= stop_line:
+        assert reserve.stop_pct is not None
+        return WindowReserveDecision(
+            held=True,
+            severity="stop",
+            clears_at=clears_for(reserve.stop_pct),
+            remaining_pct=candidate.remaining_pct,
+            resets_at=candidate.resets_at,
+            warn_line_pct=warn_line,
+            stop_line_pct=stop_line,
+            released=False,
+            window_id=reserve.window,
+            read_at=read_at,
+            stale_reason=stale_reason,
+        )
+    if (
+        not released
+        and not warn_exempt
+        and warn_line is not None
+        and candidate.remaining_pct <= warn_line
+    ):
+        assert reserve.pct is not None
+        return WindowReserveDecision(
+            held=True,
+            severity="warn",
+            clears_at=clears_for(reserve.pct),
+            remaining_pct=candidate.remaining_pct,
+            resets_at=candidate.resets_at,
+            warn_line_pct=warn_line,
+            stop_line_pct=stop_line,
+            released=False,
+            window_id=reserve.window,
+            read_at=read_at,
+            stale_reason=stale_reason,
+        )
+    return WindowReserveDecision(
+        held=False,
+        remaining_pct=candidate.remaining_pct,
+        resets_at=candidate.resets_at,
+        warn_line_pct=warn_line,
+        stop_line_pct=stop_line,
+        released=released,
+        window_id=reserve.window,
+        read_at=read_at,
+        stale_reason=stale_reason,
+    )
 
 
 def _available_sort_key(member: _EvaluatedMember) -> tuple[float, float, str]:
@@ -242,9 +555,13 @@ def _evaluate_member(
     *,
     router_fresh: bool,
     member_limits: Mapping[str, Any],
+    member_floors: Mapping[str, Any],
     tiers: QuotaTiers,
     now: float,
     declaration_read_at: float | None = None,
+    model: str | None = None,
+    period: str | None = None,
+    work_type_id: str | None = None,
 ) -> _EvaluatedMember:
     member_id = member.member_id
     is_inline = member.inline_id is not None
@@ -280,9 +597,24 @@ def _evaluate_member(
                 None,
                 window_timestamps=window_timestamps,
             )
-            member_state = quota.state if router_fresh else "unknown"
-            deciding_id = quota.deciding_window if router_fresh else None
-            pace_pct = quota.pace_pct if router_fresh else None
+            if model is not None or period is not None:
+                windows, source_has_windows = windows_for_model(windows, model, period=period)
+                if source_has_windows and not windows:
+                    member_state = "unknown"
+                    deciding_id = None
+                    pace_pct = None
+                else:
+                    member_state, deciding_id, pace_pct = _recompute_filtered_quota(
+                        windows,
+                        fresh=router_fresh,
+                        now=now,
+                        tiers=tiers,
+                        deciding=None,
+                    )
+            else:
+                member_state = quota.state if router_fresh else "unknown"
+                deciding_id = quota.deciding_window if router_fresh else None
+                pace_pct = quota.pace_pct if router_fresh else None
             read_at = declaration_read_at
             readable = router_fresh and member_state != "unknown"
         else:
@@ -293,36 +625,58 @@ def _evaluate_member(
             label = member.label or member_id
         else:
             label = member.label or account_view.display_name or member_id
-            windows = list(account_view.windows)
-            member_state = account_view.state
+            raw_windows = list(account_view.windows)
             deciding_id = account_view.deciding_window
-            pace_pct = account_view.pace_pct
             read_at = account_view.read_at
-            if account_view.state == "disabled":
+            if account_view.state in {"disabled", "archived"}:
                 entry = GroupMemberView(
                     id=member_id,
                     kind=kind,
                     label=label,
                     status="disabled",
-                    state="disabled",
+                    state=account_view.state,
                     advisory=advisory,
-                    windows=windows,
+                    windows=raw_windows,
                 )
                 return _EvaluatedMember(
                     entry=entry,
-                    windows=windows,
-                    state="disabled",
+                    windows=raw_windows,
+                    state=account_view.state,
                     deciding_window=deciding_id,
-                    pace_pct=pace_pct,
+                    pace_pct=account_view.pace_pct,
                     read_at=read_at,
                     has_exhausted_window=False,
                     deciding_ref=None,
                     account_view=account_view,
                 )
+            if model is not None or period is not None:
+                windows, source_has_windows = windows_for_model(raw_windows, model, period=period)
+                if source_has_windows and not windows:
+                    member_state = "unknown"
+                    deciding_id = None
+                    pace_pct = None
+                else:
+                    member_state, deciding_id, pace_pct = _recompute_filtered_quota(
+                        windows,
+                        fresh=account_view.freshness == "fresh" and bool(windows),
+                        now=now,
+                        tiers=tiers,
+                        deciding=period or deciding_id,
+                    )
+                    if (
+                        not windows
+                        and account_view.state == "exhausted"
+                        and not source_has_windows
+                    ):
+                        member_state = "exhausted"
+            else:
+                windows = raw_windows
+                member_state = account_view.state
+                pace_pct = account_view.pace_pct
             readable = (
                 account_view.quota_source_rejection is None
                 and account_view.freshness == "fresh"
-                and account_view.state != "unknown"
+                and member_state != "unknown"
             )
 
     deciding_ref = _deciding_window(windows, deciding_id) if readable else None
@@ -350,11 +704,31 @@ def _evaluate_member(
         )
     )
 
-    reserve_held, reserve_until = (
-        _reserve_held_until(windows, member_limits.get(member_id), now)
+    reserve_decision = (
+        evaluate_window_reserve(
+            member_limits.get(member_id),
+            account_view
+            or UsageAccountView(
+                id=member_id,
+                kind="account",
+                display_name=label,
+                state=member_state or "unknown",
+                freshness="fresh" if readable else "none",
+                read_at=read_at,
+                windows=windows,
+            ),
+            now,
+            floor_off=member_floors.get(member_id),
+            work_type_id=work_type_id,
+            candidate_model=model,
+            candidate_period=period,
+            windows_override=windows,
+        )
         if readable
-        else (False, None)
+        else WindowReserveDecision()
     )
+    reserve_held = reserve_decision.held
+    reserve_until = reserve_decision.clears_at
     blocker_times: list[float | None] = []
     if router_held:
         blocker_times.append(member.available_at)
@@ -364,7 +738,7 @@ def _evaluate_member(
         blocker_times.append(reserve_until)
 
     available_at: float | None = None
-    if not readable:
+    if reserve_decision.expired or not readable:
         status: MemberStatus = "held" if router_held else "unread"
         if router_held:
             available_at = member.available_at
@@ -413,6 +787,7 @@ def account_group_view(
     *,
     router_fresh: bool,
     member_limits: Mapping[str, Any] = (),  # type: ignore[assignment]
+    member_floors: Mapping[str, Any] = (),  # type: ignore[assignment]
     now: float,
     tiers: QuotaTiers | None = None,
     display_name: str | None = None,
@@ -420,10 +795,17 @@ def account_group_view(
     read_at: float | None = None,
     source: str | None = None,
     declared_by: Literal["router", "user", "import"] = "router",
+    model: str | None = None,
+    candidate_period: str | None = None,
+    work_type_id: str | None = None,
+    host_id: str | None = None,
 ) -> UsageAccountView:
     """Combine declared member account views into one authoritative UsageAccountView."""
     resolved_limits: Mapping[str, Any] = (
         member_limits if isinstance(member_limits, Mapping) else {}
+    )
+    resolved_floors: Mapping[str, Any] = (
+        member_floors if isinstance(member_floors, Mapping) else {}
     )
     resolved_tiers = tiers or QuotaTiers()
     evaluated = [
@@ -432,9 +814,13 @@ def account_group_view(
             members,
             router_fresh=router_fresh,
             member_limits=resolved_limits,
+            member_floors=resolved_floors,
             tiers=resolved_tiers,
             now=now,
             declaration_read_at=read_at,
+            model=model,
+            period=candidate_period,
+            work_type_id=work_type_id,
         )
         for member in declaration.members
     ]
@@ -444,7 +830,8 @@ def account_group_view(
 
     by_id = {item.entry.id: item for item in evaluated}
     pick_disagrees = False
-    fresh_pick = by_id.get(declaration.pick) if router_fresh and declaration.pick else None
+    active_pick_id = (declaration.host_picks.get(host_id) if host_id else None) or declaration.pick
+    fresh_pick = by_id.get(active_pick_id) if router_fresh and active_pick_id else None
     if fresh_pick is not None and fresh_pick.entry.status in {"exhausted", "held", "disabled"}:
         fresh_pick.entry.pick_disagrees = True
         pick_disagrees = True

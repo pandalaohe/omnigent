@@ -1667,11 +1667,47 @@ def test_status_path_never_touches_store_and_hydrate_failure_is_fail_open(db_uri
     assert tile.read_at == report["captured_at"]
 
 
-def test_account_limit_is_bounded(service):
-    for index in range(32):
+def test_account_limit_is_bounded(service, monkeypatch, caplog):
+    for index in range(128):
         service.report_account(OWNER, f"gw-{index}", usage_report(), now=NOW)
-    with pytest.raises(UsageAccountLimitError):
-        service.report_account(OWNER, "gw-33", usage_report(), now=NOW)
+    with pytest.raises(UsageAccountLimitError, match="128"):
+        service.report_account(OWNER, "gw-128", usage_report(), now=NOW)
+
+    # Configured below floor clamps to 32; invalid value warns and falls back to 128.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "10")
+    low_owner = "low@example.test"
+    for index in range(32):
+        service.report_account(low_owner, f"low-{index}", usage_report(), now=NOW)
+    with pytest.raises(UsageAccountLimitError, match="32"):
+        service.report_account(low_owner, "low-32", usage_report(), now=NOW)
+
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "not-a-number")
+    with caplog.at_level("WARNING"):
+        service.report_account(low_owner, "low-32", usage_report(), now=NOW)
+    assert "OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS" in caplog.text
+
+    # Configured above ceiling clamps to 512.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "9999")
+    high_owner = "high@example.test"
+    for index in range(512):
+        service.report_account(high_owner, f"hi-{index}", usage_report(), now=NOW)
+    with pytest.raises(UsageAccountLimitError, match="512"):
+        service.report_account(high_owner, "hi-512", usage_report(), now=NOW)
+
+    # Silent (>7d) accounts do not consume active slots.
+    monkeypatch.delenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", raising=False)
+    silent_owner = "silent-cap@example.test"
+    for index in range(10):
+        service.report_account(
+            silent_owner, f"old-{index}", usage_report(observed_at=NOW), now=NOW
+        )
+    later = NOW + 8 * 86400
+    for index in range(128):
+        service.report_account(
+            silent_owner, f"new-{index}", usage_report(observed_at=later), now=later
+        )
+    with pytest.raises(UsageAccountLimitError, match="128"):
+        service.report_account(silent_owner, "new-128", usage_report(observed_at=later), now=later)
 
 
 @pytest.mark.parametrize(
@@ -1738,7 +1774,8 @@ def test_krill_pool_uses_staggered_card_windows(service, used, missing, days, pa
 
 
 @pytest.mark.asyncio
-async def test_new_meter_admitted_with_33_existing_accounts(request, db_uri):
+async def test_new_meter_admitted_with_33_existing_accounts(request, db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     app = request.getfixturevalue("auth_app")
     _make_user(db_uri, OWNER, is_admin=False)
     now = int(time.time())
@@ -1946,7 +1983,34 @@ def test_expired_rejection_only_account_is_listed_as_disabled(service):
     )
 
 
-def test_rejected_reports_also_respect_account_bound(service):
+@pytest.mark.asyncio
+async def test_account_limit_http_204_and_409(request, db_uri):
+    app = request.getfixturevalue("auth_app")
+    service = app.state.agent_quota_service
+    _make_user(db_uri, OWNER, is_admin=False)
+    now = time.time()
+    for index in range(127):
+        service.report_account(OWNER, f"acct-{index}", usage_report(observed_at=now), now=now)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        ok = await client.put(
+            "/v1/me/usage/accounts/acct-127",
+            json={"schema_version": 1, "observed_at": now, "windows": []},
+            headers=_headers(OWNER),
+        )
+        assert ok.status_code == 204
+        blocked = await client.put(
+            "/v1/me/usage/accounts/acct-128",
+            json={"schema_version": 2, "observed_at": now, "windows": []},
+            headers=_headers(OWNER),
+        )
+        assert blocked.status_code == 409
+        assert "128" in blocked.text
+
+
+def test_rejected_reports_also_respect_account_bound(service, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     for index in range(32):
         service.note_rejected(OWNER, f"bad-{index}", now=NOW)
     with pytest.raises(UsageAccountLimitError):
@@ -2465,12 +2529,12 @@ def test_fresh_secondary_evidence_keeps_base_primary_and_release(service, fresh_
             ),
             now=NOW,
         )
-    weekly_host = "b" * 32
+    weekly_host = "b" * 32 if fresh_source == "native" else HOST
     reset_at = NOW + 86400
     weekly = snapshot(NOW + 60, used=98, period="7d")
     weekly["windows"][0].update(duration_mins=10080, resets_at=reset_at)
     service.note_reading(OWNER, weekly_host, "codex", weekly, now=NOW + 60)
-    context = QuotaContext(OWNER, HOST)
+    context = QuotaContext(OWNER, None if fresh_source == "native" else HOST)
     limits = TileLimits.model_validate(
         {"reserve": {"mode": "total", "window": "7d", "stopPct": 4}}
     )
@@ -3879,3 +3943,1442 @@ def test_agent_quota_payload_reports_paused_entries_and_agent_overrides(service)
     shared_viewer_sc = service.payload(conv, requester_id="other@example.test")["session_choice"]
     assert "paused" not in shared_viewer_sc
     assert "paused_agents" not in shared_viewer_sc
+
+
+def test_pool_scope_validation_and_resolution_order():
+    from pydantic import ValidationError
+
+    from omnigent.server.agent_quota import resolve_pool_scope
+    from omnigent.server.session_choice import SessionChoice, TileLimits
+    from omnigent.usage.contract import AccountGroupSection, GroupMember, PoolScope
+
+    shared = PoolScope(mode="shared")
+    excl_hds = PoolScope(mode="exclusive", host_id="hds")
+    assert shared.mode == "shared" and shared.host_id is None
+    assert excl_hds.mode == "exclusive" and excl_hds.host_id == "hds"
+
+    with pytest.raises(ValidationError):
+        PoolScope(mode="exclusive")
+    with pytest.raises(ValidationError):
+        PoolScope(mode="shared", host_id="tmb")
+
+    group_shared = AccountGroupSection(
+        members=[GroupMember(account_id="codex-pro")],
+        scope=shared,
+    )
+    settings_excl = SessionChoice(limits={"codex-pro": TileLimits(scope=excl_hds)})
+    assert (
+        resolve_pool_scope(
+            "codex-pro",
+            settings_excl,
+            group_shared,
+            {"host_id": "tmb"},
+        )
+        == excl_hds
+    )
+    assert resolve_pool_scope("codex-pro", None, group_shared, {"host_id": "tmb"}) == shared
+    assert resolve_pool_scope("codex-pro", None, None, {"host_id": "tmb"}) == PoolScope(
+        mode="exclusive", host_id="tmb"
+    )
+
+
+def test_pool_readings_isolates_unannotated_native_and_respects_scope(service):
+    from omnigent.usage.contract import AccountGroupSection, GroupMember, PoolScope
+
+    other_host = "22222222222222222222222222222222"
+    service.note_reading(
+        OWNER,
+        HOST,
+        "codex",
+        {
+            "captured_at": NOW,
+            "limits": [
+                {
+                    "limit_id": "codex",
+                    "windows": [
+                        {
+                            "kind": "primary",
+                            "used_percent": 100.0,
+                            "window_duration_mins": 300,
+                            "resets_at": NOW + 3600,
+                        }
+                    ],
+                }
+            ],
+        },
+        now=NOW,
+    )
+    # HDS has no native codex reading -> unannotated pool must stay isolated (unknown), never 100%.
+    hds_unannotated = service.pool_readings(QuotaContext(OWNER, other_host), now=NOW)
+    assert hds_unannotated["codex"].state == "unknown"
+
+    # Annotate combined pool official-shared as PoolScope(mode="shared") backed by codex-pro.
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            host_id=HOST,
+            observed_at=NOW,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 30.0,
+                    "window_minutes": 10_080,
+                    "resets_at": NOW + 4 * 86400,
+                }
+            ],
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "official-shared",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            product="codex",
+            account_group=AccountGroupSection(
+                members=[GroupMember(account_id="codex-pro")],
+                pick="codex-pro",
+                scope=PoolScope(mode="shared"),
+            ),
+        ),
+        now=NOW,
+    )
+    hds_shared = service.pool_readings(QuotaContext(OWNER, other_host), now=NOW)
+    assert hds_shared["official-shared"].source_host == HOST
+    assert hds_shared["official-shared"].windows[0].percent_used == pytest.approx(30.0)
+
+    # Exclusive limit scope stays hidden from non-owning host and unknown without own reading.
+    service.preferences.replace_session_choice(
+        OWNER,
+        {
+            "enabled": True,
+            "schemaVersion": 2,
+            "limitRules": [],
+            "limits": {
+                "official-shared": {"scope": {"mode": "exclusive", "hostId": other_host}},
+            },
+        },
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    tmb_after_excl = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW)
+    assert "official-shared" not in tmb_after_excl
+    hds_after_excl = service.pool_readings(QuotaContext(OWNER, other_host), now=NOW)
+    assert hds_after_excl["official-shared"].state == "unknown"
+    assert hds_after_excl["official-shared"].windows == []
+
+
+def test_reported_account_native_fallback_requires_official_route(service):
+    import json
+
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW - 3600,
+            fresh_until=NOW - 1800,
+            product="codex",
+            windows=[
+                {
+                    "id": "5h",
+                    "kind": "session",
+                    "percent_used": 90.0,
+                    "window_minutes": 300,
+                    "resets_at": NOW + 3600,
+                }
+            ],
+        ),
+        now=NOW - 3600,
+    )
+    service.note_reading(
+        OWNER,
+        HOST,
+        "codex",
+        {
+            "captured_at": NOW,
+            "limits": [
+                {
+                    "limit_id": "codex",
+                    "windows": [
+                        {
+                            "kind": "primary",
+                            "used_percent": 25.0,
+                            "window_duration_mins": 300,
+                            "resets_at": NOW + 3600,
+                        }
+                    ],
+                }
+            ],
+        },
+        now=NOW,
+    )
+
+    proxied = service.resolve_quota_view(
+        OWNER,
+        "codex-pro",
+        json.dumps({"host_id": HOST, "product": "codex", "endpoint": "ep-relay"}),
+        NOW,
+    )
+    assert proxied is not None
+    assert proxied.freshness != "fresh"
+    assert proxied.windows[0].percent_used == pytest.approx(90.0)
+
+    official = service.resolve_quota_view(
+        OWNER,
+        "codex-pro",
+        json.dumps({"host_id": HOST, "product": "codex"}),
+        NOW,
+    )
+    assert official is not None
+    assert official.freshness == "fresh"
+    assert official.windows[0].percent_used == pytest.approx(25.0)
+
+
+def test_native_windows_annotates_codex_spark_and_claude_weekly_model():
+    from omnigent.server.agent_quota import _native_windows
+
+    codex_snap = {
+        "captured_at": NOW,
+        "limits": [
+            {
+                "limit_id": "codex",
+                "windows": [
+                    {
+                        "kind": "primary",
+                        "used_percent": 12,
+                        "window_duration_mins": 300,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            },
+            {
+                "limit_id": "codex_spark",
+                "windows": [
+                    {
+                        "kind": "primary",
+                        "used_percent": 90,
+                        "window_duration_mins": 300,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            },
+        ],
+    }
+    c_windows = _native_windows(codex_snap, "codex")
+    by_id = {w.id: w for w in c_windows}
+    assert by_id["codex-primary"].models is None
+    assert by_id["codex_spark-primary"].models == ["codex-spark", "codex_spark"]
+
+    claude_snap = {
+        "captured_at": NOW,
+        "windows": [
+            {
+                "id": "sonnet-wk",
+                "label": "Sonnet",
+                "kind": "weekly_model",
+                "used_percent": 20,
+                "duration_mins": 10080,
+            },
+            {
+                "id": "custom-wk",
+                "label": "Fable",
+                "kind": "weekly_model",
+                "used_percent": 10,
+                "duration_mins": 10080,
+            },
+        ],
+    }
+    cl_windows = _native_windows(claude_snap, "claude")
+    cl_by_id = {w.id: w for w in cl_windows}
+    assert cl_by_id["sonnet-wk"].models == ["claude-sonnet"]
+    assert cl_by_id["custom-wk"].models is None
+
+
+def test_resolve_quota_route_model_adapter_precedence_and_hold_recovery(db_uri):
+    import json
+
+    from omnigent.host.frames import AntigravityUsageBuckets
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    service = service_with_store(db_uri)
+    now = time.time()
+    # Native QTA-009 probes on host TMB
+    service.note_antigravity_usage(
+        OWNER,
+        HOST,
+        AntigravityUsageBuckets.model_validate(
+            {
+                "gemini": {
+                    "5h": {"percent_used": 15.0, "resets_at": now + 3600},
+                },
+                "claude-gpt": {
+                    "5h": {"percent_used": 88.0, "resets_at": now + 7200},
+                },
+            }
+        ),
+    )
+    # Without router groups, single user reads QTA-009 native probe by bucket/model.
+    native_res = service.resolve_quota(
+        OWNER,
+        "gemini",
+        route=None,
+        now=now,
+        host_id=HOST,
+        product="antigravity",
+        is_launcher=True,
+        is_official=True,
+        model="gemini-3-pro",
+    )
+    assert native_res.view is not None
+    assert native_res.view.kind == "native"
+    assert native_res.matched_claim is False
+    assert native_res.view.windows[0].remaining_pct == pytest.approx(85.0)
+
+    # Add router-declared gemini group (without route claim yet) + native QTA-009 -> router wins.
+    service.report_account(
+        OWNER,
+        "gw-gem-1",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "ag-router",
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 45.0,
+                        "window_minutes": 300,
+                        "resets_at": now + 1800,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "ag-router",
+                "product": "antigravity",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "gw-gem-1"}],
+                    "pick": "gw-gem-1",
+                    "bucket": "gemini",
+                },
+            }
+        ),
+        now=now,
+    )
+    grp_no_claim = service.resolve_quota(
+        OWNER,
+        "gemini",
+        route=None,
+        now=now,
+        host_id=HOST,
+        product="antigravity",
+        is_launcher=True,
+        model="gemini-3-pro",
+    )
+    assert grp_no_claim.view is not None
+    assert grp_no_claim.view.id == "gemini"
+    assert grp_no_claim.view.group is not None
+    assert grp_no_claim.matched_claim is False
+    assert grp_no_claim.claim_source == "router"
+
+    # Now add explicit RouteClaim on gemini (bucket gemini-) vs claude-gpt (catch-all)
+    # and verify RouteHold recovery ONLY when fresh router claim has usable > 0.
+    holds = RouteHolds()
+    route_key = json.dumps([HOST, "ag", "launcher"])
+    holds.record(
+        OWNER,
+        RouteHold(
+            route=route_key,
+            state="limited",
+            until=now + 600,
+            probe_after=now + 600,
+            code="rate_limit",
+            observed_at=now - 30,
+        ),
+        store=service.snapshot_store,
+    )
+    # RouteClaim arrives later (observed_at > hold.observed_at) with available pick -> clears hold.
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 5,
+                "source": "ag-router",
+                "product": "antigravity",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "gw-gem-1"}],
+                    "pick": "gw-gem-1",
+                    "bucket": "gemini",
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_id": HOST,
+                    "launcher": True,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=now + 5,
+    )
+    claimed_res = service.resolve_quota(
+        OWNER,
+        "claude-gpt",
+        route=route_key,
+        now=now + 5,
+        product="antigravity",
+        model="gemini-3-pro",
+        is_launcher=True,
+        route_holds=holds,
+    )
+    assert claimed_res.matched_claim is True
+    assert claimed_res.claim_source == "router"
+    assert claimed_res.view is not None and claimed_res.view.id == "gemini"
+    assert claimed_res.hold_state == "cleared"
+
+
+@pytest.mark.asyncio
+async def test_agent_quota_payload_pool_state_visibility_and_context_line_group_summary(
+    request, db_uri
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.usage.contract import UsageReportV2
+
+    app = request.getfixturevalue("auth_app")
+    service = app.state.agent_quota_service
+    service.preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    app.state.user_preferences_store = service.preferences
+    _make_user(db_uri, OWNER, is_admin=False)
+    reader = "reader@example.test"
+    _make_user(db_uri, reader, is_admin=False)
+    service.host_store.upsert_on_connect(HOST, "TMB", OWNER)
+    root = service.conversations.create_conversation(host_id=HOST, workspace="/opt/work/project")
+    service.permissions.grant(OWNER, root.id, 4)
+    service.permissions.grant(reader, root.id, 1)
+
+    now = time.time()
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 32.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report_account(
+        OWNER,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}],
+                    "pick": "codex-pro",
+                },
+            }
+        ),
+        now=now,
+    )
+    service.preferences.replace_session_choice(
+        OWNER,
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [[{"links": [{"agent": "codex", "meter": "codex-router"}]}]],
+                }
+            },
+            "limitRules": [],
+            "codexRoutePools": {"official": "codex-router"},
+        },
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    service.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(
+                owner=OWNER,
+                hello=SimpleNamespace(capabilities=(), codex_rate_limits=None),
+                codex_relay_route=(
+                    time.monotonic(),
+                    LiveRoute("official", ("official", "krill"), now),
+                ),
+            )
+            if hid == HOST
+            else None
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        owner_resp = await client.get(
+            f"/v1/sessions/{root.id}/agent-quota", headers=_headers(OWNER)
+        )
+        assert owner_resp.status_code == 200, owner_resp.text
+        owner_data = owner_resp.json()
+        assert owner_data["session_choice"]["pools"] == ["codex-router"]
+        owner_ps = owner_data["session_choice"]["pool_state"]
+        assert any(
+            e["pool"] == "codex-router"
+            and e["group"] is not None
+            and e["group"]["pick"] == "codex-pro"
+            for e in owner_ps
+        )
+        assert owner_data["harnesses"]["codex"]["pools"]["codex-router"]["routes"] == ["official"]
+
+        reader_resp = await client.get(
+            f"/v1/sessions/{root.id}/agent-quota", headers=_headers(reader)
+        )
+        assert reader_resp.status_code == 200, reader_resp.text
+        reader_data = reader_resp.json()
+        reader_ps = reader_data["session_choice"]["pool_state"]
+        assert any(
+            e["pool"] == "codex-router" and e["group"] is None and e["live_route"] is None
+            for e in reader_ps
+        )
+        assert "routes" not in reader_data["harnesses"]["codex"]["pools"]["codex-router"]
+
+    ctx_line = service.context_line(QuotaContext(OWNER, HOST))
+    assert "codex-pro 1/1" in ctx_line
+
+
+def test_f1_windowless_cost_and_relay_rows_attach_under_parent_without_cap_or_overview(
+    db_uri, monkeypatch
+):
+    from pydantic import ValidationError
+
+    from omnigent.server.agent_quota import UsagePoolRelationError
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+    from omnigent.stores.usage_pool_store import UsagePoolStore
+    from omnigent.usage.contract import ActivityEntryV2, PoolRelationClaim
+
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    monkeypatch.setattr("omnigent.stores.usage_hours_store.now_epoch", lambda: NOW)
+    service = service_with_store(db_uri)
+    service.hours_store = UsageHoursStore(db_uri)
+    service.pool_store = UsagePoolStore(db_uri)
+    service.usage_enabled = True
+    hour = (NOW // 3600) * 3600
+    for idx in range(31):
+        service.report_account(
+            OWNER,
+            f"acct-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            usage_report(account_product="codex").stored() | {"schema_version": 2}
+        ),
+        now=NOW,
+    )
+    # Attachments with no windows/balances/group/route must not consume or fail the 32 cap.
+    service.report_account(
+        OWNER,
+        "codex-relay-official",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            source_type="relay",
+            parent_account_id="codex-pro",
+            activity=[
+                ActivityEntryV2(
+                    hour=hour,
+                    model="gpt-5",
+                    tokens=250,
+                    requests=5,
+                    failed=0,
+                    cost_usd=1.25,
+                    cost_basis="metered",
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "gw-eb88",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            source="list_cost",
+            pool_relation=PoolRelationClaim(
+                parent_account_id="codex-pro",
+                pool_id="source:codex-pro",
+                channel="list_cost",
+                effective_from_hour=hour,
+            ),
+            activity=[
+                ActivityEntryV2(
+                    hour=hour,
+                    model="gpt-5",
+                    tokens=0,
+                    cost_usd=4.5,
+                    cost_basis="list",
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "gw-a55d",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            source="metered_cost",
+            source_type="metered",
+            parent_account_id="codex-pro",
+            activity=[
+                ActivityEntryV2(
+                    hour=hour,
+                    model="gpt-5",
+                    tokens=50,
+                    requests=1,
+                    failed=0,
+                    cost_usd=0.75,
+                    cost_basis="metered",
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            OWNER,
+            "extra-quota",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    with pytest.raises(ValidationError):
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            parent_account_id="other",
+            pool_relation=PoolRelationClaim(
+                parent_account_id="codex-pro",
+                pool_id="source:codex-pro",
+                channel="usage",
+                effective_from_hour=hour,
+            ),
+        )
+    with pytest.raises(UsagePoolRelationError):
+        service.report_account(
+            OWNER,
+            "codex-pro",
+            UsageReportV2(schema_version=2, observed_at=NOW, parent_account_id="codex-pro"),
+            now=NOW,
+        )
+
+    ov_ids = {item.id for item in service.overview(OWNER, now=NOW).accounts}
+    assert "codex-pro" in ov_ids
+    assert {"codex-relay-official", "gw-eb88", "gw-a55d"}.isdisjoint(ov_ids)
+
+    act = service.activity(OWNER, range_key="h24", account="codex-pro", now=NOW)
+    assert len(act["accounts"]) == 1
+    totals = act["accounts"][0]["totals"]
+    assert totals["tokens"] == 300
+    assert totals["requests"] == 6
+    assert totals["cost_usd"] == 6.5
+    assert totals["metered"]["cost_usd"] == 2.0
+
+
+async def test_f3_and_f6_archived_cards_and_legacy_rows_exit_main_table_keeping_history(
+    db_uri, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+    from omnigent.usage.contract import ActivityEntryV2
+
+    owner = RESERVED_USER_LOCAL
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    monkeypatch.setattr("omnigent.stores.usage_hours_store.now_epoch", lambda: NOW)
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 15)
+    service = service_with_store(db_uri)
+    service.hours_store = UsageHoursStore(db_uri)
+    service.usage_enabled = True
+    hour = (NOW // 3600) * 3600
+    card_a = "gw-" + "a" * 28
+    card_b = "gw-" + "b" * 28
+    legacy_silent = "gw-" + "1454" + "0" * 24
+
+    for idx in range(28):
+        service.report_account(
+            owner,
+            f"filler-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    # Two Krill cards with start dates in display_name + one krill group + one silent legacy row.
+    for cid, label in ((card_a, "尊享月卡 (2026-11-01)"), (card_b, "尊享月卡 (2026-12-01)")):
+        service.report_account(
+            owner,
+            cid,
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW,
+                fresh_until=NOW + 3600,
+                source="krill",
+                display_name=label,
+                windows=[
+                    {
+                        "id": "card",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+                activity=[ActivityEntryV2(hour=hour, model="gpt-5", tokens=120, cost_usd=1.0)],
+            ),
+            now=NOW,
+        )
+    service.report_account(
+        owner,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "source": "krill",
+                "product": "codex",
+                "account_group": {
+                    "members": [{"account_id": card_a}, {"account_id": card_b}],
+                    "pick": card_b,
+                },
+            }
+        ),
+        now=NOW,
+    )
+    old_ts = datetime(2026, 1, 1, tzinfo=UTC).timestamp() if NOW > 10**9 else NOW - 20 * 86400
+    service.report_account(
+        owner,
+        legacy_silent,
+        UsageReportV2(
+            schema_version=2,
+            observed_at=old_ts,
+            windows=[{"id": "weekly", "kind": "weekly", "percent_used": 50.0}],
+            activity=[ActivityEntryV2(hour=hour, model="gpt-5", tokens=80, cost_usd=0.5)],
+        ),
+        now=old_ts,
+    )
+
+    # F3: Explicit exit signal status="archived" archives expired card_a immediately
+    # without touching hours_store history, excluding it from cap and krill group counts.
+    service.report_account(
+        owner,
+        card_a,
+        UsageReportV2(schema_version=2, observed_at=NOW + 10, status="archived"),
+        now=NOW + 10,
+    )
+    # Cap now has a freed slot for a new card_c despite 28 fillers + card_b + krill.
+    card_c = "gw-" + "c" * 28
+    service.report_account(
+        owner,
+        card_c,
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW + 11,
+    )
+
+    # F6: HTTP POST archives legacy silent row without deleting DB hours.
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        arch = await client.post(
+            f"/v1/me/usage/accounts/{legacy_silent}/archive?reason=legacy_silent"
+        )
+        assert arch.status_code == 204
+        assert (
+            await client.post("/v1/me/usage/accounts/no-such-account/archive")
+        ).status_code == 404
+
+        default_resp = await client.get("/v1/me/usage")
+        assert default_resp.status_code == 200
+        default_accts = default_resp.json()["accounts"]
+        default_ids = {item["id"] for item in default_accts}
+        assert {card_a, legacy_silent}.isdisjoint(default_ids)
+        assert {card_b, "krill"}.issubset(default_ids)
+        krill_tile = next(item for item in default_accts if item["id"] == "krill")
+        assert krill_tile["group"]["total"] == 1
+        assert krill_tile["group"]["usable"] == 1
+        card_b_tile = next(item for item in default_accts if item["id"] == card_b)
+        assert card_b_tile["display_name"] == "尊享月卡 (2026-12-01)"
+
+        archived_resp = await client.get("/v1/me/usage?include_archived=true")
+        assert archived_resp.status_code == 200
+        by_id = {item["id"]: item for item in archived_resp.json()["accounts"]}
+        assert by_id[card_a]["state"] == "archived"
+        assert by_id[legacy_silent]["state"] == "archived"
+
+    assert len(service.hours_store.read(owner, hour, hour + 3600, card_a)) == 1
+    assert len(service.hours_store.read(owner, hour, hour + 3600, legacy_silent)) == 1
+
+
+def test_f4_and_f5_claude_product_merge_and_generic_router_group(db_uri, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 70)
+    service = service_with_store(db_uri)
+    service.note_claude_usage(
+        OWNER,
+        HOST,
+        {
+            "schema_version": 1,
+            "observed_at": NOW + 10,
+            "status": "available",
+            "windows": [
+                {
+                    "id": "5h",
+                    "kind": "session",
+                    "label": "5h",
+                    "percent_used": 20.0,
+                    "window_minutes": 300,
+                    "resets_at": NOW + 3600,
+                },
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "label": "7d",
+                    "percent_used": 35.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 4 * 86400,
+                },
+                {
+                    "id": "7d-sonnet",
+                    "kind": "weekly_model",
+                    "label": "Sonnet",
+                    "percent_used": 50.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 4 * 86400,
+                },
+            ],
+        },
+        now=NOW + 10,
+    )
+    # Metadata/empty-window pusher declaration after statusline keeps merging native frames.
+    service.report_account(
+        OWNER,
+        "claude-max",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 60,
+            fresh_until=NOW + 3600,
+            product="claude",
+            source_type="subscription",
+            display_name="Claude Max",
+            host_id=HOST,
+            windows=[],
+        ),
+        now=NOW + 60,
+    )
+
+    ov = service.overview(OWNER, now=NOW + 60)
+    ov_ids = {item.id for item in ov.accounts}
+    assert "claude" not in ov_ids
+    claude_tile = next(item for item in ov.accounts if item.id == "claude-max")
+    assert claude_tile.display_name == "Claude Max"
+    assert claude_tile.state == "ok"
+    assert {w.id for w in claude_tile.windows} >= {"5h", "7d", "7d-sonnet"}
+
+    tmb_claude = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW + 60)["claude-max"]
+    assert {w.id for w in tmb_claude.windows} >= {"5h", "7d"}
+    resolved_claude = service.resolve_quota(
+        OWNER, "claude-max", None, NOW + 60, host_id=HOST, product="claude"
+    )
+    assert resolved_claude.view is not None and resolved_claude.view.id == "claude-max"
+    assert any(w.id == "7d" and w.remaining_pct == 65.0 for w in resolved_claude.view.windows)
+
+    # F5: Generic router group (pi-tmb) over LiteLLM members evaluates all members and switches.
+    service.report_account(
+        OWNER,
+        "cc-hotmail",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 60,
+            fresh_until=NOW + 3600,
+            product="openai",
+            host_id=HOST,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 25.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        ),
+        now=NOW + 60,
+    )
+    service.report_account(
+        OWNER,
+        "cc-gmail",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 60,
+            fresh_until=NOW + 3600,
+            product="openai",
+            host_id=HOST,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 10.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 3 * 86400,
+                }
+            ],
+        ),
+        now=NOW + 60,
+    )
+    service.report_account(
+        OWNER,
+        "pi-tmb",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 60,
+                "fresh_until": NOW + 3600,
+                "source": "litellm",
+                "product": "openai",
+                "host_id": HOST,
+                "account_group": {
+                    "bucket": "pi-tmb",
+                    "members": [
+                        {"account_id": "cc-hotmail"},
+                        {"account_id": "cc-gmail"},
+                    ],
+                    "pick": "cc-hotmail",
+                },
+            }
+        ),
+        now=NOW + 60,
+    )
+    ov_pi = service.overview(OWNER, now=NOW + 60)
+    pi_tile = next(item for item in ov_pi.accounts if item.id == "pi-tmb")
+    assert pi_tile.group is not None
+    assert pi_tile.group.total == 2 and pi_tile.group.usable == 2
+    assert pi_tile.group.pick == "cc-hotmail"
+    hotmail_tile = next(item for item in ov_pi.accounts if item.id == "cc-hotmail")
+    assert hotmail_tile.member_of == ["pi-tmb"]
+
+    # When cc-hotmail hits 100%, pi-tmb immediately flips pick to cc-gmail (1/2 usable).
+    service.report_account(
+        OWNER,
+        "cc-hotmail",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 70,
+            fresh_until=NOW + 3600,
+            product="openai",
+            host_id=HOST,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 100.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        ),
+        now=NOW + 70,
+    )
+    ctx_line = service.context_line(QuotaContext(OWNER, HOST))
+    pi_after = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW + 70)["pi-tmb"]
+    assert pi_after.group is not None
+    assert pi_after.group.usable == 1 and pi_after.group.total == 2
+    assert pi_after.group.pick == "cc-gmail"
+    assert pi_after.group.pick_disagrees is True
+    assert pi_after.group.pick_source == "soonest_reset"
+    assert "[pi-tmb: cc-gmail 1/2]" in ctx_line
+
+
+async def test_round1_fixes_host_validation_archival_safety_f1_parent_and_claude_harness(
+    db_uri, monkeypatch
+):
+    from omnigent.server.agent_quota import UsagePoolRelationError
+    from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.server.session_choice import TileLimits
+    from omnigent.usage.contract import PoolScope
+
+    owner = OWNER
+    other_user = "stranger@example.test"
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 20)
+    app = FastAPI()
+    service = service_with_store(db_uri)
+    service.usage_enabled = True
+    conv_store = service.conversations
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user(owner)
+    perm_store.ensure_user(other_user)
+    host_store = HostStore(db_uri)
+    owned_host = "b" * 32
+    foreign_host = "c" * 32
+    host_store.upsert_on_connect(owned_host, "Owned", owner)
+    host_store.upsert_on_connect(foreign_host, "Foreign", other_user)
+    service.host_store = host_store
+    service.permissions = perm_store
+    provider = UnifiedAuthProvider(source="header", local_single_user=False)
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=provider, host_store=host_store),
+        prefix="/v1",
+    )
+
+    # 1. Host ownership checks all declared host fields on PUT.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for bad_payload in (
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "route": {"product": "antigravity", "host_ids": [owned_host, foreign_host]},
+            },
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "account_group": {
+                    "hosts": [owned_host, foreign_host],
+                    "members": [{"account_id": "m1"}],
+                },
+            },
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "account_group": {
+                    "host_picks": {foreign_host: "m1"},
+                    "members": [{"account_id": "m1"}],
+                },
+            },
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "antigravity",
+                "host_id": owned_host,
+                "account_group": {
+                    "scope": {"mode": "exclusive", "hostId": foreign_host},
+                    "members": [{"account_id": "m1"}],
+                },
+            },
+        ):
+            bad = await client.put(
+                "/v1/me/usage/accounts/ag-bad", json=bad_payload, headers=_headers(owner)
+            )
+            assert bad.status_code == 404, bad.text
+
+    # 2. Archival atomicity: failed snapshot write leaves in-memory state active;
+    #    archived route claims never match; reactivation enforces active cap.
+    for idx in range(31):
+        service.report_account(
+            owner,
+            f"cap-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    service.report_account(
+        owner,
+        "routed-acct",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "codex",
+                "host_id": owned_host,
+                "windows": usage_report().stored()["windows"],
+                "route": {"product": "codex", "host_id": owned_host},
+            }
+        ),
+        now=NOW,
+    )
+    orig_write = service.snapshot_store.write
+
+    def boom_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service.snapshot_store, "write", boom_write)
+    with pytest.raises(OSError, match="disk full"):
+        service.archive_account(owner, "routed-acct", now=NOW + 5)
+    monkeypatch.setattr(service.snapshot_store, "write", orig_write)
+    assert any(item.id == "routed-acct" for item in service.overview(owner, now=NOW + 5).accounts)
+
+    assert service.archive_account(owner, "routed-acct", now=NOW + 6) is True
+    assert (
+        service.resolve_quota(
+            owner, "routed-acct", None, NOW + 7, host_id=owned_host, product="codex"
+        ).matched_claim
+        is False
+    )
+
+    service.report_account(
+        owner,
+        "cap-31",
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW + 8,
+    )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            owner,
+            "routed-acct",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW + 9,
+        )
+
+    # 3. F1: parent_account_id validates parent existence.
+    with pytest.raises(UsagePoolRelationError):
+        service.report_account(
+            owner,
+            "orphan-relay",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW + 10,
+                source_type="relay",
+                parent_account_id="does-not-exist",
+            ),
+            now=NOW + 10,
+        )
+
+    # 4. F4 + M7: note_claude_usage surfaces in harnesses["claude"] for that host only,
+    #    and session_quota passes live choice_state (running/cooldowns) into pool_state.
+    service.note_claude_usage(
+        owner,
+        owned_host,
+        {
+            "schema_version": 1,
+            "observed_at": NOW + 10,
+            "status": "available",
+            "windows": [
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "label": "7d",
+                    "percent_used": 30.0,
+                    "window_minutes": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        },
+        now=NOW + 10,
+    )
+    from omnigent.server.session_choice import SessionChoice, state_for
+
+    service.preferences.replace_session_choice(
+        owner,
+        SessionChoice(
+            enabled=True,
+            limits={"claude": TileLimits()},
+        ).model_dump(by_alias=True, exclude_none=True),
+        service.preferences.session_choice(owner)["revision"],
+    )
+    root_owned = conv_store.create_conversation(
+        title="owned", host_id=owned_host, workspace="/opt/work/project", project_id=None
+    )
+    perm_store.grant(owner, root_owned.id, LEVEL_OWNER)
+    owned_payload = service.payload(root_owned, requester_id=owner, choice_state=state_for(app))
+    assert owned_payload["agents"]["claude"]["state"] == "ok"
+
+    other_owned = conv_store.create_conversation(
+        title="other", host_id=foreign_host, workspace="/opt/work/project", project_id=None
+    )
+    perm_store.grant(owner, other_owned.id, LEVEL_OWNER)
+    other_payload = service.payload(other_owned, requester_id=owner, choice_state=state_for(app))
+    assert other_payload["agents"]["claude"]["state"] == "unknown"
+
+    # 5. F2 section-host provenance + F4 legacy claude row hiding with history preserved.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "64")
+    second_owned_host = "d" * 32
+    host_store.upsert_on_connect(second_owned_host, "Second Owned", owner)
+    service.report_account(
+        owner,
+        "scoped-win-acct",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 11,
+                "fresh_until": NOW + 3600,
+                "product": "codex",
+                "host_id": owned_host,
+                "windows": usage_report().stored()["windows"],
+            }
+        ),
+        now=NOW + 11,
+    )
+    service.report_account(
+        owner,
+        "scoped-win-acct",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 12,
+                "host_id": second_owned_host,
+            }
+        ),
+        now=NOW + 12,
+    )
+    assert (
+        service.resolve_quota(
+            owner,
+            "scoped-win-acct",
+            None,
+            NOW + 12,
+            host_id=owned_host,
+        ).view
+        is not None
+    )
+    assert (
+        service.resolve_quota(
+            owner,
+            "scoped-win-acct",
+            None,
+            NOW + 12,
+            host_id=second_owned_host,
+        ).view
+        is None
+    )
+
+    service.report_account(
+        owner,
+        "claude",
+        UsageReportV2.model_validate(
+            usage_report().stored() | {"schema_version": 2, "product": "claude"}
+        ),
+        now=NOW + 11,
+    )
+    service.report_account(
+        owner,
+        "claude-max",
+        UsageReportV2.model_validate(
+            usage_report().stored() | {"schema_version": 2, "product": "claude"}
+        ),
+        now=NOW + 12,
+    )
+    active_ids = {acct.id for acct in service.overview(owner, now=NOW + 12).accounts}
+    assert "claude-max" in active_ids and "claude" not in active_ids
+    with_history_ids = {
+        acct.id for acct in service.overview(owner, now=NOW + 12, include_archived=True).accounts
+    }
+    assert "claude" in with_history_ids
+    _ = PoolScope(mode="shared")
+
+
+@pytest.mark.asyncio
+async def test_round2_fixes_router_pick_archival_cap_and_cycle(db_uri, monkeypatch):
+    from omnigent.server.agent_quota import UsagePoolRelationError
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    owner = OWNER
+    service = service_with_store(db_uri)
+    service.usage_enabled = True
+    host_store = HostStore(db_uri)
+    host_id = "e" * 32
+    host_store.upsert_on_connect(host_id, "Owned", owner)
+    service.host_store = host_store
+
+    # 1. Item 4 & 7: Router claim with pick=None cannot clear hold; archived member is disabled.
+    service.report_account(
+        owner,
+        "arch-mem",
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW,
+    )
+    service.report_account(
+        owner,
+        "healthy-mem",
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW,
+    )
+    assert service.archive_account(owner, "arch-mem", now=NOW + 1) is True
+    route_str = f'["{host_id}", "codex-native", "cxrouter"]'
+    holds = RouteHolds()
+    holds.record(
+        owner,
+        RouteHold(route=route_str, state="limited", observed_at=NOW + 2, until=NOW + 600),
+        service.snapshot_store,
+    )
+    service.report_account(
+        owner,
+        "router-nopick",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 5,
+                "fresh_until": NOW + 3600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": host_id,
+                "account_group": {
+                    "members": [{"account_id": "arch-mem"}, {"account_id": "healthy-mem"}],
+                    "pick": "arch-mem",
+                },
+                "route": {"product": "codex", "host_id": host_id, "model_prefixes": ["cxrouter"]},
+            }
+        ),
+        now=NOW + 5,
+    )
+    res_no_pick = service.resolve_quota(
+        owner,
+        "router-nopick",
+        route_str,
+        NOW + 6,
+        host_id=host_id,
+        product="codex",
+        model="cxrouter/gpt-5",
+        route_holds=holds,
+    )
+    assert res_no_pick.view is not None and res_no_pick.view.group is not None
+    assert res_no_pick.view.group.pick == "healthy-mem"
+    assert res_no_pick.view.group.pick_disagrees is True
+    assert res_no_pick.hold_state == "active"
+
+    # 2. Item 9: Snapshot failure during archive writes no durable archived event.
+    before_events = len(service.event_store.read_events(owner)) if service.event_store else 0
+
+    def boom_snapshot(*args, **kwargs):
+        raise OSError("snapshot boom")
+
+    monkeypatch.setattr(service.snapshot_store, "write", boom_snapshot)
+    with pytest.raises(OSError, match="snapshot boom"):
+        service.archive_account(owner, "healthy-mem", now=NOW + 7)
+    monkeypatch.undo()
+    if service.event_store:
+        assert len(service.event_store.read_events(owner)) == before_events
+
+    # 3. Item 8: Reactivating archived row with retained windows hits cap even without windows.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    for idx in range(30):
+        service.report_account(
+            owner,
+            f"cap-extra-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW + 7,
+        )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            owner,
+            "arch-mem",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW + 8,
+                status="available",
+                parent_account_id="healthy-mem",
+            ),
+            now=NOW + 8,
+        )
+
+    # 4. Item 10: Mixed top-level parent_account_id and pool_relation cycle raises relation error.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "64")
+    service.report_account(
+        owner,
+        "mix-parent",
+        UsageReportV2(schema_version=2, observed_at=NOW + 9, windows=[]),
+        now=NOW + 9,
+    )
+    service.report_account(
+        owner,
+        "mix-child",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 10,
+            source_type="relay",
+            parent_account_id="mix-parent",
+        ),
+        now=NOW + 10,
+    )
+    with pytest.raises(UsagePoolRelationError):
+        service.report_account(
+            owner,
+            "mix-parent",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW + 11,
+                    "pool_relation": {
+                        "parent_account_id": "mix-child",
+                        "pool_id": "pool",
+                        "channel": "metered_cost",
+                        "effective_from_hour": 3600,
+                    },
+                }
+            ),
+            now=NOW + 11,
+        )
+
+
+def test_pool_readings_delegates_through_overview_with_host_and_settings(db_uri, monkeypatch):
+    service = service_with_store(db_uri)
+    service.report_account(
+        OWNER,
+        "acc-deleg",
+        usage_report(account_product="codex", observed_at=NOW),
+        now=NOW,
+    )
+    calls: list[dict[str, object]] = []
+    original = service.overview
+
+    def spy_overview(owner: str, **kwargs: object):
+        calls.append({"owner": owner, **kwargs})
+        return original(owner, **kwargs)
+
+    monkeypatch.setattr(service, "overview", spy_overview)
+    from omnigent.server.session_choice import SessionChoice
+
+    custom_settings = SessionChoice()
+    readings = service.pool_readings(
+        QuotaContext(OWNER, "host-x"), now=NOW, settings=custom_settings
+    )
+    assert "acc-deleg" in readings
+    assert len(calls) == 1
+    assert calls[0]["owner"] == OWNER
+    assert calls[0]["host_id"] == "host-x"
+    assert calls[0]["settings"] is not None
+    assert calls[0]["include_marks"] is False

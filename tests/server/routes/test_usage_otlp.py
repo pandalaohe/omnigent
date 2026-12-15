@@ -370,7 +370,8 @@ async def test_retries_after_storage_failure_keep_only_successful_groups(receive
     assert [(row.model, row.input_tokens) for row in rows] == [("model-a", 40), ("model-b", 100)]
 
 
-async def test_account_limit_rejects_new_account_but_accepts_existing(receiver):
+async def test_account_limit_rejects_new_account_but_accepts_existing(receiver, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     app, service, hours = receiver
     from omnigent.usage.contract import UsageReportV2
 

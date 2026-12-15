@@ -3374,7 +3374,8 @@ async def test_admission_receipt_binds_locked_revision_sources_and_legacy(
     assert receipt["legacyChecks"]["limits"]["maxRunning"] == 2
     if mode != "automatic":
         assert receipt["flags"] == [mode]
-    assert choice_record(env.store.get_conversation(data["id"])) == receipt
+    receipt_persisted = {k: v for k, v in receipt.items() if k != "pool_state"}
+    assert choice_record(env.store.get_conversation(data["id"])) == receipt_persisted
 
 
 @pytest.mark.asyncio
@@ -7938,3 +7939,987 @@ async def test_drain_lock_continuing_after_host_load_hold_refreshes_lock_on_rele
         route=f'["{HOST}", "{codex["id"]}", "krill"]',
     )
     assert env.prefs.session_choice_snapshot(owner).locks == {}
+
+
+def test_pool_admission_blocks_match_policy_pool_product_model_and_resolved_reading_id() -> None:
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        SessionChoice,
+        evaluate_candidate_link,
+    )
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
+
+    now = 1_800_000_000.0
+    settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [
+                            {
+                                "name": "Primary",
+                                "links": [
+                                    {"agent": "cx", "meter": "krill", "model": "gpt-6.2-sol"}
+                                ],
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    work_type = settings.work_types[0]
+    link = settings.hosts[HOST]["work"][0][0].links[0]
+    readings = {
+        "krill": UsageAccountView(
+            id="codex-router-tmb",
+            kind="account",
+            display_name="Codex Router",
+            state="ok",
+            freshness="fresh",
+            read_at=now - 5,
+            windows=[
+                UsageWindowView(
+                    id="5h",
+                    kind="session",
+                    state="ok",
+                    percent_used=10.0,
+                    percent_remaining=90.0,
+                    window_minutes=300,
+                    resets_at=now + 3600,
+                )
+            ],
+        )
+    }
+
+    for blocked_key in ("krill", "codex-router-tmb", "codex:gpt-6.2-sol"):
+        request = ChoiceRequest(
+            owner=RESERVED_USER_LOCAL,
+            host=HOST,
+            products={"cx": "codex"},
+            pool_admission_blocks={blocked_key: now + 300},
+            pool_admission_retry_at={blocked_key: now + 600},
+        )
+        skipped, skipped_pool, _, _ = evaluate_candidate_link(
+            settings,
+            work_type,
+            link,
+            request,
+            readings,
+            {},
+            {},
+            {},
+            now,
+        )
+        assert skipped is not None, f"expected admission skip for key={blocked_key}"
+        assert skipped.why == "pool_unavailable"
+        assert skipped_pool == "krill"
+        assert skipped.clears_at == pytest.approx(now + 600)
+
+
+@pytest.mark.asyncio
+async def test_create_200_and_409_include_all_candidate_pool_state_and_skipped_lines(choice_env):
+    from omnigent.usage.contract import UsageReport
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    ag_one = await create_test_agent(
+        env.client,
+        name="p-one",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    ag_two = await create_test_agent(
+        env.client,
+        name="p-two",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+        include_llm=False,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "claude",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 95.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work", "ifFull": "ask"}],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [{"links": [{"agent": ag_one["id"], "meter": "codex"}]}],
+                    [{"links": [{"agent": ag_two["id"], "meter": "claude"}]}],
+                ]
+            }
+        },
+        "limitRules": [
+            {
+                "id": "r-cx",
+                "agent": ag_one["id"],
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 10},
+            },
+            {
+                "id": "r-cl",
+                "agent": ag_two["id"],
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 10},
+            },
+        ],
+    }
+    env.prefs.replace_session_choice(owner, settings, env.prefs.session_choice(owner)["revision"])
+    res_ok = await create(env, require_work_type=True, title="ok-child")
+    assert res_ok.status_code == 201, res_ok.text
+    pool_state = res_ok.json()["session_choice"]["pool_state"]
+    assert {entry["pool"] for entry in pool_state} == {"codex", "claude"}
+
+    # Now put codex into stop line -> 409 carries all candidate pool_state + skipped[].lines.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now + 1,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 95.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now + 1,
+    )
+    res_409 = await create(env, require_work_type=True, title="blocked-child")
+    assert res_409.status_code == 409, res_409.text
+    detail = res_409.json()["detail"]
+    assert {entry["pool"] for entry in detail["pool_state"]} == {"codex", "claude"}
+    assert all(entry["admission"] == "stop" for entry in detail["pool_state"])
+    assert all(
+        "lines" in skipped_item and skipped_item["lines"] for skipped_item in detail["skipped"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_choice_revision_persists_in_label_and_flags_stale_children_on_table_change(
+    choice_env,
+):
+    from omnigent.runner.tool_dispatch import _child_rows_to_entries
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    rev1 = env.prefs.session_choice(owner)["revision"]
+    res_old = await create(env, title="worker-old")
+    assert res_old.status_code == 201, res_old.text
+    old_id = res_old.json()["id"]
+    old_conv = env.store.get_conversation(old_id)
+    assert choice_record(old_conv)["choice_revision"] == rev1
+    assert old_conv.labels[CHOICE_LABEL]
+
+    # Swap agent tiers in SessionChoice -> rev2; running worker-old stays untouched.
+    new_settings = json.loads(json.dumps(env.settings))
+    new_settings["hosts"][HOST]["work"] = [
+        [new_settings["hosts"][HOST]["work"][1][0]],
+    ]
+    rev2_saved = env.prefs.replace_session_choice(owner, new_settings, rev1)
+    rev2 = rev2_saved["revision"]
+    assert rev2 != rev1
+
+    res_new = await create(env, title="worker-new")
+    assert res_new.status_code == 201, res_new.text
+    new_id = res_new.json()["id"]
+    assert res_new.json()["agent_id"] == env.agents[1]["id"]
+    assert choice_record(env.store.get_conversation(old_id))["agent"] == env.agents[0]["id"]
+    assert choice_record(env.store.get_conversation(new_id))["choice_revision"] == rev2
+
+    children_resp = await env.client.get(f"/v1/sessions/{env.parent.id}/child_sessions")
+    assert children_resp.status_code == 200, children_resp.text
+    rows = children_resp.json()["data"]
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[old_id]["choice_revision"] == rev1
+    assert by_id[old_id]["stale_choice_revision"] is True
+    assert by_id[new_id]["choice_revision"] == rev2
+    assert by_id[new_id]["stale_choice_revision"] is False
+
+    tool_entries = {e["conversation_id"]: e for e in _child_rows_to_entries(rows)}
+    assert tool_entries[old_id]["choice_revision"] == rev1
+    assert tool_entries[old_id]["stale_choice_revision"] is True
+    assert tool_entries[new_id]["choice_revision"] == rev2
+    assert tool_entries[new_id]["stale_choice_revision"] is False
+
+
+@pytest.mark.asyncio
+async def test_g10_cxrouter_route_claim_switches_from_outer_krill_and_keeps_queued_bound_pool(
+    choice_env, monkeypatch
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.usage.contract import UsageReportV2
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    codex = await create_test_agent(
+        env.client,
+        name="g10-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["schemaVersion"] = 2
+    env.settings["limitRules"] = []
+    env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
+    env.settings["limits"] = {
+        "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0, "stopPct": 4.0}},
+    }
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "meter": "krill"}
+    env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("cxrouter", ("cxrouter", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+    # krill at 1% (below 4% stop), codex-pro healthy 68%.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "krill",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "card",
+                        "kind": "other",
+                        "percent_used": 99.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 32.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    # Publish active codex-router RouteClaim combining [codex-pro, krill] with pick=codex-pro.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "krill"}],
+                    "pick": "codex-pro",
+                },
+                "route": {
+                    "product": "codex",
+                    "host_id": HOST,
+                    "model_prefixes": ["cxrouter"],
+                },
+            }
+        ),
+        now=now,
+    )
+    res_claimed = await create(env, title="g10-claimed")
+    assert res_claimed.status_code == 201, res_claimed.text
+    sc = res_claimed.json()["session_choice"]
+    assert sc["outcome"] == "pick"
+    assert sc["pool"] == "krill"
+    assert "poolLabel" not in sc
+
+    # Expire RouteClaim -> falls back cleanly to QTA-011 / krill stop line.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 10,
+                "source": "cx-router",
+                "route": None,
+                "account_group": None,
+            }
+        ),
+        now=now + 10,
+    )
+    env.settings["workTypes"][0]["ifFull"] = "ask"
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    res_fallback = await create(env, title="g10-fallback-stop")
+    assert res_fallback.status_code == 409, res_fallback.text
+    assert res_fallback.json()["detail"]["skipped"][0]["why"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_recovery(
+    choice_env, monkeypatch
+):
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        Link,
+        _readings_for_candidate,
+        state_for,
+    )
+    from omnigent.server.session_choice_runtime import with_resolved_quotas
+    from omnigent.usage.contract import UsageReportV2
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+
+    # 1. Receipt visibility: pool_state returns on POST create response but never persists to
+    #    conversation label or LEVEL_READ session snapshot.
+    res = await create(env, title="visibility-check")
+    assert res.status_code == 201, res.text
+    created = res.json()
+    assert isinstance(created["session_choice"].get("pool_state"), list)
+    conv = env.store.get_conversation(created["id"])
+    assert conv is not None
+    stored_label = choice_record(conv)
+    assert stored_label is not None and "pool_state" not in stored_label
+
+    snap_res = await env.client.get(f"/v1/sessions/{created['id']}")
+    assert snap_res.status_code == 200
+    snap_sc = snap_res.json().get("session_choice") or {}
+    assert "pool_state" not in snap_sc
+
+    # Non-owner session_choice label & LEVEL_READ snapshot parity check.
+    from omnigent.server.auth import LEVEL_READ
+
+    collab_user = "collaborator@example.test"
+    perms = getattr(env.app.state, "permission_store", None)
+    if perms is not None:
+        perms.ensure_user(collab_user)
+        perms.grant(collab_user, created["id"], LEVEL_READ)
+    collab_snap = await env.client.get(
+        f"/v1/sessions/{created['id']}",
+        headers={"X-Test-User": collab_user},
+    )
+    if collab_snap.status_code == 200:
+        assert "pool_state" not in (collab_snap.json().get("session_choice") or {})
+
+    # 2. Request scaling + error boundary: 4-link host tier uses 1 settings read in batch resolver
+    #    and degrades cleanly without crashing create when the quota resolver fails.
+    import omnigent.server.agent_quota as aq_mod
+
+    prefs_reads = 0
+    orig_read_settings = aq_mod.read_collab_settings
+
+    def counting_settings(*args, **kwargs):
+        nonlocal prefs_reads
+        prefs_reads += 1
+        return orig_read_settings(*args, **kwargs)
+
+    monkeypatch.setattr(aq_mod, "read_collab_settings", counting_settings)
+    multi_links = (
+        *(
+            Link(agent=agent["id"], model=f"model-{idx}")
+            for idx, agent in enumerate(env.agents[:2])
+        ),
+        Link(agent=env.agents[0]["id"], model="model-extra-a"),
+        Link(agent=env.agents[0]["id"], model="model-extra-b"),
+    )
+    req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={agent["id"]: "codex" for agent in env.agents},
+    )
+    from omnigent.server.session_choice import Row, SessionChoice
+
+    resolved_settings = SessionChoice.model_validate(env.prefs.session_choice(owner)["settings"])
+    patched_tiers = dict(resolved_settings.hosts[HOST])
+    wt_id = next(iter(patched_tiers))
+
+    patched_tiers[wt_id] = ((Row(links=multi_links),),)
+    resolved_settings = resolved_settings.model_copy(
+        update={"hosts": {**resolved_settings.hosts, HOST: patched_tiers}}
+    )
+    prefs_reads = 0
+    _ = with_resolved_quotas(env.app, resolved_settings, req, {}, now, work_type=wt_id)
+    assert prefs_reads <= 1
+
+    def failing_batch(*args, **kwargs):
+        raise RuntimeError("transient quota failure")
+
+    monkeypatch.setattr(env.app.state.agent_quota_service, "resolve_quotas_batch", failing_batch)
+    degraded = with_resolved_quotas(env.app, resolved_settings, req, {}, now, work_type=wt_id)
+    assert degraded is not None
+
+    # 3. Hold recovery requires strictly newer claim (observed_at > hold.observed_at),
+    #    available router pick, and successful durable write; proxied view=None clears native.
+    aq = env.app.state.agent_quota_service
+    aq.report_account(
+        owner,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 100.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    aq.report_account(
+        owner,
+        "codex-backup",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    # Pick points at exhausted codex-pro while backup is usable; claim matches hold observed_at.
+    route_str = json.dumps([HOST, "codex-native", "cxrouter"])
+    state = state_for(env.app)
+    from omnigent.usage.route_holds import RouteHold
+
+    state.route_holds.record(
+        owner,
+        RouteHold(route=route_str, state="limited", observed_at=now, until=now + 600),
+        aq.snapshot_store,
+    )
+    aq.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "codex-backup"}],
+                    "pick": "codex-pro",
+                },
+                "route": {
+                    "product": "codex",
+                    "host_id": HOST,
+                    "model_prefixes": ["cxrouter"],
+                },
+            }
+        ),
+        now=now,
+    )
+    same_ts = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 5,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert same_ts.hold_state == "active"
+
+    # Even with strictly newer timestamp, if durable write fails, hold_state stays active.
+    aq.report_account(
+        owner,
+        "codex-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 20,
+                "fresh_until": now + 3600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "codex-backup"}],
+                    "pick": "codex-backup",
+                },
+                "route": {
+                    "product": "codex",
+                    "host_id": HOST,
+                    "model_prefixes": ["cxrouter"],
+                },
+            }
+        ),
+        now=now + 20,
+    )
+    orig_record = state.route_holds.record
+    monkeypatch.setattr(state.route_holds, "record", lambda *a, **k: False)
+    failed_write = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 25,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert failed_write.hold_state == "active"
+    monkeypatch.setattr(state.route_holds, "record", orig_record)
+    cleared = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 26,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert cleared.hold_state == "cleared"
+
+    # Proxied candidate with QuotaResolution(view=None) drops native reading from scoped pool.
+    from omnigent.usage.contract import QuotaResolution, UsageAccountView
+
+    proxy_link = Link(agent=env.agents[0]["id"], model="cxrouter/gpt-5")
+    proxy_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={proxy_link.agent_id: "codex"},
+        quota_resolutions={(proxy_link.agent_id, proxy_link.model): QuotaResolution()},
+    )
+    native_view = UsageAccountView(
+        id="codex", kind="account", display_name="Codex", state="ok", freshness="fresh"
+    )
+    scoped = _readings_for_candidate(
+        resolved_settings, proxy_link, proxy_req, {"codex": native_view}, "codex"
+    )
+    assert "codex" not in scoped
+
+
+@pytest.mark.asyncio
+async def test_round2_fixes_refusal_visibility_holds_antigravity_and_readiness(
+    choice_env, monkeypatch
+):
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        EffectiveQuotaReadings,
+        Link,
+        SessionChoice,
+        _readings_for_candidate,
+        build_pool_state_summary,
+        cxrouter_pool_candidates,
+        provider_route,
+        state_for,
+    )
+    from omnigent.server.session_choice_runtime import (
+        admit_create,
+        with_resolved_quotas,
+    )
+    from omnigent.usage.contract import QuotaResolution, UsageAccountView, UsageReportV2
+    from omnigent.usage.route_holds import RouteHold
+    from omnigent.usage.routes import HarnessRoutes, read_harness_routes
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+
+    # 1. Item 1: 409 refusal omits pool_state for collaborator user_id, keeps it for owner.
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+
+    env.settings["limits"]["pool-0"] = {
+        "reserve": {"mode": "total", "window": "7d", "stopPct": 10}
+    }
+    env.settings["limits"]["pool-1"] = {
+        "reserve": {"mode": "total", "window": "7d", "stopPct": 10}
+    }
+    env.settings["workTypes"][0]["ifFull"] = "ask"
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    for pid in ("pool-0", "pool-1"):
+        env.app.state.agent_quota_service.report_account(
+            owner,
+            pid,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": now,
+                    "source": "codex",
+                    "product": "codex",
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "kind": "weekly",
+                            "percent_used": 95.0,
+                            "window_minutes": 10080,
+                            "resets_at": now + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=now,
+        )
+    perms = env.app.state.permission_store
+    if perms is not None:
+        from omnigent.server.auth import LEVEL_READ
+
+        perms.ensure_user("collab@example.test")
+        perms.grant("collab@example.test", env.parent.id, LEVEL_READ)
+    create_body = ProjectSessionCreateRequest(parent_session_id=env.parent.id, work_type="work")
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as owner_exc:
+        async with admit_create(env.app, create_body, env.parent, owner):
+            pass
+    assert isinstance(owner_exc.value.detail, dict)
+    assert isinstance(owner_exc.value.detail.get("pool_state"), list)
+
+    with pytest.raises(HTTPException) as collab_exc:
+        async with admit_create(env.app, create_body, env.parent, "collab@example.test"):
+            pass
+    assert isinstance(collab_exc.value.detail, dict)
+    assert "pool_state" not in collab_exc.value.detail
+
+    # 2. Item 2: matched RouteClaim keeps configured candidate instead of live relay fallback.
+    link = Link(agent=env.agents[0]["id"], model="cxrouter/gpt-5", meter="pool-0")
+    s_live = resolved_settings = SessionChoice.model_validate(env.settings)
+    s_live = s_live.model_copy(
+        update={"codex_route_pools": {"cxrouter": "pool-0", "live-r": "pool-1"}}
+    )
+    from omnigent.host.cxrouter_live_route import LiveRoute
+
+    req_claim = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        harnesses={link.agent_id: "codex-native"},
+        codex_relay_route=LiveRoute("live-r", ("live-r",), now),
+        quota_resolutions={
+            (link.agent_id, link.model): QuotaResolution(
+                view=UsageAccountView(
+                    id="codex-router",
+                    kind="account",
+                    display_name="Router",
+                    state="ok",
+                    freshness="fresh",
+                ),
+                matched_claim=True,
+                claim_source="router",
+            )
+        },
+    )
+    assert cxrouter_pool_candidates(s_live, link, req_claim) == (("pool-0", "pool-0"),)
+
+    # 3. Item 3: QuotaResolution(view=None) strips raw reading BEFORE route hold overlay.
+    state = state_for(env.app)
+
+    route_str = provider_route(HOST, link.agent_id, link.model, product="codex")
+    aq = env.app.state.agent_quota_service
+    state.route_holds.record(
+        owner,
+        RouteHold(route=route_str, state="stopped", observed_at=now, until=now + 600),
+        aq.snapshot_store,
+    )
+    eff = EffectiveQuotaReadings(
+        {
+            "codex": UsageAccountView(
+                id="codex", kind="account", display_name="Codex", state="ok", freshness="fresh"
+            )
+        },
+        state,
+        owner,
+        now,
+    )
+    req_empty = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        quota_resolutions={(link.agent_id, link.model): QuotaResolution()},
+    )
+    scoped_hold = _readings_for_candidate(resolved_settings, link, req_empty, eff, "codex")
+    assert "codex" in scoped_hold and scoped_hold["codex"].state == "stopped"
+
+    # 4. Item 6 + 11: Official Antigravity launcher route + candidate_period group filtering.
+    from pathlib import Path
+
+    from omnigent.host.frames import AntigravityQuotaWindow, AntigravityUsageBuckets
+
+    assert read_harness_routes("antigravity", Path("/opt/work/ag")) == HarnessRoutes(launcher=True)
+    ag_id = env.agents[1]["id"]
+    ag_settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {HOST: {"work": [[{"links": [{"agent": ag_id, "model": "gemini-3-pro"}]}]]}},
+        }
+    )
+    aq.note_antigravity_usage(
+        owner,
+        HOST,
+        AntigravityUsageBuckets.model_validate(
+            {
+                "gemini": {"5h": AntigravityQuotaWindow(percent_used=20.0, resets_at=now + 3600)},
+                "claude-gpt": {},
+            }
+        ),
+    )
+    ag_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={ag_id: "antigravity"},
+        harnesses={ag_id: "antigravity"},
+        host_routes={"antigravity": HarnessRoutes(launcher=True)},
+    )
+    ag_resolved = with_resolved_quotas(env.app, ag_settings, ag_req, {}, now, work_type="work")
+    ag_res = ag_resolved.quota_resolutions.get((ag_id, "gemini-3-pro"))
+    assert ag_res is not None and ag_res.view is not None
+    ag_scoped = _readings_for_candidate(
+        ag_settings,
+        Link(agent=ag_id, model="gemini-3-pro"),
+        ag_resolved,
+        {},
+        "antigravity:gemini-3-pro",
+    )
+    assert "antigravity:gemini-3-pro" in ag_scoped
+    ag_meter_link = Link(agent=ag_id, model="gemini-3-pro", meter="gemini")
+    ag_meter_req = (
+        ag_resolved.model_copy(
+            update={
+                "quota_resolutions": {(ag_id, "gemini-3-pro"): ag_res},
+            }
+        )
+        if hasattr(ag_resolved, "model_copy")
+        else ChoiceRequest(
+            owner=owner,
+            host=HOST,
+            products={ag_id: "antigravity"},
+            harnesses={ag_id: "antigravity"},
+            quota_resolutions={(ag_id, "gemini-3-pro"): ag_res},
+        )
+    )
+    assert "gemini" in _readings_for_candidate(
+        ag_settings, ag_meter_link, ag_meter_req, {}, "gemini"
+    )
+
+    # Item 11: candidate_period flows through with_resolved_quotas to group evaluation.
+    aq.report_account(
+        owner,
+        "period-mem",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 10.0,
+                        "window_minutes": 300,
+                        "resets_at": now + 3000,
+                    },
+                    {
+                        "id": "7d-spark",
+                        "kind": "weekly_model",
+                        "models": ["spark"],
+                        "percent_used": 100.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    },
+                ],
+            }
+        ),
+        now=now,
+    )
+    aq.report_account(
+        owner,
+        "period-grp",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "product": "codex",
+                "account_group": {
+                    "members": [{"account_id": "period-mem"}],
+                    "bucket": "period-grp",
+                },
+            }
+        ),
+        now=now,
+    )
+    period_settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {"agent": link.agent_id, "model": "m1", "meter": "period-grp"}
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    period_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        quota_periods={(link.agent_id, None): "7d-spark"},
+    )
+    p_resolved = with_resolved_quotas(
+        env.app, period_settings, period_req, {}, now, work_type="work"
+    )
+    p_res = p_resolved.quota_resolutions.get((link.agent_id, "m1"))
+    assert p_res is not None and p_res.view is not None and p_res.view.state == "exhausted"
+
+    # 5. Item 12: unready host overcome by managed model still enforces exclusion.
+    from omnigent.models.model_reference import ModelResolution
+
+    unready_settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": link.agent_id,
+                                        "model": "mapped-m",
+                                        "meter": "pool-0",
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    unready_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        routing_host_unready=frozenset({link.agent_id}),
+        managed_models={link.agent_id: frozenset({"mapped-m"})},
+        link_exclusions={link.agent_id: now + 300},
+    )
+    object.__setattr__(
+        unready_settings.hosts[HOST]["work"][0][0].links[0],
+        "_model_resolution",
+        ModelResolution(saved="mapped-m", model="mapped-m", row_id="mapped-m", outcome="mapped"),
+    )
+    entries = build_pool_state_summary(unready_settings, unready_req, {}, {}, {}, {}, now=now)
+    assert entries and entries[0].admission == "unavailable" and entries[0].clears_at == now + 300

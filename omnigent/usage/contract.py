@@ -37,6 +37,7 @@ _MemberId = Annotated[
 ]
 _EndpointId = Annotated[str, Field(pattern=r"^ep-[0-9a-f]{12}$")]
 _NonEmptyText = Annotated[str, Field(min_length=1, max_length=128)]
+_ModelPrefix = Annotated[str, Field(min_length=1, max_length=64)]
 _Number = Annotated[StrictFloat | StrictInt, Field(allow_inf_nan=False)]
 
 
@@ -56,6 +57,7 @@ class UsageWindow(BaseModel):
     limit_value: Annotated[_Number, Field(ge=0)] | None = None
     unit: str | None = Field(default=None, max_length=24)
     note: str | None = Field(default=None, max_length=64)
+    models: Annotated[list[_ModelPrefix], Field(max_length=32)] | None = None
 
     @model_validator(mode="after")
     def has_measurement(self) -> UsageWindow:
@@ -283,7 +285,7 @@ class _ReportFields(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     observed_at: Annotated[_Number, Field(gt=0)]
-    status: Literal["available", "unavailable"] = "available"
+    status: Literal["available", "unavailable", "archived"] = "available"
     fresh_until: Annotated[_Number, Field(gt=0)] | None = None
     polling_seconds: Annotated[StrictInt, Field(gt=0, le=86400)] | None = None
     pinned_window: _Id | None = None
@@ -360,6 +362,28 @@ class GroupMember(BaseModel):
         return self
 
 
+class PoolScope(BaseModel):
+    """Pool host-visibility scope: 'shared' across hosts or 'exclusive' to one host_id."""
+
+    model_config = ConfigDict(
+        extra="ignore",
+        frozen=True,
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    mode: Literal["shared", "exclusive"]
+    host_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_host_scope(self) -> PoolScope:
+        if self.mode == "exclusive" and not self.host_id:
+            raise ValueError("exclusive pool scope requires host_id")
+        if self.mode == "shared" and self.host_id is not None:
+            raise ValueError("shared pool scope must omit host_id")
+        return self
+
+
 class AccountGroupSection(BaseModel):
     """Optional report-v2 section declaring a router-managed account group."""
 
@@ -368,6 +392,13 @@ class AccountGroupSection(BaseModel):
     bucket: _Id | None = None
     members: Annotated[list[GroupMember], Field(min_length=1, max_length=16)]
     pick: _MemberId | None = None
+    hosts: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
+    ] = Field(default_factory=list)
+    host_picks: dict[Annotated[str, Field(min_length=1, max_length=128)], _MemberId] = Field(
+        default_factory=dict
+    )
+    scope: PoolScope | None = None
 
     @model_validator(mode="after")
     def validate_group(self) -> AccountGroupSection:
@@ -376,6 +407,13 @@ class AccountGroupSection(BaseModel):
             raise ValueError("duplicate member ids")
         if self.pick is not None and self.pick not in member_ids:
             raise ValueError("pick must name a listed member")
+        if len(set(self.hosts)) != len(self.hosts):
+            self.hosts = list(dict.fromkeys(self.hosts))
+        for host_name, pick_id in self.host_picks.items():
+            if pick_id not in member_ids:
+                raise ValueError("host_picks must name listed members")
+            if self.hosts and host_name not in self.hosts:
+                raise ValueError("host_picks keys must be listed in hosts")
         return self
 
 
@@ -386,6 +424,9 @@ class RouteClaim(BaseModel):
 
     product: str = Field(min_length=1, max_length=64)
     host_id: str | None = Field(default=None, min_length=1, max_length=128)
+    host_ids: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
+    ] = Field(default_factory=list)
     endpoint: _EndpointId | None = None
     model_prefixes: Annotated[list[_NonEmptyText], Field(max_length=32)] = Field(
         default_factory=list
@@ -399,8 +440,10 @@ class RouteClaim(BaseModel):
 
     @model_validator(mode="after")
     def validate_claim(self) -> RouteClaim:
-        if self.launcher and self.host_id is None:
-            raise ValueError("launcher route claim requires host_id")
+        if len(set(self.host_ids)) != len(self.host_ids):
+            self.host_ids = list(dict.fromkeys(self.host_ids))
+        if self.launcher and self.host_id is None and not self.host_ids:
+            raise ValueError("launcher route claim requires host_id or host_ids")
         if len(set(self.model_prefixes)) != len(self.model_prefixes):
             self.model_prefixes = list(dict.fromkeys(self.model_prefixes))
         return self
@@ -409,14 +452,23 @@ class RouteClaim(BaseModel):
 POOL_ADMISSION_MAX_AGE_SECONDS = 900
 POOL_ADMISSION_CLOCK_SKEW_SECONDS = 300
 
+_PoolKey = Annotated[
+    str,
+    Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"),
+]
+_AdmissionReason = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$"),
+]
+
 
 class PoolAdmissionObservation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, alias_generator=to_camel)
 
     host: Annotated[str, Field(min_length=1, max_length=128)]
-    pool: Literal["gemini", "claude-gpt", "gemini-hds", "claude-gpt-hds"]
+    pool: _PoolKey
     admission: Literal["unavailable", "ready"]
-    reason: Literal["agrouter-exhausted"] | None = None
+    reason: _AdmissionReason | None = None
     observed_at: AwareDatetime
     valid_until: AwareDatetime
     retry_at: AwareDatetime | None
@@ -455,6 +507,7 @@ class UsageReportV2(_ReportFields):
     activity: Annotated[list[ActivityEntryV2] | None, Field(max_length=500)] = None
     source_type: Literal["subscription", "metered", "relay", "manual", "other"] | None = None
     source: str | None = Field(default=None, max_length=64)
+    parent_account_id: _Id | None = None
     # Optional: an older reporter omits it, which never erases a stored relation.
     pool_relation: PoolRelationClaim | None = None
     account_group: AccountGroupSection | None = None
@@ -473,6 +526,7 @@ class UsageReportV2(_ReportFields):
                 "balances",
                 "activity",
                 "pinned_window",
+                "parent_account_id",
                 "pool_relation",
                 "account_group",
                 "route",
@@ -481,6 +535,12 @@ class UsageReportV2(_ReportFields):
             or (rejection.last_valid_at is not None and rejection.last_valid_at > self.observed_at)
         ):
             raise ValueError("a quota source rejection must be a status-only report")
+        if (
+            self.parent_account_id is not None
+            and self.pool_relation is not None
+            and self.parent_account_id != self.pool_relation.parent_account_id
+        ):
+            raise ValueError("parent_account_id must match pool_relation.parent_account_id")
         for section in (self.windows, self.balances):
             ids = [item.id for item in section]
             if len(ids) != len(set(ids)):
@@ -527,6 +587,7 @@ class UsageWindowView(BaseModel):
     limit_value: float | None = None
     unit: str | None = None
     note: str | None = None
+    models: list[str] | None = None
     past_reset: bool = False
     _read_at: float | None = PrivateAttr(default=None)
     _is_fresh: bool | None = PrivateAttr(default=None)
@@ -612,11 +673,13 @@ class UsageAccountView(BaseModel):
     source_type: str | None = None
     source: str | None = None
     source_at: float | None = None
+    source_host: str | None = None
     group: GroupView | None = None
     member_of: list[str] = Field(default_factory=list)
     route: RouteView | None = None
     _retained_windows: dict[str, tuple[UsageWindowView, float]] = PrivateAttr(default_factory=dict)
     _pool_observations: tuple[bool, float | None] | None = PrivateAttr(default=None)
+    _pool_scope: PoolScope | None = PrivateAttr(default=None)
 
 
 UsageAttentionReason = Literal["over_90", "over_70", "fast_pace", "stale_report", "rejected"]
@@ -1099,3 +1162,12 @@ class UsageRequestIngestResult(BaseModel):
     unchanged: int = 0
     hours: int = 0
     rejected: list[UsageRequestRejectedItem] = Field(default_factory=list)
+
+
+class QuotaResolution(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    view: UsageAccountView | None = None
+    matched_claim: bool = False
+    claim_source: Literal["router", "user", "import", "account", "native"] | None = None
+    hold_state: Literal["active", "cleared", "none"] = "none"

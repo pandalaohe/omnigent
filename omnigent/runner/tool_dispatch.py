@@ -458,7 +458,7 @@ _KNOWN_CHOICE_409_CODES = frozenset(
 _F1_LEGACY_PASSTHROUGH_CHOICE_409_CODES = frozenset(
     {"agent_stopped", "agent_reserved", "agent_excluded"}
 )
-_CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile"})
+_CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile", "summary_only"})
 
 
 def _optional_receipt_fields(data: Mapping[str, object]) -> dict[str, object]:
@@ -10470,6 +10470,11 @@ async def _execute_session_choice_tool(
                         if not isinstance(value, str) or not value.strip():
                             raise ValueError(f"{key} must be a non-empty string")
                         query[key] = value.strip()
+                if "summary_only" in args:
+                    summary_only = args["summary_only"]
+                    if not isinstance(summary_only, bool):
+                        raise ValueError("summary_only must be a boolean")
+                    query["summary_only"] = "true" if summary_only else "false"
                 if not query:
                     response = await server_client.get(url, timeout=60.0)
                 else:
@@ -14370,7 +14375,7 @@ async def _collect_sub_agents(
     server_client: httpx.AsyncClient,
     *,
     diagnostics: dict[str, str] | None = None,
-) -> list[dict[str, str | None]]:
+) -> list[dict[str, object]]:
     """
     Collect the caller's named-sub-agent view via ``GET .../child_sessions``.
 
@@ -14694,7 +14699,7 @@ def _session_row_in_scope(row: _JsonObject, viewer_id: str | None, visibility: s
 
 def _child_rows_to_entries(
     rows: list[_JsonObject],
-) -> list[dict[str, str | None]]:
+) -> list[dict[str, object]]:
     """
     Map ``child_sessions`` rows to ``sys_session_list`` entries.
 
@@ -14707,19 +14712,24 @@ def _child_rows_to_entries(
     :param rows: ``data`` rows from ``GET .../child_sessions``.
     :returns: ``[{"agent", "title", "conversation_id"}, ...]``.
     """
-    entries: list[dict[str, str | None]] = []
+    entries: list[dict[str, object]] = []
     for row in rows:
         title = _optional_string(row.get("title"))
         labels = _string_mapping(row.get("labels"))
         if not title or is_session_closed(labels, title):
             continue
-        entries.append(
-            {
-                "agent": _optional_string(row.get("tool")),
-                "title": _optional_string(row.get("session_name")) if ":" in title else title,
-                "conversation_id": _optional_string(row.get("id")),
-            }
-        )
+        entry: dict[str, object] = {
+            "agent": _optional_string(row.get("tool")),
+            "title": _optional_string(row.get("session_name")) if ":" in title else title,
+            "conversation_id": _optional_string(row.get("id")),
+        }
+        choice_revision = _optional_string(row.get("choice_revision"))
+        if choice_revision is not None:
+            entry["choice_revision"] = choice_revision
+            entry["stale_choice_revision"] = bool(row.get("stale_choice_revision"))
+        elif row.get("stale_choice_revision") is True:
+            entry["stale_choice_revision"] = True
+        entries.append(entry)
     return entries
 
 

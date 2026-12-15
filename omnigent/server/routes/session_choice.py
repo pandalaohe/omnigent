@@ -553,6 +553,7 @@ def create_session_choice_router(
         project: str | None = None,
         profile: str | None = None,
         caller_id: str | None = None,
+        summary_only: bool = False,
     ) -> dict[str, Any]:
         for key, value in (
             ("target_host", target_host),
@@ -594,6 +595,7 @@ def create_session_choice_router(
             profile=profile.strip() if profile is not None else None,
             caller_id=caller_id.strip() if caller_id and caller_id.strip() else None,
             enforce_host_owner=auth_provider is not None,
+            summary_only=summary_only,
         )
 
     @router.put("/me/session-choice", dependencies=[Depends(require_json_content_type)])

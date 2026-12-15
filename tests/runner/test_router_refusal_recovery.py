@@ -76,6 +76,54 @@ def test_pool_admission_observation_allows_omitted_reason() -> None:
     assert obs.reason is None
 
 
+def test_pool_admission_observation_accepts_generic_pool_keys_and_bounded_reasons() -> None:
+    from pydantic import ValidationError
+
+    now = datetime(2026, 12, 13, 9, 0, tzinfo=UTC)
+    for pool_key, reason in (
+        ("kimi-code", "rate_limit"),
+        ("codex-router-tmb", "agrouter-exhausted"),
+        ("claude:claude-sonnet", "upstream_429"),
+    ):
+        obs = PoolAdmissionObservation.model_validate(
+            {
+                "host": "host-a",
+                "pool": pool_key,
+                "admission": "unavailable",
+                "reason": reason,
+                "observedAt": now.isoformat(),
+                "validUntil": (now + timedelta(minutes=10)).isoformat(),
+                "retryAt": None,
+            }
+        )
+        assert obs.pool == pool_key
+        assert obs.reason == reason
+
+    with pytest.raises(ValidationError):
+        PoolAdmissionObservation.model_validate(
+            {
+                "host": "host-a",
+                "pool": "bad pool!",
+                "admission": "ready",
+                "observedAt": now.isoformat(),
+                "validUntil": (now + timedelta(minutes=10)).isoformat(),
+                "retryAt": None,
+            }
+        )
+    with pytest.raises(ValidationError):
+        PoolAdmissionObservation.model_validate(
+            {
+                "host": "host-a",
+                "pool": "kimi-code",
+                "admission": "unavailable",
+                "reason": "bad reason!",
+                "observedAt": now.isoformat(),
+                "validUntil": (now + timedelta(minutes=10)).isoformat(),
+                "retryAt": None,
+            }
+        )
+
+
 @pytest.mark.parametrize("code", ["native_turn_error", "codex_turn_error", "executor_error"])
 def test_kit_agrouter_refusal_message_classifies_and_formats_recovery(code: str) -> None:
     clears_epoch = 1797392803.0  # 2026-12-16T03:46:43Z

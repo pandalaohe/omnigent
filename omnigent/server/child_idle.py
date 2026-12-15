@@ -1692,6 +1692,28 @@ class ChildIdleSweeper:
             )
         except Exception:  # noqa: BLE001 — roster reachability is unknown on lookup failure
             liveness = {}
+        from omnigent.server.session_choice_runtime import choice_revision_for
+
+        prefs_store = getattr(self._app.state, "user_preferences_store", None)
+        owner_id = await asyncio.to_thread(
+            collab_owner_for, parent, self._store, self._permissions
+        )
+        current_choice_rev: str | None = None
+        if prefs_store is not None and hasattr(prefs_store, "session_choice_snapshot"):
+            with suppress(Exception):
+                current_choice_rev = prefs_store.session_choice_snapshot(owner_id).revision
+
+        def _rev_fields(conv: Conversation) -> dict[str, Any]:
+            rev = choice_revision_for(conv)
+            if rev is None:
+                return {}
+            return {
+                "choice_revision": rev,
+                "stale_choice_revision": bool(
+                    current_choice_rev is not None and rev != current_choice_rev
+                ),
+            }
+
         inherited_placement = await asyncio.to_thread(_inherited_placement, self._store, parent_id)
         for child, state in current:
             agent, _harness = _child_summary_identity(child, None, {})
@@ -1714,6 +1736,7 @@ class ChildIdleSweeper:
                     and child.id in liveness
                     and liveness[child.id].runner_online is True,
                     "last_assistant_reply_tail": tail,
+                    **_rev_fields(child),
                 },
                 ensure_ascii=False,
             )
@@ -1773,6 +1796,7 @@ class ChildIdleSweeper:
                     "minutes_since_activity": max(0, now - fresh.updated_at) // 60,
                     "waiting_on_user": waiting_on_user(fresh),
                     "runner_online": live.runner_online if live else None,
+                    **_rev_fields(fresh),
                 }
                 spec = decode_wait_spec(fresh.labels)
                 if spec is not None:
@@ -1898,6 +1922,126 @@ class ChildIdleSweeper:
             prefs_store = getattr(state_obj, "user_preferences_store", None)
             workspace_id = current_workspace_id()
 
+            async def _checkin_pools_lines(hosts: set[str]) -> list[str]:
+                if not hosts:
+                    return []
+                prefs = getattr(self._app.state, "user_preferences_store", None)
+                quota_service = getattr(self._app.state, "agent_quota_service", None)
+                if prefs is None and quota_service is None:
+                    return []
+                try:
+                    from omnigent.server.session_choice import (
+                        ChoiceRequest,
+                        SessionChoice,
+                        build_pool_state_summary,
+                        format_pools_line,
+                        peek_state_for,
+                    )
+                    from omnigent.server.session_choice_runtime import (
+                        choice_settings_snapshot,
+                        context_request,
+                        inputs,
+                        with_resolved_quotas,
+                    )
+
+                    owner = await asyncio.to_thread(
+                        collab_owner_for, parent, self._store, self._permissions
+                    )
+                    snapshot = None
+                    if prefs is not None:
+                        settings, snapshot = await asyncio.to_thread(
+                            choice_settings_snapshot, self._app, owner
+                        )
+                    else:
+                        settings = SessionChoice()
+                    state = peek_state_for(self._app)
+                    host_store = getattr(self._app.state, "host_store", None)
+                    has_agent_store = getattr(self._app.state, "agent_store", None) is not None
+                    result_lines: list[str] = []
+                    for host_id in sorted(hosts):
+                        host_row = (
+                            await asyncio.to_thread(host_store.get_host, host_id)
+                            if host_store is not None
+                            else None
+                        )
+                        host_label = getattr(host_row, "name", None) or host_id
+                        if has_agent_store:
+                            choice_request = await context_request(
+                                self._app,
+                                owner,
+                                host_id,
+                                settings,
+                                parent,
+                                user_id=owner,
+                                preview=True,
+                                block_host=host_id,
+                                use_block_host=True,
+                                independent=False,
+                                refresh_catalogs=False,
+                                prune_exclusions=False,
+                            )
+                        else:
+                            choice_request = ChoiceRequest(owner=owner, host=host_id)
+                        readings, running, floors = await asyncio.to_thread(
+                            inputs, self._app, settings, choice_request, now
+                        )
+                        choice_request = await asyncio.to_thread(
+                            with_resolved_quotas,
+                            self._app,
+                            settings,
+                            choice_request,
+                            floors,
+                            now,
+                        )
+                        cooldowns = (
+                            state.cooldowns_for(
+                                owner,
+                                now,
+                                host=host_id,
+                                groups=choice_request.provider_groups,
+                            )
+                            if state is not None
+                            else {}
+                        )
+                        entries = build_pool_state_summary(
+                            settings,
+                            choice_request,
+                            readings,
+                            running,
+                            floors,
+                            cooldowns,
+                            now=now,
+                            drain_locks=getattr(snapshot, "locks", {}) if snapshot else {},
+                            settings_revision=(
+                                getattr(snapshot, "revision", "") if snapshot else ""
+                            ),
+                            pool_admissions=(
+                                state.pool_admission.active(owner, now, host=host_id)
+                                if state is not None
+                                else ()
+                            ),
+                            route_holds=(
+                                state.route_holds.active_for(owner, now)
+                                if state is not None
+                                else ()
+                            ),
+                        )
+                        stale_on_host = [
+                            title_without_closed_marker(child.title) or child.id
+                            for child in children
+                            if _effective_placement(child, inherited_placement).host_id == host_id
+                            and (child_rev := choice_revision_for(child)) is not None
+                            and current_choice_rev is not None
+                            and child_rev != current_choice_rev
+                        ]
+                        line = format_pools_line(host_label, entries, stale_children=stale_on_host)
+                        if line:
+                            result_lines.append(line)
+                    return result_lines
+                except Exception:
+                    _logger.warning("Child check-in pool summary unavailable", exc_info=True)
+                    return []
+
             async def _render_checkin_text(acting_user: str | None) -> str | None:
                 if prefs_store is not None:
                     owner_for_settings = acting_user
@@ -1977,37 +2121,41 @@ class ChildIdleSweeper:
                         for item in followups.values()
                     ],
                 )
-                if hub is None:
-                    return base_text
+                extra_lines: list[str] = []
+                hosts: set[str] = set()
                 try:
                     hosts = await asyncio.to_thread(child_host_ids, self._store, children)
-                    is_admin_owner = (
-                        True
-                        if self._permissions is None
-                        else (
-                            acting_user is not None
-                            and effective_admin(self._permissions.is_admin(acting_user))
+                    if hub is not None:
+                        is_admin_owner = (
+                            True
+                            if self._permissions is None
+                            else (
+                                acting_user is not None
+                                and effective_admin(self._permissions.is_admin(acting_user))
+                            )
                         )
-                    )
-                    server_entries = (
-                        await asyncio.to_thread(hub.server_status_entries, now=now)
-                        if is_admin_owner
-                        else []
-                    )
-                    if not hosts and not server_entries:
-                        return base_text
-                    summary_line = hosts_line(
-                        hub,
-                        workspace_id,
-                        hosts,
-                        now,
-                        include_server=bool(server_entries),
-                        server_entries=server_entries,
-                    )
+                        server_entries = (
+                            await asyncio.to_thread(hub.server_status_entries, now=now)
+                            if is_admin_owner
+                            else []
+                        )
+                        if hosts or server_entries:
+                            summary_line = hosts_line(
+                                hub,
+                                workspace_id,
+                                hosts,
+                                now,
+                                include_server=bool(server_entries),
+                                server_entries=server_entries,
+                            )
+                            if summary_line:
+                                extra_lines.append(summary_line)
                 except Exception:
                     _logger.warning("Child check-in host summary unavailable", exc_info=True)
+                extra_lines.extend(await _checkin_pools_lines(hosts))
+                if not extra_lines:
                     return base_text
-                return f"{base_text}\n{summary_line}"
+                return "\n".join([base_text, *extra_lines])
 
             # Preparation and posting share the reserved delivery deadline.
             remaining = int(reserved_last) - self._clock()
