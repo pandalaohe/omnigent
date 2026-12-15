@@ -578,7 +578,7 @@ def test_task_board_display_switch_and_source_list(
     expect(toggle).to_be_checked()
     page.goto(appearance_url + "/task-board")
     if width < 768:
-        menu = page.get_by_role("button", name="Open navigation", exact=True)
+        menu = page.get_by_role("button", name="Open sidebar", exact=True)
         for close in (lambda: page.keyboard.press("Escape"), page.go_back):
             menu.click()
             expect(page.get_by_test_id("sidebar-scrim")).to_be_visible()

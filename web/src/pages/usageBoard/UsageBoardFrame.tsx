@@ -66,7 +66,10 @@ export function UsageBoardFrame({
   return (
     <PortalContainerContext.Provider value={portalContainer}>
       <div
-        className={cn("usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", theme)}
+        className={cn(
+          "usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto max-md:overflow-x-hidden max-md:overscroll-x-none",
+          theme,
+        )}
         data-theme={themeScope.dataTheme}
         style={themeScope.style}
       >

@@ -469,12 +469,16 @@ def _build_sys_session_send_schema(
                                             "xhigh",
                                             "max",
                                             "ultra",
+                                            "persistent",
                                         ],
                                         "description": (
                                             "Optional reasoning level for the "
                                             "resolved sub-agent harness. Applies "
                                             "only when this send CREATES the "
-                                            "session; unsupported harness/value "
+                                            "session; 'persistent' is allowed "
+                                            "only for codex-native sessions on "
+                                            "models whose Codex catalog lists "
+                                            "it; unsupported harness/value "
                                             "combinations are rejected. Omitted = "
                                             "the harness or model default."
                                         ),
@@ -1373,10 +1377,13 @@ class SysSessionCreateTool(Tool):
                                 "xhigh",
                                 "max",
                                 "ultra",
+                                "persistent",
                             ],
                             "description": (
                                 "Optional reasoning level for the child "
-                                "session, e.g. 'high'. Not valid with "
+                                "session, e.g. 'high'. 'persistent' is allowed "
+                                "only for codex-native sessions on models "
+                                "whose Codex catalog lists it. Not valid with "
                                 "'config_path', and only for harnesses "
                                 "with effort plumbing; omit to use the "
                                 "agent's default."

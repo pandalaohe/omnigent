@@ -185,6 +185,8 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostWaitProbeFrame,
+    HostWaitProbeResultFrame,
     HostWorkspaceCallFrame,
     ImportSessionChunkingUnsupportedError,
     LoadLevelReport,
@@ -342,6 +344,12 @@ from omnigent.runtime.websocket_metrics import (
     websocket_close_reason,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
+from omnigent.session_wait import (
+    WAIT_COMMAND_MAX_CONCURRENCY,
+    WAIT_PROBE_MAX_BATCH,
+    WAIT_PROBE_MAX_COMMAND_BATCH,
+    parse_wait_spec,
+)
 from omnigent.usage.routes import HarnessRoutes, read_host_routes
 from omnigent.util.atomic_json import atomic_write_json
 from omnigent.util.console_output import decode_console_output
@@ -353,6 +361,7 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
 )
 from omnigent.version import VERSION
+from omnigent.wait_probe import WaitProbeRequest, WaitProbeResult, run_wait_probe
 
 if TYPE_CHECKING:
     from omnigent.host.test_results import ResultSpool
@@ -1532,6 +1541,22 @@ def _windows_conpty_available() -> bool:
     return hasattr(kernel32, "CreatePseudoConsole")
 
 
+def _wait_probe_error_result(wait_id: str, detail: str, duration_ms: int = 0) -> dict[str, Any]:
+    """Build an immediate probe-error result for one wait the host did not run.
+
+    :param wait_id: The server's id for the wait, echoed back for correlation.
+    :param detail: Short, fixed reason token, e.g. ``"batch_limit_exceeded"``.
+    :param duration_ms: Elapsed work for this item, ``0`` when it never ran.
+    :returns: A wire-shaped probe result object.
+    """
+    return {
+        "wait_id": wait_id,
+        "status": "probe_error",
+        "detail": detail,
+        "duration_ms": duration_ms,
+    }
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1716,6 +1741,10 @@ class HostProcess:
         self._resource_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._telemetry_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._gpu_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # Wait probes: a small pool so one slow command probe never serializes
+        # the batch, and a semaphore so command probes stay bounded host-wide.
+        self._wait_probe_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._wait_probe_cmd_sem = threading.Semaphore(WAIT_COMMAND_MAX_CONCURRENCY)
         self._state_lock = threading.Lock()
         self._gpu_binary: str | None = None
         self._gpu_binary_checked = False
@@ -6464,6 +6493,7 @@ class HostProcess:
                 if self._gpu_executor is not None:
                     self._gpu_executor.shutdown(wait=False)
                     self._gpu_executor = None
+                self._shutdown_wait_probe_executor()
             finally:
                 if model_options_prewarm_task is not None:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -8285,6 +8315,25 @@ class HostProcess:
             self._resource_executor = executor
         return executor
 
+    def _wait_probe_executor_for(self) -> concurrent.futures.ThreadPoolExecutor:
+        """Return the bounded pool that observes wait probes off the event loop."""
+        executor = self._wait_probe_executor
+        if executor is None:
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="wait-probe",
+            )
+            self._wait_probe_executor = executor
+        return executor
+
+    def _shutdown_wait_probe_executor(self) -> None:
+        """Release the wait-probe pool; a probe in flight finishes on its own thread."""
+        executor = self._wait_probe_executor
+        if executor is None:
+            return
+        self._wait_probe_executor = None
+        executor.shutdown(wait=False)
+
     def _resource_interval(self) -> float:
         """Current snapshot cadence: fast while a lease holds, else idle."""
         if time.monotonic() < self._resource_fast_until:
@@ -8469,6 +8518,100 @@ class HostProcess:
                     raise ValueError("invalid session pagination")
                 after = cursor
 
+    async def _handle_wait_probe(self, ws: Any, frame: HostWaitProbeFrame) -> None:
+        """Observe a bounded batch of durable waits and reply before the deadline.
+
+        The frame answers with one entry per requested probe, in input order. A
+        probe that outlives ``deadline_s`` is reported as
+        ``frame_deadline_exceeded`` instead of holding the whole frame, so the
+        server's batch never waits on its slowest member.
+
+        :param ws: The open tunnel connection, used to send the result.
+        :param frame: The batched wait-probe request from the server.
+        :returns: None.
+        """
+        executor = self._wait_probe_executor_for()
+        loop = asyncio.get_running_loop()
+        started = time.monotonic()
+        budget = min(max(0.1, float(frame.deadline_s)), 30.0)
+        deadline_monotonic = time.monotonic() + budget
+        wait_ids = [
+            item.get("wait_id") if isinstance(item.get("wait_id"), str) else ""
+            for item in frame.probes
+        ]
+        results: list[dict[str, Any] | None] = [None] * len(frame.probes)
+        runnable: list[tuple[int, WaitProbeRequest]] = []
+        command_items = 0
+        for index, item in enumerate(frame.probes):
+            wait_id = wait_ids[index]
+            if index >= WAIT_PROBE_MAX_BATCH:
+                results[index] = _wait_probe_error_result(wait_id, "batch_limit_exceeded")
+                continue
+            try:
+                spec = parse_wait_spec(item.get("spec"))
+            except (TypeError, ValueError):
+                results[index] = _wait_probe_error_result(wait_id, "invalid_wait_spec")
+                continue
+            if spec.kind == "command":
+                if command_items >= WAIT_PROBE_MAX_COMMAND_BATCH:
+                    results[index] = _wait_probe_error_result(wait_id, "batch_limit_exceeded")
+                    continue
+                command_items += 1
+            raw_cwd = item.get("cwd")
+            runnable.append(
+                (
+                    index,
+                    WaitProbeRequest(
+                        wait_id=wait_id,
+                        spec=spec,
+                        cwd=raw_cwd if isinstance(raw_cwd, str) else None,
+                        deadline_monotonic=deadline_monotonic,
+                    ),
+                )
+            )
+        tasks: dict[asyncio.Future[WaitProbeResult], tuple[int, WaitProbeRequest]] = {}
+        for index, request in runnable:
+            future = loop.run_in_executor(
+                executor,
+                functools.partial(
+                    run_wait_probe, request, command_semaphore=self._wait_probe_cmd_sem
+                ),
+            )
+            tasks[future] = (index, request)
+        if tasks:
+            done, not_done = await asyncio.wait(tasks, timeout=budget)
+            for future in done:
+                index, request = tasks[future]
+                if future.cancelled() or future.exception() is not None:
+                    results[index] = _wait_probe_error_result(request.wait_id, "probe_error")
+                    continue
+                probe_result = future.result()
+                results[index] = {
+                    "wait_id": probe_result.wait_id,
+                    "status": probe_result.status,
+                    "detail": probe_result.detail,
+                    "duration_ms": probe_result.duration_ms,
+                }
+            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+            for future in not_done:
+                index, request = tasks[future]
+                results[index] = _wait_probe_error_result(
+                    request.wait_id, "frame_deadline_exceeded", elapsed_ms
+                )
+                future.cancel()
+        ordered = [
+            entry
+            if entry is not None
+            else _wait_probe_error_result(wait_ids[index], "probe_error")
+            for index, entry in enumerate(results)
+        ]
+        await self._send_text(
+            ws,
+            self._encode_frame(
+                HostWaitProbeResultFrame(request_id=frame.request_id, results=ordered)
+            ),
+        )
+
     async def _handle_host_restart(self, ws: Any, frame: Any) -> None:
         """Acknowledge, drain and retire through run()'s normal teardown."""
         from omnigent.host.frames import HostRestartResultFrame
@@ -8560,6 +8703,9 @@ class HostProcess:
 
         if isinstance(frame, HostRestartFrame):
             await self._handle_host_restart(ws, frame)
+            return
+        if isinstance(frame, HostWaitProbeFrame):
+            await self._handle_wait_probe(ws, frame)
             return
         if isinstance(frame, HostConnectionErrorFrame):
             # Defensive for direct callers; production handles this inline in

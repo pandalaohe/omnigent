@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import inspect
 import itertools
 import json
 import secrets
@@ -2932,6 +2933,11 @@ def register_events_routes(
             )
         if any(key in body.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS):
             raise OmnigentError("Startup metadata is server-owned", code=ErrorCode.FORBIDDEN)
+        if any(
+            key in body.data
+            for key in ("discussion_capability", "discussion_wake", "_discussion_capability")
+        ):
+            raise OmnigentError("Discussion capability is server-owned", code=ErrorCode.FORBIDDEN)
         if not trusted_peer and (
             any(
                 key in body.data
@@ -3316,7 +3322,7 @@ def register_events_routes(
             admitted_cancel_gen = subtree_cancel_admission(conv)
             if archived_user_work and parse_cancel_generation_stamp(body.data) is None:
                 body.data["_cancel_generation"] = admitted_cancel_gen
-        from omnigent.server.host_load_queue import LABEL, start_allowed
+        from omnigent.server.host_load_queue import active_hold_label, start_allowed
         from omnigent.stores.conversation_store import ConversationLabelConditionFailed
 
         if (
@@ -3335,30 +3341,35 @@ def register_events_routes(
 
             await asyncio.to_thread(refuse_if_stopped, request.app, conv)
         if not start_allowed(conv):
-            if body.type == "message" and body.data.get("role") == "user":
-                try:
-                    saved = await request.app.state.host_load_inputs.enqueue(
-                        session_id,
-                        body,
-                        user_id=created_by,
-                        headers=request.headers,
-                        first=False,
-                        while_label=LABEL,
-                        runtime_notice=_server_notice(request),
-                        notice_markers=True,
-                    )
-                except ConversationLabelConditionFailed:
-                    refreshed = await asyncio.to_thread(
-                        conversation_store.get_conversation, session_id
-                    )
-                    if refreshed is None:
-                        raise _session_not_found() from None
-                    conv = refreshed
-                else:
-                    return {
-                        "queued": True,
-                        "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
-                    }
+            if body.type == "message" and body.data.get("role", "user") == "user":
+                while (hold_label := active_hold_label(conv)) is not None:
+                    hold_value = conv.labels[hold_label]
+                    try:
+                        saved = await request.app.state.host_load_inputs.enqueue(
+                            session_id,
+                            body,
+                            user_id=created_by,
+                            headers=request.headers,
+                            first=False,
+                            while_label=(hold_label, hold_value),
+                            runtime_notice=_server_notice(request),
+                            notice_markers=True,
+                        )
+                    except ConversationLabelConditionFailed:
+                        refreshed = await asyncio.to_thread(
+                            conversation_store.get_conversation, session_id
+                        )
+                        if refreshed is None:
+                            raise _session_not_found() from None
+                        conv = refreshed
+                        if start_allowed(conv):
+                            break
+                    else:
+                        return {
+                            "queued": True,
+                            "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+                            "startup_held": True,
+                        }
             elif archived_user_work or archived_start_work:
                 raise OmnigentError(
                     "This session is queued for host load.", code=ErrorCode.CONFLICT
@@ -3367,7 +3378,7 @@ def register_events_routes(
         if (
             not isinstance(request, (StartupInputContext, _RunnerEventContext))
             and body.type == "message"
-            and body.data.get("role") == "user"
+            and body.data.get("role", "user") == "user"
             and (held_inputs := getattr(request.app.state, "host_load_inputs", None)) is not None
         ):
             # A label can disappear while release still drains older saved input.
@@ -5977,11 +5988,17 @@ def register_events_routes(
             _persist_external_model_options(session_id, conv, body)
             return {"queued": False}
         if body.type == _EXTERNAL_REASONING_EFFORT_CHANGE_TYPE:
+            catalog_store = getattr(
+                getattr(getattr(request, "app", None), "state", None),
+                "host_model_catalog_cache_store",
+                None,
+            )
             await _persist_external_reasoning_effort_change(
                 session_id,
                 conv,
                 body,
                 conversation_store,
+                catalog_store=catalog_store,
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SPEED_TIER_CHANGE_TYPE:
@@ -7058,6 +7075,11 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
             input_timing=input_timing,
+            discussion_wake=(
+                getattr(request.state, "discussion_wake", None)
+                if isinstance(request, Request)
+                else None
+            ),
         )
         if not dispatch.forwarded and (
             comment_ids
@@ -7092,6 +7114,10 @@ def register_events_routes(
             response["native_receipt_pending"] = True
         if dispatch.item_id is not None:
             response["item_id"] = dispatch.item_id
+        if getattr(dispatch, "response_id", None) is not None:
+            response["response_id"] = dispatch.response_id
+        if getattr(dispatch, "turn_id", None) is not None:
+            response["turn_id"] = dispatch.turn_id
         # Native-terminal web message: hand back the pending-input id. It
         # identifies the snapshot's replayed bubble on rebind and is the
         # cleared_pending_id the consume event carries to drop it. Clients
@@ -7368,6 +7394,7 @@ def register_events_routes(
         app_state.standing_approval_post_event = post_standing_approval_notice
         app_state.host_restart_post_event = _post_event_impl
         app_state.quota_stop_post_event = _post_event_impl
+        app_state.discussion_post_event_impl = _post_event_impl
 
     # ── GET /sessions/{session_id}/stream ────────────────────────
 
@@ -7789,10 +7816,19 @@ def register_events_routes(
             owners = await _collect_descendant_conversation_ids_paged(
                 conversation_store, session_id
             )
+            discussion_blob_keys: set[str] = set()
             try:
                 if retention_guard is not None:
                     deleted = await conversation_store.delete_conversation(
                         session_id, retention_guard=retention_guard
+                    )
+                elif (
+                    "deleted_blob_keys_out"
+                    in inspect.signature(conversation_store.delete_conversation).parameters
+                ):
+                    deleted = await conversation_store.delete_conversation(
+                        session_id,
+                        deleted_blob_keys_out=discussion_blob_keys,
                     )
                 else:
                     deleted = await conversation_store.delete_conversation(session_id)
@@ -7846,6 +7882,17 @@ def register_events_routes(
                     await _delete_session_tree_files(
                         file_store, artifact_store, session_id, owners
                     )
+            if artifact_store is not None and discussion_blob_keys:
+                for bkey in sorted(discussion_blob_keys):
+                    try:
+                        await asyncio.to_thread(artifact_store.delete, bkey)
+                    except Exception as exc:
+                        _logger.warning(
+                            "Failed to clean discussion artifact blob %s for %s: %s",
+                            bkey,
+                            session_id,
+                            type(exc).__name__,
+                        )
             # The session is gone, so is its launch-progress state. Failed
             # launches are retained in the cache for reload visibility while
             # the session exists; without this eviction every deleted

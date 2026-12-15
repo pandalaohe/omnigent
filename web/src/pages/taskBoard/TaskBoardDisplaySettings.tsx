@@ -20,9 +20,13 @@ import { formatDate, t } from "./taskBoardText";
 import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
 import {
   moveQuotaOrder,
+  QuotaDragHandle,
   QuotaMoveButtons,
+  QuotaSortableList,
   quotaAccounts,
   railEligibleAccounts,
+  reorderQuotaOrder,
+  useQuotaSortable,
 } from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
@@ -141,6 +145,70 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
     </div>
   );
 }
+function QuotaOrderRow({
+  account,
+  first,
+  last,
+  onMove,
+  itemRef,
+  style,
+  dragging,
+  dragHandle,
+}: {
+  account: UsageAccountView;
+  first: boolean;
+  last: boolean;
+  onMove: (step: -1 | 1) => void;
+  itemRef?: (node: HTMLLIElement | null) => void;
+  style?: CSSProperties;
+  dragging?: boolean;
+  dragHandle?: ReactNode;
+}) {
+  return (
+    <li ref={itemRef} style={style} data-quota-dragging={dragging || undefined}>
+      {dragHandle}
+      <BoardIdentityMark id={account.id} label={account.display_name} product={account.product} />
+      <span className="tb-quota-order-name" title={account.display_name}>
+        {account.display_name}
+      </span>
+      <QuotaMoveButtons name={account.display_name} first={first} last={last} onMove={onMove} />
+    </li>
+  );
+}
+function SortableQuotaOrderRow({
+  account,
+  first,
+  last,
+  onMove,
+}: {
+  account: UsageAccountView;
+  first: boolean;
+  last: boolean;
+  onMove: (step: -1 | 1) => void;
+}) {
+  const { setNodeRef, handleRef, attributes, listeners, style, isDragging } = useQuotaSortable(
+    account.id,
+  );
+  return (
+    <QuotaOrderRow
+      account={account}
+      first={first}
+      last={last}
+      onMove={onMove}
+      itemRef={setNodeRef}
+      style={style}
+      dragging={isDragging}
+      dragHandle={
+        <QuotaDragHandle
+          name={account.display_name}
+          handleRef={handleRef}
+          attributes={attributes}
+          listeners={listeners}
+        />
+      }
+    />
+  );
+}
 export function TaskBoardDisplaySettings({
   preferences,
   update,
@@ -158,6 +226,8 @@ export function TaskBoardDisplaySettings({
 }) {
   const usageBoard = useUsageContextPreferences().board;
   const ordered = quotaAccounts(railEligibleAccounts(accounts, usageBoard), preferences.quotaOrder);
+  const orderedIds = ordered.map((account) => account.id);
+  const orderedNames = new Map(ordered.map((account) => [account.id, account.display_name]));
   const pick = (
     key: "lodStation" | "lodPhase" | "boardHours" | "watch",
     options: number[],
@@ -296,33 +366,47 @@ export function TaskBoardDisplaySettings({
           <h2>{t("band.quota")}</h2>
           <Row label={t("display.quotaOrder")} hint={t("display.quotaOrderHint")}>
             {ordered.length ? (
-              <ol className="tb-quota-order" aria-label={t("display.quotaOrder")}>
-                {ordered.map((account, index) => (
-                  <li key={account.id}>
-                    <BoardIdentityMark
-                      id={account.id}
-                      label={account.display_name}
-                      product={account.product}
-                    />
-                    <span>{account.display_name}</span>
-                    <QuotaMoveButtons
-                      name={account.display_name}
-                      first={index === 0}
-                      last={index === ordered.length - 1}
-                      onMove={(step) =>
-                        update({
-                          quotaOrder: moveQuotaOrder(
-                            preferences.quotaOrder,
-                            ordered.map((item) => item.id),
-                            account.id,
-                            step,
-                          ),
-                        })
-                      }
-                    />
-                  </li>
-                ))}
-              </ol>
+              <QuotaSortableList
+                ids={orderedIds}
+                names={orderedNames}
+                disabled={ordered.length <= 1}
+                onReorder={(fromId, toId) =>
+                  update({
+                    quotaOrder: reorderQuotaOrder(preferences.quotaOrder, orderedIds, fromId, toId),
+                  })
+                }
+              >
+                <ol className="tb-quota-order" aria-label={t("display.quotaOrder")}>
+                  {ordered.map((account, index) => {
+                    const onMove = (step: -1 | 1) =>
+                      update({
+                        quotaOrder: moveQuotaOrder(
+                          preferences.quotaOrder,
+                          orderedIds,
+                          account.id,
+                          step,
+                        ),
+                      });
+                    return ordered.length > 1 ? (
+                      <SortableQuotaOrderRow
+                        key={account.id}
+                        account={account}
+                        first={index === 0}
+                        last={index === ordered.length - 1}
+                        onMove={onMove}
+                      />
+                    ) : (
+                      <QuotaOrderRow
+                        key={account.id}
+                        account={account}
+                        first={index === 0}
+                        last={index === ordered.length - 1}
+                        onMove={onMove}
+                      />
+                    );
+                  })}
+                </ol>
+              </QuotaSortableList>
             ) : (
               <span>{t("quota.empty")}</span>
             )}

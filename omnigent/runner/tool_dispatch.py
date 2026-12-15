@@ -26,6 +26,7 @@ import dataclasses
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from omnigent.terminals.registry import TerminalRegistry
 
 import httpx
+import psutil
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.harness_aliases import (
@@ -151,6 +153,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionUpdateTool,
 )
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
+from omnigent.tools.builtins.session_wait import SysSessionWaitTool
 from omnigent.tools.builtins.spawn import (
     # Shared contract values with the in-process sys_session_* tools. Imported
     # (not duplicated) so the runner's REST-backed peek clamps to the same
@@ -395,6 +398,7 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 _CHILD_CAP_TOOLS = frozenset({"sys_child_cap"})
 _CHILD_CHECKIN_TOOLS = frozenset({"sys_child_checkin"})
+_SESSION_WAIT_TOOLS = frozenset({SysSessionWaitTool.name()})
 _SCHEDULE_TOOLS = frozenset({"sys_schedule"})
 _HOST_LOAD_TOOLS = frozenset({"sys_host_load"})
 _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
@@ -411,6 +415,7 @@ _SESSION_START_DEADLINE: ContextVar[float | None] = ContextVar(
     "session_start_deadline", default=None
 )
 _INITIAL_MESSAGE_LABEL = "omnigent.initial_message"
+_INITIAL_INPUT_ID_LABEL = "omnigent.initial_input_id"
 _CREATE_ATTEMPT_LABEL = "omnigent.create_attempt"
 _INITIAL_MESSAGE_LABEL_RETRY_DELAY_S = 0.5
 _SESSION_CREATE_DELIVERIES: set[asyncio.Task[str]] = set()
@@ -756,6 +761,7 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
 _TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES | frozenset({SysDigestTool.name()})
+_DISCUSSION_TOOLS = frozenset({"sys_discussion_contribute", "sys_discussion_moderate"})
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -837,6 +843,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SESSION_WAIT_TOOLS
     | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
@@ -921,6 +928,45 @@ def filter_terminal_tool_schemas(
 ) -> list[_JsonObject]:
     """Hide Omnigent terminal tools when disabled for the session's agent."""
     return schemas if enabled else _strip_tool_schemas(schemas, _TERMINAL_TOOLS)
+
+
+def _positive_cap_generation(capability: _JsonObject | None) -> bool:
+    if not isinstance(capability, dict):
+        return False
+    gen = capability.get("generation")
+    return isinstance(gen, int) and not isinstance(gen, bool) and gen > 0
+
+
+def discussions_flag_enabled(resource_registry: SessionResourceRegistry | None) -> bool:
+    """Resolve ``Feature.DISCUSSIONS`` safely when a stub registry omits ``_feature_flags``."""
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    feat_flags = (
+        getattr(resource_registry, "_feature_flags", None)
+        if resource_registry is not None
+        else None
+    )
+    if feat_flags is not None:
+        return bool(feat_flags.enabled(Feature.DISCUSSIONS))
+    return resolve_feature_flags().enabled(Feature.DISCUSSIONS)
+
+
+def filter_discussion_tool_schemas(
+    schemas: list[_JsonObject],
+    *,
+    enabled: bool,
+    capability: _JsonObject | None,
+) -> list[_JsonObject]:
+    """Expose only the discussion tool allowed by ``Feature.DISCUSSIONS`` and the active wake."""
+    if not enabled or not _positive_cap_generation(capability):
+        return _strip_tool_schemas(schemas, _DISCUSSION_TOOLS)
+    assert capability is not None
+    phase = capability.get("turn_phase")
+    if phase in ("synthesis", "closing"):
+        return _strip_tool_schemas(schemas, frozenset({"sys_discussion_contribute"}))
+    if phase in ("member", "interject"):
+        return _strip_tool_schemas(schemas, frozenset({"sys_discussion_moderate"}))
+    return _strip_tool_schemas(schemas, _DISCUSSION_TOOLS)
 
 
 def _strip_tool_schemas(
@@ -1041,6 +1087,7 @@ def build_native_relay_tool_schemas(
             SysSessionGetInfoTool,
             SysSessionGetStartupObservationV1Tool,
             SysSessionRenameTool,
+            SysSessionWaitTool,
             SysSessionHandoverTool,
             SysSessionMessageTool,
             SysProjectListTool,
@@ -1470,6 +1517,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SESSION_WAIT_TOOLS
     | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
@@ -1511,6 +1559,7 @@ _ALL_LOCAL_TOOLS = (
     | _USER_INBOX_TOOLS
     | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
+    | _DISCUSSION_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
 
@@ -3243,6 +3292,7 @@ async def _teardown_failed_child(
     child_session_id: str,
     *,
     created_child: bool,
+    expected_work_id: str | None = None,
 ) -> str | None:
     """Undo a failed named-send spawn so it leaves no phantom behind.
 
@@ -3263,8 +3313,10 @@ async def _teardown_failed_child(
     from omnigent.runner import subagent_work as _subagent_work
 
     entry = _subagent_work.get_subagent_work(child_session_id)
+    if expected_work_id is not None and (entry is None or entry.work_id != expected_work_id):
+        return None
     _subagent_work.unregister_child_session(child_session_id)
-    _subagent_work.unregister_subagent_work(child_session_id)
+    _subagent_work.unregister_subagent_work(child_session_id, work_id=expected_work_id)
     if not created_child:
         if entry is not None:
             await _record_subagent_receipt(server_client, child_session_id, entry.work_id)
@@ -4109,6 +4161,189 @@ def _apply_child_delivery_outcome(
         handle["message"] = unconfirmed_message
 
 
+_SERVER_CONFIRMED_RUNNING_STATUSES = frozenset({"running", "waiting", "in_progress"})
+_SERVER_PENDING_START_STATUSES = frozenset({"launching", "queued"})
+
+
+def _server_snapshot_pending_start(snapshot: Mapping[str, object]) -> bool:
+    """Return whether *snapshot* reports an unstarted launch or queued start."""
+    return (
+        snapshot.get("status") in _SERVER_PENDING_START_STATUSES
+        or snapshot.get("current_task_status") in _SERVER_PENDING_START_STATUSES
+    )
+
+
+def _server_snapshot_in_flight(snapshot: Mapping[str, object]) -> bool:
+    """Return whether *snapshot* indicates a confirmed active turn."""
+    if _server_snapshot_pending_start(snapshot):
+        return False
+    if snapshot.get("busy") is True:
+        return True
+    if snapshot.get("status") in _SERVER_CONFIRMED_RUNNING_STATUSES:
+        return True
+    return snapshot.get("current_task_status") in _SERVER_CONFIRMED_RUNNING_STATUSES
+
+
+def _server_snapshot_confirms_not_in_flight(snapshot: Mapping[str, object]) -> bool:
+    """Return whether *snapshot* affirmatively shows the child is idle or terminal."""
+    from omnigent.runner.subagent_work import _SUBAGENT_TERMINAL_STATUSES
+
+    if _server_snapshot_in_flight(snapshot) or _server_snapshot_pending_start(snapshot):
+        return False
+    terminal_or_idle = _SUBAGENT_TERMINAL_STATUSES | {"idle"}
+    return (
+        snapshot.get("busy") is False
+        or snapshot.get("status") in terminal_or_idle
+        or snapshot.get("current_task_status") in terminal_or_idle
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ContinuedChildDispatch:
+    """Result of checking and reserving a continued child dispatch under its send lock."""
+
+    response: str | None = None
+    use_in_flight: bool = False
+    work_id: str | None = None
+    prior_result_key: str | None = None
+
+
+async def _retire_failed_dispatch_preparation(
+    server_client: httpx.AsyncClient,
+    child_session_id: str,
+    *,
+    attempted_work_id: str,
+    expired_work_id: str | None,
+) -> None:
+    """Retire whichever dispatch ID actually persisted when preparation failed ambiguously."""
+    from omnigent.runner import subagent_work as _subagent_work
+
+    persisted_id: str | None = None
+    try:
+        meta = await _get_session_metadata(server_client, child_session_id, timeout=10.0)
+        if meta.status_code == 200:
+            labels = meta.json().get("labels")
+            if isinstance(labels, Mapping):
+                raw_id = labels.get(_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY)
+                if isinstance(raw_id, str) and raw_id:
+                    persisted_id = raw_id
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        persisted_id = None
+
+    if persisted_id == attempted_work_id:
+        await _record_subagent_receipt(server_client, child_session_id, attempted_work_id)
+    elif expired_work_id is not None:
+        await _record_subagent_receipt(server_client, child_session_id, expired_work_id)
+    if expired_work_id is not None:
+        _subagent_work.retire_expired_unconfirmed_launch(child_session_id, work_id=expired_work_id)
+
+
+async def _reserve_continued_child_dispatch(
+    server_client: httpx.AsyncClient,
+    *,
+    parent_session_id: str | None,
+    child_session_id: str,
+    server_snapshot: Mapping[str, object],
+    delivery: Literal["queue", "steer"] | None,
+    starting_message: str,
+    agent: str,
+    title: str,
+    child_display_title: str,
+    wrapper_label: str | None,
+    created_by: str | None,
+    remote: bool,
+    host_id: str | None,
+    placement_label: str | None,
+) -> _ContinuedChildDispatch:
+    """Guard, expire stale pending launches, and reserve a continued dispatch atomically."""
+    from omnigent.runner import subagent_work as _subagent_work
+
+    server_in_flight = _server_snapshot_in_flight(server_snapshot)
+    server_not_in_flight = _server_snapshot_confirms_not_in_flight(server_snapshot)
+    server_pending_start = _server_snapshot_pending_start(server_snapshot)
+
+    async with _subagent_work.in_flight_send_lock(child_session_id):
+        existing_work, expired_work_id = _subagent_work.resolve_pending_launch_before_send(
+            child_session_id,
+            server_in_flight=server_in_flight,
+            server_not_in_flight=server_not_in_flight,
+        )
+        if (
+            existing_work is not None
+            and existing_work.status in {"launching", "launch_unconfirmed"}
+        ) or server_pending_start:
+            if delivery == "steer":
+                return _ContinuedChildDispatch(
+                    response=_steer_refused_json(
+                        "turn_starting",
+                        f"Cannot steer session {child_session_id!r}: its turn is still starting.",
+                        conversation_id=child_session_id,
+                    )
+                )
+            return _ContinuedChildDispatch(response=starting_message)
+
+        if (
+            existing_work is not None and existing_work.status in ("running", "waiting")
+        ) or server_in_flight:
+            return _ContinuedChildDispatch(use_in_flight=True)
+
+        if delivery == "steer":
+            if expired_work_id is not None:
+                await _record_subagent_receipt(server_client, child_session_id, expired_work_id)
+                _subagent_work.retire_expired_unconfirmed_launch(
+                    child_session_id, work_id=expired_work_id
+                )
+            return _ContinuedChildDispatch(
+                response=_steer_refused_json(
+                    "no_active_turn",
+                    f"Cannot steer session {child_session_id!r}: no active turn is running.",
+                    conversation_id=child_session_id,
+                )
+            )
+
+        work_id = _subagent_work.new_subagent_work_id()
+        prior_result_key, stamp_error = await _prepare_child_dispatch(
+            server_client, child_session_id, work_id
+        )
+        if stamp_error is not None:
+            await _retire_failed_dispatch_preparation(
+                server_client,
+                child_session_id,
+                attempted_work_id=work_id,
+                expired_work_id=expired_work_id,
+            )
+            return _ContinuedChildDispatch(
+                response=f"Error: failed to record sub-agent dispatch: {stamp_error}"
+            )
+        if expired_work_id is not None:
+            _subagent_work.retire_expired_unconfirmed_launch(
+                child_session_id, work_id=expired_work_id
+            )
+        if parent_session_id is not None:
+            _subagent_work.register_child_session(
+                child_session_id,
+                parent_session_id=parent_session_id,
+                title=child_display_title,
+                tool=agent,
+                session_name=title,
+            )
+            _subagent_work.register_subagent_work(
+                parent_session_id=parent_session_id,
+                child_session_id=child_session_id,
+                agent=agent,
+                title=title,
+                wrapper_label=wrapper_label,
+                created_by=created_by,
+                work_id=work_id,
+                remote=remote,
+                host_id=host_id,
+                placement_label=placement_label,
+                registered_by="sys_session_send",
+                prior_result_key=prior_result_key,
+            )
+        return _ContinuedChildDispatch(work_id=work_id, prior_result_key=prior_result_key)
+
+
 def _apply_child_launch_delivery_outcome(
     handle: _JsonObject,
     msg_resp: httpx.Response,
@@ -4669,40 +4904,33 @@ async def _execute_subagent_tool(
                 "fresh session with the requested budget."
             )
         child_wrapper_label = _session_wrapper_label(existing)
-        existing_work = _subagent_work.get_subagent_work(child_session_id)
-        if existing_work is not None and existing_work.status in {
-            "launching",
-            "launch_unconfirmed",
-        }:
-            if delivery == "steer":
-                return _steer_refused_json(
-                    "turn_starting",
-                    f"Cannot steer sub-agent {sub_agent_name!r} title {session_name!r}: "
-                    "its turn is still starting.",
-                    conversation_id=child_session_id,
-                )
-            # The child's turn hasn't started streaming yet, so there is no
-            # active turn to inject into and a send now could race a parallel
-            # start. Ask the caller to retry once it is running (a matter of a
-            # beat) rather than post into that gap.
-            return (
+        assert session_name is not None
+        named_placement = _placement_label(
+            member_host_name, _optional_string(existing.get("workspace"))
+        )
+        reservation = await _reserve_continued_child_dispatch(
+            server_client,
+            parent_session_id=conversation_id,
+            child_session_id=child_session_id,
+            server_snapshot=existing,
+            delivery=delivery,
+            starting_message=(
                 f"Error: sub-agent {sub_agent_name!r} title {session_name!r} "
                 "is still starting its turn; retry the send in a moment, or use "
                 "a distinct task-based title for independent parallel work."
-            )
-        # A running/waiting child, or one the server reports busy, is steered
-        # into its in-flight turn rather than refused — but on the in-flight
-        # path so its single existing work entry is reused (or, if untracked
-        # after a restart, adopted) instead of replaced. Re-stamping/replacing
-        # the entry before the post is accepted is what would orphan the running
-        # turn's completion (misattributed or lost). The fresh-continuation path
-        # below (register launching, stamp, post) is only for a genuinely idle
-        # child, where the post starts a new turn that emits its own running
-        # edge.
-        _named_in_flight = (
-            existing_work is not None and existing_work.status in ("running", "waiting")
-        ) or existing.get("busy") is True
-        if _named_in_flight:
+            ),
+            agent=str(sub_agent_name),
+            title=str(session_name),
+            child_display_title=f"{sub_agent_name}:{session_name}",
+            wrapper_label=child_wrapper_label,
+            created_by=dispatch_created_by,
+            remote=remote_child,
+            host_id=remote_host,
+            placement_label=named_placement,
+        )
+        if reservation.response is not None:
+            return reservation.response
+        if reservation.use_in_flight:
             return await _send_to_in_flight_child(
                 child_session_id,
                 message,
@@ -4715,18 +4943,11 @@ async def _execute_subagent_tool(
                 created_by=dispatch_created_by,
                 remote=remote_child,
                 host_id=remote_host,
-                placement_label=_placement_label(
-                    member_host_name, _optional_string(existing.get("workspace"))
-                ),
+                placement_label=named_placement,
                 delivery=delivery,
             )
-        if delivery == "steer":
-            return _steer_refused_json(
-                "no_active_turn",
-                f"Cannot steer sub-agent {sub_agent_name!r} title {session_name!r}: "
-                "no active turn is running.",
-                conversation_id=child_session_id,
-            )
+        assert reservation.work_id is not None
+        work_id = reservation.work_id
     else:
         if delivery == "steer":
             return _steer_refused_json(
@@ -5026,6 +5247,9 @@ async def _execute_subagent_tool(
                 create_body["reasoning_effort"] = validate_effort_for_harness(
                     effective_effort,
                     child_harness,
+                    allow_codex_persistent=(
+                        reasoning_effort is not None and effective_effort == reasoning_effort
+                    ),
                 )
             except ValueError as exc:
                 return f"Error: invalid 'reasoning_effort' from {effort_source}: {exc}"
@@ -5178,37 +5402,28 @@ async def _execute_subagent_tool(
     # title/tool/session_name are known here (we set the title above), so
     # even a cold status update carries a display name. Cleaned up when
     # the child session ends.
-    prior_result_key = None
-    if not created_child:
-        # A new child carries this turn's id in its create body; a continued
-        # child keeps its session, so the id is written first. A missing
-        # stamp would let the previous turn's receipt mask this turn's result.
-        prior_result_key, stamp_error = await _prepare_child_dispatch(
-            server_client, child_session_id, work_id
+    if created_child:
+        _subagent_work.register_child_session(
+            child_session_id,
+            parent_session_id=conversation_id,
+            title=f"{sub_agent_name}:{session_name}",
+            tool=sub_agent_name,
+            session_name=session_name,
         )
-        if stamp_error is not None:
-            return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
-        child_session_id,
-        parent_session_id=conversation_id,
-        title=f"{sub_agent_name}:{session_name}",
-        tool=sub_agent_name,
-        session_name=session_name,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=child_session_id,
-        agent=str(sub_agent_name),
-        title=session_name,
-        wrapper_label=child_wrapper_label,
-        created_by=dispatch_created_by,
-        work_id=work_id,
-        remote=remote_child,
-        host_id=remote_host,
-        placement_label=_placement_label(member_host_name, remote_workspace),
-        registered_by="sys_session_send",
-        prior_result_key=prior_result_key,
-    )
+        _subagent_work.register_subagent_work(
+            parent_session_id=conversation_id,
+            child_session_id=child_session_id,
+            agent=str(sub_agent_name),
+            title=session_name,
+            wrapper_label=child_wrapper_label,
+            created_by=dispatch_created_by,
+            work_id=work_id,
+            remote=remote_child,
+            host_id=remote_host,
+            placement_label=_placement_label(member_host_name, remote_workspace),
+            registered_by="sys_session_send",
+            prior_result_key=None,
+        )
     if remote_child_bound:
         # A new remote child's ``running`` edge is emitted on its own host's
         # runner and never reaches this launch entry: the create host binding
@@ -5249,6 +5464,7 @@ async def _execute_subagent_tool(
             server_client,
             child_session_id,
             created_child=created_child,
+            expected_work_id=work_id,
         )
         _note_member_dispatch_failure(
             conversation_id,
@@ -5266,6 +5482,7 @@ async def _execute_subagent_tool(
     # Send the user message as a separate event so the server's
     # post_event forwards it to the runner and starts the child
     # turn.
+    _subagent_work.set_subagent_post_in_flight(child_session_id, work_id, True)
     try:
         msg_resp = await _post_child_message_event(
             server_client,
@@ -5277,10 +5494,12 @@ async def _execute_subagent_tool(
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
     except httpx.HTTPError as exc:
+        _subagent_work.set_subagent_post_in_flight(child_session_id, work_id, False)
         teardown_warning = await _teardown_failed_child(
             server_client,
             child_session_id,
             created_child=created_child,
+            expected_work_id=work_id,
         )
         error = f"Error: failed to send message to child: {type(exc).__name__}: {exc}"
         _note_member_dispatch_failure(
@@ -5289,14 +5508,17 @@ async def _execute_subagent_tool(
         if teardown_warning is not None:
             return f"{error}\n{teardown_warning}"
         return error
-    if msg_resp.status_code >= 400:
+    finally:
+        _subagent_work.set_subagent_post_in_flight(child_session_id, work_id, False)
+    if not _message_post_accepted(msg_resp):
         teardown_warning = await _teardown_failed_child(
             server_client,
             child_session_id,
             created_child=created_child,
+            expected_work_id=work_id,
         )
         error = (
-            f"Error: failed to send message to child: {msg_resp.status_code} {msg_resp.text[:200]}"
+            f"Error: failed to send message to child: {_undelivered_child_message_error(msg_resp)}"
         )
         _note_member_dispatch_failure(
             conversation_id, sub_agent_name, error, force=True, child_session_id=child_session_id
@@ -5927,31 +6149,28 @@ async def _send_to_existing_session(
         host_id=child_host,
         workspace=_optional_string(snap_data.get("workspace")),
     )
-    existing_work = _subagent_work.get_subagent_work(target_session_id)
-    if existing_work is not None and existing_work.status in {"launching", "launch_unconfirmed"}:
-        if delivery == "steer":
-            return _steer_refused_json(
-                "turn_starting",
-                f"Cannot steer session {target_session_id!r}: its turn is still starting.",
-                conversation_id=target_session_id,
-            )
-        # No active turn to inject into yet; a send now could race a parallel
-        # start. Ask the caller to retry once it is running.
-        return (
+    reservation = await _reserve_continued_child_dispatch(
+        server_client,
+        parent_session_id=conversation_id,
+        child_session_id=target_session_id,
+        server_snapshot=snap_data,
+        delivery=delivery,
+        starting_message=(
             f"Error: session {target_session_id!r} is still starting its turn; "
             "retry the send in a moment"
-        )
-    # A running/waiting child — tracked locally or reported by the server's
-    # session status — is steered into its in-flight turn on the in-flight
-    # path, reusing (or adopting) the one work entry instead of replacing it,
-    # so the running turn's single completion is never orphaned. The fresh
-    # continuation below is only for a genuinely idle child, where the post
-    # starts a new turn.
-    _snap_status = snap_data.get("status")
-    _by_id_in_flight = (
-        existing_work is not None and existing_work.status in ("running", "waiting")
-    ) or _snap_status in ("running", "waiting")
-    if _by_id_in_flight:
+        ),
+        agent=agent_label,
+        title=instance_title,
+        child_display_title=display_title or "",
+        wrapper_label=_session_wrapper_label(snap_data),
+        created_by=created_by,
+        remote=remote_child,
+        host_id=child_host if remote_child else None,
+        placement_label=child_placement,
+    )
+    if reservation.response is not None:
+        return reservation.response
+    if reservation.use_in_flight:
         return await _send_to_in_flight_child(
             target_session_id,
             message,
@@ -5967,39 +6186,8 @@ async def _send_to_existing_session(
             placement_label=child_placement,
             delivery=delivery,
         )
-    if delivery == "steer":
-        return _steer_refused_json(
-            "no_active_turn",
-            f"Cannot steer session {target_session_id!r}: no active turn is running.",
-            conversation_id=target_session_id,
-        )
-    work_id = _subagent_work.new_subagent_work_id()
-    prior_result_key, stamp_error = await _prepare_child_dispatch(
-        server_client, target_session_id, work_id
-    )
-    if stamp_error is not None:
-        return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
-        target_session_id,
-        parent_session_id=conversation_id,
-        title=display_title or "",
-        tool=agent_label,
-        session_name=instance_title,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=target_session_id,
-        agent=agent_label,
-        title=instance_title,
-        wrapper_label=_session_wrapper_label(snap_data),
-        created_by=created_by,
-        work_id=work_id,
-        remote=remote_child,
-        host_id=child_host if remote_child else None,
-        placement_label=child_placement,
-        registered_by="sys_session_send",
-        prior_result_key=prior_result_key,
-    )
+    assert reservation.work_id is not None
+    by_id_work_id = reservation.work_id
     _publish_child_launching_update(
         parent_session_id=conversation_id,
         child_session_id=target_session_id,
@@ -6009,6 +6197,7 @@ async def _send_to_existing_session(
         publish_event=publish_event,
     )
 
+    _subagent_work.set_subagent_post_in_flight(target_session_id, by_id_work_id, True)
     try:
         msg_resp = await _post_child_message_recovering(
             server_client,
@@ -6020,10 +6209,23 @@ async def _send_to_existing_session(
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
     except httpx.HTTPError as exc:
-        await _teardown_failed_child(server_client, target_session_id, created_child=False)
+        _subagent_work.set_subagent_post_in_flight(target_session_id, by_id_work_id, False)
+        await _teardown_failed_child(
+            server_client,
+            target_session_id,
+            created_child=False,
+            expected_work_id=by_id_work_id,
+        )
         return f"Error: failed to send message to child: {type(exc).__name__}: {exc}"
+    finally:
+        _subagent_work.set_subagent_post_in_flight(target_session_id, by_id_work_id, False)
     if not _message_post_accepted(msg_resp):
-        await _teardown_failed_child(server_client, target_session_id, created_child=False)
+        await _teardown_failed_child(
+            server_client,
+            target_session_id,
+            created_child=False,
+            expected_work_id=by_id_work_id,
+        )
         return (
             f"Error: failed to send message to child: {_undelivered_child_message_error(msg_resp)}"
         )
@@ -6331,6 +6533,7 @@ async def _post_created_child_message(
     remote: bool,
     input_id: str | None = None,
     record_timing: Callable[[str], None] | None = None,
+    post_payload: _JsonObject | None = None,
 ) -> str | None:
     """Post a newly created child's first message, waiting out a remote launch.
 
@@ -6365,6 +6568,11 @@ async def _post_created_child_message(
     except httpx.HTTPError as exc:
         return f"{type(exc).__name__}: {exc}"
     if _message_post_accepted(resp):
+        if post_payload is not None:
+            with contextlib.suppress(ValueError):
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    post_payload.update(parsed)
         return None
     if remote and _message_post_needs_runner_wait(resp):
         if await _wait_for_runner_online(server_client, child_session_id):
@@ -6383,6 +6591,11 @@ async def _post_created_child_message(
             except httpx.HTTPError as exc:
                 return f"{type(exc).__name__}: {exc}"
             if _message_post_accepted(resp):
+                if post_payload is not None:
+                    with contextlib.suppress(ValueError):
+                        parsed = resp.json()
+                        if isinstance(parsed, dict):
+                            post_payload.update(parsed)
                 return None
     return f"{resp.status_code} {resp.text}"
 
@@ -6876,7 +7089,7 @@ async def _finalize_created_session(
     inherited_host_id: str | None = None,
     timing_started_ns: int | None = None,
 ) -> str:
-    initial_input_id = uuid.uuid4().hex if timing_started_ns is not None else None
+    initial_input_id = uuid.uuid4().hex
 
     def record_timing(stage: str) -> None:
         log_native_input_timing(
@@ -6898,6 +7111,7 @@ async def _finalize_created_session(
                     str(data["id"]),
                     _INITIAL_MESSAGE_LABEL,
                     json.dumps({"status": "pending"}),
+                    extra_labels={_INITIAL_INPUT_ID_LABEL: initial_input_id},
                 )
                 record_timing("pending_stamp_finished")
             result = await _complete_created_session(
@@ -7055,6 +7269,7 @@ async def _complete_created_session(
             if record_timing is not None:
                 record_timing("registration_finished")
             delivery_unknown = None
+            post_payload: _JsonObject = {}
             try:
                 post_error = await _post_created_child_message(
                     server_client,
@@ -7063,6 +7278,7 @@ async def _complete_created_session(
                     remote=remote,
                     input_id=initial_input_id,
                     record_timing=record_timing,
+                    post_payload=post_payload,
                 )
             except _ChildMessageDeliveryUnknown as exc:
                 delivery_unknown = exc
@@ -7098,10 +7314,16 @@ async def _complete_created_session(
                 }
             else:
                 startup = _string_object_dict(data.get("startup"))
+                post_held = post_payload.get("startup_held") is True or (
+                    "startup_held" not in post_payload
+                    and "forwarded" not in post_payload
+                    and "delivery_outcome" not in post_payload
+                )
                 held = (
                     startup is not None
                     and startup.get("reason") in {"host_load", "pool_full"}
                     and startup.get("status") == "queued"
+                    and post_held
                 )
                 initial_message = (
                     {"status": "queued", "reason": (startup or {}).get("reason")}
@@ -8256,7 +8478,7 @@ def _config_path_effort_for_harness(bundle_bytes: bytes, effort: str) -> str:
     harness = spec_harness(spec)
     if efforts_for_harness(harness) is None:
         return effort
-    return validate_effort_for_harness(effort, harness)
+    return validate_effort_for_harness(effort, harness, allow_codex_persistent=True)
 
 
 async def _upload_config_bundle(
@@ -9527,6 +9749,64 @@ async def _ask_user_async_via_rest(
         f"Question card #{qid} posted; the answer will arrive later as a "
         "new user message. Continue your work."
     )
+
+
+async def _execute_discussion_tool(
+    tool_name: str,
+    args: _JsonObject,
+    *,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+    resource_registry: SessionResourceRegistry | None,
+    discussion_capability: _JsonObject | None,
+) -> str:
+    """Execute ``sys_discussion_contribute`` or ``sys_discussion_moderate`` with gate."""
+    if not discussions_flag_enabled(resource_registry):
+        return json.dumps({"error": f"{tool_name} is disabled by Feature.DISCUSSIONS"})
+    if not _positive_cap_generation(discussion_capability):
+        return json.dumps({"error": f"{tool_name} requires an active turn discussion_capability"})
+    assert discussion_capability is not None
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": f"{tool_name} requires bound runner server access"})
+
+    did = args.get("discussion_id")
+    token = args.get("turn_token")
+    if not isinstance(did, str) or not did or not isinstance(token, str) or not token:
+        return json.dumps({"error": f"{tool_name} requires discussion_id and turn_token"})
+    if did != discussion_capability.get("discussion_id") or token != discussion_capability.get(
+        "turn_token"
+    ):
+        return json.dumps({"error": "discussion_capability mismatch for active turn"})
+
+    phase = discussion_capability.get("turn_phase")
+    if tool_name == "sys_discussion_contribute" and phase not in ("member", "interject"):
+        return json.dumps(
+            {"error": "sys_discussion_contribute not permitted in current wake phase"}
+        )
+    if tool_name == "sys_discussion_moderate":
+        if phase not in ("synthesis", "closing") or args.get("phase") != phase:
+            return json.dumps({"error": "sys_discussion_moderate phase mismatch"})
+
+    endpoint = "contribute" if tool_name == "sys_discussion_contribute" else "moderate"
+    payload: dict[str, object] = {**args, "session_id": conversation_id}
+    if isinstance(discussion_capability.get("wake_id"), str):
+        payload["wake_id"] = discussion_capability["wake_id"]
+    try:
+        response = await server_client.post(
+            f"/v1/discussions/{_route_identifier(did, 'Discussion')}/{endpoint}",
+            json=payload,
+            timeout=30.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"{tool_name} failed: {type(exc).__name__}: {exc}"})
+    if response.status_code >= 400:
+        return json.dumps(
+            {
+                "error": f"{tool_name} returned {response.status_code}",
+                "detail": response.text[:300],
+            }
+        )
+    return response.text
 
 
 def _browser_screenshot_output(output: str) -> str:
@@ -12749,6 +13029,64 @@ async def _execute_child_checkin(
         return json.dumps({"error": f"sys_child_checkin failed: {exc}"})
 
 
+async def _execute_session_wait(
+    args: _JsonObject,
+    client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+    *,
+    session_workspace: object = None,
+    runner_workspace: Path | None = None,
+    local_tool_workdir: Path | None = None,
+) -> str:
+    """Arm, read or clear this session's durable wait through the server."""
+    from omnigent.tools.builtins.session_wait import validate_session_wait_arguments
+
+    if client is None or conversation_id is None:
+        return json.dumps({"error": "sys_session_wait requires server access and a session id"})
+    try:
+        action = validate_session_wait_arguments(args)
+        path = f"/v1/sessions/{conversation_id}/wait"
+        if action == "read":
+            response = await client.get(path, timeout=30)
+        elif action == "clear":
+            response = await client.delete(path, timeout=30)
+        else:
+            body = {key: value for key, value in args.items() if key != "action"}
+            if body.get("kind") == "process":
+                pid = cast(int, body["pid"])
+                try:
+                    proc = psutil.Process(pid)
+                    status = proc.status()
+                    create_time = float(proc.create_time())
+                except psutil.NoSuchProcess:
+                    return json.dumps({"error": f"process {pid} does not exist"})
+                except psutil.AccessDenied:
+                    return json.dumps({"error": f"process {pid} cannot be inspected"})
+                if status == psutil.STATUS_ZOMBIE:
+                    return json.dumps({"error": f"process {pid} is already a zombie"})
+                if not math.isfinite(create_time) or create_time <= 0:
+                    return json.dumps({"error": f"process {pid} start time is unavailable"})
+                body["create_time"] = create_time
+            anchors_relative_paths = body.get("kind") in ("file", "command") or (
+                body.get("kind") == "process" and "exit_file" in body
+            )
+            if anchors_relative_paths and not body.get("cwd"):
+                for candidate in (session_workspace, local_tool_workdir, runner_workspace):
+                    if isinstance(candidate, Path):
+                        body["cwd"] = str(candidate)
+                        break
+            response = await client.put(path, json=body, timeout=30)
+        if response.is_error:
+            try:
+                error = response.json()
+            except ValueError:
+                error = response.text
+            return json.dumps({"error": error, "status_code": response.status_code})
+        return json.dumps(response.json())
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_session_wait failed: {exc}"})
+
+
 async def _execute_schedule(
     args: _JsonObject, client: httpx.AsyncClient | None, conversation_id: str | None
 ) -> str:
@@ -14799,6 +15137,36 @@ async def _fetch_peek_meta(
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
 
 
+def _session_has_isolated_os_env(
+    agent_spec: AgentSpec | None,
+    resource_registry: SessionResourceRegistry | None,
+    conversation_id: str | None,
+) -> bool:
+    """Return whether the session runs inside an isolated OS or sandbox boundary."""
+    from omnigent.sandbox.copy_on_write import has_copy_on_write
+
+    os_env = getattr(agent_spec, "os_env", None)
+    if os_env is not None:
+        if (
+            os_env.type != "caller_process"
+            or os_env.fork
+            or os_env.start_in_scratch
+            or has_copy_on_write(os_env)
+            or os_env.sandbox is None
+            or os_env.sandbox.type != "none"
+        ):
+            return True
+    if resource_registry is not None and conversation_id is not None:
+        return bool(
+            resource_registry.uses_copy_on_write(conversation_id)
+            or (
+                hasattr(resource_registry, "uses_isolated_environment")
+                and resource_registry.uses_isolated_environment(conversation_id)
+            )
+        )
+    return False
+
+
 async def execute_tool(
     *,
     tool_name: str,
@@ -14828,6 +15196,7 @@ async def execute_tool(
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
+    discussion_capability: _JsonObject | None = None,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -14915,11 +15284,33 @@ async def execute_tool(
         tool_name in _SKILL_TOOLS
         or tool_name in {UploadFileTool.name(), "sys_agent_download", "sys_agent_list"}
         or (tool_name == "sys_session_create" and args.get("config_path"))
+        # Host-probed waits (process/file/command) need a stable filesystem the
+        # probe can observe later; a copy-on-write session tears it down. Manual
+        # waits, reads, and clears are still safe.
+        or (
+            tool_name in _SESSION_WAIT_TOOLS
+            and args.get("action") == "set"
+            and args.get("kind") in ("process", "file", "command")
+        )
     ):
         return json.dumps(
             {
                 "error": f"{tool_name} does not yet support copy_on_write environments; "
                 "use sys_os_* tools and an inherited terminal for filesystem operations"
+            }
+        )
+    if (
+        tool_name in _SESSION_WAIT_TOOLS
+        and args.get("action") == "set"
+        and args.get("kind") in ("process", "file", "command")
+        and _session_has_isolated_os_env(agent_spec, resource_registry, conversation_id)
+    ):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name} does not support host-probed waits in isolated or sandboxed "
+                    "environments; use kind='manual' instead"
+                )
             }
         )
     try:
@@ -15031,6 +15422,19 @@ async def execute_tool(
             output = await _execute_child_cap(args, server_client, conversation_id)
         elif tool_name in _CHILD_CHECKIN_TOOLS:
             output = await _execute_child_checkin(args, server_client, conversation_id)
+        elif tool_name in _SESSION_WAIT_TOOLS:
+            output = await _execute_session_wait(
+                args,
+                server_client,
+                conversation_id,
+                session_workspace=session_workspace,
+                runner_workspace=runner_workspace,
+                local_tool_workdir=(
+                    None
+                    if local_tool_workdir is _UNSET_LOCAL_TOOL_WORKDIR
+                    else cast(Path | None, local_tool_workdir)
+                ),
+            )
         elif tool_name in _SCHEDULE_TOOLS:
             output = await _execute_schedule(args, server_client, conversation_id)
         elif tool_name in _HOST_LOAD_TOOLS:
@@ -15346,6 +15750,15 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name in _DISCUSSION_TOOLS:
+            output = await _execute_discussion_tool(
+                tool_name,
+                args,
+                conversation_id=conversation_id,
+                server_client=server_client,
+                resource_registry=resource_registry,
+                discussion_capability=discussion_capability,
+            )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(
                 tool_name,
@@ -15473,6 +15886,7 @@ async def dispatch_tool_locally(
     caller_user_id: str | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
     invocation_id: str | None = None,
+    discussion_capability: _JsonObject | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -15538,6 +15952,7 @@ async def dispatch_tool_locally(
         invocation_id=invocation_id,
         caller_user_id=caller_user_id,
         permission_tiers=permission_tiers,
+        discussion_capability=discussion_capability,
     )
 
     # A file-mutating tool just ran — nudge the web to refetch the

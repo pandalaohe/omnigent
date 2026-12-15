@@ -94,8 +94,9 @@ export function effortLevelsForConv(
     nativeCodingAgentForWrapper(effectiveWrapperLabel(conv))?.harness ??
     (isSdkHarnessSession(conv) || isAcpHarness(conv?.harness) ? conv?.harness : null);
   return (
-    effortLevelsFor(harness, codexModelOptions, currentModel) ??
-    (effortFamily ? effortLevelsForFamily(effortFamily) : EFFORT_LEVELS)
+    effortLevelsFor(harness, codexModelOptions, currentModel, {
+      allowPersistent: harness === "codex-native",
+    }) ?? (effortFamily ? effortLevelsForFamily(effortFamily) : EFFORT_LEVELS)
   );
 }
 

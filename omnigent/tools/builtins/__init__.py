@@ -81,6 +81,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionUpdateTool,
 )
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
+from omnigent.tools.builtins.session_wait import SysSessionWaitTool
 from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from omnigent.tools.builtins.spawn import (
     SysSessionCloseTool,
@@ -157,6 +158,7 @@ __all__ = [
     "SysSessionShareTool",
     "SysSessionUnarchiveTool",
     "SysSessionUpdateTool",
+    "SysSessionWaitTool",
     "SysTaskTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
@@ -355,6 +357,8 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "sys_task": None,
     "sys_attention": None,
     "sys_digest": None,
+    "sys_discussion_contribute": None,
+    "sys_discussion_moderate": None,
 }
 
 # Hindsight long-term memory (optional ``hindsight`` extra). Registered only

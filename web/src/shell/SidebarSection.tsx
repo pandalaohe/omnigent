@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   Dialog,
   DialogContent,
@@ -111,7 +112,11 @@ export function SectionBody({
     <div
       ref={body.bodyRef}
       data-testid="sidebar-section-body"
-      className={cn(body.maxHeight !== null && "overflow-y-auto", className)}
+      className={cn(
+        body.maxHeight !== null &&
+          "overflow-y-auto overflow-x-hidden touch-pan-y overscroll-x-none",
+        className,
+      )}
       style={body.maxHeight !== null ? { maxHeight: body.maxHeight } : undefined}
     >
       {children}
@@ -150,8 +155,9 @@ export function SidebarSection({
     headerDrag: HeaderDrag,
   ) => ReactNode;
 }) {
+  const isMobile = useIsMobileViewport();
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const maxHeight = section.maxRows === null ? null : section.maxRows * 29;
+  const maxHeight = isMobile || section.maxRows === null ? null : section.maxRows * 29;
   const options = <SectionOptionsMenu section={section} />;
   const body: SidebarSectionBody = {
     bodyRef,
@@ -200,6 +206,7 @@ export function SidebarSection({
 
 function SectionOptionsMenu({ section }: { section: SidebarSectionDef }) {
   const context = useSidebarLayoutContext();
+  const isMobile = useIsMobileViewport();
   const [newSectionOpen, setNewSectionOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
@@ -310,40 +317,42 @@ function SectionOptionsMenu({ section }: { section: SidebarSectionDef }) {
           >
             Move to bottom
           </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger data-testid="section-max-height">
-              Max height
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent>
-              <DropdownMenuRadioGroup
-                value={section.maxRows === null ? "none" : String(section.maxRows)}
-                onValueChange={(value) =>
-                  updateSection((current) => ({
-                    ...current,
-                    maxRows: value === "none" ? null : Number(value),
-                  }))
-                }
-              >
-                <DropdownMenuRadioItem value="none">No limit</DropdownMenuRadioItem>
-                {MAX_ROWS_OPTIONS.map((rows) => (
-                  <DropdownMenuRadioItem key={rows} value={String(rows)}>
-                    {rows} rows
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() => {
-                  setCustomRows(section.maxRows === null ? "" : String(section.maxRows));
-                  setCustomRowsError(false);
-                  setCustomHeightOpen(true);
-                }}
-              >
-                Custom…
-              </DropdownMenuItem>
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
+          {(!isMobile || section.kind === "recent") && <DropdownMenuSeparator />}
+          {!isMobile && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger data-testid="section-max-height">
+                Max height
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent>
+                <DropdownMenuRadioGroup
+                  value={section.maxRows === null ? "none" : String(section.maxRows)}
+                  onValueChange={(value) =>
+                    updateSection((current) => ({
+                      ...current,
+                      maxRows: value === "none" ? null : Number(value),
+                    }))
+                  }
+                >
+                  <DropdownMenuRadioItem value="none">No limit</DropdownMenuRadioItem>
+                  {MAX_ROWS_OPTIONS.map((rows) => (
+                    <DropdownMenuRadioItem key={rows} value={String(rows)}>
+                      {rows} rows
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => {
+                    setCustomRows(section.maxRows === null ? "" : String(section.maxRows));
+                    setCustomRowsError(false);
+                    setCustomHeightOpen(true);
+                  }}
+                >
+                  Custom…
+                </DropdownMenuItem>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          )}
           {section.kind === "recent" && (
             <DropdownMenuSub>
               <DropdownMenuSubTrigger data-testid="section-show">Show</DropdownMenuSubTrigger>

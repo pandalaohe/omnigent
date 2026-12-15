@@ -4436,7 +4436,7 @@ function ArchivedProjectsPane() {
   };
   return (
     <div
-      className="h-full overflow-y-auto pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]"
+      className="h-full overflow-y-auto max-md:overflow-x-hidden max-md:overscroll-x-none pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]"
       data-testid="archived-projects-pane"
     >
       <ArchiveTabs active="projects" />

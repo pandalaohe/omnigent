@@ -239,6 +239,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     _CODEX_NATIVE_SUBAGENT_TOOL_CALL_ID_LABEL_KEY,
     _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+    _CODEX_NATIVE_WRAPPER_LABEL_VALUE,
     _CURSOR_FORK_HISTORY_HARNESSES,
     _CURSOR_NATIVE_HARNESS,
     _DENY_SENTINEL_PREFIX,
@@ -423,7 +424,9 @@ from omnigent.util.cost_plan import (
     reserved_cost_control_keys,
 )
 from omnigent.util.reasoning_effort import (
+    CODEX_PERSISTENT_EFFORT,
     EFFORT_VALUES,
+    codex_model_supports_effort,
     validate_effort,
 )
 from omnigent.util.session_lifecycle import (
@@ -438,6 +441,7 @@ if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.session_recovery import SessionRecovery
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 
 
 def _codex_plan_mode_enabled(mode: str) -> bool:
@@ -4369,13 +4373,19 @@ def _persist_external_model_options(
     _publish_model_options(session_id)
 
 
-def _validate_external_reasoning_effort(body: SessionEventInput) -> str | None:
+def _validate_external_reasoning_effort(
+    body: SessionEventInput,
+    *,
+    conv: Conversation | None = None,
+) -> str | None:
     """
     Validate a terminal-observed reasoning-effort payload.
 
     :param body: External effort-change event body. ``data.reasoning_effort``
         must be present and either ``None`` or a supported effort string, e.g.
         ``"medium"``.
+    :param conv: Optional conversation owning the terminal; ``persistent`` is
+        accepted only on ``codex-native`` sessions whose catalog permits it.
     :returns: Normalized effort string, or ``None`` when the terminal cleared
         to its default effort.
     :raises OmnigentError: If the payload is missing or unsupported.
@@ -4395,13 +4405,30 @@ def _validate_external_reasoning_effort(body: SessionEventInput) -> str | None:
             code=ErrorCode.INVALID_INPUT,
         )
     effort = raw_effort.strip()
+    is_codex_native = (
+        conv is not None
+        and conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) == _CODEX_NATIVE_WRAPPER_LABEL_VALUE
+    )
+    allowed = EFFORT_VALUES | {CODEX_PERSISTENT_EFFORT} if is_codex_native else EFFORT_VALUES
     try:
-        return validate_effort(effort, "session metadata", EFFORT_VALUES)
+        validated = validate_effort(effort, "session metadata", allowed)
     except ValueError as exc:
         raise OmnigentError(
             f"invalid reasoning_effort: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
+    if validated == CODEX_PERSISTENT_EFFORT and conv is not None:
+        cached = _model_options_cache.get(conv.id) or _pushed_model_options_cache.get(conv.id)
+        effective_model = conv.reported_model or conv.model_override
+        if not cached or not codex_model_supports_effort(
+            effective_model, cached, CODEX_PERSISTENT_EFFORT
+        ):
+            raise OmnigentError(
+                "invalid reasoning_effort: "
+                "Model does not support 'persistent' in the Codex catalog",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    return validated
 
 
 class _LiveSettingsChange:
@@ -4469,6 +4496,8 @@ async def _persist_external_reasoning_effort_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
+    *,
+    catalog_store: HostModelCatalogCacheStore | None = None,
 ) -> None:
     """
     Persist and broadcast a reasoning-effort switch made inside the terminal.
@@ -4483,13 +4512,31 @@ async def _persist_external_reasoning_effort_change(
     :param conv: Conversation row for ``session_id`` at the route boundary.
     :param body: External effort-change event body.
     :param conversation_store: Store used to update ``reasoning_effort``.
+    :param catalog_store: Optional cached host model catalog store.
     :returns: None.
     """
-    effort = _validate_external_reasoning_effort(body)
     change = _live_settings_change(session_id)
     async with change.write_lock:
         current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        current_effort = current.reasoning_effort if current is not None else conv.reasoning_effort
+        target_conv = current if current is not None else conv
+        effort = _validate_external_reasoning_effort(body, conv=target_conv)
+        if effort == CODEX_PERSISTENT_EFFORT and catalog_store is not None:
+            from omnigent.server.routes._session_create_validation import (
+                validate_codex_persistent_effort,
+            )
+
+            target_host_id = await asyncio.to_thread(
+                effective_host_id, conversation_store, target_conv
+            )
+            await validate_codex_persistent_effort(
+                effort=effort,
+                harness="codex-native",
+                model=target_conv.reported_model or target_conv.model_override,
+                host_id=target_host_id,
+                session_id=session_id,
+                catalog_store=catalog_store,
+            )
+        current_effort = target_conv.reasoning_effort
         if current_effort == effort:
             # The terminal still reports what it runs when the saved value matches.
             change.note_write("reasoning_effort", effort)
@@ -11768,6 +11815,8 @@ class _SessionEventDispatchResult:
     delivery_outcome: str | None = None
     accepted: bool | None = None
     rejected: str | None = None
+    response_id: str | None = None
+    turn_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.accepted is None:

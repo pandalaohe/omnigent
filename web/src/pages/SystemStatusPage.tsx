@@ -60,7 +60,7 @@ import {
   StatusDetails,
   type StatusMetric,
 } from "@/components/StatusBlock";
-import { StatusEntry } from "./SystemStatusEntries";
+import { StatusEntries } from "./SystemStatusEntries";
 import { statusText, statusBytes, statusDuration } from "@/lib/statusFormat";
 import { uiLanguage } from "@/lib/uiLanguage";
 import { cn } from "@/lib/utils";
@@ -854,13 +854,7 @@ function ServerCard({
           )}
         </>
       )}
-      {activeStatusEntries.length > 0 && (
-        <HostStatusEntries
-          entries={activeStatusEntries}
-          nowMs={nowMs}
-          testIdPrefix="server-status"
-        />
-      )}
+      <StatusEntries entries={activeStatusEntries} nowMs={nowMs} testIdPrefix="server-status" />
     </section>
   );
 }
@@ -1645,33 +1639,6 @@ function HostLoad({
   );
 }
 
-/** The original writer text remains available in each disclosure. */
-function HostStatusEntries({
-  entries,
-  nowMs,
-  testIdPrefix = "host-status",
-}: {
-  entries: SystemHostStatusEntry[];
-  nowMs: number;
-  testIdPrefix?: "host-status" | "server-status";
-}) {
-  return (
-    <div
-      className="mt-3 flex flex-col gap-1.5 border-t pt-2"
-      data-testid={`${testIdPrefix}-entries`}
-    >
-      {entries.map((entry) => (
-        <StatusEntry
-          key={entry.writer}
-          entry={entry}
-          nowMs={nowMs}
-          testId={`${testIdPrefix}-entry-${entry.writer}`}
-        />
-      ))}
-    </div>
-  );
-}
-
 export function HostCard({
   host,
   threshold,
@@ -1819,9 +1786,7 @@ export function HostCard({
       {(machine !== null || host.lines !== undefined || host.cpu_lines !== undefined) && (
         <HostLoad host={host} isAdmin={isAdmin} nowMs={nowMs} fresh={loadFresh} />
       )}
-      {activeStatusEntries.length > 0 && (
-        <HostStatusEntries entries={activeStatusEntries} nowMs={nowMs} />
-      )}
+      <StatusEntries entries={activeStatusEntries} nowMs={nowMs} />
       {machine !== null && points.length > 0 && firstEntry !== undefined && (
         <>
           <Sparkline

@@ -141,6 +141,17 @@ class Link(_DocumentModel):
     fallback_mode: Literal["drain", "return"] | None = None
     permission_tier: LinkPermissionTier | None = None
 
+    @field_validator("effort")
+    @classmethod
+    def reject_persistent_effort(cls, value: str | None) -> str | None:
+        from omnigent.util.reasoning_effort import CODEX_PERSISTENT_EFFORT
+
+        if value is not None and value.strip().lower() == CODEX_PERSISTENT_EFFORT:
+            raise ValueError(
+                "persistent effort cannot be configured in session choice presets or links"
+            )
+        return value
+
     @field_validator("fallback_mode")
     @classmethod
     def canonical_fallback_mode(

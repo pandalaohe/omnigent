@@ -184,6 +184,7 @@ export function nativeEffortOptions(
   harness: string | null | undefined,
   modelOptions: readonly NativeModelOption[],
   model: string | null | undefined,
+  options?: { allowPersistent?: boolean },
 ): { value: string; label: string }[] | null {
   if (harness === "claude-native") return CLAUDE_NATIVE_EFFORTS;
   if (harness === "pi-native") {
@@ -194,7 +195,9 @@ export function nativeEffortOptions(
   }
   if (harness !== "codex-native" && harness !== "devin-native") return null;
   const effortModel = model || modelOptions.find((option) => option.isDefault)?.id;
-  return codexEffortLevelsForModel(modelOptions, effortModel).map((value) => ({
+  return codexEffortLevelsForModel(modelOptions, effortModel, {
+    allowPersistent: Boolean(options?.allowPersistent) && harness === "codex-native",
+  }).map((value) => ({
     value,
     label: normalizeEffortLabel(value),
   }));

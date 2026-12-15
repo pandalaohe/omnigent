@@ -163,6 +163,8 @@ data dir. See e.g. `omnigent/harnesses/qwen_native/bridge.py`.
 
 ## Notes
 
+- [Status hooks and work slots](STATUS_HOOKS.md) describes the producer
+  contract for `run/host-status.d/` and `run/server-status.d/`.
 - The canonical source of truth is the code, not this document. Start at
   `data_dir()` in `omnigent/process_logging.py` and `bridge_root()` in
   `omnigent/harnesses/codex_native/bridge.py`, then follow their callers; each

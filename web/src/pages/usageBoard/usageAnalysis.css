@@ -775,11 +775,21 @@
   outline-offset: -2px;
 }
 @media (max-width: 650px) {
+  .ua-rail .ua-segment {
+    max-width: 100%;
+  }
   .ua-rail .ua-segment button {
-    padding-inline: 7px;
+    min-height: 30px;
+    height: 30px;
+    padding-inline: 6px;
+    font-size: var(--usage-fs-xs);
+  }
+  .ua-filter-control {
+    min-height: 30px;
+    padding: 2px 6px;
   }
   .ua-v2-results > * {
-    scroll-margin-top: 250px;
+    scroll-margin-top: 220px;
   }
 }
 

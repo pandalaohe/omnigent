@@ -1281,6 +1281,22 @@ main[data-shell-header="visible"] .usage-scroll {
 }
 
 @media (max-width: 640px) {
+  .usage-top {
+    gap: 6px 10px;
+    margin-bottom: 10px;
+  }
+
+  .usage-top h1 {
+    font-size: calc(var(--text-ui) + 3px);
+    line-height: 24px;
+  }
+
+  .usage-tabs a {
+    height: 26px;
+    padding: 0 10px;
+    font-size: var(--usage-fs-s);
+  }
+
   .usage-drawer {
     left: 0;
     width: 100vw;

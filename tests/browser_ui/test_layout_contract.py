@@ -115,6 +115,114 @@ def test_project_settings_save_footer_layout(
     expect(dialog).to_be_hidden()
 
 
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_system_work_slots_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime.now(UTC)
+
+    def report(running: int, queued: int, state: str) -> dict[str, Any]:
+        return {
+            "writer": "worker",
+            "label": "Jobs",
+            "value": f"{running} running",
+            "since": (now - timedelta(hours=3)).isoformat(),
+            "reason": None,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "presentation": {
+                "label": "Work slots",
+                "state": state,
+                "metrics": [
+                    {"label": "Free memory", "value": 19, "unit": "GiB"},
+                    {"label": "Wait", "value": 180, "unit": "s"},
+                ],
+                "slots": {
+                    "schema": 1,
+                    "base": 4,
+                    "running": running,
+                    "queued": queued,
+                    "updated_at": (now - timedelta(seconds=12)).isoformat(),
+                    "kinds": [
+                        {"id": "test", "running": running - 1, "queued": queued},
+                        {"id": "build", "running": 1},
+                        {"id": "render", "label": "Render", "running": 0, "queued": 0},
+                    ],
+                    "note": "Waiting for capacity" if queued else "Ready",
+                },
+            },
+        }
+
+    browser_contract.json("/v1/system/history", {"points": []})
+    browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 1,
+            "level": "ok",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp(),
+                "last_point": None,
+                "status_entries": [report(6, 120, "warn")],
+            },
+            "hosts": [
+                {
+                    "host_id": name,
+                    "name": name,
+                    "state": "online",
+                    "since": now.timestamp(),
+                    "last_snapshot": None,
+                    "last_runner_count": 0,
+                    "status_entries": entries,
+                }
+                for name, entries in [("Builder", [report(4, 0, "ok")]), ("Laptop", [])]
+            ],
+            "monitor_overhead": {
+                "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
+                "hosts": {},
+            },
+        },
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
+    page.goto(appearance_url + "/system")
+    expect(page.get_by_role("heading", name="System status", exact=True)).to_be_visible()
+    server = page.get_by_test_id("system-status-server-card")
+    expect(server.get_by_text("Turbo", exact=False)).to_be_visible()
+    expect(server.get_by_text("Warning", exact=True)).to_be_visible()
+    expect(server.get_by_text(re.compile(r"^for 3 h\b"))).to_be_visible()
+    expect(server.get_by_text("Free memory", exact=True)).to_be_visible()
+    expect(server.get_by_text("19 GiB", exact=True)).to_be_visible()
+    expect(server.get_by_text("3 min", exact=True)).to_be_visible()
+    expect(page.get_by_test_id("host-card-Builder").get_by_text("Normal")).to_be_visible()
+    expect(
+        page.get_by_test_id("host-card-Laptop").get_by_text("No current report")
+    ).to_be_visible()
+    expect(page.get_by_text("Work slots", exact=True)).to_have_count(3)
+    shots = Path(output_path)
+    for card in [
+        server,
+        page.get_by_test_id("host-card-Builder"),
+        page.get_by_test_id("host-card-Laptop"),
+    ]:
+        card.scroll_into_view_if_needed()
+        assert_layout(card, f"work-slots-{width}", shots)
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.get_by_role("heading", name="System status", exact=True).scroll_into_view_if_needed()
+    page.screenshot(path=shots / f"work-slots-{width}.png", animations="disabled")
+    if width == 390:
+        page.get_by_test_id("host-card-Laptop").scroll_into_view_if_needed()
+        page.screenshot(path=shots / "work-slots-hosts-390.png", animations="disabled")
+    server.get_by_text("View details").click()
+    expect(server.get_by_text("6 running")).to_be_visible()
+
+
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
 def test_task_board_status_and_detail_layout(
     page: Page,
@@ -1523,6 +1631,217 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     page.reload()
     expect(usage.get_by_role("listitem").nth(2)).to_contain_text("Kimi Code")
     page.screenshot(path=str(shots / f"task-board-rail-page-{width}.png"), full_page=True)
+
+
+def _drag_handle_to_row(page: Page, handle: Any, target_row: Any, *, is_touch: bool) -> None:
+    handle.scroll_into_view_if_needed()
+    target_row.scroll_into_view_if_needed()
+    start = handle.bounding_box()
+    dest = target_row.bounding_box()
+    assert start is not None and dest is not None
+    hx = start["x"] + start["width"] / 2
+    hy = start["y"] + start["height"] / 2
+    target_y = dest["y"] + dest["height"] / 2
+    if not is_touch:
+        page.mouse.move(hx, hy)
+        page.mouse.down()
+        page.mouse.move(hx, hy + (-6 if target_y < hy else 6))
+        for step in range(1, 9):
+            page.mouse.move(hx, hy + (target_y - hy) * step / 8)
+            page.wait_for_timeout(16)
+        page.mouse.up()
+        page.wait_for_timeout(80)
+        return
+
+    session = page.context.new_cdp_session(page)
+    try:
+        point = {"x": round(hx), "y": round(hy), "id": 1}
+        session.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
+        expect(handle).to_have_attribute("aria-pressed", "true")
+        for step in range(1, 9):
+            session.send(
+                "Input.dispatchTouchEvent",
+                {
+                    "type": "touchMove",
+                    "touchPoints": [{**point, "y": round(hy + (target_y - hy) * step / 8)}],
+                },
+            )
+            page.wait_for_timeout(20)
+        session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    finally:
+        session.detach()
+    page.wait_for_timeout(80)
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "is_touch"),
+    [
+        (1280, 800, False),
+        pytest.param(
+            390,
+            844,
+            True,
+            marks=pytest.mark.browser_context_args(has_touch=True, is_mobile=True),
+        ),
+    ],
+)
+def test_task_board_quota_drag_reorder_desktop_and_phone(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+    is_touch: bool,
+) -> None:
+    """Overview usage reorder mode and Display settings support pointer and touch drag."""
+    now_epoch = time.time()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        empty_task_board_overview(now_iso),
+    )
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
+    browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [_rail_host("alpha", "spare", now_epoch)],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    names = [
+        "Codex team workspace",
+        "Claude personal plan with a long account name",
+        "Gemini",
+        "Kimi Code",
+        "DeepSeek gateway",
+        "Example research pool",
+        "Example batch pool",
+    ]
+    accounts = [
+        _rail_usage_account(index, name, [98, 44, 31, 21.5, 12, 6, 3][index], now_epoch)
+        for index, name in enumerate(names)
+    ]
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "schema_version": 1,
+            "generated_at": int(now_epoch),
+            "tiers": {},
+            "accounts": accounts,
+            "agents": {},
+        },
+    )
+    stored: dict[str, Any] = {"defaultView": "overview"}
+
+    def me(_request: Any) -> dict[str, Any]:
+        return {
+            "user_id": "local",
+            "is_admin": True,
+            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+        }
+
+    def save(request: Any) -> dict[str, Any]:
+        stored.update(json.loads(request.post_data)["value"])
+        return {"version": 1, "settings": {"task_board": dict(stored)}}
+
+    browser_contract.json("/v1/me", me)
+    browser_contract.json("/v1/me/preferences", lambda request: me(request)["preferences"])
+    browser_contract.json("/v1/me/preferences/task_board", save, method="PATCH")
+
+    shots = Path(output_path)
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+
+    def shoot(target: Any, filename: str) -> None:
+        page.set_viewport_size({"width": width, "height": 2400})
+        target.screenshot(path=str(shots / filename))
+        page.set_viewport_size({"width": width, "height": height})
+
+    rail = page.get_by_role("complementary", name="Hosts and usage", exact=True)
+    usage = rail.get_by_role("region", name="Usage", exact=True)
+    expect(usage).to_be_visible()
+
+    # Flow 1: Overview Usage rail drag-to-reorder.
+    usage.get_by_role("button", name="Reorder", exact=True).click()
+    assert_layout(rail, f"quota-drag-rail-before-{width}", shots)
+    shoot(rail, f"quota-drag-rail-before-{width}.png")
+
+    _drag_handle_to_row(
+        page,
+        usage.get_by_role("button", name="Drag Kimi Code to reorder", exact=True),
+        usage.get_by_role("listitem").first,
+        is_touch=is_touch,
+    )
+    expect(usage.get_by_role("listitem").first).to_contain_text("Kimi Code")
+    assert_layout(rail, f"quota-drag-rail-after-{width}", shots)
+    shoot(rail, f"quota-drag-rail-after-{width}.png")
+
+    usage.get_by_role("button", name="Done", exact=True).click()
+    deadline = time.monotonic() + 10
+    while stored.get("quotaOrder", [None])[0] != "account-3" and time.monotonic() < deadline:
+        page.wait_for_timeout(100)
+    assert stored.get("quotaOrder", [None])[0] == "account-3", stored
+    page.reload()
+    expect(usage.get_by_role("listitem").first).to_contain_text("Kimi Code")
+
+    # Flow 2: Display settings -> Account order drag-to-reorder.
+    page.get_by_role("button", name="Settings", exact=True).click()
+    display = page.get_by_role("region", name="Settings", exact=True)
+    order_list = display.get_by_role("list", name="Account order", exact=True)
+    quota_section = order_list.locator("xpath=ancestor::section[1]")
+    expect(order_list).to_be_visible()
+    assert_layout(quota_section, f"quota-drag-settings-before-{width}", shots)
+    shoot(quota_section, f"quota-drag-settings-before-{width}.png")
+
+    _drag_handle_to_row(
+        page,
+        order_list.get_by_role("button", name="Drag Gemini to reorder", exact=True),
+        order_list.get_by_role("listitem").first,
+        is_touch=is_touch,
+    )
+    expect(order_list.get_by_role("listitem").first).to_contain_text("Gemini")
+    assert_layout(quota_section, f"quota-drag-settings-after-{width}", shots)
+    shoot(quota_section, f"quota-drag-settings-after-{width}.png")
+
+    deadline = time.monotonic() + 10
+    while stored.get("quotaOrder", [None])[0] != "account-2" and time.monotonic() < deadline:
+        page.wait_for_timeout(100)
+    assert stored.get("quotaOrder", [None])[0] == "account-2", stored
+    page.reload()
+    expect(order_list.get_by_role("listitem").first).to_contain_text("Gemini")
+    page.goto(appearance_url + "/frame/task-board")
+    expect(usage.get_by_role("listitem").first).to_contain_text("Gemini")
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)

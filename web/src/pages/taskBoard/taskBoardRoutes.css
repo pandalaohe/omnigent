@@ -845,7 +845,39 @@
 
 @container (max-width: 620px) {
   .tb-tree {
+    gap: 8px;
     padding-bottom: calc(80px + var(--omnigent-inset-bottom, 0px));
+  }
+
+  .tb-tree-bar,
+  .tb-tree-controls {
+    gap: 6px;
+  }
+
+  .tb-tree-search {
+    min-height: var(--tb-control-h, 30px);
+    padding: 2px 8px;
+  }
+
+  .tb-tree-search input,
+  .tb-tree-select select {
+    font-size: var(--tb-fs-control, 12.5px);
+  }
+
+  .tb-tree-select select {
+    height: var(--tb-control-h, 30px);
+  }
+
+  .tb-tree-mobile-toggle {
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: var(--tb-fs-control, 12.5px);
+  }
+
+  .tb-tree-node {
+    min-height: 30px;
+    padding: 4px 7px;
+    font-size: var(--tb-fs-control, 12.5px);
   }
 
   .tb-tree details > summary {

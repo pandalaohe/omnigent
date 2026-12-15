@@ -145,6 +145,7 @@ class ToolManager:
         os_env_schema_only: bool = False,
         skill_registry: list[SkillSpec] | None = None,
         terminal_access_requests_enabled: bool = False,
+        discussions_enabled: bool = False,
     ) -> None:
         """
         Initialize the tool manager and register built-in,
@@ -193,6 +194,7 @@ class ToolManager:
         self._workdir = workdir
         self._skill_registry = skill_registry
         self._terminal_access_requests_enabled = terminal_access_requests_enabled
+        self._discussions_enabled = discussions_enabled
         self._sandbox_enabled = sandbox_enabled
         self._pre_resolved_os_env = os_env
         self._started = False
@@ -241,6 +243,7 @@ class ToolManager:
         self._register_memory_tools()
         self._register_space_tools()
         self._register_task_board_tools()
+        self._register_discussion_tools()
         self._register_browser_tools()
         # The artifact-relay panel tool is framework-owned too: always
         # auto-registered so any agent can open a file in the user's web
@@ -742,10 +745,12 @@ class ToolManager:
 
     def _register_session_tools(self) -> None:
         """Register framework-owned tools for the current session."""
+        from omnigent.tools.builtins.session_wait import SysSessionWaitTool
         from omnigent.tools.builtins.ui import UiOpenFileTool
 
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[SysSessionHandoverTool.name()] = SysSessionHandoverTool()
+        self._tools[SysSessionWaitTool.name()] = SysSessionWaitTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
 
     def _register_agent_mgmt_tools(self) -> None:
@@ -840,6 +845,18 @@ class ToolManager:
         from omnigent.tools.builtins.upload_file import UploadFileTool
 
         for tool in (UploadFileTool(), ListFilesTool(), DownloadFileTool()):
+            self._tools[tool.name()] = tool
+
+    def _register_discussion_tools(self) -> None:
+        """Register turn-gated discussion builtins when enabled for this turn."""
+        if not self._discussions_enabled:
+            return
+        from omnigent.tools.builtins.discussion import (
+            SysDiscussionContributeTool,
+            SysDiscussionModerateTool,
+        )
+
+        for tool in (SysDiscussionContributeTool(), SysDiscussionModerateTool()):
             self._tools[tool.name()] = tool
 
     def _register_browser_tools(self) -> None:
