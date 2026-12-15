@@ -746,9 +746,6 @@ def register_succession_routes(
         if old_conversation.parent_conversation_id is not None:
             return {"status": "noop"}
 
-        if body.extractive_handover and not reverse_of:
-            await ensure_extractive_handover_item(conversation_store, old_conversation)
-
         receipt = await asyncio.to_thread(conversation_store.get_succession, session_id, target_id)
         if receipt is None:
             receipt_id = uuid4().hex
@@ -786,6 +783,9 @@ def register_succession_routes(
             if receipt is None:
                 return {"status": "noop"}
         receipt_id = receipt.id
+
+        if body.extractive_handover and not reverse_of:
+            await ensure_extractive_handover_item(conversation_store, old_conversation)
 
         receipt = await advance_succession(
             receipt_id,

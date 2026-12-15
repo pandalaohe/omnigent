@@ -779,3 +779,143 @@ def test_leftover_terminal_ids_covers_bg_shells_and_user_ptys(db_uri, tmp_path, 
     ) == {bg_old, user_pty, child_pty}
     # Assert SqlConversationLabel symbol import usage for lint cleanliness.
     assert SqlConversationLabel.key is not None
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_seed_repairs_already_seeded_archived_root_descendants_and_root_cascade_avoids_bulk_lock(
+    db_uri, tmp_path, split
+):
+    conversations = (
+        SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/conversations.db")
+        if split
+        else SqlAlchemyConversationStore(db_uri)
+    )
+    store = SessionLivenessStore(conversations)
+    agent = uuid4().hex
+    owner = RESERVED_USER_LOCAL
+
+    root = conversations.create_conversation(agent_id=agent).id
+    descendants = [
+        conversations.create_conversation(agent_id=agent, parent_conversation_id=root).id
+        for _ in range(3)
+    ]
+    pre_root = conversations.create_conversation(agent_id=agent).id
+    pre_desc = conversations.create_conversation(
+        agent_id=agent, parent_conversation_id=pre_root
+    ).id
+
+    for sid in (root, *descendants, pre_root, pre_desc):
+        store.refresh(sid, now=NOW - 500)
+
+    # Archive both roots directly (simulating Slice A already-seeded rows on pre_root).
+    with conversations._conv_session("archive_roots_for_seed_test") as db:
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_([root, pre_root]))
+            .values(archived=True)
+        )
+
+    # Refreshing root cascades to all unarchived descendants outside root's write transaction.
+    store.refresh(root, now=NOW)
+    assert store.get_many(owner, {root, *descendants}, (), now=NOW) == dict.fromkeys(
+        {root, *descendants}, "archived"
+    )
+
+    # Upgrading from Slice A: pre_desc has liveness_seeded=True, liveness_archived=False.
+    assert store.get_many(owner, {pre_desc}, (), now=NOW) == {pre_desc: "stopped"}
+    store.seed_existing_sessions()
+    assert store.get_many(owner, {pre_root, pre_desc}, (), now=NOW) == {
+        pre_root: "archived",
+        pre_desc: "archived",
+    }
+
+    # Unarchiving root also cascades back cleanly to unarchived descendants.
+    with conversations._conv_session("unarchive_root_test") as db:
+        db.execute(
+            update(SqlConversation).where(SqlConversation.id == root).values(archived=False)
+        )
+    store.refresh(root, now=NOW)
+    assert store.get_many(owner, {root, *descendants}, (), now=NOW) == dict.fromkeys(
+        {root, *descendants}, "settling"
+    )
+    assert store.get_many(owner, {root, *descendants}, (), now=NOW + 200) == dict.fromkeys(
+        {root, *descendants}, "stopped"
+    )
+
+
+def test_split_db_paging_past_chunk_cap_and_top_level_root_mismatch(db_uri, tmp_path):
+    conversations = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/conversations.db")
+    store = SessionLivenessStore(conversations)
+    agent = uuid4().hex
+    host = uuid4().hex
+    owner = RESERVED_USER_LOCAL
+
+    real_top = conversations.create_conversation(agent_id=agent).id
+    orphan_root = conversations.create_conversation(agent_id=agent).id
+    # Parentless row whose root_conversation_id is later mutated away from id
+    # must fail top_level_only even while SessionRow.liveness_root_id == id.
+    parentless_non_root = conversations.create_conversation(agent_id=agent).id
+    # More than chunk_limit (200) earlier mirror rows ahead of valid targets.
+    noise_mirrors = [conversations.create_conversation(agent_id=agent).id for _ in range(205)]
+    child_rows = [
+        conversations.create_conversation(agent_id=agent, parent_conversation_id=real_top).id
+        for _ in range(3)
+    ]
+    noise_terminals = [
+        conversations.create_conversation(
+            agent_id=agent,
+            host_id=host,
+            workspace="/opt/work/repo",
+        ).id
+        for _ in range(205)
+    ]
+    top_pty = conversations.create_conversation(
+        agent_id=agent, host_id=host, workspace="/opt/work/repo"
+    ).id
+
+    with conversations._conv_session("seed_root_mismatch_and_times") as db:
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_([*noise_mirrors, *child_rows, parentless_non_root]))
+            .values(updated_at=int(NOW - 900))
+        )
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_(noise_terminals))
+            .values(updated_at=int(NOW - 950))
+        )
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_([real_top, orphan_root, top_pty]))
+            .values(updated_at=int(NOW - 400))
+        )
+
+    for sid in noise_mirrors:
+        conversations.set_labels(sid, {SUCCEEDED_BY_LABEL_KEY: "next"})
+    for sid in noise_terminals:
+        conversations.set_labels(sid, {SUCCEEDED_BY_LABEL_KEY: "next"})
+    conversations.set_labels(top_pty, {OPEN_USER_TERMINALS_LABEL_KEY: "1"})
+    for sid in (*noise_mirrors, *child_rows, parentless_non_root):
+        store.refresh(sid, now=NOW - 900)
+    for sid in noise_terminals:
+        store.refresh(sid, shells=1, now=NOW - 950)
+    with conversations._conv_session("corrupt_root_conversation_id") as db:
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == parentless_non_root)
+            .values(root_conversation_id=orphan_root)
+        )
+    for sid in (real_top, orphan_root, top_pty):
+        store.refresh(sid, now=NOW - 400)
+
+    top_rows, folded = store.stopped_ids_with_counts(
+        owner, [host], now=NOW, limit=10, top_level_only=True
+    )
+    found_top_ids = {sid for sid, _ in top_rows}
+    assert found_top_ids == {real_top, orphan_root, top_pty}
+    assert parentless_non_root not in found_top_ids
+    assert folded == 209
+
+    assert store.leftover_terminal_ids(
+        owner, [host], now=NOW, min_idle_seconds=600.0, limit=10, top_level_only=True
+    ) == [top_pty]

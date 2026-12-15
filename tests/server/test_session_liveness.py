@@ -645,6 +645,44 @@ async def test_interruption_quota_and_user_terminal_signal_lifecycle(app, client
     assert set_labels_calls == []
     assert (await post_pending(11, 2)).status_code == 202
     assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "2"
+
+    # Failed label write rejects report (503) without caching, allowing same reported_at retry.
+    fail_once = [True]
+
+    def flaky_set_labels(cid, updates):
+        if OPEN_USER_TERMINALS_LABEL_KEY in updates and fail_once[0]:
+            fail_once[0] = False
+            raise OperationalError("SELECT 1", {}, Exception("transient"))
+        return spy_set_labels(cid, updates)
+
+    monkeypatch.setattr(conversations, "set_labels", flaky_set_labels)
+    assert (await post_pending(12, 3)).status_code == 503
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "2"
+    assert (await post_pending(12, 3)).status_code == 202
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "3"
+
+    # Older disconnect fence must preserve newer connection reports; matching fence clears.
+    session_live_state.clear_pending_work(runner, connection_at=-1.0, reconnect=False)
+    session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "3"
+
     session_live_state.clear_pending_work(runner)
     session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
     assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == ""
+
+    # stop_session without a live runner also clears OPEN_USER_TERMINALS_LABEL_KEY,
+    # and runner_process_crash preserves RUN_INTERRUPTED_AT_LABEL_KEY.
+    conversations.set_labels(sid, {OPEN_USER_TERMINALS_LABEL_KEY: "1"})
+    stop_res = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "stop_session", "data": {}},
+    )
+    assert stop_res.status_code == 202
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == ""
+
+    await _persist_session_status_error_labels(
+        sid,
+        ErrorDetail(code="runner_process_crash", message="Runner exited cleanly=false"),
+        conversations,
+    )
+    assert conversations.get_conversation(sid).labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) != ""

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import secrets
 import time
@@ -369,6 +370,7 @@ async def list_worktrees_on_host(
     repo_path: str,
     for_cleanup: bool = False,
     for_status: bool = False,
+    for_all_status: bool = False,
     timeout: float | None = None,
 ) -> list[dict[str, object]]:
     """
@@ -396,6 +398,7 @@ async def list_worktrees_on_host(
             repo_path=repo_path,
             for_cleanup=for_cleanup,
             for_status=for_status,
+            for_all_status=for_all_status,
         )
     )
     result = await _await_host_worktree_result(
@@ -623,11 +626,13 @@ async def list_worktrees_and_match_branch(
 WORKTREE_STATUS_CACHE_TTL_S = 45.0
 _WORKTREE_CACHE_MAX_ENTRIES = 256
 
+_WorktreeCacheKey = tuple[int, int, str, str]
+
 _worktree_listing_cache: WorkspaceScopedCache[
-    tuple[str, str], tuple[float, list[dict[str, object]]]
+    _WorktreeCacheKey, tuple[float, list[dict[str, object]]]
 ] = WorkspaceScopedCache()
 _worktree_listing_inflight: WorkspaceScopedCache[
-    tuple[str, str], asyncio.Future[list[dict[str, object]]]
+    _WorktreeCacheKey, asyncio.Task[list[dict[str, object]]]
 ] = WorkspaceScopedCache()
 
 
@@ -637,41 +642,59 @@ def clear_worktree_status_cache() -> None:
     _worktree_listing_inflight.clear()
 
 
-async def _cached_worktrees_for_repo(
+def _tree_has_status_payload(tree: dict[str, object]) -> bool:
+    """Return True when *tree* holds status data (avoiding false unknown siblings)."""
+    return (
+        isinstance(tree.get("files"), list)
+        or bool(tree.get("status_error"))
+        or bool(tree.get("is_main"))
+        or bool(tree.get("detached"))
+    )
+
+
+def _supports_for_all_status() -> bool:
+    try:
+        params = inspect.signature(list_worktrees_on_host).parameters
+    except (TypeError, ValueError):
+        return False
+    return "for_all_status" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def cached_worktrees_for_repo(
     *,
     host_registry: HostRegistry,
     host_conn: HostConnection,
     host_id: str,
     repo_path: str,
-    ttl_s: float,
-    now_fn: Callable[[], float],
+    ttl_s: float = WORKTREE_STATUS_CACHE_TTL_S,
+    refresh: bool = False,
+    for_all_status: bool = False,
+    now_fn: Callable[[], float] = time.monotonic,
 ) -> list[dict[str, object]]:
-    cache_key = (host_id, worktree_root_fingerprint(repo_path))
-    if ttl_s > 0:
+    """Read host worktree status for *repo_path*, coalescing waiters and caching by TTL."""
+    repo_fp = worktree_root_fingerprint(repo_path)
+    cache_key: _WorktreeCacheKey = (id(host_registry), id(host_conn), host_id, repo_fp)
+    if not refresh and ttl_s > 0:
         cached = _worktree_listing_cache.get(cache_key)
         if cached is not None and cached[0] > now_fn():
             return cached[1]
-    inflight = _worktree_listing_inflight.get(cache_key)
+    inflight = None if refresh else _worktree_listing_inflight.get(cache_key)
     if inflight is not None and not inflight.done():
         return await asyncio.shield(inflight)
 
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[list[dict[str, object]]] = loop.create_future()
-    future.add_done_callback(lambda done: done.cancelled() or done.exception())
-    _worktree_listing_inflight[cache_key] = future
-    try:
-        trees = await list_worktrees_on_host(
-            host_registry=host_registry,
-            host_conn=host_conn,
-            repo_path=repo_path,
-            for_cleanup=True,
-            for_status=True,
-        )
-    except Exception as exc:
-        if not future.done():
-            future.set_exception(exc)
-        raise
-    else:
+    async def _fetch_and_store() -> list[dict[str, object]]:
+        kwargs: dict[str, Any] = {
+            "host_registry": host_registry,
+            "host_conn": host_conn,
+            "repo_path": repo_path,
+            "for_cleanup": True,
+            "for_status": True,
+        }
+        if for_all_status and _supports_for_all_status():
+            kwargs["for_all_status"] = True
+        trees = await list_worktrees_on_host(**kwargs)
         if ttl_s > 0:
             expires_at = now_fn() + ttl_s
             fanout_keys = [cache_key]
@@ -680,7 +703,10 @@ async def _cached_worktrees_for_repo(
                 tpath = tree.get("path")
                 if not isinstance(tpath, str):
                     continue
-                fkey = (host_id, worktree_root_fingerprint(tpath))
+                tfp = worktree_root_fingerprint(tpath)
+                if tfp != repo_fp and not _tree_has_status_payload(tree):
+                    continue
+                fkey: _WorktreeCacheKey = (id(host_registry), id(host_conn), host_id, tfp)
                 if fkey not in seen_keys:
                     seen_keys.add(fkey)
                     fanout_keys.append(fkey)
@@ -693,12 +719,19 @@ async def _cached_worktrees_for_repo(
                     if oldest is not None:
                         _worktree_listing_cache.pop(oldest, None)
                 _worktree_listing_cache[fkey] = (expires_at, trees)
-        if not future.done():
-            future.set_result(trees)
         return trees
-    finally:
-        if _worktree_listing_inflight.get(cache_key) is future:
+
+    task = asyncio.create_task(_fetch_and_store())
+
+    def _finish(done: asyncio.Task[list[dict[str, object]]]) -> None:
+        if _worktree_listing_inflight.get(cache_key) is done:
             _worktree_listing_inflight.pop(cache_key, None)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(_finish)
+    _worktree_listing_inflight[cache_key] = task
+    return await asyncio.shield(task)
 
 
 async def batch_worktree_states_for_sessions(
@@ -754,7 +787,7 @@ async def batch_worktree_states_for_sessions(
 
     assert host_registry is not None
     # Group by (host_id, project_id) and walk sequentially within a group so the first
-    # repo RPC fans out cached entries for every sibling linked worktree in that repo.
+    # repo RPC fans out cached entries for every sibling linked worktree carrying status.
     grouped_targets: dict[
         tuple[str, str | None], list[tuple[tuple[str, str], HostConnection, str, str]]
     ] = {}
@@ -772,7 +805,8 @@ async def batch_worktree_states_for_sessions(
         for key, conn, host_id, repo_path in targets:
             if key in trees_by_repo:
                 continue
-            cached = _worktree_listing_cache.get(key) if ttl_s > 0 else None
+            cache_key: _WorktreeCacheKey = (id(host_registry), id(conn), host_id, key[1])
+            cached = _worktree_listing_cache.get(cache_key) if ttl_s > 0 else None
             if cached is not None and cached[0] > now_fn():
                 trees_by_repo[key] = cached[1]
                 continue
@@ -780,12 +814,13 @@ async def batch_worktree_states_for_sessions(
                 if key in trees_by_repo:
                     continue
                 try:
-                    trees = await _cached_worktrees_for_repo(
+                    trees = await cached_worktrees_for_repo(
                         host_registry=host_registry,
                         host_conn=conn,
                         host_id=host_id,
                         repo_path=repo_path,
                         ttl_s=ttl_s,
+                        for_all_status=True,
                         now_fn=now_fn,
                     )
                 except (WorktreeProxyError, OSError):
@@ -794,11 +829,12 @@ async def batch_worktree_states_for_sessions(
             trees_by_repo[key] = trees
             for tree in trees:
                 tpath = tree.get("path")
-                if isinstance(tpath, str):
-                    trees_by_repo.setdefault(
-                        (host_id, worktree_root_fingerprint(tpath)),
-                        trees,
-                    )
+                if not isinstance(tpath, str):
+                    continue
+                tfp = worktree_root_fingerprint(tpath)
+                if tfp != key[1] and not _tree_has_status_payload(tree):
+                    continue
+                trees_by_repo.setdefault((host_id, tfp), trees)
 
     await asyncio.gather(*(fetch_group(targets) for targets in grouped_targets.values()))
 

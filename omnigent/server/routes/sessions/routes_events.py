@@ -444,6 +444,7 @@ from omnigent.stores.conversation_store import (
     ARCHIVE_CLOSE_CLAIM_STALE_AFTER_S,
     DELETION_CLAIM_HEARTBEAT_INTERVAL_S,
     DELETION_CLAIM_STALE_AFTER_S,
+    OPEN_USER_TERMINALS_LABEL_KEY,
     QUOTA_STOPPED_AT_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
@@ -4209,15 +4210,18 @@ def register_events_routes(
                         ),
                     )
             if stop_conv is not None:
+                marker_keys = [RUN_INTERRUPTED_AT_LABEL_KEY, QUOTA_STOPPED_AT_LABEL_KEY]
+                if stopped_runtime or not stop_delivered:
+                    marker_keys.append(OPEN_USER_TERMINALS_LABEL_KEY)
                 cleared_markers = {
-                    key: ""
-                    for key in (RUN_INTERRUPTED_AT_LABEL_KEY, QUOTA_STOPPED_AT_LABEL_KEY)
-                    if (stop_conv.labels or {}).get(key)
+                    key: "" for key in marker_keys if (stop_conv.labels or {}).get(key)
                 }
                 if cleared_markers:
                     await asyncio.to_thread(
                         conversation_store.set_labels, session_id, cleared_markers
                     )
+                if stopped_runtime or not stop_delivered:
+                    session_live_state.forget_user_terminals(session_id)
             # Stop is non-sticky: no persistent marker is written. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on

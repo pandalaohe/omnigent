@@ -1697,13 +1697,20 @@ async def ensure_extractive_handover_item(
     old_conversation: Conversation,
 ) -> str | None:
     """Persist a deterministic summary message and set ``omnigent.handover_item`` if absent."""
-    if (old_conversation.labels or {}).get(HANDOVER_ITEM_LABEL_KEY):
+    fresh = await asyncio.to_thread(conversation_store.get_conversation, old_conversation.id)
+    target = fresh or old_conversation
+    if (target.labels or {}).get(HANDOVER_ITEM_LABEL_KEY):
         return None
     digest = await asyncio.to_thread(
         build_extractive_handover_digest,
         conversation_store,
-        old_conversation,
+        target,
     )
+    before_append = await asyncio.to_thread(
+        conversation_store.get_conversation, old_conversation.id
+    )
+    if before_append is not None and (before_append.labels or {}).get(HANDOVER_ITEM_LABEL_KEY):
+        return None
     item = NewConversationItem(
         type="message",
         response_id=generate_task_id(),
@@ -1717,13 +1724,25 @@ async def ensure_extractive_handover_item(
     )
     persisted = await asyncio.to_thread(conversation_store.append, old_conversation.id, [item])
     summary_item = persisted[0]
+    stored = await asyncio.to_thread(
+        conversation_store.insert_label_if_absent,
+        old_conversation.id,
+        HANDOVER_ITEM_LABEL_KEY,
+        summary_item.id,
+    )
+    won = stored == summary_item.id
+    if not won and stored == "":
+        won = await asyncio.to_thread(
+            conversation_store.compare_and_set_label,
+            old_conversation.id,
+            HANDOVER_ITEM_LABEL_KEY,
+            "",
+            summary_item.id,
+        )
+    if not won:
+        return None
     if not summary_item.deduplicated:
         _publish_external_conversation_item(old_conversation.id, summary_item)
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        old_conversation.id,
-        {HANDOVER_ITEM_LABEL_KEY: summary_item.id},
-    )
     return summary_item.id
 
 

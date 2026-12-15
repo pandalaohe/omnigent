@@ -5804,7 +5804,8 @@ class HostProcess:
                 frame.for_status
                 and not wt.is_main
                 and (
-                    Path(frame.repo_path) == Path(wt.path)
+                    frame.for_all_status
+                    or Path(frame.repo_path) == Path(wt.path)
                     or Path(wt.path) in Path(frame.repo_path).parents
                 )
             ):

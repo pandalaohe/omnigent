@@ -7776,7 +7776,12 @@ def _truncate_error_message_label(message: str) -> str:
 
 
 RUN_INTERRUPTION_ERROR_CODES = frozenset(
-    {"runner_disconnected", "runner_interrupted", "session_recovery_failed"}
+    {
+        "runner_disconnected",
+        "runner_interrupted",
+        "runner_process_crash",
+        "session_recovery_failed",
+    }
 )
 
 

@@ -1140,7 +1140,7 @@ class ChildKeepWarmSweeper:
                 conv.task_board_liveness.state if conv.task_board_liveness is not None else None
             )
             if is_warm != (liveness_state == "keep_warm"):
-                note_liveness_edge(conv.id, propagate=False)
+                note_liveness_edge(conv.id)
 
     def _scan_labeled_sessions(self) -> list[Conversation]:
         """Page every non-archived session row for the startup seed."""
@@ -1983,7 +1983,7 @@ class ChildKeepWarmSweeper:
         if warm_after != warm_at_previous_tick or (state_warm_before and not state_warm_after):
             _publish_child_status_to_parent(session_id, None)
         if state_warm_before != state_warm_after:
-            note_liveness_edge(session_id, propagate=False)
+            note_liveness_edge(session_id)
         if state is not None and state.s == "w":
             self._tracked[session_id] = state.w or 0
         else:
@@ -2172,7 +2172,7 @@ class ChildKeepWarmSweeper:
         if warm_after != warm_before or (state_warm_before and not state_warm_after):
             _publish_child_status_to_parent(session_id, None)
         if state_warm_before != state_warm_after:
-            note_liveness_edge(session_id, propagate=False)
+            note_liveness_edge(session_id)
         if state.s == "w":
             self._tracked[session_id] = state.w or 0
         else:

@@ -5408,6 +5408,56 @@ async def test_display_worktree_list_does_not_wait_for_mutation_lock(
     assert result.worktrees[0]["path"] == path
 
 
+@pytest.mark.parametrize("for_all_status", [False, True])
+async def test_list_worktrees_for_all_status_reads_sibling_worktrees(
+    monkeypatch: pytest.MonkeyPatch, for_all_status: bool
+) -> None:
+    from omnigent.host.git_worktree import WorktreeInfo
+
+    host = _make_host_process()
+    main_path = "/opt/work/sample-app"
+    wt_a = "/opt/work/sample-app/.worktrees/wt-a"
+    wt_b = "/opt/work/sample-app/.worktrees/wt-b"
+    monkeypatch.setattr(
+        "omnigent.host.connect.list_worktrees",
+        lambda **_kwargs: [
+            WorktreeInfo(path=main_path, branch="main", is_main=True, detached=False),
+            WorktreeInfo(path=wt_a, branch="feature/a", is_main=False, detached=False),
+            WorktreeInfo(path=wt_b, branch="feature/b", is_main=False, detached=False),
+        ],
+    )
+    read_paths: list[str] = []
+
+    def _read_status(path: str) -> dict[str, object]:
+        read_paths.append(path)
+        return {
+            "files": [{"path": f"{path.rsplit('/', 1)[-1]}.py", "status": " M"}],
+            "merged": False,
+            "merge_target": "main",
+        }
+
+    monkeypatch.setattr("omnigent.host.connect.read_worktree_status", _read_status)
+    result = await host._handle_list_worktrees(
+        HostListWorktreesFrame(
+            request_id="status-all",
+            repo_path=wt_a,
+            for_cleanup=True,
+            for_status=True,
+            for_all_status=for_all_status,
+        )
+    )
+    assert result.status == "ok"
+    assert result.worktrees is not None
+    by_path = {str(item["path"]): item for item in result.worktrees}
+    assert "files" in by_path[wt_a]
+    if for_all_status:
+        assert set(read_paths) == {wt_a, wt_b}
+        assert "files" in by_path[wt_b]
+    else:
+        assert read_paths == [wt_a]
+        assert "files" not in by_path[wt_b]
+
+
 async def test_cancelled_account_probe_request_does_not_block_disconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

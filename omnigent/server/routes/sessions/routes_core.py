@@ -2620,7 +2620,8 @@ def register_core_routes(
         from omnigent.host.frames import CAP_WORKTREE_ARCHIVE_CONTENT, CAP_WORKTREE_SAFE_ARCHIVE
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
-            list_worktrees_on_host,
+            WORKTREE_STATUS_CACHE_TTL_S,
+            cached_worktrees_for_repo,
             recorded_worktree_root,
             worktree_root_fingerprint,
         )
@@ -2642,7 +2643,6 @@ def register_core_routes(
         )
         from omnigent.worktree_archive import file_kind, worktree_state
 
-        del refresh  # Every request reads the host afresh; no stale state cache.
         user_id = _require_user(request, auth_provider)
         await _require_access(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
@@ -2774,14 +2774,17 @@ def register_core_routes(
                 )
                 return result
             assert registry is not None
+            assert conv.host_id is not None
             try:
                 async with semaphore:
-                    trees = await list_worktrees_on_host(
+                    trees = await cached_worktrees_for_repo(
                         host_registry=registry,
                         host_conn=conn,
+                        host_id=conv.host_id,
                         repo_path=cleanup_root,
-                        for_cleanup=True,
-                        for_status=True,
+                        ttl_s=WORKTREE_STATUS_CACHE_TTL_S,
+                        refresh=refresh,
+                        for_all_status=not refresh,
                     )
             except Exception:
                 result.update(state="unknown", reason="host Git state unavailable")
@@ -2886,7 +2889,19 @@ def register_core_routes(
                     return True
             return is_keep_warm_label_active(row.labels.get(KEEP_WARM_LABEL_KEY))
 
-        states = await asyncio.gather(*(limited_one(row) for row in rows))
+        if refresh or len(rows) <= 1:
+            states = list(await asyncio.gather(*(limited_one(row) for row in rows)))
+        else:
+            states = [{} for _ in rows]
+            grouped_rows: dict[tuple[str | None, str | None], list[tuple[int, Conversation]]] = {}
+            for idx, row in enumerate(rows):
+                grouped_rows.setdefault((row.host_id, row.project_id), []).append((idx, row))
+
+            async def _eval_group(entries: list[tuple[int, Conversation]]) -> None:
+                for idx, item in entries:
+                    states[idx] = await limited_one(item)
+
+            await asyncio.gather(*(_eval_group(entries) for entries in grouped_rows.values()))
         blockers = [
             {
                 "session_id": row.id,

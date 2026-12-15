@@ -3125,3 +3125,91 @@ async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_not
     assert wake.await_count == 1
     opening_2 = wake.await_args.kwargs.get("text") or wake.await_args.args[-1]
     assert "EXPLICIT_KEEP_TEXT" in opening_2
+
+    # Refused succession (already_succeeded -> 409) and noop child move must not mutate transcript.
+    third = store.create_conversation(
+        title="Successor 3",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    unhandover = store.create_conversation(
+        title="Unmoved root",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    # Mark already succeeded by pointing unhandover -> target_2.
+    res_ok = await client.post(
+        f"/v1/sessions/{unhandover.id}/succession",
+        json={"target_session_id": target_2.id, "allow_empty": True},
+    )
+    assert res_ok.status_code == 200
+    before_items = len(store.list_items(unhandover.id, limit=50).data)
+    res_409 = await client.post(
+        f"/v1/sessions/{unhandover.id}/succession",
+        json={
+            "target_session_id": third.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert res_409.status_code == 409
+    assert len(store.list_items(unhandover.id, limit=50).data) == before_items
+    assert not (store.get_conversation(unhandover.id).labels or {}).get(HANDOVER_ITEM_LABEL_KEY)
+
+    child_noop = store.create_conversation(
+        title="Child noop",
+        agent_id=agent_id,
+        parent_conversation_id=old.id,
+        harness_override="claude-native",
+    )
+    res_noop = await client.post(
+        f"/v1/sessions/{child_noop.id}/succession",
+        json={
+            "target_session_id": third.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert res_noop.status_code == 200
+    assert res_noop.json()["status"] == "noop"
+    assert store.list_items(child_noop.id, limit=50).data == []
+
+    # Concurrent explicit handover winning during digest generation is preserved by atomic claim.
+    race_old = store.create_conversation(
+        title="Race handover",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    race_target = store.create_conversation(
+        title="Race successor",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    from omnigent.server import session_succession as ss_mod
+
+    real_digest = ss_mod.build_extractive_handover_digest
+    winner_id = ["explicit-winner-id"]
+
+    def racing_digest(conv_store, conv):
+        out = real_digest(conv_store, conv)
+        if conv.id == race_old.id:
+            conv_store.insert_label_if_absent(race_old.id, HANDOVER_ITEM_LABEL_KEY, winner_id[0])
+        return out
+
+    with patch.object(ss_mod, "build_extractive_handover_digest", racing_digest):
+        res_race = await client.post(
+            f"/v1/sessions/{race_old.id}/succession",
+            json={
+                "target_session_id": race_target.id,
+                "allow_empty": True,
+                "extractive_handover": True,
+            },
+        )
+    assert res_race.status_code == 200, res_race.text
+    raced = store.get_conversation(race_old.id)
+    assert raced is not None
+    assert raced.labels.get(HANDOVER_ITEM_LABEL_KEY) == winner_id[0]

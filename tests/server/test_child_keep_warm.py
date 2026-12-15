@@ -4555,7 +4555,9 @@ async def test_ag_acp_capability_and_child_keep_warm_ping_and_settle(harness: _H
 async def test_child_keep_warm_emits_liveness_edge_on_state_transitions(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep-warm startup seed drift and tick expiry emit propagate=False liveness edges."""
+    """Keep-warm startup seed drift and tick transitions propagate liveness edges cleanly."""
+    from omnigent.stores.session_liveness_store import SessionLivenessStore
+
     edges: list[tuple[str, bool]] = []
 
     def record_edge(session_id: str, *, propagate: bool = True) -> None:
@@ -4566,19 +4568,19 @@ async def test_child_keep_warm_emits_liveness_edge_on_state_transitions(
     child = _child(
         harness,
         parent.id,
-        labels={KEEP_WARM_LABEL: _warm_label(t=harness.now, interval=1500)},
+        labels={KEEP_WARM_LABEL: _warm_label(t=harness.now - 100, interval=1500)},
         running_since=harness.now - 100,
     )
 
     # Startup seed sees s=="w" without liveness_state=="keep_warm" -> emits edge.
     await harness.sweeper._seed_tracked()
-    assert (child.id, False) in edges
+    assert (child.id, True) in edges
 
     # Advancing clock past max_s expires s=="w" -> emits edge during _tick.
     edges.clear()
     harness.clock.now += _MAX_S + 10
     await _tick(harness)
-    assert edges == [(child.id, False)]
+    assert edges == [(child.id, True)]
 
     # Settling dismiss_failed transitions s=="w" -> "p" inside settle_receipt -> emits edge.
     edges.clear()
@@ -4596,4 +4598,34 @@ async def test_child_keep_warm_emits_liveness_edge_on_state_transitions(
         )
         is True
     )
-    assert (failing_child.id, False) in edges
+    assert (failing_child.id, True) in edges
+
+    # End-to-end with SessionLivenessStore: idle child entering keep_warm clears parent rollup.
+    monkeypatch.undo()
+    harness.clock.now = harness.now
+    liveness_store = SessionLivenessStore(harness.store)
+    session_live_state.configure(harness.store, liveness_store=liveness_store)
+    try:
+        parent_live = _main(harness, live_status="idle")
+        warm_child = _child(
+            harness,
+            parent_live.id,
+            live_status="idle",
+            running_since=harness.clock.now - 20,
+        )
+        liveness_store.refresh(warm_child.id, now=harness.clock.now - 20.0)
+        liveness_store.refresh(parent_live.id, now=harness.clock.now - 20.0)
+        assert liveness_store.get_many(
+            RESERVED_USER_LOCAL, {parent_live.id}, (), now=harness.clock.now
+        ) == {parent_live.id: "children"}
+
+        await _tick(harness)
+        session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+        assert liveness_store.get_many(
+            RESERVED_USER_LOCAL, {parent_live.id, warm_child.id}, (), now=harness.clock.now
+        ) == {parent_live.id: "settling", warm_child.id: "keep_warm"}
+        assert liveness_store.get_many(
+            RESERVED_USER_LOCAL, {parent_live.id, warm_child.id}, (), now=harness.clock.now + 200
+        ) == {parent_live.id: "stopped", warm_child.id: "keep_warm"}
+    finally:
+        session_live_state.configure(None)
