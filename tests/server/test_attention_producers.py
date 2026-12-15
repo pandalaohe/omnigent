@@ -30,6 +30,7 @@ from omnigent.permission_tiers import (
 )
 from omnigent.permission_tiers.pi_light import plan_visible_tool_names
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.task_board_tools import execute_task_tool
 from omnigent.runner.tool_dispatch import _execute_schedule
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
@@ -3592,6 +3593,86 @@ def _stall_targets(app: Any, ref: str) -> list[str]:
 
 def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("qualified", [False, True], ids=["bare-uid", "qualified-ref"])
+@pytest.mark.parametrize("restarted", [False, True], ids=["owner", "successor"])
+async def test_projectless_native_task_lifecycle(
+    db_uri: str, tmp_path: Path, qualified: bool, restarted: bool
+) -> None:
+    app = _build_app(db_uri, tmp_path)
+    conversations = app.state.conversation_store
+    previous = _make_conv(conversations, uuid.uuid4().hex, runner_id="example-runner")
+    board: TaskBoardStore = app.state.task_board_store
+    private = board.native_create(
+        "other@example.test", "user:other@example.test", {"title": "Another account"}
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+
+        async def call(session_id: str, action: str, **fields: object) -> dict[str, Any]:
+            return json.loads(
+                await execute_task_tool(
+                    {"action": action, **fields}, server_client=client, conversation_id=session_id
+                )
+            )
+
+        created = await call(
+            previous.id,
+            "create",
+            title="Review tasks",
+            series="Inbox",
+            owner=f"session:{previous.id}",
+        )
+        assert "uid" in created, created
+        uid = created["uid"]
+        ref = f"native/{uid}" if qualified else uid
+        assert "omnigent.ai:project" not in created
+        assert created["omnigent.ai:group"]["name"] == "Inbox"
+
+        listed = await call(previous.id, "list", source="native")
+        assert [entry["uid"] for entry in listed["items"]] == [uid]
+        updated = await call(previous.id, "update", ref=ref, title="Review open tasks")
+        assert updated.get("title") == "Review open tasks", updated
+
+        current = previous
+        if restarted:
+            current = _make_conv(conversations, uuid.uuid4().hex, runner_id="example-runner")
+            conversations.set_labels(previous.id, {SUCCEEDED_BY_LABEL_KEY: current.id})
+            conversations.update_conversation(previous.id, archived=True)
+        conversations.set_session_live_status(current.id, "idle")
+
+        listed = await call(current.id, "list", source="native")
+        assert [entry["uid"] for entry in listed["items"]] == [uid]
+        assert listed["items"][0]["omnigent.ai:owner"] == f"session:{previous.id}"
+        private_uid = private["uid"]
+        private_ref = f"native/{private_uid}" if qualified else private_uid
+        for action, fields in [
+            ("get", {}),
+            ("update", {"title": "Unavailable"}),
+            ("close", {"disposition": "done"}),
+        ]:
+            denied = await call(current.id, action, ref=private_ref, **fields)
+            assert denied.get("status_code") == 404, denied
+
+        fetched = await call(current.id, "get", ref=ref)
+        assert fetched.get("uid") == uid, fetched
+        assert fetched["title"] == "Review open tasks"
+        updated = await call(current.id, "update", ref=ref, progress="in-process")
+        assert updated.get("progress") == "in-process", updated
+
+        stalled_at = time.time() + 3 * 60 * 60
+        assert _stall_count(app, stalled_at) == 1
+        assert _stall_targets(app, f"native/{uid}") == [f"session:{current.id}"]
+
+        closed = await call(current.id, "close", ref=ref, disposition="done")
+        assert closed.get("progress") == "completed", closed
+        listed = await call(current.id, "list", source="native", state="open")
+        assert listed["items"] == []
+        assert _stall_count(app, stalled_at + 24 * 60 * 60) == 0
+        assert _stall_targets(app, f"native/{uid}") == [f"session:{current.id}"]
 
 
 @pytest.mark.parametrize(
