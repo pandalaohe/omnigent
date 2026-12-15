@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import type * as WorktreeStatusMarkModule from "@/components/WorktreeStatusMark";
 import type * as UseWorktreeStatusModule from "@/hooks/useWorktreeStatus";
@@ -45,11 +46,9 @@ vi.mock("@/components/WorktreeStatusMark", async (original) => {
   const actual = await original<typeof WorktreeStatusMarkModule>();
   return {
     ...actual,
-    WorktreeStatusMark: (props: {
-      sessionId: string | null | undefined;
-      className?: string;
-      enabled?: boolean;
-    }) => (useRealWorktreeMark.current ? <actual.WorktreeStatusMark {...props} /> : null),
+    WorktreeStatusMark: (
+      props: ComponentProps<typeof WorktreeStatusMarkModule.WorktreeStatusMark>,
+    ) => (useRealWorktreeMark.current ? <actual.WorktreeStatusMark {...props} /> : null),
   };
 });
 vi.mock("@/lib/archiveWorktreePreferences", () => ({
@@ -61,7 +60,10 @@ vi.mock("@/hooks/useWorktreeStatus", async (original) => {
   return {
     ...actual,
     fetchSessionWorktreeStatus: mocks.status,
-    useWorktreeStatus: (sessionId: string | null | undefined, options?: { enabled?: boolean }) =>
+    useWorktreeStatus: (
+      sessionId: string | null | undefined,
+      options?: Parameters<typeof UseWorktreeStatusModule.useWorktreeStatus>[1],
+    ) =>
       useRealWorktreeMark.current
         ? actual.useWorktreeStatus(sessionId, options)
         : { data: null, supported: false, isError: false, isFetching: false },
@@ -71,11 +73,15 @@ vi.mock("@/hooks/useWorktreeStatus", async (original) => {
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
 
 import { type Conversation, useConversations } from "@/hooks/useConversations";
-import { useWorktreeStatus } from "@/hooks/useWorktreeStatus";
+import {
+  useWorktreeStatus,
+  WORKTREE_LIST_POLL_MS,
+  worktreeStatusQueryKey,
+} from "@/hooks/useWorktreeStatus";
 import { Toaster } from "@/components/ui/sonner";
 import { useChatStore } from "@/store/chatStore";
 import { useRecentSessionSwitchStore } from "@/hooks/useRecentSessionSwitch";
-import { Sidebar } from "./Sidebar";
+import { isSidebarWorktreeEligible, Sidebar } from "./Sidebar";
 import { resetArchiveNavigationForTests } from "./sessionCommands/archiveNavigation";
 
 const useConvMock = vi.mocked(useConversations);
@@ -823,5 +829,597 @@ describe("sidebar worktree status deferral", () => {
       });
       vi.useRealTimers();
     }
+  });
+
+  it("suppresses polling and marks on running/kept-warm rows, shows red only on stopped dirty rows without grey flash, and keeps local warnings in archive prompt", async () => {
+    useRealWorktreeMark.current = true;
+    const prevState = useChatStore.getState();
+    const requestedIds: string[] = [];
+    let holdDirtyRefetch = false;
+    let refetchStarted = false;
+    let resolveHeldRefetch: () => void = () => {};
+    const statesById: Record<string, "clean" | "local" | "dirty"> = {
+      conv_running: "dirty",
+      conv_background: "dirty",
+      conv_awaiting: "dirty",
+      conv_keep_warm: "local",
+      conv_failed_warm: "dirty",
+      conv_stopped_local: "local",
+      conv_stopped_clean: "clean",
+      conv_stopped_dirty: "dirty",
+    };
+    const makePayload = (id: string) => {
+      const st = statesById[id] ?? "clean";
+      return {
+        own: {
+          state: st,
+          reason: st === "local" ? "local files" : st === "dirty" ? "source changes" : null,
+          path: `/opt/work/sample-app/worktrees/${id}`,
+          branch: `feature/${id}`,
+          merged: false,
+          merge_target: "main",
+          files:
+            st === "local"
+              ? [{ path: "notes.local.md", status: "!!", kind: "local" }]
+              : st === "dirty"
+                ? [{ path: "src/app.ts", status: " M", kind: "source" }]
+                : [],
+        },
+        aggregate: { state: st, reason: null },
+        blockers: [],
+        session_count: 1,
+      };
+    };
+
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const match = url.match(/\/v1\/sessions\/([^/]+)\/worktree-status/);
+        if (match) {
+          const id = decodeURIComponent(match[1]);
+          requestedIds.push(id);
+          const body = JSON.stringify(makePayload(id));
+          if (holdDirtyRefetch && id === "conv_stopped_dirty") {
+            refetchStarted = true;
+            return new Promise<Response>((resolve) => {
+              resolveHeldRefetch = () =>
+                resolve(
+                  new Response(body, {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  }),
+                );
+            });
+          }
+          return Promise.resolve(
+            new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+    mocks.status.mockImplementation((id: string) => Promise.resolve(makePayload(id)));
+
+    const warmEpisode = { pings: 2, cost_usd: 0.01, estimated: false };
+    const warmTotal = { pings: 2, cost_usd: 0.01, estimated: false };
+    const sessions: Conversation[] = [
+      { ...CONV, id: "conv_running", title: "Running Row", status: "running" },
+      { ...CONV, id: "conv_background", title: "Background Row", background_work_running: true },
+      { ...CONV, id: "conv_awaiting", title: "Awaiting Row", pending_elicitations_count: 1 },
+      {
+        ...CONV,
+        id: "conv_keep_warm",
+        title: "KeepWarm Row",
+        keep_warm: { state: "on", episode: warmEpisode, total: warmTotal },
+      },
+      {
+        ...CONV,
+        id: "conv_failed_warm",
+        title: "Failed Warm Row",
+        status: "failed",
+        keep_warm: { state: "on", episode: warmEpisode, total: warmTotal },
+      },
+      {
+        ...CONV,
+        id: "conv_stopped_local",
+        title: "Stopped Local Row",
+        worktree: "/opt/work/sample-app/worktrees/conv_stopped_local",
+      },
+      { ...CONV, id: "conv_stopped_clean", title: "Stopped Clean Row" },
+      { ...CONV, id: "conv_stopped_dirty", title: "Stopped Dirty Row" },
+    ];
+    mockConversations(sessions);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      useChatStore.setState({ conversationId: "conv_stopped_dirty", loadingConversation: false });
+      render(
+        <QueryClientProvider client={qc}>
+          <CapabilitiesProvider info={CLEANUP_SERVER}>
+            <SidebarDataProvider>
+              <TooltipProvider>
+                <MemoryRouter initialEntries={["/c/conv_stopped_dirty"]}>
+                  <Routes>
+                    <Route
+                      path="/c/:conversationId"
+                      element={<Sidebar open={true} onClose={vi.fn()} />}
+                    />
+                    <Route path="*" element={<Sidebar open={true} onClose={vi.fn()} />} />
+                  </Routes>
+                </MemoryRouter>
+              </TooltipProvider>
+            </SidebarDataProvider>
+          </CapabilitiesProvider>
+        </QueryClientProvider>,
+      );
+
+      const rowFor = (id: string) =>
+        document.querySelector(`li[data-sidebar-session-id="${id}"]`) as HTMLElement;
+      const worktreeMarkFor = (id: string) => rowFor(id).querySelector("[data-worktree-state]");
+
+      // Stopped eligible rows & failed rows do poll, and dirty rows render red in the sidebar.
+      await waitFor(() => {
+        expect(requestedIds).toContain("conv_failed_warm");
+        expect(requestedIds).toContain("conv_stopped_local");
+        expect(requestedIds).toContain("conv_stopped_clean");
+        expect(requestedIds).toContain("conv_stopped_dirty");
+        expect(worktreeMarkFor("conv_stopped_dirty")).toHaveAttribute(
+          "data-worktree-state",
+          "dirty",
+        );
+        expect(worktreeMarkFor("conv_failed_warm")).toHaveAttribute("data-worktree-state", "dirty");
+      });
+
+      // Running / background / awaiting / active keep_warm rows never poll or show a sidebar icon.
+      expect(requestedIds).not.toContain("conv_running");
+      expect(requestedIds).not.toContain("conv_background");
+      expect(requestedIds).not.toContain("conv_awaiting");
+      expect(requestedIds).not.toContain("conv_keep_warm");
+
+      for (const hiddenId of [
+        "conv_running",
+        "conv_background",
+        "conv_awaiting",
+        "conv_keep_warm",
+        "conv_stopped_local",
+        "conv_stopped_clean",
+      ]) {
+        expect(worktreeMarkFor(hiddenId)).toBeNull();
+      }
+
+      expect(worktreeMarkFor("conv_stopped_dirty")).toHaveClass("text-destructive");
+
+      // Background refetch must keep red dirty without flashing grey "unknown".
+      holdDirtyRefetch = true;
+      void qc.invalidateQueries({ queryKey: ["session-worktree-status"] });
+      await waitFor(() => expect(refetchStarted).toBe(true));
+      expect(worktreeMarkFor("conv_stopped_dirty")).toHaveAttribute("data-worktree-state", "dirty");
+      resolveHeldRefetch();
+
+      // Local yellow files still surface in ArchivePrompt when archiving a stopped local row.
+      fireEvent.pointerDown(
+        within(rowFor("conv_stopped_local")).getByTestId("conversation-actions"),
+        {
+          button: 0,
+        },
+      );
+      fireEvent.click(screen.getByTestId("archive-conversation"));
+      await waitFor(() => expect(mocks.status).toHaveBeenCalledWith("conv_stopped_local", true));
+      expect(await screen.findByTestId("archive-worktree-dialog")).toHaveTextContent(
+        /local files/i,
+      );
+    } finally {
+      fetchSpy.mockRestore();
+      useChatStore.setState({
+        conversationId: prevState.conversationId,
+        loadingConversation: prevState.loadingConversation,
+      });
+    }
+  });
+
+  it("refreshes a row's warm clean cache once when it transitions stopped -> running -> stopped without refetching on ordinary session switches", async () => {
+    useRealWorktreeMark.current = true;
+    const prevState = useChatStore.getState();
+    let targetState: "clean" | "dirty" = "clean";
+    let targetCalls = 0;
+    let freshCalls = 0;
+
+    const makePayload = (id: string, state: "clean" | "dirty") => ({
+      own: {
+        state,
+        reason: state === "dirty" ? "source changes" : null,
+        path: `/opt/work/sample-app/worktrees/${id}`,
+        branch: `feature/${id}`,
+        merged: false,
+        merge_target: "main",
+        files: state === "dirty" ? [{ path: "src/app.ts", status: " M", kind: "source" }] : [],
+      },
+      aggregate: { state, reason: null },
+      blockers: [],
+      session_count: 1,
+    });
+
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const match = url.match(/\/v1\/sessions\/([^/]+)\/worktree-status/);
+        if (match) {
+          const id = decodeURIComponent(match[1]);
+          if (id === "conv_target") targetCalls += 1;
+          if (id === "conv_fresh") freshCalls += 1;
+          const st = id === "conv_target" ? targetState : "clean";
+          return Promise.resolve(
+            new Response(JSON.stringify(makePayload(id, st)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+
+    let navigateTo!: (to: string) => void;
+    function RouteDriver() {
+      navigateTo = useNavigate();
+      return null;
+    }
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderTree = () => (
+      <QueryClientProvider client={qc}>
+        <CapabilitiesProvider info={CLEANUP_SERVER}>
+          <SidebarDataProvider>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/c/conv_other"]}>
+                <Routes>
+                  <Route
+                    path="/c/:conversationId"
+                    element={<Sidebar open={true} onClose={vi.fn()} />}
+                  />
+                  <Route path="*" element={<Sidebar open={true} onClose={vi.fn()} />} />
+                </Routes>
+                <RouteDriver />
+              </MemoryRouter>
+            </TooltipProvider>
+          </SidebarDataProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+
+    try {
+      mockConversations([
+        { ...CONV, id: "conv_target", title: "Target Row", status: "idle" },
+        { ...CONV, id: "conv_other", title: "Other Row", status: "idle" },
+      ]);
+      useChatStore.setState({ conversationId: "conv_other", loadingConversation: false });
+      const { rerender } = render(renderTree());
+
+      await waitFor(() => expect(targetCalls).toBe(1));
+      const rowForTarget = () =>
+        document.querySelector('li[data-sidebar-session-id="conv_target"]') as HTMLElement;
+      expect(rowForTarget().querySelector("[data-worktree-state]")).toBeNull();
+
+      // Transition to running (polling suppressed, cached clean stays in QueryClient within 5-min staleTime).
+      mockConversations([
+        { ...CONV, id: "conv_target", title: "Target Row", status: "running" },
+        { ...CONV, id: "conv_other", title: "Other Row", status: "idle" },
+      ]);
+      rerender(renderTree());
+      expect(targetCalls).toBe(1);
+      expect(rowForTarget().querySelector("[data-worktree-state]")).toBeNull();
+
+      // Worktree becomes dirty during the run; once stopped again, Sidebar invalidates warm cache immediately.
+      targetState = "dirty";
+      mockConversations([
+        { ...CONV, id: "conv_target", title: "Target Row", status: "idle" },
+        { ...CONV, id: "conv_other", title: "Other Row", status: "idle" },
+      ]);
+      rerender(renderTree());
+
+      await waitFor(() => {
+        expect(targetCalls).toBe(2);
+        expect(rowForTarget().querySelector("[data-worktree-state]")).toHaveAttribute(
+          "data-worktree-state",
+          "dirty",
+        );
+      });
+
+      // Ordinary route + store session switch toggles SidebarWorktreeStatusEnabledContext off then back on post-paint:
+      // uncached conv_fresh fetches once post-paint proves re-enable completed without refetching warm conv_target.
+      mockConversations([
+        { ...CONV, id: "conv_target", title: "Target Row", status: "idle" },
+        { ...CONV, id: "conv_other", title: "Other Row", status: "idle" },
+        { ...CONV, id: "conv_fresh", title: "Fresh Row", status: "idle" },
+      ]);
+      await act(async () => {
+        useChatStore.setState({ conversationId: "conv_target", loadingConversation: true });
+        navigateTo("/c/conv_target");
+        rerender(renderTree());
+      });
+      expect(freshCalls).toBe(0);
+      act(() => {
+        useChatStore.setState({ conversationId: "conv_target", loadingConversation: false });
+      });
+      await waitFor(() => expect(freshCalls).toBe(1));
+      expect(targetCalls).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+      useChatStore.setState({
+        conversationId: prevState.conversationId,
+        loadingConversation: prevState.loadingConversation,
+      });
+    }
+  });
+
+  it("refreshes a warm clean cache across status-grouped remounts (Done -> Working -> Needs attention)", async () => {
+    useRealWorktreeMark.current = true;
+    localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ grouping: "status" }));
+    const prevState = useChatStore.getState();
+    let serverState: "clean" | "dirty" = "clean";
+    let calls = 0;
+
+    const makePayload = (state: "clean" | "dirty") => ({
+      own: {
+        state,
+        reason: state === "dirty" ? "source changes" : null,
+        path: "/opt/work/sample-app/worktrees/conv_grouped",
+        branch: "feature/grouped",
+        merged: false,
+        merge_target: "main",
+        files: state === "dirty" ? [{ path: "src/app.ts", status: " M", kind: "source" }] : [],
+      },
+      aggregate: { state, reason: null },
+      blockers: [],
+      session_count: 1,
+    });
+
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/v1/sessions/conv_grouped/worktree-status")) {
+          calls += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify(makePayload(serverState)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+
+    const groupedServer: ServerInfo = {
+      ...CLEANUP_SERVER,
+      features: { ...CLEANUP_SERVER.features, sidebar_grouping_ui: true },
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderTree = () => (
+      <QueryClientProvider client={qc}>
+        <CapabilitiesProvider info={groupedServer}>
+          <SidebarDataProvider>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/"]}>
+                <Sidebar open={true} onClose={vi.fn()} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </SidebarDataProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+
+    const groupSection = (title: string) => screen.getByText(title).closest("section")!;
+    try {
+      mockConversations([{ ...CONV, id: "conv_grouped", title: "Grouped Row", status: "idle" }]);
+      useChatStore.setState({ conversationId: null, loadingConversation: false });
+      const { rerender } = render(renderTree());
+
+      await waitFor(() => expect(calls).toBe(1));
+      const doneRow = within(groupSection("Done"))
+        .getByText("Grouped Row")
+        .closest("li") as HTMLElement;
+      expect(doneRow.querySelector("[data-worktree-state]")).toBeNull();
+
+      // Move Done -> Working (row unmounts/remounts in Working, mark becomes ineligible).
+      mockConversations([{ ...CONV, id: "conv_grouped", title: "Grouped Row", status: "running" }]);
+      rerender(renderTree());
+      const workingRow = within(groupSection("Working"))
+        .getByText("Grouped Row")
+        .closest("li") as HTMLElement;
+      expect(workingRow.querySelector("[data-worktree-state]")).toBeNull();
+      expect(calls).toBe(1);
+
+      // Worktree gets dirty; session fails -> moves Working -> Needs attention and remounts fresh mark.
+      serverState = "dirty";
+      mockConversations([{ ...CONV, id: "conv_grouped", title: "Grouped Row", status: "failed" }]);
+      rerender(renderTree());
+
+      await waitFor(() => {
+        expect(calls).toBe(2);
+        const attentionRow = within(groupSection("Needs attention"))
+          .getByText("Grouped Row")
+          .closest("li") as HTMLElement;
+        const mark = attentionRow.querySelector("[data-worktree-state]");
+        expect(mark).toHaveAttribute("data-worktree-state", "dirty");
+        expect(mark).toHaveClass("text-destructive");
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      useChatStore.setState({
+        conversationId: prevState.conversationId,
+        loadingConversation: prevState.loadingConversation,
+      });
+    }
+  });
+
+  it("avoids aborting stale post-stop fetches and consumes each stop refresh once across duplicate mounted rows", async () => {
+    useRealWorktreeMark.current = true;
+    const prevState = useChatStore.getState();
+    let staleState: "clean" | "dirty" = "dirty";
+    let dualState: "clean" | "dirty" = "clean";
+    const startsById: Record<string, number> = { conv_stale: 0, conv_dual: 0 };
+    const abortsById: Record<string, number> = { conv_stale: 0, conv_dual: 0 };
+
+    const makePayload = (id: string, state: "clean" | "dirty") => ({
+      own: {
+        state,
+        reason: state === "dirty" ? "source changes" : null,
+        path: `/opt/work/sample-app/worktrees/${id}`,
+        branch: `feature/${id}`,
+        merged: false,
+        merge_target: "main",
+        files: state === "dirty" ? [{ path: "src/app.ts", status: " M", kind: "source" }] : [],
+      },
+      aggregate: { state, reason: null },
+      blockers: [],
+      session_count: 1,
+    });
+
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const match = url.match(/\/v1\/sessions\/([^/]+)\/worktree-status/);
+        if (match) {
+          const id = decodeURIComponent(match[1]);
+          if (id in startsById) startsById[id] += 1;
+          init?.signal?.addEventListener("abort", () => {
+            if (id in abortsById) abortsById[id] += 1;
+          });
+          const state = id === "conv_stale" ? staleState : dualState;
+          return new Promise<Response>((resolve) => {
+            queueMicrotask(() => {
+              resolve(
+                new Response(JSON.stringify(makePayload(id, state)), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            });
+          });
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Seed a stale cached clean entry (> WORKTREE_LIST_POLL_MS old) before mount.
+    qc.setQueryData(worktreeStatusQueryKey("conv_stale"), makePayload("conv_stale", "clean"), {
+      updatedAt: Date.now() - WORKTREE_LIST_POLL_MS - 10_000,
+    });
+
+    const renderDualTree = () => (
+      <QueryClientProvider client={qc}>
+        <CapabilitiesProvider info={CLEANUP_SERVER}>
+          <SidebarDataProvider>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/"]}>
+                <Sidebar open={true} onClose={vi.fn()} />
+                <Sidebar open={true} onClose={vi.fn()} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </SidebarDataProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+
+    try {
+      useChatStore.setState({ conversationId: null, loadingConversation: false });
+      mockConversations([
+        { ...CONV, id: "conv_stale", title: "Stale Row", status: "running" },
+        { ...CONV, id: "conv_dual", title: "Dual Row", status: "idle" },
+      ]);
+      const { rerender } = render(renderDualTree());
+
+      await waitFor(() => expect(startsById.conv_dual).toBe(1));
+      expect(document.querySelectorAll('li[data-sidebar-session-id="conv_dual"]')).toHaveLength(2);
+      expect(startsById.conv_stale).toBe(0);
+      expect(abortsById.conv_stale).toBe(0);
+      expect(abortsById.conv_dual).toBe(0);
+
+      // Move dual row to running too, then stop both (conv_stale has stale cache; conv_dual has fresh cache & 2 copies).
+      mockConversations([
+        { ...CONV, id: "conv_stale", title: "Stale Row", status: "running" },
+        { ...CONV, id: "conv_dual", title: "Dual Row", status: "running" },
+      ]);
+      rerender(renderDualTree());
+      expect(startsById.conv_dual).toBe(1);
+
+      staleState = "dirty";
+      dualState = "dirty";
+      mockConversations([
+        { ...CONV, id: "conv_stale", title: "Stale Row", status: "idle" },
+        { ...CONV, id: "conv_dual", title: "Dual Row", status: "idle" },
+      ]);
+      rerender(renderDualTree());
+
+      await waitFor(() => {
+        expect(
+          document.querySelector('li[data-sidebar-session-id="conv_stale"] [data-worktree-state]'),
+        ).toHaveAttribute("data-worktree-state", "dirty");
+        const dualMarks = document.querySelectorAll(
+          'li[data-sidebar-session-id="conv_dual"] [data-worktree-state="dirty"]',
+        );
+        expect(dualMarks).toHaveLength(2);
+      });
+
+      expect(startsById.conv_stale).toBe(1);
+      expect(abortsById.conv_stale).toBe(0);
+      expect(startsById.conv_dual).toBe(2);
+      expect(abortsById.conv_dual).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      useChatStore.setState({
+        conversationId: prevState.conversationId,
+        loadingConversation: prevState.loadingConversation,
+      });
+    }
+  });
+
+  it("enforces active work > failed > keep_warm precedence in isSidebarWorktreeEligible", () => {
+    const warm = {
+      state: "on" as const,
+      episode: { pings: 1, cost_usd: 0, estimated: false },
+      total: { pings: 1, cost_usd: 0, estimated: false },
+    };
+    expect(
+      isSidebarWorktreeEligible(
+        { ...CONV, status: "failed", keep_warm: warm },
+        { state: "error", background: false },
+      ),
+    ).toBe(true);
+    expect(
+      isSidebarWorktreeEligible(
+        { ...CONV, status: "failed", keep_warm: warm },
+        { state: "starting", background: false },
+      ),
+    ).toBe(false);
+    expect(
+      isSidebarWorktreeEligible(
+        { ...CONV, status: "failed", keep_warm: warm },
+        { state: "awaiting", background: false },
+      ),
+    ).toBe(false);
+    expect(
+      isSidebarWorktreeEligible(
+        { ...CONV, status: "failed", keep_warm: warm },
+        { state: "running", background: false },
+      ),
+    ).toBe(false);
+    expect(
+      isSidebarWorktreeEligible(
+        { ...CONV, status: "failed", pending_elicitations_count: 1, keep_warm: warm },
+        { state: "error", background: false },
+      ),
+    ).toBe(false);
+    expect(
+      isSidebarWorktreeEligible(
+        { ...CONV, status: "idle", keep_warm: warm },
+        { state: "none", background: false },
+      ),
+    ).toBe(false);
+    expect(
+      isSidebarWorktreeEligible({ ...CONV, status: "idle" }, { state: "none", background: false }),
+    ).toBe(true);
   });
 });

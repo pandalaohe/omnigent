@@ -61,19 +61,22 @@ export function WorktreeStatusMark({
   className,
   enabled = true,
   pollMs,
+  variant = "full",
 }: {
   sessionId: string | null | undefined;
   className?: string;
   enabled?: boolean;
   pollMs?: number;
+  variant?: "full" | "sidebar";
 }) {
-  const { data, supported, isError, isFetching } = useWorktreeStatus(sessionId, {
+  const { data, supported, isError } = useWorktreeStatus(sessionId, {
     enabled,
-    pollMs,
+    ...(pollMs !== undefined ? { pollMs } : {}),
+    keepPreviousWhileFetching: true,
   });
   if (!sessionId || !supported || !enabled) return null;
-  const state: WorktreeState = isError || isFetching || !data ? "unknown" : data.own.state;
-  const label = WORKTREE_LABELS[state];
+  if (variant === "sidebar" && (isError || !data)) return null;
+  const state: WorktreeState = isError || !data ? "unknown" : data.own.state;
   const blockers = (data?.blockers ?? []).filter(
     (blocker) =>
       blocker.session_id !== sessionId &&
@@ -82,49 +85,68 @@ export function WorktreeStatusMark({
         ["project entry", "main checkout"].includes(blocker.reason ?? "")
       ),
   );
-  if (state === "none" && blockers.length === 0) return null;
-  const action =
-    state === "clean" || state === "local"
+  const visibleBlockers =
+    variant === "sidebar" ? blockers.filter((blocker) => blocker.state === "dirty") : blockers;
+  if (variant === "sidebar") {
+    if (state !== "dirty" && visibleBlockers.length === 0) return null;
+  } else if (state === "none" && blockers.length === 0) {
+    return null;
+  }
+  const childOnlySidebar = variant === "sidebar" && state !== "dirty";
+  const childDirtyLabel =
+    visibleBlockers.length === 1
+      ? "Child worktree has uncommitted changes"
+      : `${visibleBlockers.length} child worktrees have uncommitted changes`;
+  const label = childOnlySidebar ? childDirtyLabel : WORKTREE_LABELS[state];
+  const glyphState: WorktreeState = variant === "sidebar" ? "dirty" : state;
+  const action = childOnlySidebar
+    ? "kept on archive"
+    : state === "clean" || state === "local"
       ? "follows archive setting"
       : state === "removed"
         ? "branch kept"
         : state === "none"
           ? "no directory to remove"
           : "kept on archive";
+  const ariaLabel = childOnlySidebar
+    ? label
+    : visibleBlockers.length
+      ? `${label}; ${visibleBlockers.length} child worktrees need attention`
+      : label;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span
           tabIndex={0}
           role="img"
-          aria-label={
-            blockers.length ? `${label}; ${blockers.length} child worktrees need attention` : label
-          }
-          data-worktree-state={state}
+          aria-label={ariaLabel}
+          data-worktree-state={glyphState}
           className={cn(
             "inline-flex size-5 shrink-0 items-center justify-center rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            state === "clean" && "text-success",
-            state === "local" && "text-warning",
-            state === "dirty" && "text-destructive",
-            state === "unknown" && "text-muted-foreground",
-            (state === "protected" || state === "shared") && "text-foreground opacity-70",
-            state === "removed" && "text-muted-foreground opacity-45",
+            glyphState === "clean" && "text-success",
+            glyphState === "local" && "text-warning",
+            glyphState === "dirty" && "text-destructive",
+            glyphState === "unknown" && "text-muted-foreground",
+            (glyphState === "protected" || glyphState === "shared") && "text-foreground opacity-70",
+            glyphState === "removed" && "text-muted-foreground opacity-45",
             className,
           )}
         >
-          <TreeGlyph state={state} />
+          <TreeGlyph state={glyphState} />
         </span>
       </TooltipTrigger>
       <TooltipContent side="bottom" className="flex-col items-start gap-1">
         <span className="font-medium">
           {label} · {action}
         </span>
-        {blockers.slice(0, 2).map((blocker) => (
+        {visibleBlockers.slice(0, 2).map((blocker) => (
           <span key={blocker.session_id} className="max-w-full truncate">
             {blocker.title}: {WORKTREE_LABELS[blocker.state]}
           </span>
         ))}
-        {blockers.length > 2 && <span>{blockers.length - 2} more child worktrees</span>}
+        {visibleBlockers.length > 2 && (
+          <span>{visibleBlockers.length - 2} more child worktrees</span>
+        )}
         <span className="text-xs opacity-75">Session menu → Worktree details</span>
       </TooltipContent>
     </Tooltip>

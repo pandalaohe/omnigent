@@ -1,7 +1,7 @@
 import { AgentBadge } from "@/components/AgentBadge";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
-import { WORKTREE_LIST_POLL_MS } from "@/hooks/useWorktreeStatus";
+import { WORKTREE_LIST_POLL_MS, worktreeStatusQueryKey } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
 import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
 import { HistoryIndicators } from "./HistoryIndicators";
@@ -166,6 +166,7 @@ import {
   useQueries,
   useQuery,
   useQueryClient,
+  type QueryClient,
 } from "@tanstack/react-query";
 import { listProjects, ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
@@ -348,7 +349,7 @@ import {
   type SessionState,
 } from "@/hooks/useSessionState";
 import { useLatestSessionErrors, useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
-import { rowMark } from "@/lib/rowMark";
+import { rowMark, type RowMark } from "@/lib/rowMark";
 import { useSoundAlertPreferences } from "@/hooks/useSoundAlertPreferences";
 import { readSoundAlertPreferences, writeSoundAlertPreferences } from "@/lib/soundAlertPreferences";
 import { SoundAlertsLockedHint } from "@/components/SoundAlertSettings";
@@ -9238,10 +9239,94 @@ function SessionTooltipContent({
 // Browsers pair clicks within ~500ms; the margin absorbs event-loop delay.
 const DOUBLE_CLICK_PAIR_WINDOW_MS = 750;
 
-function SidebarWorktreeStatusMark({ sessionId }: { sessionId: string }) {
+/** Whether a sidebar row should poll/render its worktree mark. Precedence: active work (running, starting, awaiting, background, pending elicitations) always suppresses the mark; idle kept-warm rows are also suppressed unless status === "failed". */
+export function isSidebarWorktreeEligible(
+  conversation: Pick<
+    Conversation,
+    | "status"
+    | "foreground_status"
+    | "background_work_running"
+    | "background_activity_count"
+    | "pending_elicitations_count"
+    | "child_pending_elicitations_count"
+    | "keep_warm"
+  >,
+  mark: Pick<RowMark, "state" | "background">,
+): boolean {
+  if (
+    mark.state === "running" ||
+    mark.state === "starting" ||
+    mark.state === "awaiting" ||
+    mark.background ||
+    conversation.status === "running" ||
+    conversation.foreground_status === "running" ||
+    conversation.background_work_running === true ||
+    (conversation.background_activity_count ?? 0) > 0 ||
+    (conversation.pending_elicitations_count ?? 0) > 0 ||
+    (conversation.child_pending_elicitations_count ?? 0) > 0
+  ) {
+    return false;
+  }
+  if (conversation.status !== "failed" && conversation.keep_warm?.state === "on") {
+    return false;
+  }
+  return true;
+}
+
+const MAX_PENDING_STOP_WORKTREE_REFRESH = 512;
+// Key pending post-run refreshes by QueryClient + queryKey rather than per-row
+// refs so status-grouped or favorite/session remounts preserve them across
+// group transitions and duplicate mounted rows consume each refresh once.
+const PENDING_STOP_WORKTREE_REFRESH = new WeakMap<QueryClient, Set<string>>();
+
+function pendingStopWorktreeRefreshFor(queryClient: QueryClient): Set<string> {
+  let pending = PENDING_STOP_WORKTREE_REFRESH.get(queryClient);
+  if (!pending) {
+    pending = new Set();
+    PENDING_STOP_WORKTREE_REFRESH.set(queryClient, pending);
+  }
+  return pending;
+}
+
+function SidebarWorktreeStatusMark({
+  sessionId,
+  eligible,
+}: {
+  sessionId: string;
+  eligible: boolean;
+}) {
   const enabled = useContext(SidebarWorktreeStatusEnabledContext);
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    const queryKey = worktreeStatusQueryKey(sessionId);
+    if (!queryKey[3]) return;
+    const key = JSON.stringify(queryKey);
+    const pending = pendingStopWorktreeRefreshFor(queryClient);
+    if (!eligible) {
+      pending.delete(key);
+      pending.add(key);
+      while (pending.size > MAX_PENDING_STOP_WORKTREE_REFRESH) {
+        const oldest = pending.values().next().value;
+        if (oldest === undefined) break;
+        pending.delete(oldest);
+      }
+      return;
+    }
+    if (!enabled || !pending.delete(key)) return;
+    const state = queryClient.getQueryState(queryKey);
+    if (state?.dataUpdatedAt && state.fetchStatus !== "fetching") {
+      void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
+    }
+  }, [eligible, enabled, queryClient, sessionId]);
+
   return (
-    <WorktreeStatusMark sessionId={sessionId} enabled={enabled} pollMs={WORKTREE_LIST_POLL_MS} />
+    <WorktreeStatusMark
+      sessionId={sessionId}
+      enabled={enabled && eligible}
+      pollMs={WORKTREE_LIST_POLL_MS}
+      variant="sidebar"
+    />
   );
 }
 
@@ -9856,7 +9941,10 @@ function ConversationRowImpl({
             null
           }
         />
-        <SidebarWorktreeStatusMark sessionId={conversation.id} />
+        <SidebarWorktreeStatusMark
+          sessionId={conversation.id}
+          eligible={isSidebarWorktreeEligible(conversation, mark)}
+        />
         <span
           className={cn(
             "relative min-w-0 truncate",

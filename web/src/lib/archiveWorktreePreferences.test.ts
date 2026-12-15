@@ -20,6 +20,7 @@ afterEach(() => {
 
 describe("server archive preference", () => {
   it("defaults to never and asks on first archive without creating a browser preference", async () => {
+    expect(DEFAULT_REBUILDABLE_PATHS).toContain("tmp/");
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(me());
     expect(await fetchArchiveWorktreePreference()).toEqual({
       mode: "never",

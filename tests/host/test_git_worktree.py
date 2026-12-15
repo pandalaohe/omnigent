@@ -308,6 +308,7 @@ def test_locked_worktree_refusal_keeps_ignored_local_file(git_repo: Path) -> Non
         ("node_modules", "node_modules/"),
         ("dist", "dist/"),
         ("cache/generated", "cache/generated/"),
+        ("tmp", "tmp/"),
     ],
 )
 def test_ignored_file_named_like_rebuildable_directory_is_local(
@@ -398,6 +399,54 @@ def test_multisegment_rebuildable_path_is_root_relative(git_repo: Path) -> None:
             rebuildable_paths=["cache/custom/"],
         )
     assert (chosen / "one.txt").exists() and (other / "two.txt").exists()
+
+
+def test_ignored_tmp_directory_is_rebuildable_while_untracked_tmp_is_source(
+    git_repo: Path,
+) -> None:
+    from omnigent.worktree_archive import DEFAULT_REBUILDABLE_PATHS, worktree_state
+
+    assert "tmp/" in DEFAULT_REBUILDABLE_PATHS
+    (git_repo / ".gitignore").write_text("tmp/\n")
+    _git(git_repo, "add", ".gitignore")
+    _git(git_repo, "commit", "-qm", "ignore tmp")
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/tmp-rebuildable")
+    tree = Path(created.worktree_path)
+    tmp_dir = tree / "tmp" / "fork-ci-check"
+    tmp_dir.mkdir(parents=True)
+    (tmp_dir / "run.log").write_text("log")
+
+    status = read_worktree_status(str(tree))
+    assert worktree_state(status["files"]) == "clean"
+    assert status["files"] == [{"path": "tmp/", "status": "!!", "kind": "rebuildable"}]
+    remove_worktree(
+        worktree_path=str(tree),
+        branch="feature/tmp-rebuildable",
+        safe_only=True,
+        archive_mode="green_only",
+    )
+    assert not tree.exists()
+
+    (git_repo / ".gitignore").write_text("")
+    _git(git_repo, "add", ".gitignore")
+    _git(git_repo, "commit", "-qm", "unignore tmp")
+    unignored = create_worktree(repo_path=str(git_repo), branch_name="feature/tmp-untracked")
+    unignored_tree = Path(unignored.worktree_path)
+    note_dir = unignored_tree / "tmp"
+    note_dir.mkdir()
+    (note_dir / "notes.py").write_text("x = 1\n")
+
+    dirty = read_worktree_status(str(unignored_tree))
+    assert worktree_state(dirty["files"]) == "dirty"
+    assert dirty["files"][0]["kind"] == "source"
+    with pytest.raises(WorktreeError, match="dirty"):
+        remove_worktree(
+            worktree_path=str(unignored_tree),
+            branch="feature/tmp-untracked",
+            safe_only=True,
+            archive_mode="yellow_too",
+        )
+    assert (note_dir / "notes.py").read_text() == "x = 1\n"
 
 
 @pytest.mark.parametrize("linked", [False, True])

@@ -243,7 +243,8 @@ the header menu), and each place is a separate entry point.
   A message sent after unarchiving resumes the sandbox if it still exists.
 - `archive-worktree-safety`: the account preference chooses never (default),
   green only, or green and yellow. Green has only committed/rebuildable local
-  files; yellow also has other ignored local files. Source changes, unknown,
+  files (with `tmp/` gitignored entries in the default rebuildable list);
+  yellow also has other ignored local files. Source changes, unknown,
   protected and shared trees remain; branches remain. The first archive of a
   session tree with worktrees prompts with the tiers and Don't ask again,
   listing each directory's state and why it will be kept or considered for removal.
@@ -252,12 +253,18 @@ the header menu), and each place is a separate entry point.
   menu offers a single Archive action following these settings, plus Worktree
   details.
 - `worktree-marks`: asymmetric tree icons precede session names in the sidebar,
-  Agents tree and current header. Green means clean/rebuildable, yellow means
-  other local files, and red means uncommitted source changes;
-  dashed means unknown, a trunk bar means protected/shared, and an outline
-  means confirmed removed. A marker shows its own tree without a number badge.
-  Hover names at most two child blockers, including Past; full reasons
-  stay in Worktree details. Merge state is information, not a deletion gate.
+  Agents tree and current header. In the sidebar, running, starting,
+  awaiting-approval, background-active, and active keep-warm rows skip worktree
+  polling and hide the icon; stopped rows show only red uncommitted source
+  changes (`dirty`) while retaining the last reading across background refetches
+  (no grey flash), leaving yellow ignored-local warnings in archive confirmation
+  and Worktree details. In the Agents tree and current header, green means
+  clean/rebuildable, yellow means other local files, red means uncommitted
+  source changes, dashed means unknown, a trunk bar means protected/shared, and
+  an outline means confirmed removed. A marker shows its own tree without a
+  number badge. Hover names at most two child blockers, including Past; full
+  reasons stay in Worktree details. Merge state is information, not a deletion
+  gate.
 - `row-quick-actions`: sidebar rows show hover Pin and Archive buttons beside the
   "…" menu. Settings → Appearance → Sidebar → Show Pin and Archive buttons on
   session rows (on by default) turns them off, leaving both actions in the row

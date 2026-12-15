@@ -18,6 +18,7 @@ DEFAULT_REBUILDABLE_PATHS = [
     "build/",
     ".next/",
     "coverage/",
+    "tmp/",
 ]
 ARCHIVE_MODES = frozenset({"never", "green_only", "yellow_too"})
 
