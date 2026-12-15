@@ -142,7 +142,7 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
             install_hint="curl -fsSL https://antigravity.google/cli/install.sh | bash",
             auth_hint="run `agy` and complete the browser sign-in",
         ),
-        args=("acp", "--stdio"),
+        args=("acp", "--stdio", "--disable-telemetry"),
         env_passthrough=("AGY_CLI_AUTO_COMPACT_OVERRIDE",),
         spawn=True,
         init_timeout_s=120.0,

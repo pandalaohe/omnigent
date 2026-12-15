@@ -435,7 +435,7 @@ def test_ag_acp_row_config_spawn_env_and_managed_command(
 
     row = ACP_CLI_HARNESSES["ag-acp"]
     assert row.binary == "agy"
-    assert row.args == ("acp", "--stdio")
+    assert row.args == ("acp", "--stdio", "--disable-telemetry")
     assert "--agent" not in row.args
     assert row.env_passthrough == ("AGY_CLI_AUTO_COMPACT_OVERRIDE",)
     assert row.spawn is True
