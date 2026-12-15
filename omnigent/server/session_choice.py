@@ -48,6 +48,7 @@ from omnigent.server.session_choice_external import (
     ExternalAdmissionState,
     PoolAdmissionState,
 )
+from omnigent.usage.contract import PoolScope
 from omnigent.usage.route_holds import RouteHolds
 
 if TYPE_CHECKING:
@@ -205,6 +206,7 @@ class TileLimits(_DocumentModel):
     reserve: Reserve | None = None
     reserve_exempt: tuple[Identifier, ...] = ()
     max_running: NonNegativeInt | None = None
+    scope: PoolScope | None = None
 
 
 class ReservePatch(_DocumentModel):

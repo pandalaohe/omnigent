@@ -1774,7 +1774,8 @@ def test_krill_pool_uses_staggered_card_windows(service, used, missing, days, pa
 
 
 @pytest.mark.asyncio
-async def test_new_meter_admitted_with_33_existing_accounts(request, db_uri):
+async def test_new_meter_admitted_with_33_existing_accounts(request, db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     app = request.getfixturevalue("auth_app")
     _make_user(db_uri, OWNER, is_admin=False)
     now = int(time.time())
@@ -2528,12 +2529,12 @@ def test_fresh_secondary_evidence_keeps_base_primary_and_release(service, fresh_
             ),
             now=NOW,
         )
-    weekly_host = "b" * 32
+    weekly_host = "b" * 32 if fresh_source == "native" else HOST
     reset_at = NOW + 86400
     weekly = snapshot(NOW + 60, used=98, period="7d")
     weekly["windows"][0].update(duration_mins=10080, resets_at=reset_at)
     service.note_reading(OWNER, weekly_host, "codex", weekly, now=NOW + 60)
-    context = QuotaContext(OWNER, HOST)
+    context = QuotaContext(OWNER, None if fresh_source == "native" else HOST)
     limits = TileLimits.model_validate(
         {"reserve": {"mode": "total", "window": "7d", "stopPct": 4}}
     )
@@ -3942,3 +3943,196 @@ def test_agent_quota_payload_reports_paused_entries_and_agent_overrides(service)
     shared_viewer_sc = service.payload(conv, requester_id="other@example.test")["session_choice"]
     assert "paused" not in shared_viewer_sc
     assert "paused_agents" not in shared_viewer_sc
+
+
+def test_pool_scope_validation_and_resolution_order():
+    from pydantic import ValidationError
+
+    from omnigent.server.agent_quota import resolve_pool_scope
+    from omnigent.server.session_choice import SessionChoice, TileLimits
+    from omnigent.usage.contract import AccountGroupSection, GroupMember, PoolScope
+
+    shared = PoolScope(mode="shared")
+    excl_hds = PoolScope(mode="exclusive", host_id="hds")
+    assert shared.mode == "shared" and shared.host_id is None
+    assert excl_hds.mode == "exclusive" and excl_hds.host_id == "hds"
+
+    with pytest.raises(ValidationError):
+        PoolScope(mode="exclusive")
+    with pytest.raises(ValidationError):
+        PoolScope(mode="shared", host_id="tmb")
+
+    group_shared = AccountGroupSection(
+        members=[GroupMember(account_id="codex-pro")],
+        scope=shared,
+    )
+    settings_excl = SessionChoice(limits={"codex-pro": TileLimits(scope=excl_hds)})
+    assert (
+        resolve_pool_scope(
+            "codex-pro",
+            settings_excl,
+            group_shared,
+            {"host_id": "tmb"},
+        )
+        == excl_hds
+    )
+    assert resolve_pool_scope("codex-pro", None, group_shared, {"host_id": "tmb"}) == shared
+    assert resolve_pool_scope("codex-pro", None, None, {"host_id": "tmb"}) == PoolScope(
+        mode="exclusive", host_id="tmb"
+    )
+
+
+def test_pool_readings_isolates_unannotated_native_and_respects_scope(service):
+    from omnigent.usage.contract import AccountGroupSection, GroupMember, PoolScope
+
+    other_host = "22222222222222222222222222222222"
+    service.note_reading(
+        OWNER,
+        HOST,
+        "codex",
+        {
+            "captured_at": NOW,
+            "limits": [
+                {
+                    "limit_id": "codex",
+                    "windows": [
+                        {
+                            "kind": "primary",
+                            "used_percent": 100.0,
+                            "window_duration_mins": 300,
+                            "resets_at": NOW + 3600,
+                        }
+                    ],
+                }
+            ],
+        },
+        now=NOW,
+    )
+    # HDS has no native codex reading -> unannotated pool must stay isolated (unknown), never 100%.
+    hds_unannotated = service.pool_readings(QuotaContext(OWNER, other_host), now=NOW)
+    assert hds_unannotated["codex"].state == "unknown"
+
+    # Annotate combined pool official-shared as PoolScope(mode="shared") backed by codex-pro.
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            host_id=HOST,
+            observed_at=NOW,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 30.0,
+                    "window_minutes": 10_080,
+                    "resets_at": NOW + 4 * 86400,
+                }
+            ],
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "official-shared",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            product="codex",
+            account_group=AccountGroupSection(
+                members=[GroupMember(account_id="codex-pro")],
+                pick="codex-pro",
+                scope=PoolScope(mode="shared"),
+            ),
+        ),
+        now=NOW,
+    )
+    hds_shared = service.pool_readings(QuotaContext(OWNER, other_host), now=NOW)
+    assert hds_shared["official-shared"].source_host == HOST
+    assert hds_shared["official-shared"].windows[0].percent_used == pytest.approx(30.0)
+
+    # Exclusive limit scope stays hidden from non-owning host and unknown without own reading.
+    service.preferences.replace_session_choice(
+        OWNER,
+        {
+            "enabled": True,
+            "schemaVersion": 2,
+            "limitRules": [],
+            "limits": {
+                "official-shared": {"scope": {"mode": "exclusive", "hostId": other_host}},
+            },
+        },
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    tmb_after_excl = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW)
+    assert "official-shared" not in tmb_after_excl
+    hds_after_excl = service.pool_readings(QuotaContext(OWNER, other_host), now=NOW)
+    assert hds_after_excl["official-shared"].state == "unknown"
+    assert hds_after_excl["official-shared"].windows == []
+
+
+def test_reported_account_native_fallback_requires_official_route(service):
+    import json
+
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW - 3600,
+            fresh_until=NOW - 1800,
+            product="codex",
+            windows=[
+                {
+                    "id": "5h",
+                    "kind": "session",
+                    "percent_used": 90.0,
+                    "window_minutes": 300,
+                    "resets_at": NOW + 3600,
+                }
+            ],
+        ),
+        now=NOW - 3600,
+    )
+    service.note_reading(
+        OWNER,
+        HOST,
+        "codex",
+        {
+            "captured_at": NOW,
+            "limits": [
+                {
+                    "limit_id": "codex",
+                    "windows": [
+                        {
+                            "kind": "primary",
+                            "used_percent": 25.0,
+                            "window_duration_mins": 300,
+                            "resets_at": NOW + 3600,
+                        }
+                    ],
+                }
+            ],
+        },
+        now=NOW,
+    )
+
+    proxied = service.resolve_quota_view(
+        OWNER,
+        "codex-pro",
+        json.dumps({"host_id": HOST, "product": "codex", "endpoint": "ep-relay"}),
+        NOW,
+    )
+    assert proxied is not None
+    assert proxied.freshness != "fresh"
+    assert proxied.windows[0].percent_used == pytest.approx(90.0)
+
+    official = service.resolve_quota_view(
+        OWNER,
+        "codex-pro",
+        json.dumps({"host_id": HOST, "product": "codex"}),
+        NOW,
+    )
+    assert official is not None
+    assert official.freshness == "fresh"
+    assert official.windows[0].percent_used == pytest.approx(25.0)

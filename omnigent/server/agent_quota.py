@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
@@ -86,6 +86,7 @@ from omnigent.usage.contract import (
     AnalysisAccountTotal,
     AnalysisParentTotal,
     AnalysisSpan,
+    PoolScope,
     PoolTotalView,
     QuotaSourceRejection,
     RouteClaim,
@@ -195,6 +196,113 @@ def _has_active_account_group(record: dict[str, Any]) -> AccountGroupSection | N
         return AccountGroupSection.model_validate(raw)
     except ValidationError:
         return None
+
+
+def resolve_pool_scope(
+    pool: str,
+    settings: Any = None,
+    group_decl: AccountGroupSection | None = None,
+    record: Mapping[str, Any] | None = None,
+    *,
+    model_groups: Any = None,
+) -> PoolScope | None:
+    """Resolve effective PoolScope (TileLimits > AccountGroupSection > record.host_id)."""
+    choice = getattr(settings, "session_choice", settings) if settings is not None else None
+    limits = getattr(choice, "limits", None)
+    if isinstance(limits, Mapping):
+        direct = limits.get(pool)
+        if getattr(direct, "scope", None) is not None:
+            return direct.scope
+        if model_groups is not None:
+            from omnigent.models.model_reference import canonical_pool, canonical_pool_values
+
+            canon = canonical_pool(pool, model_groups)
+            canon_limits = canonical_pool_values(dict(limits), model_groups)
+            matched = canon_limits.get(canon)
+            if getattr(matched, "scope", None) is not None:
+                return matched.scope
+    if group_decl is not None and group_decl.scope is not None:
+        return group_decl.scope
+    if record is not None:
+        group_from_record = _has_active_account_group(dict(record))
+        if group_from_record is not None and group_from_record.scope is not None:
+            return group_from_record.scope
+        rec_host = record.get("host_id")
+        if isinstance(rec_host, str) and rec_host:
+            return PoolScope(mode="exclusive", host_id=rec_host)
+    return None
+
+
+def _select_scope_display_records(
+    records: list[tuple[str | None, str, dict[str, Any]]],
+    *,
+    host_id: str | None,
+    scope: PoolScope | None,
+) -> tuple[list[tuple[str | None, str, dict[str, Any]]], str | None]:
+    """Filter native display records by target host and explicit PoolScope."""
+    if host_id is None:
+        return records, None
+    if scope is not None and scope.mode == "exclusive":
+        if host_id != scope.host_id:
+            return [], None
+        return [item for item in records if item[0] == scope.host_id], None
+    if scope is not None and scope.mode == "shared":
+        exact = [item for item in records if item[0] == host_id]
+        if exact:
+            return exact, None
+        newest = max(
+            records,
+            key=lambda item: float(item[2].get("read_at") or item[2].get("last_attempt_at") or 0),
+            default=None,
+        )
+        if newest is None:
+            return [], None
+        return [newest], newest[0]
+    exact = [item for item in records if item[0] == host_id]
+    if exact:
+        return exact, None
+    if any(item[0] is not None for item in records):
+        return [], None
+    return [item for item in records if item[0] is None], None
+
+
+def _account_visible_for_host(
+    record: Mapping[str, Any],
+    host_id: str | None,
+    scope: PoolScope | None,
+) -> tuple[bool, str | None]:
+    """Return (visible, borrowed_source_host) for a reported account record."""
+    if host_id is None:
+        return True, None
+    rec_host = record.get("host_id") if isinstance(record.get("host_id"), str) else None
+    if scope is not None and scope.mode == "exclusive":
+        if host_id != scope.host_id:
+            return False, None
+        if rec_host is not None and rec_host != scope.host_id:
+            return False, None
+        return True, None
+    if scope is not None and scope.mode == "shared":
+        if rec_host is not None and rec_host != host_id:
+            return True, rec_host
+        return True, None
+    if rec_host is not None and rec_host != host_id:
+        return False, None
+    return True, None
+
+
+def _route_allows_native(
+    target: _RouteTarget | None,
+    is_official: bool | None = None,
+) -> bool:
+    if is_official is False:
+        return False
+    if target is None:
+        return True
+    if target.endpoint is not None:
+        return False
+    if target.route_prefix is not None and target.route_prefix != target.product:
+        return False
+    return True
 
 
 def _record_is_active(
@@ -1117,6 +1225,38 @@ class AgentQuotaService:
         now = time.time() if now is None else now
         if accept_snapshot(snapshot.get("captured_at"), now=now):
             self._note_display(owner, host_id, product, snapshot, now=now, project=False)
+
+    def note_claude_usage(
+        self,
+        owner: str,
+        host_id: str,
+        claude_usage: dict[str, Any],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Store opt-in host Claude probe in its host-scoped native display slot."""
+        report = UsageReport.model_validate(claude_usage)
+        captured = time.time() if now is None else now
+        windows = report.windows if report.status == "available" else ()
+        snapshot = {
+            "captured_at": captured,
+            "display_name": report.display_name or "claude",
+            "pinned_period": report.pinned_window,
+            "windows": [
+                {
+                    "id": window.id,
+                    "label": window.label or window.id,
+                    "kind": window.kind,
+                    "duration_mins": window.window_minutes,
+                    "used_percent": window.percent_used,
+                    "resets_at": window.resets_at,
+                    "used_value": window.used_value,
+                    "limit_value": window.limit_value,
+                }
+                for window in windows
+            ],
+        }
+        self._note_display(owner, host_id, "claude", snapshot, now=captured, project=False)
 
     def note_antigravity_usage(
         self, owner: str, host_id: str, buckets: AntigravityUsageBuckets
@@ -3553,6 +3693,10 @@ class AgentQuotaService:
         codex_native_pool: str,
         now: float,
         target_ids: set[str] | None = None,
+        host_id: str | None = None,
+        allow_native_fallback: bool = True,
+        account_scopes: Mapping[str, PoolScope | None] | None = None,
+        visible_account_ids: set[str] | None = None,
     ) -> tuple[dict[str, UsageAccountView], dict[str, list[str]]]:
         from omnigent.models.model_reference import canonical_pool, canonical_pool_values
 
@@ -3570,20 +3714,41 @@ class AgentQuotaService:
 
         leaf_views: dict[str, UsageAccountView] = {}
         raw_rejections: dict[str, QuotaSourceRejection] = {}
+        scopes_by_id = account_scopes or {}
+        borrowed_hosts: dict[str, str] = {}
         for account_id, record in sorted(account_records):
             if target_ids is not None and account_id not in target_ids:
                 continue
             prod = record.get("product")
-            if prod == "codex":
+            scope = scopes_by_id.get(account_id)
+            if scope is None:
+                scope = resolve_pool_scope(
+                    account_id,
+                    settings,
+                    group_decls.get(account_id),
+                    record,
+                    model_groups=model_groups,
+                )
+            _, rec_borrowed_host = _account_visible_for_host(record, host_id, scope)
+            if not allow_native_fallback or not isinstance(prod, str):
+                native_for_account: list[tuple[str | None, str, dict[str, Any]]] = []
+                native_borrowed_host = None
+            elif prod == "codex":
                 allow_native = canonical_pool(account_id, model_groups) == codex_native_pool
-                native_for_account = (
+                raw_native = (
                     [item for item in display_records if item[1] == "codex"]
                     if allow_native
                     else []
                 )
+                native_for_account, native_borrowed_host = _select_scope_display_records(
+                    raw_native, host_id=host_id, scope=scope
+                )
             else:
-                native_for_account = [item for item in display_records if item[1] == prod]
-            leaf_views[account_id] = self._reported_account(
+                raw_native = [item for item in display_records if item[1] == prod]
+                native_for_account, native_borrowed_host = _select_scope_display_records(
+                    raw_native, host_id=host_id, scope=scope
+                )
+            view = self._reported_account(
                 account_id,
                 record,
                 native_for_account,
@@ -3592,6 +3757,20 @@ class AgentQuotaService:
                 now,
                 account_records,
             )
+            effective_source_host = rec_borrowed_host or native_borrowed_host
+            if effective_source_host is not None and view.source_host is None:
+                view = view.model_copy(update={"source_host": effective_source_host})
+                borrowed_hosts[account_id] = effective_source_host
+            elif rec_borrowed_host is not None:
+                borrowed_hosts[account_id] = rec_borrowed_host
+            elif (
+                host_id is not None
+                and isinstance(record.get("host_id"), str)
+                and record["host_id"]
+                and record["host_id"] != host_id
+            ):
+                borrowed_hosts[account_id] = str(record["host_id"])
+            leaf_views[account_id] = view
             raw_rej = record.get("quota_source_rejection")
             if isinstance(raw_rej, dict) and _fresh(raw_rej, now):
                 raw_rejections[account_id] = QuotaSourceRejection.model_validate(raw_rej)
@@ -3625,9 +3804,19 @@ class AgentQuotaService:
                 return _decorate_rejected(aid, base_leaf) if for_member else base_leaf
             decl = group_decls[aid]
             next_visiting = visiting | {aid}
+            group_scope = scopes_by_id.get(aid) or resolve_pool_scope(
+                aid, settings, decl, record, model_groups=model_groups
+            )
+            allow_cross_host_members = group_scope is not None and group_scope.mode == "shared"
             member_views: dict[str, UsageAccountView] = {}
             for member in decl.members:
                 if member.account_id is not None:
+                    if (
+                        not allow_cross_host_members
+                        and visible_account_ids is not None
+                        and member.account_id not in visible_account_ids
+                    ):
+                        continue
                     member_view = eval_view(member.account_id, next_visiting, for_member=True)
                     if member_view is not None:
                         member_views[member.account_id] = member_view
@@ -3672,6 +3861,20 @@ class AgentQuotaService:
                 combined.source_at = base_leaf.source_at
             combined.hosts = base_leaf.hosts
             combined.models = base_leaf.models
+            pick_id = combined.group.pick if combined.group is not None else None
+            if combined.source_host is None and allow_cross_host_members and host_id is not None:
+                if pick_id and pick_id in borrowed_hosts:
+                    combined.source_host = borrowed_hosts[pick_id]
+                elif pick_id and pick_id in member_views and member_views[pick_id].source_host:
+                    combined.source_host = member_views[pick_id].source_host
+                else:
+                    for mid, mv in member_views.items():
+                        src = mv.source_host or borrowed_hosts.get(mid)
+                        if src:
+                            combined.source_host = src
+                            break
+            if combined.source_host is None and base_leaf.source_host is not None:
+                combined.source_host = base_leaf.source_host
             obs_list: list[tuple[bool, float | None]] = []
             if base_leaf._pool_observations is not None and (
                 base_leaf.windows or base_leaf.balances
@@ -3901,8 +4104,23 @@ class AgentQuotaService:
                 (key[2], key[3], deepcopy(record))
                 for key, record in self._display.items()
                 if key[:2] == (workspace, owner)
-                and (route is None or target.host_id is None or key[2] in {None, target.host_id})
             ]
+        allow_native = _route_allows_native(target)
+        account_scopes: dict[str, PoolScope | None] = {}
+        visible_account_ids: set[str] | None = None
+        if target.host_id is not None:
+            visible_account_ids = set()
+            for aid, rec in raw_accounts.items():
+                scope = resolve_pool_scope(
+                    aid,
+                    settings,
+                    group_decls.get(aid),
+                    rec,
+                    model_groups=model_groups,
+                )
+                account_scopes[aid] = scope
+                if _account_visible_for_host(rec, target.host_id, scope)[0]:
+                    visible_account_ids.add(aid)
         all_views, _ = self._resolve_owner_account_views(
             account_records=projection_records,
             display_records=display_records,
@@ -3912,6 +4130,10 @@ class AgentQuotaService:
             codex_native_pool=codex_native_pool,
             now=now,
             target_ids=needed_ids,
+            host_id=target.host_id,
+            allow_native_fallback=allow_native,
+            account_scopes=account_scopes,
+            visible_account_ids=visible_account_ids,
         )
         for aid, view in all_views.items():
             view.member_of = list(member_of_override.get(aid, ()))
@@ -3931,6 +4153,8 @@ class AgentQuotaService:
         candidates: list[tuple[tuple[int, int, int, float, str], UsageAccountView]] = []
         for aid, view in all_views.items():
             if aid != pool and canonical_pool(aid, model_groups) != canon_pool:
+                continue
+            if visible_account_ids is not None and aid not in visible_account_ids:
                 continue
             rec = records_by_id[aid]
             candidates.append(
@@ -3968,13 +4192,15 @@ class AgentQuotaService:
             if pool in {"claude", "codex", *(p for _, p, _ in display_records)}
             else None
         )
-        if native_product is not None:
-            matching_native = [
-                item
-                for item in display_records
-                if item[1] == native_product
-                and (target.host_id is None or item[0] in {None, target.host_id})
-            ]
+        if native_product is not None and allow_native:
+            native_scope = resolve_pool_scope(
+                pool, settings, None, None, model_groups=model_groups
+            )
+            matching_native, native_source_host = _select_scope_display_records(
+                [item for item in display_records if item[1] == native_product],
+                host_id=target.host_id,
+                scope=native_scope,
+            )
             if matching_native:
                 native_id = (
                     codex_native_pool
@@ -3982,7 +4208,13 @@ class AgentQuotaService:
                     else None
                 )
                 native_view = self._native_account(
-                    native_product, matching_native, tiers, settings, now, account_id=native_id
+                    native_product,
+                    matching_native,
+                    tiers,
+                    settings,
+                    now,
+                    account_id=native_id,
+                    source_host=native_source_host,
                 )
                 if route is not None and native_view.route is None:
                     return native_view.model_copy(
@@ -4006,9 +4238,31 @@ class AgentQuotaService:
         display_source_rejections: bool = True,
         record_evidence: bool = True,
     ) -> UsageOverview:
+        return self._build_overview_accounts(
+            owner,
+            now=now,
+            include_marks=include_marks,
+            display_source_rejections=display_source_rejections,
+            record_evidence=record_evidence,
+        )
+
+    def _build_overview_accounts(
+        self,
+        owner: str,
+        *,
+        now: float | None = None,
+        include_marks: bool = True,
+        display_source_rejections: bool = True,
+        record_evidence: bool = True,
+        host_id: str | None = None,
+        settings: Any = None,
+    ) -> UsageOverview:
         now = time.time() if now is None else now
-        tiers, quotas = self._quotas(QuotaContext(owner, None), now=now, all_hosts=True)
-        settings = read_collab_settings(self.preferences, owner)
+        tiers, quotas = self._quotas(
+            QuotaContext(owner, host_id), now=now, all_hosts=host_id is None
+        )
+        if settings is None:
+            settings = read_collab_settings(self.preferences, owner)
         workspace = current_workspace_id()
         with self._lock:
             all_owner_records = [
@@ -4038,8 +4292,21 @@ class AgentQuotaService:
         _, codex_native_pool = self._codex_official_pool(
             settings.session_choice, model_groups, account_records
         )
+        all_owner_map = dict(all_owner_records)
+        account_scopes: dict[str, PoolScope | None] = {}
+        visible_account_ids: set[str] | None = None
+        if host_id is not None:
+            visible_account_ids = set()
+            for aid, rec in account_records:
+                decl = _has_active_account_group(rec)
+                scope = resolve_pool_scope(aid, settings, decl, rec, model_groups=model_groups)
+                account_scopes[aid] = scope
+                if _account_visible_for_host(rec, host_id, scope)[0]:
+                    visible_account_ids.add(aid)
         linked: set[str] = set()
         for account_id, record in account_records:
+            if visible_account_ids is not None and account_id not in visible_account_ids:
+                continue
             prod = record.get("product")
             if not isinstance(prod, str):
                 continue
@@ -4050,31 +4317,79 @@ class AgentQuotaService:
                 linked.add(prod)
         accounts: list[UsageAccountView] = []
         native_products = {"claude", "codex"}
-        for host_id, product, record in display_records:
+        for rec_host_id, product, record in display_records:
             if product.startswith("antigravity:"):
                 bucket = product.removeprefix("antigravity:")
+                ag_id = f"native:antigravity:{rec_host_id}:{bucket}"
+                ag_scope = resolve_pool_scope(
+                    ag_id, settings, None, None, model_groups=model_groups
+                ) or resolve_pool_scope(bucket, settings, None, None, model_groups=model_groups)
+                if host_id is not None:
+                    if ag_scope is not None and ag_scope.mode == "exclusive":
+                        if host_id != ag_scope.host_id or rec_host_id != ag_scope.host_id:
+                            continue
+                    elif ag_scope is None and rec_host_id != host_id:
+                        continue
                 accounts.append(
                     self._native_account(
                         "antigravity",
-                        [(host_id, product, record)],
+                        [(rec_host_id, product, record)],
                         tiers,
                         settings,
                         now,
-                        account_id=f"native:antigravity:{host_id}:{bucket}",
+                        account_id=ag_id,
+                        source_host=(
+                            rec_host_id if rec_host_id and rec_host_id != host_id else None
+                        ),
                     )
                 )
             else:
                 native_products.add(product)
         for product in sorted(native_products - linked):
-            records = [item for item in display_records if item[1] == product]
+            raw_records = [item for item in display_records if item[1] == product]
             native_id = (
                 codex_native_pool
                 if product == "codex" and codex_native_pool.startswith("native:")
                 else None
             )
-            accounts.append(
-                self._native_account(product, records, tiers, settings, now, account_id=native_id)
+            native_scope = resolve_pool_scope(
+                native_id or product, settings, None, None, model_groups=model_groups
             )
+            if (
+                host_id is not None
+                and native_scope is not None
+                and native_scope.mode == "exclusive"
+            ):
+                if host_id != native_scope.host_id:
+                    continue
+            scoped_records, borrowed_native_host = _select_scope_display_records(
+                raw_records, host_id=host_id, scope=native_scope
+            )
+            accounts.append(
+                self._native_account(
+                    product,
+                    scoped_records,
+                    tiers,
+                    settings,
+                    now,
+                    account_id=native_id,
+                    source_host=borrowed_native_host,
+                )
+            )
+        target_eval_ids: set[str] | None = None
+        if visible_account_ids is not None:
+            target_eval_ids = set(visible_account_ids)
+            for aid in list(visible_account_ids):
+                rec = all_owner_map.get(aid)
+                if rec is None:
+                    continue
+                decl = _has_active_account_group(rec)
+                if decl is not None:
+                    scope = account_scopes.get(aid)
+                    if scope is not None and scope.mode == "shared":
+                        for m in decl.members:
+                            if m.account_id is not None and m.account_id in all_owner_map:
+                                target_eval_ids.add(m.account_id)
         all_views_by_id, member_of_map = self._resolve_owner_account_views(
             account_records=all_owner_records,
             display_records=display_records,
@@ -4083,8 +4398,14 @@ class AgentQuotaService:
             model_groups=model_groups,
             codex_native_pool=codex_native_pool,
             now=now,
+            target_ids=target_eval_ids,
+            host_id=host_id,
+            account_scopes=account_scopes,
+            visible_account_ids=visible_account_ids,
         )
         for account_id, _ in sorted(account_records):
+            if visible_account_ids is not None and account_id not in visible_account_ids:
+                continue
             accounts.append(all_views_by_id[account_id])
         for account in accounts:
             account.member_of = list(member_of_map.get(account.id, ()))
@@ -4942,6 +5263,7 @@ class AgentQuotaService:
         *,
         now: float | None = None,
         record_evidence: bool = True,
+        settings: Any = None,
     ) -> dict[str, UsageAccountView]:
         """Read quota windows and reset data for selection."""
         from omnigent.models.model_reference import canonical_pool
@@ -4949,14 +5271,21 @@ class AgentQuotaService:
 
         now = time.time() if now is None else now
         groups = read_provider_groups(self.preferences, context.owner_id)
+        if settings is None:
+            settings = read_collab_settings(self.preferences, context.owner_id)
+        elif not hasattr(settings, "session_choice"):
+            owner_settings = read_collab_settings(self.preferences, context.owner_id)
+            settings = replace(owner_settings, session_choice=settings)
         result: dict[str, UsageAccountView] = {}
         # Selection reads no error marks; skip the 24-hour activity fold behind them.
-        for tile in self.overview(
+        for tile in self._build_overview_accounts(
             context.owner_id,
             now=now,
             include_marks=False,
             display_source_rejections=False,
             record_evidence=record_evidence,
+            host_id=context.host_id,
+            settings=settings,
         ).accounts:
             pool = canonical_pool(tile.id, groups)
             previous = result.get(pool)
@@ -4970,6 +5299,13 @@ class AgentQuotaService:
                 tile._pool_observations = None
             elif previous is not None and previous.state == "disabled":
                 previous = None
+            elif (
+                previous is not None
+                and context.host_id is not None
+                and previous.source_host is None
+                and tile.source_host is not None
+            ):
+                continue
             if previous and previous._pool_observations and tile._pool_observations:
                 previous_fresh, previous_at = previous._pool_observations
                 fresh, observed_at = tile._pool_observations
@@ -5095,6 +5431,7 @@ class AgentQuotaService:
         now: float,
         *,
         account_id: str | None = None,
+        source_host: str | None = None,
     ) -> UsageAccountView:
         newest = max(records, key=lambda item: item[2].get("read_at") or 0, default=None)
         record = (
@@ -5120,6 +5457,8 @@ class AgentQuotaService:
             product=product,
             display_name=snapshot.get("display_name") or product,
         )
+        if source_host is not None:
+            view.source_host = source_host
         view._pool_observations = self._pool_observations([item for _, _, item in records], now)
         view.hosts = [
             UsageHostView(

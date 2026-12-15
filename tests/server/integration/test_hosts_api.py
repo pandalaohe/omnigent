@@ -854,7 +854,60 @@ async def test_claude_usage_frame_at_the_account_cap_keeps_the_tunnel_up(db_uri:
     await asyncio.sleep(0.2)  # custom-lint: disable=sleep-then-assert -- observe tunnel survival
     assert registry.get(_HOST_ID) is not None
     claude = next(a for a in service.overview(RESERVED_USER_LOCAL).accounts if a.id == "claude")
-    assert not claude.windows
+    assert claude.windows[0].percent_used == 1.0
+
+
+async def test_two_hosts_claude_usage_frames_stay_isolated_by_host(db_uri: str) -> None:
+    from omnigent.server.agent_quota import QuotaContext
+
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    service = AgentQuotaService(conversation_store, None, None, None, HostStore(db_uri))
+    app, registry, _hs, _cs = _build_host_api_app(db_uri, agent_quota_service=service)
+    comm_a = await _connect_host(app, registry)
+    host_b = "22222222222222222222222222222222"
+
+    report_a = {
+        "schema_version": 1,
+        "observed_at": time.time(),
+        "status": "available",
+        "windows": [
+            {
+                "id": "w",
+                "kind": "weekly",
+                "label": "Weekly",
+                "percent_used": 50.0,
+                "window_minutes": 10_080,
+                "resets_at": time.time() + 86_400,
+            }
+        ],
+    }
+    await comm_a.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(HostClaudeUsageFrame(claude_usage=report_a)),
+        }
+    )
+    for _ in range(50):
+        ov = service.overview(RESERVED_USER_LOCAL)
+        claude = next((a for a in ov.accounts if a.id == "claude"), None)
+        if claude is not None and claude.windows and claude.windows[0].percent_used == 50.0:
+            break
+        await asyncio.sleep(0.01)
+
+    tmb_readings = service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, _HOST_ID))
+    assert tmb_readings["claude"].windows[0].percent_used == pytest.approx(50.0)
+    hds_before = service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, host_b))
+    assert hds_before["claude"].state == "unknown"
+
+    report_b = {
+        **report_a,
+        "windows": [{**report_a["windows"][0], "percent_used": 20.0}],
+    }
+    service.note_claude_usage(RESERVED_USER_LOCAL, host_b, report_b)
+    hds_after = service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, host_b))
+    assert hds_after["claude"].windows[0].percent_used == pytest.approx(20.0)
+    tmb_after = service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, _HOST_ID))
+    assert tmb_after["claude"].windows[0].percent_used == pytest.approx(50.0)
 
 
 async def test_list_hosts_reports_sandbox_provider_for_managed_host(

@@ -446,7 +446,8 @@ def test_s3_heartbeat_only_report_keeps_group_live_past_seven_days(db_uri):
 
 
 @pytest.mark.asyncio
-async def test_s3_cap_refusal_keeps_member_absent_and_group_counts(db_uri):
+async def test_s3_cap_refusal_keeps_member_absent_and_group_counts(db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     app, _, _ = _setup_app(
         db_uri, auth_provider=UnifiedAuthProvider(source="header", local_single_user=False)
     )

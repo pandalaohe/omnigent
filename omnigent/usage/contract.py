@@ -360,6 +360,28 @@ class GroupMember(BaseModel):
         return self
 
 
+class PoolScope(BaseModel):
+    """Pool host-visibility scope: 'shared' across hosts or 'exclusive' to one host_id."""
+
+    model_config = ConfigDict(
+        extra="ignore",
+        frozen=True,
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    mode: Literal["shared", "exclusive"]
+    host_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_host_scope(self) -> PoolScope:
+        if self.mode == "exclusive" and not self.host_id:
+            raise ValueError("exclusive pool scope requires host_id")
+        if self.mode == "shared" and self.host_id is not None:
+            raise ValueError("shared pool scope must omit host_id")
+        return self
+
+
 class AccountGroupSection(BaseModel):
     """Optional report-v2 section declaring a router-managed account group."""
 
@@ -368,6 +390,7 @@ class AccountGroupSection(BaseModel):
     bucket: _Id | None = None
     members: Annotated[list[GroupMember], Field(min_length=1, max_length=16)]
     pick: _MemberId | None = None
+    scope: PoolScope | None = None
 
     @model_validator(mode="after")
     def validate_group(self) -> AccountGroupSection:
@@ -621,6 +644,7 @@ class UsageAccountView(BaseModel):
     source_type: str | None = None
     source: str | None = None
     source_at: float | None = None
+    source_host: str | None = None
     group: GroupView | None = None
     member_of: list[str] = Field(default_factory=list)
     route: RouteView | None = None

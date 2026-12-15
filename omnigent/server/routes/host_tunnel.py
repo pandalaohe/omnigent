@@ -114,7 +114,6 @@ from omnigent.server.host_registry import (
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
 from omnigent.stores import ConversationStore
 from omnigent.stores.host_store import HostStore
-from omnigent.usage.contract import UsageReport
 
 if TYPE_CHECKING:
     from omnigent.server.agent_quota import AgentQuotaService
@@ -1153,19 +1152,9 @@ async def _receive_loop(
 
         if isinstance(frame, HostClaudeUsageFrame):
             if agent_quota_service is not None:
-                from omnigent.server.agent_quota import UsageAccountLimitError
-
-                # Stamped on receipt: the host clock never decides report order.
-                report = UsageReport.model_validate(frame.claude_usage).model_copy(
-                    update={"product": "claude", "host_id": host_id, "observed_at": time.time()}
+                agent_quota_service.note_claude_usage(
+                    conn.owner or RESERVED_USER_LOCAL, host_id, frame.claude_usage
                 )
-                try:
-                    agent_quota_service.report_account(
-                        conn.owner or RESERVED_USER_LOCAL, "claude", report
-                    )
-                except UsageAccountLimitError:
-                    # The owner is at the account cap; a full cap must not drop the tunnel.
-                    _logger.warning("Claude usage report dropped: usage account cap reached")
             continue
 
         if isinstance(frame, HostLaunchRunnerResultFrame):
