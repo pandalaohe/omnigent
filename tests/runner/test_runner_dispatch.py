@@ -19086,6 +19086,7 @@ async def test_sys_session_create_first_turn_stamps_dispatch_id() -> None:
 
     ops: list[str] = []
     patches: list[dict[str, Any]] = []
+    opening_inputs: list[str] = []
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -19106,6 +19107,7 @@ async def test_sys_session_create_first_turn_stamps_dispatch_id() -> None:
             return httpx.Response(200, json={})
         if request.method == "POST" and path == "/v1/sessions/conv_new/events":
             ops.append("events")
+            opening_inputs.append(json.loads(request.content)["data"]["stable_id"])
             return httpx.Response(202, json={"queued": True})
         return httpx.Response(404, json={"error": str(request.url)})
 
@@ -19130,7 +19132,15 @@ async def test_sys_session_create_first_turn_stamps_dispatch_id() -> None:
         "the dispatch id must be stamped after create and before the first post"
     )
     assert work_id is not None
-    assert patches == [{"labels": {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id}}]
+    [opening_input] = opening_inputs
+    assert patches == [
+        {
+            "labels": {
+                subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id,
+                subagent_work.SUBAGENT_FIRST_INPUT_LABEL_KEY: f"{work_id}:{opening_input}",
+            }
+        }
+    ]
 
 
 @pytest.mark.asyncio

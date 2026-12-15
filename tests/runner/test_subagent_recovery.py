@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.runner import subagent_recovery, subagent_work
+from omnigent.runner import subagent_recovery, subagent_work, tool_dispatch
 from omnigent.runner.subagent_recovery import SubagentRecovery, build_subagent_recovery
 
 _PARENT = "parent-session"
@@ -59,12 +60,16 @@ async def test_recovery_preserves_source_identity_without_allocating_a_new_turn(
 def _isolated_work_registries(monkeypatch: pytest.MonkeyPatch) -> None:
     # The recovery builder and work module share aliases to process-local state.
     for name in (
+        "_child_session_parents",
         "_subagent_work_by_child",
         "_subagent_work_by_parent",
+        "_subagent_work_origins",
+        "_subagent_retained_state_parents",
         "_session_inboxes_ref",
         "_subagent_recovery_locks",
         "_in_flight_send_locks",
         "_drained_delivered_subagent_results",
+        "_seen_subagent_terminal_ids",
         "_subagent_recovery_done",
     ):
         original = getattr(subagent_work, name)
@@ -78,6 +83,7 @@ def _isolated_work_registries(monkeypatch: pytest.MonkeyPatch) -> None:
 class _RecoveryHarness:
     recovery: SubagentRecovery
     app: FastAPI
+    server_client: httpx.AsyncClient
     wakes: list[tuple[str, str]]
     background_tasks: set[asyncio.Task[Any]]
     recovery_tasks: dict[str, asyncio.Task[None]]
@@ -120,7 +126,9 @@ async def _recovery_harness(handler: _ResponseHandler) -> AsyncIterator[_Recover
             server_client=server_client,
         )
         try:
-            yield _RecoveryHarness(recovery, app, wakes, background_tasks, recovery_tasks)
+            yield _RecoveryHarness(
+                recovery, app, server_client, wakes, background_tasks, recovery_tasks
+            )
         finally:
             pending = list(background_tasks)
             for task in pending:
@@ -155,6 +163,144 @@ def _assistant_message(text: str) -> dict[str, Any]:
 
 def _page(*items: dict[str, Any], after: str | None = None) -> dict[str, Any]:
     return {"data": list(items), "has_more": after is not None, "last_id": after}
+
+
+async def test_recovery_during_child_creation_waits_for_the_first_turn_result() -> None:
+    child = _child(labels={})
+    child_path = f"/v1/sessions/{_CHILD}"
+    opening_messages: list[list[dict[str, Any]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHILDREN_PATH:
+            return httpx.Response(200, json=_page(child))
+        if request.url.path == _ITEMS_PATH:
+            return httpx.Response(200, json=_page())
+        if request.url.path == child_path and request.method == "GET":
+            return httpx.Response(200, json={"id": _CHILD})
+        if request.url.path == child_path and request.method == "PATCH":
+            child["labels"].update(json.loads(request.content)["labels"])
+            # The new dispatch is visible with the pane's startup idle summary
+            # before its first input can reach the runner.
+            await harness.recovery.recover_undrained_subagent_results(_PARENT)
+            assert harness.drain() == []
+            assert harness.wakes == []
+            assert opening_messages == []
+            return httpx.Response(200, json={})
+        assert request.url.path == f"{child_path}/events" and request.method == "POST"
+        opening_messages.append(json.loads(request.content)["data"]["content"])
+        return httpx.Response(202, json={"forwarded": True})
+
+    async with _recovery_harness(handler) as harness:
+        result = await tool_dispatch._complete_created_session(
+            {"id": _CHILD, "agent_name": "reviewer"},
+            server_client=harness.server_client,
+            conversation_id=_PARENT,
+            agent_id=None,
+            title="review",
+            publish_event=None,
+            message="Review this change.",
+        )
+        assert json.loads(result)["initial_message"]["status"] == "sent"
+        assert opening_messages == [[{"type": "input_text", "text": "Review this change."}]]
+        assert harness.drain() == []
+
+        # A real turn can finish without producing an assistant message.
+        assert subagent_work.mark_subagent_work_terminal(
+            _CHILD, status="completed", output=None, confirmed_completion=True
+        ).delivered_now
+        [payload] = harness.drain()
+        assert payload["work_id"] == child["labels"][subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY]
+        assert payload["status"] == "completed"
+        assert payload["output"] == "[System: sub-agent completed with no output]"
+
+
+async def test_recovery_delivers_completed_turn_with_identity_and_empty_history() -> None:
+    from omnigent.entities.subagent_terminal import TurnIdentity
+
+    child = _child()
+    child["labels"].update(TurnIdentity(turn_id="finished-turn").identity_labels())
+    child["labels"][subagent_work.SUBAGENT_TERMINAL_STATUS_LABEL_KEY] = "completed"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHILDREN_PATH:
+            return httpx.Response(200, json=_page(child))
+        assert request.url.path == _ITEMS_PATH
+        return httpx.Response(200, json=_page())
+
+    async with _recovery_harness(handler) as harness:
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        [payload] = harness.drain()
+        assert payload["terminal"]["turn_id"] == "finished-turn"
+        assert payload["status"] == "completed"
+        assert payload["output"] == "[System: sub-agent completed with no output]"
+        assert harness.wakes == [(_CHILD, _DISPATCH)]
+
+
+async def test_recovery_waits_for_completion_when_opening_input_is_already_saved() -> None:
+    from omnigent.entities.subagent_terminal import TurnIdentity
+
+    child = _child(labels={})
+    child_path = f"/v1/sessions/{_CHILD}"
+    opening: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHILDREN_PATH:
+            return httpx.Response(200, json=_page(child))
+        if request.url.path == _ITEMS_PATH:
+            return httpx.Response(200, json=_page({"type": "message", **opening}))
+        if request.url.path == child_path and request.method == "GET":
+            return httpx.Response(200, json={"id": _CHILD})
+        if request.url.path == child_path and request.method == "PATCH":
+            child["labels"].update(json.loads(request.content)["labels"])
+            return httpx.Response(200, json={})
+        assert request.url.path == f"{child_path}/events" and request.method == "POST"
+        opening.update(json.loads(request.content)["data"])
+        return httpx.Response(202, json={"forwarded": True})
+
+    async with _recovery_harness(handler) as harness:
+        result = await tool_dispatch._complete_created_session(
+            {"id": _CHILD, "agent_name": "reviewer"},
+            server_client=harness.server_client,
+            conversation_id=_PARENT,
+            agent_id=None,
+            title="review",
+            publish_event=None,
+            message="Review this change.",
+        )
+        assert json.loads(result)["initial_message"]["status"] == "sent"
+
+        # Recovery has no local work entry. The persisted input can already
+        # be visible while the summary still reflects pre-turn idle.
+        subagent_work.unregister_subagent_work(_CHILD)
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        assert harness.drain() == []
+        assert harness.wakes == []
+
+        child["labels"][subagent_work.SUBAGENT_TERMINAL_STATUS_LABEL_KEY] = "completed"
+        child["labels"].update(
+            TurnIdentity(turn_id="another-turn", input_id="different-input").identity_labels()
+        )
+        subagent_work._subagent_recovery_done.discard(_PARENT)
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        assert harness.drain() == []
+        assert harness.wakes == []
+
+        child["labels"].update(
+            TurnIdentity(turn_id="finished-turn", input_id=opening["stable_id"]).identity_labels()
+        )
+        subagent_work._subagent_recovery_done.discard(_PARENT)
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        [payload] = harness.drain()
+        work_id = child["labels"][subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY]
+        assert (payload["work_id"], payload["status"], payload["output"]) == (
+            work_id,
+            "completed",
+            "[System: sub-agent completed with no output]",
+        )
+        subagent_work._subagent_recovery_done.discard(_PARENT)
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        assert harness.drain() == []
+        assert harness.wakes == [(_CHILD, work_id)]
 
 
 async def test_recovery_reads_all_child_and_history_pages_in_order() -> None:

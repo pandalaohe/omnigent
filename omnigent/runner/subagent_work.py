@@ -116,6 +116,8 @@ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
 # ``sys_read_inbox`` drain writes once it has consumed that turn's result.
 SUBAGENT_DELIVERED_ID_LABEL_KEY = "omnigent.subagent.delivered_id"
 SUBAGENT_TERMINAL_STATUS_LABEL_KEY = "omnigent.subagent.terminal_status"
+# The create-dispatched turn's identity, stored as "<dispatch_id>:<input_id>".
+SUBAGENT_FIRST_INPUT_LABEL_KEY = "omnigent.subagent.first_input"
 SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY = "omnigent.subagent.activity_unverified"
 SUBAGENT_LAST_TASK_ERROR_LABEL_KEYS: tuple[str, ...] = (
     "omnigent.last_task_error_code",
@@ -1348,20 +1350,24 @@ async def _list_child_sessions(
 async def _fetch_latest_assistant_item(
     server_client: httpx.AsyncClient, session_id: str, *, response_id: str | None = None
 ) -> tuple[str | None, str] | None:
-    """
-    Return the latest turn's newest assistant message as ``(id, text)``.
+    """Return the latest turn's newest assistant item, if it has one."""
+    item = await _fetch_latest_turn_result(server_client, session_id, response_id=response_id)
+    if item is None:
+        return None
+    item_id, output = item
+    return (item_id, output) if output is not None else None
 
-    :param server_client: HTTP client connected to the Omnigent server.
-    :param session_id: Session to read, e.g. ``"conv_child456"``.
+
+async def _fetch_latest_turn_result(
+    server_client: httpx.AsyncClient, session_id: str, *, response_id: str | None = None
+) -> tuple[str | None, str | None] | None:
+    """Read the latest turn's assistant item or an observed turn boundary.
+
     Reading newest first stops at the first non-meta user message or tool item:
     crossing that boundary would reuse an assistant answer from an older turn.
-    Meta messages do not start a turn and are skipped.
 
-    :returns: The server item id (``None`` when the page omitted it) and the
-        joined text blocks of the latest turn's newest assistant message
-        (empty when that message carries no text, matching live delivery), or
-        ``None`` when the latest turn has no assistant message.
-    :raises _SubagentRecoveryReadError: When a page read fails.
+    Return ``(id, text)`` for an assistant item, ``(None, None)`` at a turn
+    boundary without an assistant item, or ``None`` when no turn was found.
     """
     params: dict[str, str] = {"limit": "100", "order": "desc"}
     while True:
@@ -1382,10 +1388,10 @@ async def _fetch_latest_assistant_item(
                         if block.get("type") in {"output_text", "text"} and block.get("text")
                     )
                 if item.get("role") == "user" and response_id is None:
-                    return None
+                    return None, None
                 continue
             if item_type in {"function_call", "function_call_output"} and response_id is None:
-                return None
+                return None, None
         if not page.get("has_more") or not page.get("last_id"):
             return None
         params["after"] = page["last_id"]
@@ -1519,9 +1525,28 @@ async def _recover_subagent_results_from_server(
             message = error.get("message") if isinstance(error, dict) else None
             output = message if isinstance(message, str) else None
         elif not interrupted:
-            item = await _fetch_latest_assistant_item(server_client, child_id)
-            if item is not None:
-                result_key, output = item
+            terminal_reported = bool(
+                label_map.get(SUBAGENT_TERMINAL_STATUS_LABEL_KEY) == "completed"
+                and label_map.get(TERMINAL_IDENTITY_LABEL_PREFIX + "turn_id")
+            )
+            first_input = label_map.get(SUBAGENT_FIRST_INPUT_LABEL_KEY)
+            if status == "completed" and isinstance(first_input, str):
+                first_dispatch, _, input_id = first_input.partition(":")
+                if first_dispatch == dispatch_id and not (
+                    terminal_reported
+                    and label_map.get(TERMINAL_IDENTITY_LABEL_PREFIX + "input_id") == input_id
+                ):
+                    # A saved opening prompt can coexist with startup idle.
+                    # Only its own terminal report or a matching result pin
+                    # proves this first dispatch finished.
+                    continue
+            turn = await _fetch_latest_turn_result(server_client, child_id)
+            if turn is not None:
+                result_key, output = turn
+            elif status == "completed" and not terminal_reported:
+                # The child summary also maps startup idle to "completed".
+                # A dispatch can be stamped before its opening input is sent.
+                continue
             if output is None and status == "stopped":
                 output = "Sub-agent stopped before producing a reliable final result."
             elif output is None and status == "killed":

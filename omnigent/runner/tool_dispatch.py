@@ -7243,8 +7243,15 @@ async def _complete_created_session(
         # the session exists but nothing was sent, so there is no turn to
         # recover and the caller retries with sys_session_send.
         work_id = _subagent_work.new_subagent_work_id()
+        initial_input_id = initial_input_id or uuid.uuid4().hex
         stamp_error = await _patch_subagent_label(
-            server_client, child_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
+            server_client,
+            child_id,
+            _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
+            work_id,
+            extra_labels={
+                _subagent_work.SUBAGENT_FIRST_INPUT_LABEL_KEY: f"{work_id}:{initial_input_id}"
+            },
         )
         if record_timing is not None:
             record_timing("dispatch_stamp_finished")
