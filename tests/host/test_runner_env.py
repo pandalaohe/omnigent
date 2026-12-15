@@ -304,7 +304,7 @@ def test_preflight_readiness_honors_configured_runner_env(
     shim_dir = tmp_path / "custom_shims"
     shim_dir.mkdir()
     fake_kimi = shim_dir / "kimi"
-    fake_kimi.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_kimi.write_text("#!/bin/sh\necho 'kimi 0.7.0'\n", encoding="utf-8")
     fake_kimi.chmod(0o755)
     config = _write_config(
         tmp_path / "config.yaml",
@@ -583,6 +583,7 @@ def test_windows_launch_sites_use_create_no_window(
         SimpleNamespace(
             subprocess=asyncio.subprocess,
             create_subprocess_exec=_fake_qwen_exec,
+            Lock=asyncio.Lock,
         ),
     )
     qwen = qwen_executor.QwenExecutor(

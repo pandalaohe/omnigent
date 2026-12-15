@@ -244,12 +244,13 @@ def pi_version(
     """
     import re
 
-    from omnigent._platform import scoped_env
+    from omnigent._platform import effective_env, scoped_env
     from omnigent._windows_launcher import merge_shim_env
     from omnigent.inner._proc import run_isolated
 
+    resolved_env = effective_env(env)
     try:
-        with scoped_env(env):
+        with scoped_env(resolved_env):
             cmd_argv, shim_env = _resolve_pi_probe_command(executable)
         probe_parent: str | None = None
         if scratch_dir is not None:
@@ -258,7 +259,7 @@ def pi_version(
             probe_parent = str(scratch_path)
         # The parent owns scratch cleanup even if the sandbox launcher is killed.
         with TemporaryDirectory(prefix="omnigent-pi-probe-", dir=probe_parent) as probe_tmpdir:
-            probe_env = {**(os.environ if env is None else env), "TMPDIR": probe_tmpdir}
+            probe_env = {**resolved_env, "TMPDIR": probe_tmpdir}
             result = run_isolated(
                 [*cmd_argv, *leading_args, "--version"],
                 capture_output=True,

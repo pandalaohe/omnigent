@@ -2594,11 +2594,11 @@ class HostProcess:
                 )
 
                 try:
-                    executable = resolve_pi_executable(env=preflight_env)
+                    executable = resolve_pi_executable()
                 except click.ClickException:
                     version = None
                 else:
-                    version = await asyncio.to_thread(pi_version, executable, env=preflight_env)
+                    version = await asyncio.to_thread(pi_version, executable)
                 if version is not None:
                     try:
                         check_pi_cli_version_floor(version)

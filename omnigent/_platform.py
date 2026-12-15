@@ -61,7 +61,7 @@ def scoped_env(env: Mapping[str, str] | None) -> Iterator[None]:
 # on ``PATH``. The host daemon snapshots ``PATH`` at spawn and never refreshes
 # it, so a CLI installed into an nvm/npm/homebrew bin dir that only interactive
 # shell init puts on ``PATH`` is invisible to ``shutil.which``.
-def _cli_fallback_dirs(*, env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+def _cli_fallback_dirs() -> tuple[Path, ...]:
     """Return the global install dirs to probe when a CLI isn't on ``PATH``.
 
     Includes nvm's version-specific bin dirs (``~/.nvm/versions/node/*/bin``),
@@ -70,7 +70,7 @@ def _cli_fallback_dirs(*, env: Mapping[str, str] | None = None) -> tuple[Path, .
     ``OMNIGENT_CLI_FALLBACK_DIRS`` replaces this list with path-separated
     directories; an empty value disables fallback discovery.
     """
-    resolved_env = effective_env(env)
+    resolved_env = effective_env()
     if (override := resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
         return tuple(Path(directory) for directory in override.split(os.pathsep) if directory)
     home = Path.home()
@@ -172,34 +172,35 @@ def resolve_cli_binary(
     on_path = which(name)
     if on_path is not None:
         return on_path
-    if IS_WINDOWS:
-        from omnigent._windows_launcher import (
-            probe_windows_binary_in_dir,
-            windows_registry_path_dirs,
-        )
+    with scoped_env(resolved_env):
+        if IS_WINDOWS:
+            from omnigent._windows_launcher import (
+                probe_windows_binary_in_dir,
+                windows_registry_path_dirs,
+            )
 
-        # Probe Machine + User registry PATH when fallback discovery is not
-        # overridden, so tools installed after host startup resolve too.
-        if resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
-            for directory in windows_registry_path_dirs():
+            # Probe Machine + User registry PATH when fallback discovery is not
+            # overridden, so tools installed after host startup resolve too.
+            if resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
+                for directory in windows_registry_path_dirs():
+                    probed = probe_windows_binary_in_dir(directory, name)
+                    if probed:
+                        return probed
+            for directory in _cli_fallback_dirs():
                 probed = probe_windows_binary_in_dir(directory, name)
                 if probed:
                     return probed
-        for directory in _cli_fallback_dirs(env=resolved_env):
-            probed = probe_windows_binary_in_dir(directory, name)
-            if probed:
-                return probed
+                candidate = directory / name
+                # Keep shutil.which fallback for tests that stub shutil.which on a virtual path.
+                resolved = which(str(candidate))
+                if resolved:
+                    return resolved
+            return None
+        for directory in _cli_fallback_dirs():
             candidate = directory / name
-            # Keep shutil.which fallback for tests that stub shutil.which on a virtual path.
-            resolved = which(str(candidate))
-            if resolved:
-                return resolved
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return str(candidate)
         return None
-    for directory in _cli_fallback_dirs(env=resolved_env):
-        candidate = directory / name
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
 
 
 #: True on native Windows (cmd/PowerShell), i.e. ``os.name == "nt"``. This is
