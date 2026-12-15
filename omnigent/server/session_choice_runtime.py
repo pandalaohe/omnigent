@@ -788,6 +788,7 @@ def choice_labels(
     pool_label: str | None = None,
     *,
     pool_state: Sequence[Mapping[str, Any]] = (),
+    choice_revision: str | None = None,
 ) -> dict[str, str]:
     payload = {**choice.payload(), "poolRoute": pool_route}
     if choice.raw_pool is not None and choice.raw_pool != choice.pool:
@@ -797,6 +798,9 @@ def choice_labels(
         payload["poolLabel"] = pool_label
     if pool_state:
         payload["pool_state"] = [dict(item) for item in pool_state]
+    effective_rev = choice_revision or choice.saved_revision
+    if effective_rev is not None:
+        payload["choice_revision"] = effective_rev
     return _payload_labels(payload)
 
 
@@ -804,8 +808,11 @@ def _payload_labels(payload: dict[str, Any]) -> dict[str, str]:
     from omnigent.server.json_labels import encode_json_labels
     from omnigent.server.model_resolution import resolution_labels
 
+    metadata: dict[str, Any] = {"pool": payload.get("pool")}
+    if payload.get("choice_revision") is not None:
+        metadata["choice_revision"] = payload["choice_revision"]
     return {
-        **encode_json_labels(CHOICE_LABEL, payload, metadata={"pool": payload.get("pool")}),
+        **encode_json_labels(CHOICE_LABEL, payload, metadata=metadata),
         **resolution_labels(payload.get("notes", [])),
     }
 
@@ -815,6 +822,25 @@ def choice_record(session: Conversation) -> dict[str, Any] | None:
 
     record = decode_json_labels(session.labels, CHOICE_LABEL)
     return record if isinstance(record, dict) else None
+
+
+def choice_revision_for(session: Conversation) -> str | None:
+    record = choice_record(session)
+    if record is not None:
+        rev = record.get("choice_revision") or record.get("savedRevision")
+        if isinstance(rev, str) and rev:
+            return rev
+    raw = session.labels.get(CHOICE_LABEL)
+    if isinstance(raw, str) and raw:
+        try:
+            meta = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(meta, dict):
+            rev = meta.get("choice_revision") or meta.get("savedRevision")
+            if isinstance(rev, str) and rev:
+                return rev
+    return None
 
 
 class ProviderRouteLimited(HTTPException):
@@ -2401,6 +2427,8 @@ class CreateChoice:
                 self.pool_route,
                 label,
                 pool_state=self.pool_state,
+                choice_revision=self.choice.saved_revision
+                or getattr(self.snapshot, "revision", None),
             ),
             SLOT_LABEL: marker,
         }

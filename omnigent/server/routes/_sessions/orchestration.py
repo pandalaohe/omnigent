@@ -21685,6 +21685,23 @@ async def _child_session_summaries_from_conversations(
             parent_session_id: _inherited_placement(conv_store, parent_session_id)
         }
         from omnigent.runtime._globals import _agent_store
+        from omnigent.server.session_choice_runtime import choice_revision_for
+        from omnigent.server.session_collab import collab_owner_for
+
+        current_choice_rev: str | None = None
+        if preferences_store is not None and hasattr(preferences_store, "session_choice_snapshot"):
+            try:
+                parent_conv = conv_store.get_conversation(parent_session_id)
+                owner = (
+                    collab_owner_for(
+                        parent_conv, conv_store, getattr(app_state, "permission_store", None)
+                    )
+                    if parent_conv is not None
+                    else RESERVED_USER_LOCAL
+                )
+                current_choice_rev = preferences_store.session_choice_snapshot(owner).revision
+            except (SQLAlchemyError, ValueError, KeyError, RuntimeError):
+                current_choice_rev = None
 
         cold_after_by_session: Mapping[str, int | None] = (
             sweeper.cold_after_for_many(children, preferences_store) if sweeper is not None else {}
@@ -21698,6 +21715,7 @@ async def _child_session_summaries_from_conversations(
                     conv_store, child_parent_id
                 )
             agent_name, harness = _child_summary_identity(child, _agent_store, memo)
+            child_rev = choice_revision_for(child)
             summaries.append(
                 _child_session_summary_from_conversation(
                     child,
@@ -21707,6 +21725,12 @@ async def _child_session_summaries_from_conversations(
                     agent_name=agent_name,
                     harness=harness,
                     cold_after_s=cold_after_by_session.get(child.id),
+                    choice_revision=child_rev,
+                    stale_choice_revision=bool(
+                        child_rev is not None
+                        and current_choice_rev is not None
+                        and child_rev != current_choice_rev
+                    ),
                 )
             )
         return summaries

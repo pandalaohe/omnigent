@@ -2442,3 +2442,62 @@ async def test_child_idle_checkin_includes_pools_summary_line(
     assert len(harness.calls) == 1
     assert "Pools (h1):" in harness.calls[0][1]
     assert "codex=admitted 68% 7d" in harness.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_child_idle_checkin_marks_stale_choice_revision_in_lines_roster_and_pools(
+    harness: _Harness, db_uri: str
+) -> None:
+    from omnigent.server.agent_quota import AgentQuotaService
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    host_id = "1" * 32
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(host_id, "TMB", "local")
+    harness.sweeper._app.state.host_store = host_store
+    harness.sweeper._app.state.conversation_store = harness.store
+    harness.sweeper._app.state.agent_quota_service = AgentQuotaService(
+        harness.store, None, harness.prefs, None, host_store, UsageSnapshotStore(db_uri)
+    )
+    saved = harness.prefs.session_choice("local")
+    current_rev = saved["revision"]
+    harness.settings(
+        idleThresholdSeconds=60,
+        minGapSeconds=0,
+        mergeWindowSeconds=0,
+        repeatSeconds=0,
+        coverage="summary",
+    )
+    parent = harness.store.create_conversation(
+        title="mother-stale", host_id=host_id, workspace="/opt/work/project"
+    )
+    harness.owned.add(parent.id)
+    old_child = harness.child(title="old-worker", parent=parent)
+    harness.store.set_labels(
+        old_child.id,
+        {
+            **old_child.labels,
+            CHOICE_LABEL: json.dumps({"pool": "codex", "choice_revision": "rev-stale"}),
+        },
+    )
+    new_child = harness.child(title="new-worker", parent=parent)
+    harness.store.set_labels(
+        new_child.id,
+        {
+            **new_child.labels,
+            CHOICE_LABEL: json.dumps({"pool": "codex", "choice_revision": current_rev}),
+        },
+    )
+    await harness.sweeper._tick()
+    harness.now += 120
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    body = harness.calls[0][1]
+    assert '"choice_revision": "rev-stale"' in body
+    assert '"stale_choice_revision": true' in body
+    assert f'"choice_revision": "{current_rev}"' in body
+    assert '"stale_choice_revision": false' in body
+    assert "stale_rev=[old-worker]" in body
+    assert "new-worker" not in body.split("stale_rev=")[-1]

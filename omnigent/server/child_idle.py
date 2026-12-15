@@ -834,6 +834,28 @@ class ChildIdleSweeper:
             )
         except Exception:  # noqa: BLE001 — roster reachability is unknown on lookup failure
             liveness = {}
+        from omnigent.server.session_choice_runtime import choice_revision_for
+
+        prefs_store = getattr(self._app.state, "user_preferences_store", None)
+        owner_id = await asyncio.to_thread(
+            collab_owner_for, parent, self._store, self._permissions
+        )
+        current_choice_rev: str | None = None
+        if prefs_store is not None and hasattr(prefs_store, "session_choice_snapshot"):
+            with suppress(Exception):
+                current_choice_rev = prefs_store.session_choice_snapshot(owner_id).revision
+
+        def _rev_fields(conv: Conversation) -> dict[str, Any]:
+            rev = choice_revision_for(conv)
+            if rev is None:
+                return {}
+            return {
+                "choice_revision": rev,
+                "stale_choice_revision": bool(
+                    current_choice_rev is not None and rev != current_choice_rev
+                ),
+            }
+
         inherited_placement = await asyncio.to_thread(_inherited_placement, self._store, parent_id)
         for child, state in current:
             agent, _harness = _child_summary_identity(child, None, {})
@@ -856,6 +878,7 @@ class ChildIdleSweeper:
                     and child.id in liveness
                     and liveness[child.id].runner_online is True,
                     "last_assistant_reply_tail": tail,
+                    **_rev_fields(child),
                 },
                 ensure_ascii=False,
             )
@@ -887,6 +910,7 @@ class ChildIdleSweeper:
                         "minutes_since_activity": max(0, now - fresh.updated_at) // 60,
                         "waiting_on_user": waiting_on_user(fresh),
                         "runner_online": live.runner_online if live else None,
+                        **_rev_fields(fresh),
                     },
                     ensure_ascii=False,
                 )
@@ -1071,7 +1095,15 @@ class ChildIdleSweeper:
                                 else ()
                             ),
                         )
-                        line = format_pools_line(host_label, entries)
+                        stale_on_host = [
+                            title_without_closed_marker(child.title) or child.id
+                            for child in children
+                            if _effective_placement(child, inherited_placement).host_id == host_id
+                            and (child_rev := choice_revision_for(child)) is not None
+                            and current_choice_rev is not None
+                            and child_rev != current_choice_rev
+                        ]
+                        line = format_pools_line(host_label, entries, stale_children=stale_on_host)
                         if line:
                             result_lines.append(line)
                     return result_lines

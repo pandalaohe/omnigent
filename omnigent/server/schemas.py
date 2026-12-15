@@ -1331,6 +1331,8 @@ class ChildSessionSummary(BaseModel):
     warm_state: Literal["warm", "cold"] | None = None
     warm_state_reason: str | None = None
     depth: int | None = None
+    choice_revision: str | None = None
+    stale_choice_revision: bool = False
 
 
 # ── Responses ───────────────────────────────────────────────────

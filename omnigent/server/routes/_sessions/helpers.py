@@ -16423,6 +16423,8 @@ def _child_session_summary_from_conversation(
     agent_name: str | None = None,
     harness: str | None = None,
     cold_after_s: int | None = None,
+    choice_revision: str | None = None,
+    stale_choice_revision: bool = False,
 ) -> ChildSessionSummary:
     """
     Build a :class:`ChildSessionSummary` from a child conversation.
@@ -16567,6 +16569,11 @@ def _child_session_summary_from_conversation(
     from omnigent.server.child_keep_warm import warm_state_reason_for_harness
     from omnigent.server.model_resolution import session_model_display
     from omnigent.server.native_subagent_watchdog import native_subagent_activity_unverified
+    from omnigent.server.session_choice_runtime import choice_revision_for
+
+    resolved_choice_rev = (
+        choice_revision if choice_revision is not None else choice_revision_for(conv)
+    )
 
     model_display = session_model_display(
         conv.labels,
@@ -16625,6 +16632,8 @@ def _child_session_summary_from_conversation(
             conv, harness=harness, busy=busy, cold_after_s=cold_after_s
         ),
         warm_state_reason=warm_state_reason_for_harness(harness),
+        choice_revision=resolved_choice_rev,
+        stale_choice_revision=stale_choice_revision,
     )
 
 

@@ -8140,3 +8140,51 @@ async def test_create_200_and_409_include_all_candidate_pool_state_and_skipped_l
     assert all(
         "lines" in skipped_item and skipped_item["lines"] for skipped_item in detail["skipped"]
     )
+
+
+@pytest.mark.asyncio
+async def test_choice_revision_persists_in_label_and_flags_stale_children_on_table_change(
+    choice_env,
+):
+    from omnigent.runner.tool_dispatch import _child_rows_to_entries
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    rev1 = env.prefs.session_choice(owner)["revision"]
+    res_old = await create(env, title="worker-old")
+    assert res_old.status_code == 201, res_old.text
+    old_id = res_old.json()["id"]
+    old_conv = env.store.get_conversation(old_id)
+    assert choice_record(old_conv)["choice_revision"] == rev1
+    assert old_conv.labels[CHOICE_LABEL]
+
+    # Swap agent tiers in SessionChoice -> rev2; running worker-old stays untouched.
+    new_settings = json.loads(json.dumps(env.settings))
+    new_settings["hosts"][HOST]["work"] = [
+        [new_settings["hosts"][HOST]["work"][1][0]],
+    ]
+    rev2_saved = env.prefs.replace_session_choice(owner, new_settings, rev1)
+    rev2 = rev2_saved["revision"]
+    assert rev2 != rev1
+
+    res_new = await create(env, title="worker-new")
+    assert res_new.status_code == 201, res_new.text
+    new_id = res_new.json()["id"]
+    assert res_new.json()["agent_id"] == env.agents[1]["id"]
+    assert choice_record(env.store.get_conversation(old_id))["agent"] == env.agents[0]["id"]
+    assert choice_record(env.store.get_conversation(new_id))["choice_revision"] == rev2
+
+    children_resp = await env.client.get(f"/v1/sessions/{env.parent.id}/child_sessions")
+    assert children_resp.status_code == 200, children_resp.text
+    rows = children_resp.json()["data"]
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[old_id]["choice_revision"] == rev1
+    assert by_id[old_id]["stale_choice_revision"] is True
+    assert by_id[new_id]["choice_revision"] == rev2
+    assert by_id[new_id]["stale_choice_revision"] is False
+
+    tool_entries = {e["conversation_id"]: e for e in _child_rows_to_entries(rows)}
+    assert tool_entries[old_id]["choice_revision"] == rev1
+    assert tool_entries[old_id]["stale_choice_revision"] is True
+    assert tool_entries[new_id]["choice_revision"] == rev2
+    assert tool_entries[new_id]["stale_choice_revision"] is False
