@@ -189,6 +189,7 @@ class SubtreeCancelCoordinator:
         scheduled_task_store: Any = None,
         startup_inputs: Any = None,
         host_load_inputs: Any = None,
+        host_load_queue: Any = None,
         host_session_recoverer: Any = None,
         tunnel_registry: Any = None,
         scan_interval_seconds: float = 30.0,
@@ -203,6 +204,7 @@ class SubtreeCancelCoordinator:
         self._scheduled_task_store = scheduled_task_store
         self._startup_inputs = startup_inputs
         self._host_load_inputs = host_load_inputs
+        self._host_load_queue = host_load_queue
         self._host_session_recoverer = host_session_recoverer
         self._tunnel_registry = tunnel_registry
         self._scan_interval_seconds = scan_interval_seconds
@@ -219,6 +221,7 @@ class SubtreeCancelCoordinator:
         scheduled_task_store: Any = None,
         startup_inputs: Any = None,
         host_load_inputs: Any = None,
+        host_load_queue: Any = None,
         host_session_recoverer: Any = None,
     ) -> None:
         """Attach runtime collaborators created after the coordinator is instantiated."""
@@ -228,6 +231,8 @@ class SubtreeCancelCoordinator:
             self._startup_inputs = startup_inputs
         if host_load_inputs is not None:
             self._host_load_inputs = host_load_inputs
+        if host_load_queue is not None:
+            self._host_load_queue = host_load_queue
         if host_session_recoverer is not None:
             self._host_session_recoverer = host_session_recoverer
 
@@ -588,6 +593,8 @@ class SubtreeCancelCoordinator:
                 await self._startup_inputs.cancel(tid)
             if self._host_load_inputs is not None:
                 await self._host_load_inputs.cancel(tid)
+            if self._host_load_queue is not None:
+                self._host_load_queue.cancel_session(tid)
             if self._peer_message_store is not None:
                 await self._cancel_peer_messages(tid, member_ids)
             if self._scheduled_task_store is not None:

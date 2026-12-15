@@ -1502,3 +1502,50 @@ async def test_pi_native_pty_quiescence_defers_while_auto_retry_active_then_fire
     captured_hooks["on_tick"]()
     await asyncio.sleep(0)
     assert published == [(conv_id, "idle")]
+
+
+@pytest.mark.asyncio
+async def test_pi_native_startup_pty_activity_without_input_never_publishes_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pi TUI startup redraws without user input must never move status to running."""
+    from omnigent.runner.resource_registry import (
+        PI_NATIVE_TERMINAL_ROLE,
+        SessionResourceRegistry,
+    )
+    from omnigent.terminals import TerminalRegistry
+    from tests.runner.helpers import make_test_terminal_instance
+
+    conv_id = "conv_pi_no_input_pty"
+    terminals = TerminalRegistry()
+    instance = make_test_terminal_instance("pi", "main", tmp_path)
+    captured_hooks: dict[str, Any] = {}
+
+    def _capture_watcher(**kwargs: Any) -> None:
+        captured_hooks.update(kwargs)
+
+    monkeypatch.setattr(instance, "start_idle_watcher_thread", _capture_watcher)
+    monkeypatch.setattr(instance, "close", AsyncMock())
+    terminals._by_conversation.setdefault(conv_id, {})[("pi", "main")] = instance
+
+    published: list[tuple[str, str]] = []
+    registry = SessionResourceRegistry(terminals)
+    registry.set_session_status_publisher(
+        lambda sid, status, *_a, **_k: published.append((sid, status))
+    )
+    await registry.observe_required_terminal(
+        conv_id, "pi", "main", instance, resource_role=PI_NATIVE_TERMINAL_ROLE
+    )
+
+    # TUI banner/footer activity during startup before any input arrives.
+    captured_hooks["on_activity"]()
+    await asyncio.sleep(0)
+    assert published == []
+    assert registry.published_status_edge(conv_id) is None
+
+    # A real turn reported via Pi's forwarder still settles cleanly via quiescence.
+    registry.note_external_session_status(conv_id, "running")
+    captured_hooks["on_idle"]()
+    await asyncio.sleep(0)
+    assert published == [(conv_id, "idle")]

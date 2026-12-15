@@ -411,6 +411,7 @@ _SESSION_START_DEADLINE: ContextVar[float | None] = ContextVar(
     "session_start_deadline", default=None
 )
 _INITIAL_MESSAGE_LABEL = "omnigent.initial_message"
+_INITIAL_INPUT_ID_LABEL = "omnigent.initial_input_id"
 _CREATE_ATTEMPT_LABEL = "omnigent.create_attempt"
 _INITIAL_MESSAGE_LABEL_RETRY_DELAY_S = 0.5
 _SESSION_CREATE_DELIVERIES: set[asyncio.Task[str]] = set()
@@ -6484,6 +6485,7 @@ async def _post_created_child_message(
     remote: bool,
     input_id: str | None = None,
     record_timing: Callable[[str], None] | None = None,
+    post_payload: _JsonObject | None = None,
 ) -> str | None:
     """Post a newly created child's first message, waiting out a remote launch.
 
@@ -6518,6 +6520,11 @@ async def _post_created_child_message(
     except httpx.HTTPError as exc:
         return f"{type(exc).__name__}: {exc}"
     if _message_post_accepted(resp):
+        if post_payload is not None:
+            with contextlib.suppress(ValueError):
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    post_payload.update(parsed)
         return None
     if remote and _message_post_needs_runner_wait(resp):
         if await _wait_for_runner_online(server_client, child_session_id):
@@ -6536,6 +6543,11 @@ async def _post_created_child_message(
             except httpx.HTTPError as exc:
                 return f"{type(exc).__name__}: {exc}"
             if _message_post_accepted(resp):
+                if post_payload is not None:
+                    with contextlib.suppress(ValueError):
+                        parsed = resp.json()
+                        if isinstance(parsed, dict):
+                            post_payload.update(parsed)
                 return None
     return f"{resp.status_code} {resp.text}"
 
@@ -7029,7 +7041,7 @@ async def _finalize_created_session(
     inherited_host_id: str | None = None,
     timing_started_ns: int | None = None,
 ) -> str:
-    initial_input_id = uuid.uuid4().hex if timing_started_ns is not None else None
+    initial_input_id = uuid.uuid4().hex
 
     def record_timing(stage: str) -> None:
         log_native_input_timing(
@@ -7051,6 +7063,7 @@ async def _finalize_created_session(
                     str(data["id"]),
                     _INITIAL_MESSAGE_LABEL,
                     json.dumps({"status": "pending"}),
+                    extra_labels={_INITIAL_INPUT_ID_LABEL: initial_input_id},
                 )
                 record_timing("pending_stamp_finished")
             result = await _complete_created_session(
@@ -7208,6 +7221,7 @@ async def _complete_created_session(
             if record_timing is not None:
                 record_timing("registration_finished")
             delivery_unknown = None
+            post_payload: _JsonObject = {}
             try:
                 post_error = await _post_created_child_message(
                     server_client,
@@ -7216,6 +7230,7 @@ async def _complete_created_session(
                     remote=remote,
                     input_id=initial_input_id,
                     record_timing=record_timing,
+                    post_payload=post_payload,
                 )
             except _ChildMessageDeliveryUnknown as exc:
                 delivery_unknown = exc
@@ -7251,10 +7266,16 @@ async def _complete_created_session(
                 }
             else:
                 startup = _string_object_dict(data.get("startup"))
+                post_held = post_payload.get("startup_held") is True or (
+                    "startup_held" not in post_payload
+                    and "forwarded" not in post_payload
+                    and "delivery_outcome" not in post_payload
+                )
                 held = (
                     startup is not None
                     and startup.get("reason") in {"host_load", "pool_full"}
                     and startup.get("status") == "queued"
+                    and post_held
                 )
                 initial_message = (
                     {"status": "queued", "reason": (startup or {}).get("reason")}

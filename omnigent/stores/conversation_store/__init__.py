@@ -1779,7 +1779,7 @@ class ConversationStore(ABC):
         conversation_id: str,
         items: list[NewConversationItem],
         *,
-        while_label: str | None = None,
+        while_label: str | tuple[str, str] | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique

@@ -842,3 +842,899 @@ async def test_stale_releasing_is_retried_and_connection_replacement_is_fenced(
     await e.queue._release_host(e.app, 0, HOST, [queued], e.connection)
     assert held_host(e.store.get_conversation(queued.id)) == HOST
     start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["pool_full", "host_load"])
+async def test_held_create_first_message_queued_and_delivered_once_on_release(
+    client, app, db_uri, monkeypatch, reason
+):
+    """Both pool_full and host_load holds queue the first child message and deliver once."""
+    from omnigent.runner import subagent_work, tool_dispatch
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SLOT_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name=f"held-{reason}")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
+    )
+    labels = (
+        {
+            SLOT_LABEL: f"queued@{HOST}@p0",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
+        }
+        if reason == "pool_full"
+        else {
+            LABEL: f"queued@{HOST}",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "host_load"}),
+        }
+    )
+    child_row = store.create_conversation(
+        agent_id=agent["id"],
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        runner_id=RUNNER,
+        labels=labels,
+    )
+    app.state.startup_inputs = None
+    monkeypatch.setattr(app.state.host_load_queue, "conversations", store)
+    monkeypatch.setattr(app.state.host_load_queue, "_start", AsyncMock())
+    monkeypatch.setattr(session_choice_runtime, "release_choice", AsyncMock(return_value=True))
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+
+    tool_data = {
+        "id": child_row.id,
+        "agent_id": agent["id"],
+        "agent_name": agent["name"],
+        "status": "idle",
+        "host_id": HOST,
+        "workspace": "/opt/work/project",
+        "startup": {"status": "queued", "reason": reason},
+        "startup_hold": {"reason": reason, "host_id": HOST, "since": 1},
+    }
+    try:
+        completed = json.loads(
+            await tool_dispatch._complete_created_session(
+                tool_data,
+                server_client=client,
+                conversation_id=parent.id,
+                agent_id=agent["id"],
+                title="held-child",
+                publish_event=None,
+                message="held first message",
+            )
+        )
+        assert completed["initial_message"] == {"status": "queued", "reason": reason}
+        work_entry = subagent_work.get_subagent_work(child_row.id)
+        assert work_entry is not None
+        assert work_entry.status not in {"failed", "completed", "cancelled", "stopped", "killed"}
+        assert len(store.list_pending_inputs(child_row.id)) == 1
+        assert forwarded == []
+
+        await app.state.host_load_queue.release(app, child_row.id, HOST)
+        await app.state.host_load_queue.release(app, child_row.id, HOST)
+        delivered_texts = [
+            event["content"][0]["text"] for event in forwarded if event.get("type") == "message"
+        ]
+        assert delivered_texts == ["held first message"]
+        assert not store.list_pending_inputs(child_row.id)
+        updated = store.get_conversation(child_row.id)
+        assert updated is not None
+        assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+    finally:
+        subagent_work.unregister_child_session(child_row.id)
+        subagent_work.unregister_subagent_work(child_row.id)
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pool_full_event_matching_value_retries_after_admitted_release_race(
+    client, app, db_uri, monkeypatch
+):
+    """If pool_full SLOT_LABEL moves to admitted@ mid-POST, append must retry and dispatch."""
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SLOT_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="pool-race")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
+    )
+    child_row = store.create_conversation(
+        agent_id=agent["id"],
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        runner_id=RUNNER,
+        labels={SLOT_LABEL: f"queued@{HOST}@p0"},
+    )
+    app.state.startup_inputs = None
+    monkeypatch.setattr(app.state.host_load_queue, "conversations", store)
+    monkeypatch.setattr(app.state.host_load_queue, "_start", AsyncMock())
+    monkeypatch.setattr(session_choice_runtime, "release_choice", AsyncMock(return_value=True))
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+
+    inputs = app.state.host_load_inputs
+    real_enqueue = inputs.enqueue
+    enqueue_entered, enqueue_proceed = asyncio.Event(), asyncio.Event()
+
+    async def paused_enqueue(*args, **kwargs):
+        enqueue_entered.set()
+        await enqueue_proceed.wait()
+        return await real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(inputs, "enqueue", paused_enqueue)
+    post_task = None
+    try:
+        post_task = asyncio.create_task(
+            client.post(f"/v1/sessions/{child_row.id}/events", json=MESSAGE)
+        )
+        await asyncio.wait_for(enqueue_entered.wait(), 5)
+        await app.state.host_load_queue.release(app, child_row.id, HOST)
+        enqueue_proceed.set()
+        resp = await asyncio.wait_for(post_task, 5)
+        assert resp.status_code == 202, resp.text
+        assert [
+            event["content"][0]["text"] for event in forwarded if event.get("type") == "message"
+        ] == ["first"]
+        assert not store.list_pending_inputs(child_row.id)
+    finally:
+        enqueue_proceed.set()
+        if post_task is not None and not post_task.done():
+            await asyncio.gather(post_task, return_exceptions=True)
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_release_skips_failed_first_input_without_marking_initial_message_sent(
+    queue_env, monkeypatch
+):
+    """A rejected first pending input stays unsent across hold release."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
+    from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    e = queue_env
+    row = e.store.create_conversation(
+        parent_conversation_id=e.parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{HOST}@p0",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
+        },
+    )
+    saved = e.store.append(
+        row.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="failed",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "bad"}]),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "other"}]),
+            ),
+        ],
+    )
+    e.store.set_labels(row.id, {"omnigent.initial_input_id": saved[0].id})
+    monkeypatch.setattr(e.queue, "_start", AsyncMock())
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    e.app.state.host_load_inputs.dispatch = AsyncMock(
+        side_effect=lambda ctx, _sid, _ev: setattr(ctx, "submitted", True) or {}
+    )
+    await e.queue.release(e.app, row.id, HOST)
+    updated = e.store.get_conversation(row.id)
+    assert updated is not None
+    assert json.loads(updated.labels["omnigent.initial_message"]) == {
+        "status": "queued",
+        "reason": "pool_full",
+    }
+
+
+@pytest.mark.asyncio
+async def test_release_promotes_initial_message_even_with_unrelated_failed_input(
+    queue_env, monkeypatch
+):
+    """Unrelated failed inputs must not block promotion when create's tracked input succeeds."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
+    from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    e = queue_env
+    row = e.store.create_conversation(
+        parent_conversation_id=e.parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{HOST}@p0",
+            "omnigent.initial_message": json.dumps({"status": "queued", "reason": "pool_full"}),
+        },
+    )
+    saved = e.store.append(
+        row.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "first"}]),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="failed",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "other"}]),
+            ),
+        ],
+    )
+    e.store.set_labels(row.id, {"omnigent.initial_input_id": saved[0].id})
+    monkeypatch.setattr(e.queue, "_start", AsyncMock())
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    e.app.state.host_load_inputs.dispatch = AsyncMock(
+        side_effect=lambda ctx, _sid, _ev: setattr(ctx, "submitted", True) or {}
+    )
+    await e.queue.release(e.app, row.id, HOST)
+    updated = e.store.get_conversation(row.id)
+    assert updated is not None
+    assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome_before_patch", ["released", "cancelled"])
+async def test_finalize_queued_patch_preserves_confirmed_delivery_and_never_marks_cancelled_sent(
+    client, app, db_uri, monkeypatch, outcome_before_patch
+):
+    """Real create finalizer: release->sent survives late queued PATCH; cancel->never sent."""
+    from omnigent.runner import subagent_work, tool_dispatch
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SLOT_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name=f"finalizer-{outcome_before_patch}")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project", runner_id=RUNNER
+    )
+    child_row = store.create_conversation(
+        agent_id=agent["id"],
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        runner_id=RUNNER,
+        labels={SLOT_LABEL: f"queued@{HOST}@p0"},
+    )
+    app.state.startup_inputs = None
+    monkeypatch.setattr(app.state.host_load_queue, "conversations", store)
+    monkeypatch.setattr(app.state.host_load_queue, "_start", AsyncMock())
+    monkeypatch.setattr(session_choice_runtime, "release_choice", AsyncMock(return_value=True))
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+
+    patch_queued_entered, patch_queued_proceed = asyncio.Event(), asyncio.Event()
+    real_record = tool_dispatch._record_initial_message_outcome
+    captured_outcomes: list[dict] = []
+
+    async def paused_record(server_client, cid, outcome):
+        captured_outcomes.append(outcome)
+        if outcome.get("status") == "queued":
+            patch_queued_entered.set()
+            await patch_queued_proceed.wait()
+        return await real_record(server_client, cid, outcome)
+
+    monkeypatch.setattr(tool_dispatch, "_record_initial_message_outcome", paused_record)
+
+    tool_data = {
+        "id": child_row.id,
+        "agent_id": agent["id"],
+        "agent_name": agent["name"],
+        "status": "idle",
+        "host_id": HOST,
+        "workspace": "/opt/work/project",
+        "startup": {"status": "queued", "reason": "pool_full"},
+        "startup_hold": {"reason": "pool_full", "host_id": HOST, "since": 1},
+    }
+    finalize_task = asyncio.create_task(
+        tool_dispatch._finalize_created_session(
+            tool_data,
+            server_client=client,
+            conversation_id=parent.id,
+            agent_id=agent["id"],
+            title="finalizer-race",
+            publish_event=None,
+            message="held finalizer msg",
+        )
+    )
+    try:
+        await asyncio.wait_for(patch_queued_entered.wait(), 5)
+        assert len(store.list_pending_inputs(child_row.id)) == 1
+        if outcome_before_patch == "released":
+            await app.state.host_load_queue.release(app, child_row.id, HOST)
+        else:
+            store.update_conversation(child_row.id, archived=True)
+            await app.state.host_load_queue.release(app, child_row.id, HOST)
+        assert not store.list_pending_inputs(child_row.id)
+        assert held_host(store.get_conversation(child_row.id)) is None
+        patch_queued_proceed.set()
+        finalized = json.loads(await asyncio.wait_for(finalize_task, 5))
+        assert finalized["initial_message"] == {"status": "queued", "reason": "pool_full"}
+        assert captured_outcomes == [{"status": "queued", "reason": "pool_full"}]
+        updated = store.get_conversation(child_row.id)
+        assert updated is not None
+        persisted = json.loads(updated.labels["omnigent.initial_message"])
+        if outcome_before_patch == "released":
+            assert persisted == {"status": "sent"}
+            assert [
+                event["content"][0]["text"]
+                for event in forwarded
+                if event.get("type") == "message"
+            ] == ["held finalizer msg"]
+        else:
+            assert persisted.get("status") != "sent"
+            assert forwarded == []
+    finally:
+        patch_queued_proceed.set()
+        if not finalize_task.done():
+            await asyncio.gather(finalize_task, return_exceptions=True)
+        subagent_work.unregister_child_session(child_row.id)
+        subagent_work.unregister_subagent_work(child_row.id)
+        await runner.aclose()
+
+
+async def _setup_pool_full_clears_at_env(client, app, db_uri, monkeypatch, *, name, clears_at):
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import state_for
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    store = app.state.conversation_store
+    agent = await create_test_agent(client, name=name)
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=HOST, workspace="/opt/work/project"
+    )
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    app.state.user_preferences_store = prefs
+    app.state.host_store = HostStore(db_uri)
+    app.state.host_store.upsert_on_connect(HOST, "sample-host", RESERVED_USER_LOCAL)
+    app.state.agent_quota_service.preferences = prefs
+    app.state.host_registry.register(
+        HOST,
+        FakeWebSocket(),
+        HostHelloFrame(version="test", frame_protocol_version=1, name="sample-host"),
+        owner=RESERVED_USER_LOCAL,
+        registered_with_managed_token=True,
+    )
+    link = {"agent": agent["id"], "model": "test-model", "meter": "pool-0"}
+    settings = {
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work", "ifFull": "queue"}],
+        "presets": [{"id": "p0", "name": "Choice 0", "links": [link]}],
+        "hosts": {HOST: {"work": [[{"preset": "p0", "links": [link], "weight": 1}]]}},
+        "limits": {"pool-0": {"maxRunning": 2}},
+    }
+    prefs.replace_session_choice(
+        RESERVED_USER_LOCAL, settings, prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+    )
+    state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = clears_at
+
+    monkeypatch.setattr(
+        orchestration, "_validate_session_workspace", AsyncMock(return_value="/opt/work/project")
+    )
+    forwarded: list[dict] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    runner_available = False
+
+    async def get_runner(session_id, router, *, conversation=None):
+        return runner if runner_available else None
+
+    async def launch_runner(conv, *args):
+        nonlocal runner_available
+        runner_available = True
+        store.set_runner_id(conv.id, RUNNER)
+        return SimpleNamespace(error=None, error_code=None)
+
+    monkeypatch.setattr(sessions, "_get_runner_client", get_runner)
+    monkeypatch.setattr(
+        sessions,
+        "_wait_for_runner_client",
+        AsyncMock(side_effect=lambda *args, **kwargs: runner if runner_available else None),
+    )
+    monkeypatch.setattr(sessions, "_launch_runner_on_host", launch_runner)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(),
+    )
+    app.state.runner_session_initializer.initialize = AsyncMock(
+        return_value=httpx.Response(
+            201, request=httpx.Request("POST", "http://runner/v1/sessions")
+        )
+    )
+    return store, parent, forwarded, runner
+
+
+@pytest.mark.asyncio
+async def test_pool_full_hold_releases_past_clears_at_and_delivers_first_message(
+    client, app, db_uri, monkeypatch
+):
+    """A pool_full hold past clears_at releases with no other pool event and delivers once."""
+    import time
+
+    from omnigent.runner import subagent_work, tool_dispatch
+    from omnigent.server.session_choice import SLOT_LABEL
+
+    store, parent, forwarded, runner = await _setup_pool_full_clears_at_env(
+        client, app, db_uri, monkeypatch, name="clears-at-child", clears_at=time.time() + 60.0
+    )
+    release_gate = asyncio.Event()
+    real_release = app.state.host_load_queue.release
+
+    async def gated_release(app_arg, session_id, host, *, _scheduled_at=None):
+        if _scheduled_at is not None:
+            await asyncio.wait_for(release_gate.wait(), timeout=10.0)
+        return await real_release(app_arg, session_id, host, _scheduled_at=_scheduled_at)
+
+    monkeypatch.setattr(app.state.host_load_queue, "release", gated_release)
+    clears_at = time.time() + 0.25
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import state_for
+
+    state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = clears_at
+    created = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+        json={"parent_session_id": parent.id, "work_type": "work"},
+    )
+    assert created.status_code == 201, created.text
+    data = created.json()
+    child_id = data["id"]
+    assert data["startup"]["status"] == "queued"
+    assert data["startup"]["reason"] == "pool_full"
+    assert data["startup"]["clears_at"] == pytest.approx(clears_at, abs=0.05)
+    assert data["labels"][SLOT_LABEL] == f"queued@{HOST}@pool-0"
+
+    try:
+        completed = json.loads(
+            await tool_dispatch._finalize_created_session(
+                data,
+                server_client=client,
+                conversation_id=parent.id,
+                agent_id=data["agent_id"],
+                title="clears-at-child",
+                publish_event=None,
+                message="queued past clears_at",
+            )
+        )
+        assert completed["initial_message"] == {"status": "queued", "reason": "pool_full"}
+        assert forwarded == []
+        before_expiry = await client.get(f"/v1/sessions/{child_id}")
+        assert before_expiry.status_code == 200
+        assert before_expiry.json()["startup_hold"]["reason"] == "pool_full"
+        release_gate.set()
+
+        # Wait solely for clears_at to pass, with no extra pool event or manual release/tick call.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            current = store.get_conversation(child_id)
+            if current is not None and held_host(current) is None and forwarded:
+                break
+            await asyncio.sleep(0.05)
+
+        updated = store.get_conversation(child_id)
+        assert updated is not None
+        assert held_host(updated) is None
+        assert updated.labels.get(SLOT_LABEL, "").startswith(f"admitted@{HOST}@pool-0@")
+        assert [
+            event["content"][0]["text"] for event in forwarded if event.get("type") == "message"
+        ] == ["queued past clears_at"]
+        assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+        after_expiry = await client.get(f"/v1/sessions/{child_id}")
+        assert after_expiry.status_code == 200
+        assert after_expiry.json()["startup_hold"] is None
+    finally:
+        subagent_work.unregister_child_session(child_id)
+        subagent_work.unregister_subagent_work(child_id)
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pool_full_extended_cooldown_reschedules_until_new_clears_at(
+    client, app, db_uri, monkeypatch
+):
+    """Cooldown extension before clears_at fires reschedules until the new expiry."""
+    import time
+
+    from omnigent.runner import subagent_work, tool_dispatch
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import SLOT_LABEL, state_for
+
+    store, parent, forwarded, runner = await _setup_pool_full_clears_at_env(
+        client, app, db_uri, monkeypatch, name="clears-at-extend", clears_at=time.time() + 60.0
+    )
+    first_release_started = asyncio.Event()
+    real_release = app.state.host_load_queue.release
+
+    async def spy_release(app_arg, session_id, host, *, _scheduled_at=None):
+        if _scheduled_at is not None and not first_release_started.is_set():
+            first_release_started.set()
+        return await real_release(app_arg, session_id, host, _scheduled_at=_scheduled_at)
+
+    monkeypatch.setattr(app.state.host_load_queue, "release", spy_release)
+    first_clears_at = time.time() + 0.6
+    state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = first_clears_at
+    created = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+        json={"parent_session_id": parent.id, "work_type": "work"},
+    )
+    assert created.status_code == 201, created.text
+    data = created.json()
+    child_id = data["id"]
+    extended_clears_at = time.time() + 1.4
+    state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = extended_clears_at
+
+    try:
+        completed = json.loads(
+            await tool_dispatch._finalize_created_session(
+                data,
+                server_client=client,
+                conversation_id=parent.id,
+                agent_id=data["agent_id"],
+                title="clears-at-extend",
+                publish_event=None,
+                message="rescheduled first msg",
+            )
+        )
+        assert completed["initial_message"] == {"status": "queued", "reason": "pool_full"}
+
+        await asyncio.wait_for(first_release_started.wait(), timeout=2.0)
+        assert held_host(store.get_conversation(child_id)) == HOST
+        assert forwarded == []
+
+        deadline = extended_clears_at + 2.0
+        while time.time() < deadline:
+            current = store.get_conversation(child_id)
+            if current is not None and held_host(current) is None and forwarded:
+                break
+            await asyncio.sleep(0.05)
+
+        updated = store.get_conversation(child_id)
+        assert updated is not None
+        assert held_host(updated) is None
+        assert updated.labels.get(SLOT_LABEL, "").startswith(f"admitted@{HOST}@pool-0@")
+        assert [
+            event["content"][0]["text"] for event in forwarded if event.get("type") == "message"
+        ] == ["rescheduled first msg"]
+        assert json.loads(updated.labels["omnigent.initial_message"]) == {"status": "sent"}
+    finally:
+        subagent_work.unregister_child_session(child_id)
+        subagent_work.unregister_subagent_work(child_id)
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tick_does_not_cancel_in_flight_timer_release(queue_env, monkeypatch):
+    """A concurrent host tick seeing releasing@ must not cancel an active timer release."""
+    import time
+
+    e = queue_env
+    row = child(e)
+    start_entered = asyncio.Event()
+    release_proceed = asyncio.Event()
+    release_cancelled = False
+
+    async def blocked_start(app, conv, host, was_queued):
+        nonlocal release_cancelled
+        start_entered.set()
+        try:
+            await release_proceed.wait()
+        except asyncio.CancelledError:
+            release_cancelled = True
+            raise
+
+    monkeypatch.setattr(e.queue, "_start", blocked_start)
+    monkeypatch.setattr(e.inputs, "deliver_session", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice",
+        AsyncMock(return_value=True),
+    )
+    e.queue.schedule_release(e.app, row.id, HOST, release_at=time.time() + 0.05)
+    await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+
+    hub = SimpleNamespace(
+        host_load_keys=lambda: [(0, HOST)],
+        set_queued_children=Mock(),
+        queue_enabled=lambda _ws: False,
+        host_load=lambda _ws, _host: {"level": "normal"},
+    )
+    await e.queue.tick(hub, e.app)
+    for task in list(e.queue._tasks.values()):
+        await task
+
+    assert not release_cancelled
+    # An active in-flight release must not have a spurious backoff timer armed beside it.
+    assert (0, row.id) not in e.queue._timers
+    release_proceed.set()
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if held_host(e.store.get_conversation(row.id)) is None:
+            break
+        await asyncio.sleep(0.02)
+    assert held_host(e.store.get_conversation(row.id)) is None
+    await e.queue.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_and_awaits_in_flight_timer_release(queue_env, monkeypatch):
+    """shutdown() cancels and awaits a timer release already inside _start()."""
+    import time
+
+    e = queue_env
+    row = child(e)
+    start_entered = asyncio.Event()
+    release_proceed = asyncio.Event()
+    start_done = False
+
+    async def blocked_start(app, conv, host, was_queued):
+        nonlocal start_done
+        start_entered.set()
+        try:
+            await release_proceed.wait()
+        finally:
+            start_done = True
+
+    monkeypatch.setattr(e.queue, "_start", blocked_start)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.release_choice", AsyncMock(return_value=True)
+    )
+    e.queue.schedule_release(e.app, row.id, HOST, release_at=time.time() + 0.05)
+    await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+
+    await e.queue.shutdown()
+    assert start_done
+
+
+@pytest.mark.asyncio
+async def test_tick_host_deduplicates_concurrent_calls(queue_env, monkeypatch):
+    """Concurrent tick_host calls do not overlap _rows scans or spawn duplicate drains."""
+    import threading
+
+    e = queue_env
+    row = child(e)
+    rows_entered = threading.Event()
+    rows_allow = threading.Event()
+    rows_calls = 0
+
+    def slow_rows():
+        nonlocal rows_calls
+        rows_calls += 1
+        rows_entered.set()
+        rows_allow.wait(timeout=2.0)
+        return [row]
+
+    release_host_calls = 0
+
+    async def fake_release_host(*args, **kwargs):
+        nonlocal release_host_calls
+        release_host_calls += 1
+
+    monkeypatch.setattr(e.queue, "_rows", slow_rows)
+    monkeypatch.setattr(e.queue, "_release_host", fake_release_host)
+    hub = SimpleNamespace(
+        set_queued_children=Mock(),
+        queue_enabled=lambda _ws: False,
+        host_load=lambda _ws, _host: {"level": "normal"},
+    )
+
+    t1 = asyncio.create_task(e.queue.tick_host(hub, e.app, 0, HOST))
+    assert await asyncio.to_thread(rows_entered.wait, 2.0)
+    t2 = asyncio.create_task(e.queue.tick_host(hub, e.app, 0, HOST))
+    await asyncio.sleep(0.05)
+    rows_allow.set()
+    await asyncio.gather(t1, t2)
+    for task in list(e.queue._tasks.values()):
+        await task
+
+    assert rows_calls == 1
+    assert release_host_calls == 1
+    assert (0, HOST) not in e.queue._tasks
+
+
+@pytest.mark.asyncio
+async def test_release_captures_live_failure_deadline_from_release_choice(
+    client, app, db_uri, monkeypatch
+):
+    """release() arms a timer from the live admission Skipped deadline when quota extends."""
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import SLOT_LABEL, Skipped, state_for
+
+    store, parent, _forwarded, runner = await _setup_pool_full_clears_at_env(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        name="clears-at-live-failure",
+        clears_at=time.time() + 60.0,
+    )
+    try:
+        base_now = time.time()
+        state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = base_now + 60.0
+        created = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        assert created.status_code == 201
+        child_id = created.json()["id"]
+        app.state.host_load_queue._cancel_timer(0, child_id)
+        # Expire stored clears_at & clear cooldowns; simulate refreshed quota reserve expiry > now.
+        state_for(app).cooldowns.clear()
+        quota_until = base_now + 180.0
+        monkeypatch.setattr(
+            "omnigent.server.session_choice._filter_link",
+            lambda *args, **kwargs: Skipped(args[2], "quota_reserve", quota_until),
+        )
+        conv = store.get_conversation(child_id)
+        assert conv is not None and SLOT_LABEL in conv.labels
+        assert not await app.state.host_load_queue.release(app, child_id, HOST)
+        scheduled = app.state.host_load_queue._timers.get((0, child_id))
+        assert scheduled is not None
+        assert scheduled[0] == pytest.approx(quota_until, abs=1.0)
+    finally:
+        await app.state.host_load_queue.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_release_timeout_preserves_releasing_marker_and_schedules_backoff_timer(
+    client, app, db_uri, monkeypatch
+):
+    """A TimeoutError during _start keeps releasing@ and arms the backoff timer."""
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import SLOT_LABEL, state_for
+
+    store, parent, _forwarded, runner = await _setup_pool_full_clears_at_env(
+        client, app, db_uri, monkeypatch, name="clears-at-timeout", clears_at=time.time() + 60.0
+    )
+    try:
+        created = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        assert created.status_code == 201
+        child_id = created.json()["id"]
+        app.state.host_load_queue._cancel_timer(0, child_id)
+        state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = time.time() - 5.0
+        monkeypatch.setattr(
+            app.state.host_load_queue,
+            "_start",
+            AsyncMock(side_effect=TimeoutError("runner timeout")),
+        )
+        before = time.time()
+        await app.state.host_load_queue.release(app, child_id, HOST)
+        updated = store.get_conversation(child_id)
+        assert updated is not None
+        assert updated.labels.get(SLOT_LABEL, "").startswith(f"releasing@{HOST}@pool-0@")
+        scheduled = app.state.host_load_queue._timers.get((0, child_id))
+        assert scheduled is not None
+        assert scheduled[0] >= before + 119.0
+    finally:
+        await app.state.host_load_queue.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dual_hold_schedules_timer_and_archive_or_subtree_cancel_clears_it(
+    client, app, db_uri, monkeypatch
+):
+    """Dual host_load + pool_full holds arm a timer, cleared eagerly by archive and cancel."""
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import state_for
+
+    store, parent, _forwarded, runner = await _setup_pool_full_clears_at_env(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        name="clears-at-dual-cancel",
+        clears_at=time.time() + 120.0,
+    )
+    try:
+        state_for(app).cooldowns[(RESERVED_USER_LOCAL, "pool-0")] = time.time() + 120.0
+        resp_a = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        resp_b = await client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": parent.id, "work_type": "work"},
+        )
+        assert resp_a.status_code == 201 and resp_b.status_code == 201
+        id_a, id_b = resp_a.json()["id"], resp_b.json()["id"]
+        app.state.host_load_queue._cancel_timer(0, id_a)
+        app.state.host_load_queue._cancel_timer(0, id_b)
+        store.set_labels(id_a, {LABEL: f"queued@{HOST}"})
+        store.set_labels(id_b, {LABEL: f"queued@{HOST}"})
+        dual_a = store.get_conversation(id_a)
+        dual_b = store.get_conversation(id_b)
+        assert dual_a is not None and dual_b is not None
+
+        app.state.host_load_queue.schedule_for_conversation(app, dual_a)
+        app.state.host_load_queue.schedule_for_conversation(app, dual_b)
+        assert (0, id_a) in app.state.host_load_queue._timers
+        assert (0, id_b) in app.state.host_load_queue._timers
+
+        # Host offline ensures only eager archive/cancel cleanup can drop the sleeping timer.
+        app.state.host_registry.deregister(HOST)
+        archived = await client.patch(f"/v1/sessions/{id_a}", json={"archived": True})
+        assert archived.status_code == 200
+        assert (0, id_a) not in app.state.host_load_queue._timers
+
+        subtree_cancel = app.state.subtree_cancel_coordinator
+        await subtree_cancel._cleanup_server_queues(
+            SimpleNamespace(targets=[SimpleNamespace(target_id=id_b, parent_id=parent.id)]),
+            {id_b},
+        )
+        assert (0, id_b) not in app.state.host_load_queue._timers
+    finally:
+        await app.state.host_load_queue.shutdown()
+        await runner.aclose()

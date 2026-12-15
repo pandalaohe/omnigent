@@ -2554,9 +2554,15 @@ class SessionResourceRegistry:
             # Pane changed → the agent is working. Coalesce to the
             # idle→running edge so a continuously-redrawing pane doesn't
             # re-emit ``running`` every poll. Skipped once the status file owns
-            # the session (see :func:`_structured_status_active`) — a post-turn prompt
-            # redraw is not a new turn, and the file already said so.
-            if emit_status and not _structured_status_active():
+            # the session (see :func:`_structured_status_active`) and for
+            # ``pi-native``, whose extension emits ``agent_start`` on real
+            # turns so TUI startup rendering without input cannot fake
+            # ``running``.
+            if (
+                emit_status
+                and resource_role != PI_NATIVE_TERMINAL_ROLE
+                and not _structured_status_active()
+            ):
                 _publish_status("running")
 
         def _on_exit() -> None:

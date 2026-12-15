@@ -1525,6 +1525,8 @@ async def apply_session_archive_transition(
 
         await cancel_turn_recovery(conversation_store, session_id)
         _prune_session_read_state(session_id)
+        if (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None:
+            load_queue.cancel_session(session_id)
         if archive_stop_when_idle or interrupt_archive_turn:
             # Fence new turns even on hosts that keep the runner. External
             # archive also interrupts active work before the Undo grace.
@@ -4508,6 +4510,11 @@ def register_core_routes(
         create_presentation(
             request, resp, hold.host_id if hold else (resp.effective_host_id or resp.host_id)
         )
+        if (
+            conv is not None
+            and (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None
+        ):
+            load_queue.schedule_for_conversation(request.app, conv)
         if initial_peer_result is not None:
             return JSONResponse(
                 {**resp.model_dump(mode="json"), "initial_message": initial_peer_result},
@@ -5582,6 +5589,11 @@ def register_core_routes(
                     host_id=parsed_metadata.host_id,
                 )
             create_presentation(request, result, hold.host_id if hold else parsed_metadata.host_id)
+            if (
+                created_conversation is not None
+                and (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None
+            ):
+                load_queue.schedule_for_conversation(request.app, created_conversation)
             result.warnings.extend(calling_warnings)
             if created_conversation is not None:
                 from omnigent.server.model_resolution import (
@@ -10416,7 +10428,70 @@ def register_core_routes(
         for _clear_key in _labels_to_clear:
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
-            await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+            initial_raw = labels_to_set.get("omnigent.initial_message")
+            queued_initial = False
+            if isinstance(initial_raw, str):
+                with contextlib.suppress(ValueError):
+                    parsed_initial = json.loads(initial_raw)
+                    queued_initial = (
+                        isinstance(parsed_initial, dict)
+                        and parsed_initial.get("status") == "queued"
+                    )
+            if queued_initial:
+                assert isinstance(initial_raw, str)
+                other_labels = {
+                    k: v for k, v in labels_to_set.items() if k != "omnigent.initial_message"
+                }
+                if other_labels:
+                    await asyncio.to_thread(
+                        conversation_store.set_labels, session_id, other_labels
+                    )
+                held_inputs = getattr(request.app.state, "host_load_inputs", None)
+                barrier_ctx = (
+                    held_inputs.session_barrier(session_id)
+                    if held_inputs is not None
+                    else contextlib.nullcontext()
+                )
+                async with barrier_ctx:
+                    for _ in range(3):
+                        latest_for_initial = await asyncio.to_thread(
+                            conversation_store.get_conversation, session_id
+                        )
+                        existing_initial = (
+                            latest_for_initial.labels.get("omnigent.initial_message")
+                            if latest_for_initial is not None
+                            else None
+                        )
+                        existing_status: str | None = None
+                        if isinstance(existing_initial, str):
+                            with contextlib.suppress(ValueError):
+                                parsed_existing = json.loads(existing_initial)
+                                if isinstance(parsed_existing, dict):
+                                    status_val = parsed_existing.get("status")
+                                    if isinstance(status_val, str):
+                                        existing_status = status_val
+                        if existing_status in {"sent", "failed", "cancelled"}:
+                            break
+                        updated_label = (
+                            await asyncio.to_thread(
+                                conversation_store.insert_label_if_absent,
+                                session_id,
+                                "omnigent.initial_message",
+                                initial_raw,
+                            )
+                            if existing_initial is None
+                            else await asyncio.to_thread(
+                                conversation_store.compare_and_set_label,
+                                session_id,
+                                "omnigent.initial_message",
+                                existing_initial,
+                                initial_raw,
+                            )
+                        )
+                        if updated_label:
+                            break
+            else:
+                await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         if runtime_runner_deferred:
             # Only seed a cold runner after validating and saving the selections.
             if effort is not None or clear_effort:
