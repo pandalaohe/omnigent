@@ -4884,6 +4884,7 @@ def _fake_spawn(monkeypatch: pytest.MonkeyPatch, *, fail: bool = False) -> Async
         SimpleNamespace(
             create_subprocess_exec=spawn,
             create_task=asyncio.create_task,
+            current_task=asyncio.current_task,
             subprocess=asyncio.subprocess,
             timeout_at=asyncio.timeout_at,
             get_running_loop=asyncio.get_running_loop,
