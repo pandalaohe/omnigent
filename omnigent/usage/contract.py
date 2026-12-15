@@ -489,6 +489,7 @@ class UsageReportV2(_ReportFields):
     activity: Annotated[list[ActivityEntryV2] | None, Field(max_length=500)] = None
     source_type: Literal["subscription", "metered", "relay", "manual", "other"] | None = None
     source: str | None = Field(default=None, max_length=64)
+    parent_account_id: _Id | None = None
     # Optional: an older reporter omits it, which never erases a stored relation.
     pool_relation: PoolRelationClaim | None = None
     account_group: AccountGroupSection | None = None
@@ -507,6 +508,7 @@ class UsageReportV2(_ReportFields):
                 "balances",
                 "activity",
                 "pinned_window",
+                "parent_account_id",
                 "pool_relation",
                 "account_group",
                 "route",
@@ -515,6 +517,12 @@ class UsageReportV2(_ReportFields):
             or (rejection.last_valid_at is not None and rejection.last_valid_at > self.observed_at)
         ):
             raise ValueError("a quota source rejection must be a status-only report")
+        if (
+            self.parent_account_id is not None
+            and self.pool_relation is not None
+            and self.parent_account_id != self.pool_relation.parent_account_id
+        ):
+            raise ValueError("parent_account_id must match pool_relation.parent_account_id")
         for section in (self.windows, self.balances):
             ids = [item.id for item in section]
             if len(ids) != len(set(ids)):

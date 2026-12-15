@@ -199,6 +199,71 @@ def _has_active_account_group(record: dict[str, Any]) -> AccountGroupSection | N
         return None
 
 
+def _record_parent_account_id(record: Mapping[str, Any]) -> str | None:
+    report = record.get("report")
+    if not isinstance(report, Mapping):
+        return None
+    parent = report.get("parent_account_id")
+    if isinstance(parent, str) and parent:
+        return parent
+    relation = report.get("pool_relation")
+    if isinstance(relation, Mapping):
+        rel_parent = relation.get("parent_account_id") or relation.get("target_account")
+        if isinstance(rel_parent, str) and rel_parent:
+            return rel_parent
+    return None
+
+
+def _record_is_windowless_attachment(record: Mapping[str, Any]) -> bool:
+    report = record.get("report")
+    if not isinstance(report, Mapping):
+        return False
+    if report.get("windows") or report.get("balances"):
+        return False
+    if _has_active_account_group(dict(record)) is not None:
+        return False
+    route_raw = report.get("route")
+    route_sec = (record.get("sections") or {}).get("route") or {}
+    if isinstance(route_raw, Mapping) and not route_sec.get("cleared"):
+        return False
+    return _record_parent_account_id(record) is not None
+
+
+def _report_is_windowless_attachment(report: UsageReportV2) -> bool:
+    return (
+        (report.parent_account_id is not None or report.pool_relation is not None)
+        and not report.windows
+        and not report.balances
+        and report.account_group is None
+        and report.route is None
+        and report.quota_source_rejection is None
+    )
+
+
+def _attachment_activity_target(
+    account_id: str,
+    records: Mapping[str, Mapping[str, Any]],
+    targets: Mapping[str, Any],
+) -> str | None:
+    rec = records.get(account_id)
+    if rec is None or not _record_is_windowless_attachment(rec):
+        return None
+    rel = (rec.get("report") or {}).get("pool_relation")
+    if isinstance(rel, Mapping) and rel.get("channel") == "quota":
+        return None
+    seen: set[str] = {account_id}
+    current: str | None = _record_parent_account_id(rec)
+    while current is not None and current not in seen:
+        if current in targets:
+            return current
+        parent_rec = records.get(current)
+        if parent_rec is None or not _record_is_windowless_attachment(parent_rec):
+            return current if current in targets else None
+        seen.add(current)
+        current = _record_parent_account_id(parent_rec)
+    return None
+
+
 def resolve_pool_scope(
     pool: str,
     settings: Any = None,
@@ -313,7 +378,7 @@ def _record_is_active(
     visiting: set[str] | None = None,
 ) -> bool:
     record = records_by_id.get(account_id)
-    if record is None:
+    if record is None or _record_is_windowless_attachment(record):
         return False
     decl = _has_active_account_group(record)
     if decl is None:
@@ -1799,6 +1864,8 @@ class AgentQuotaService:
         source: str | None,
         session: Session | None,
     ) -> tuple[WriteOutcome, dict[str, Any], dict[str, Any] | None]:
+        if report.parent_account_id == account_id:
+            raise UsagePoolRelationError("account cannot attach to itself as parent")
         outcome = WriteOutcome()
         now = time.time() if now is None else now
         self._hydrate(owner)
@@ -1806,7 +1873,7 @@ class AgentQuotaService:
         observed = float(report.observed_at)
         with self._lock:
             previous = deepcopy(self._accounts.get(key))
-            if previous is None:
+            if previous is None and not _report_is_windowless_attachment(report):
                 self._check_new_account_limit(key[:2], now)
         record = previous or {"schema_version": 1, "account_id": account_id, "report_log": []}
         record.setdefault("first_seen_at", _first_account_observation(record, observed))
@@ -1849,7 +1916,7 @@ class AgentQuotaService:
             "route",
             "pool_admission",
         }:
-            if name != "pool_relation" or data[name] is not None:
+            if name not in {"pool_relation", "parent_account_id"} or data[name] is not None:
                 stored[name] = data[name]
         record["product"] = stored.get("product") or record.get("product")
         if record["product"] is None:
@@ -4197,15 +4264,14 @@ class AgentQuotaService:
                 decl = group_decls.get(aid)
                 if decl is not None:
                     stack.extend(m.account_id for m in decl.members if m.account_id is not None)
-                rel = (raw_accounts[aid].get("report") or {}).get("pool_relation")
-                if isinstance(rel, dict) and isinstance(rel.get("target_account"), str):
-                    stack.append(rel["target_account"])
+                parent_ref = _record_parent_account_id(raw_accounts[aid])
+                if parent_ref is not None:
+                    stack.append(parent_ref)
             if needed_ids:
                 for aid, rec in raw_accounts.items():
                     if aid in needed_ids:
                         continue
-                    rel = (rec.get("report") or {}).get("pool_relation")
-                    if isinstance(rel, dict) and rel.get("target_account") in needed_ids:
+                    if _record_parent_account_id(rec) in needed_ids:
                         needed_ids.add(aid)
             projection_ids = set(needed_ids)
             krill_reads = {
@@ -4545,11 +4611,14 @@ class AgentQuotaService:
         account_records = [
             (aid, record)
             for aid, record in all_owner_records
-            if not record.get("quota_source_only")
-            or _silent_account(record, now)
-            or (
-                display_source_rejections
-                and _fresh(record.get("quota_source_rejection") or {}, now)
+            if not _record_is_windowless_attachment(record)
+            and (
+                not record.get("quota_source_only")
+                or _silent_account(record, now)
+                or (
+                    display_source_rejections
+                    and _fresh(record.get("quota_source_rejection") or {}, now)
+                )
             )
         ]
         from omnigent.models.model_reference import canonical_pool
@@ -4891,6 +4960,11 @@ class AgentQuotaService:
             meters,
             views,
         )
+        attachment_parents = {
+            aid: parent
+            for aid in records
+            if (parent := _attachment_activity_target(aid, records, selected_views)) is not None
+        }
         scanned = 0
         for start, until in merged:
             chunks = (
@@ -4918,10 +4992,11 @@ class AgentQuotaService:
                     native_defaults=native_defaults,
                 )
                 for key, own in projected.items():
-                    if key not in selected_views:
+                    target_key = key if key in selected_views else attachment_parents.get(key)
+                    if target_key is None or target_key not in selected_views:
                         continue
-                    seen.add(key)
-                    current, previous = folds[key]
+                    seen.add(target_key)
+                    current, previous = folds[target_key]
                     current.add(own)
                     previous.add(own)
                     active = [
@@ -4929,20 +5004,20 @@ class AgentQuotaService:
                         for row in own
                         if int((now - 86400) // 3600) * 3600 <= row.hour_utc <= now
                     ]
-                    recent[key].add(active)
+                    recent[target_key].add(active)
                     if any(
                         row.hour_utc
                         >= int(now // 3600) * 3600 - (self.mark_settings.recent_hours - 1) * 3600
                         and (row.failed or 0) > 0
                         for row in own
                     ):
-                        recent_failed.add(key)
+                        recent_failed.add(target_key)
                     if details:
                         for row in own:
                             if current.span.counted_from <= row.hour_utc < current.span.until:
                                 for values, value in (
-                                    (model_folds[key], row.model),
-                                    (host_folds[key], row.host_id),
+                                    (model_folds[target_key], row.model),
+                                    (host_folds[target_key], row.host_id),
                                 ):
                                     if value not in values:
                                         values[value] = TotalsFold()
@@ -5037,6 +5112,10 @@ class AgentQuotaService:
             for item in (relations or {}).values()
             if item.parent_account_id in requested
         }
+        requested_targets = dict.fromkeys(requested)
+        for aid in records:
+            if _attachment_activity_target(aid, records, requested_targets) is not None:
+                cohort.add(aid)
         linked = dict(native_defaults)
         for account_id, record in sorted(records.items()):
             if record.get("product"):

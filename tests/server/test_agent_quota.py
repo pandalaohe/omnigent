@@ -4477,3 +4477,146 @@ async def test_agent_quota_payload_pool_state_visibility_and_context_line_group_
 
     ctx_line = service.context_line(QuotaContext(OWNER, HOST))
     assert "codex-pro 1/1" in ctx_line
+
+
+def test_f1_windowless_cost_and_relay_rows_attach_under_parent_without_cap_or_overview(
+    db_uri, monkeypatch
+):
+    from pydantic import ValidationError
+
+    from omnigent.server.agent_quota import UsagePoolRelationError
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+    from omnigent.stores.usage_pool_store import UsagePoolStore
+    from omnigent.usage.contract import ActivityEntryV2, PoolRelationClaim
+
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    monkeypatch.setattr("omnigent.stores.usage_hours_store.now_epoch", lambda: NOW)
+    service = service_with_store(db_uri)
+    service.hours_store = UsageHoursStore(db_uri)
+    service.pool_store = UsagePoolStore(db_uri)
+    service.usage_enabled = True
+    hour = (NOW // 3600) * 3600
+    for idx in range(31):
+        service.report_account(
+            OWNER,
+            f"acct-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            usage_report(account_product="codex").stored() | {"schema_version": 2}
+        ),
+        now=NOW,
+    )
+    # Attachments with no windows/balances/group/route must not consume or fail the 32 cap.
+    service.report_account(
+        OWNER,
+        "codex-relay-official",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            source_type="relay",
+            parent_account_id="codex-pro",
+            activity=[
+                ActivityEntryV2(
+                    hour=hour,
+                    model="gpt-5",
+                    tokens=250,
+                    requests=5,
+                    failed=0,
+                    cost_usd=1.25,
+                    cost_basis="metered",
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "gw-eb88",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            source="list_cost",
+            pool_relation=PoolRelationClaim(
+                parent_account_id="codex-pro",
+                pool_id="source:codex-pro",
+                channel="list_cost",
+                effective_from_hour=hour,
+            ),
+            activity=[
+                ActivityEntryV2(
+                    hour=hour,
+                    model="gpt-5",
+                    tokens=0,
+                    cost_usd=4.5,
+                    cost_basis="list",
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "gw-a55d",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            source="metered_cost",
+            source_type="metered",
+            parent_account_id="codex-pro",
+            activity=[
+                ActivityEntryV2(
+                    hour=hour,
+                    model="gpt-5",
+                    tokens=50,
+                    requests=1,
+                    failed=0,
+                    cost_usd=0.75,
+                    cost_basis="metered",
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            OWNER,
+            "extra-quota",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW,
+        )
+    with pytest.raises(ValidationError):
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            parent_account_id="other",
+            pool_relation=PoolRelationClaim(
+                parent_account_id="codex-pro",
+                pool_id="source:codex-pro",
+                channel="usage",
+                effective_from_hour=hour,
+            ),
+        )
+    with pytest.raises(UsagePoolRelationError):
+        service.report_account(
+            OWNER,
+            "codex-pro",
+            UsageReportV2(schema_version=2, observed_at=NOW, parent_account_id="codex-pro"),
+            now=NOW,
+        )
+
+    ov_ids = {item.id for item in service.overview(OWNER, now=NOW).accounts}
+    assert "codex-pro" in ov_ids
+    assert {"codex-relay-official", "gw-eb88", "gw-a55d"}.isdisjoint(ov_ids)
+
+    act = service.activity(OWNER, range_key="h24", account="codex-pro", now=NOW)
+    assert len(act["accounts"]) == 1
+    totals = act["accounts"][0]["totals"]
+    assert totals["tokens"] == 300
+    assert totals["requests"] == 6
+    assert totals["cost_usd"] == 6.5
+    assert totals["metered"]["cost_usd"] == 2.0
