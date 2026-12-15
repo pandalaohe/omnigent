@@ -1486,7 +1486,8 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
     assert status["provider_usage_limits"] is None
 
 
-def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri):
+def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     service = service_with_store(db_uri)
     later = NOW + 8 * 86400
     # 2. Sticky group (member active at day 8, group last pushed day 0) counts toward 32 cap.

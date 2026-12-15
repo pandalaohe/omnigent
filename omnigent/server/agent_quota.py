@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -127,8 +128,30 @@ class QuotaContext:
     reported_model: str | None = None
 
 
+_DEFAULT_MAX_ACTIVE_ACCOUNTS = 128
+_MIN_MAX_ACTIVE_ACCOUNTS = 32
+_MAX_MAX_ACTIVE_ACCOUNTS = 512
+
+
+def max_active_usage_accounts() -> int:
+    """Return the per-owner active usage account limit (default 128, clamped 32..512)."""
+    raw = os.environ.get("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_MAX_ACTIVE_ACCOUNTS
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        _logger.warning(
+            "Invalid OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS=%r; falling back to %d",
+            raw,
+            _DEFAULT_MAX_ACTIVE_ACCOUNTS,
+        )
+        return _DEFAULT_MAX_ACTIVE_ACCOUNTS
+    return max(_MIN_MAX_ACTIVE_ACCOUNTS, min(_MAX_MAX_ACTIVE_ACCOUNTS, parsed))
+
+
 class UsageAccountLimitError(ValueError):
-    """The owner already has 32 active reported accounts."""
+    """The owner already reached the configured active reported accounts limit."""
 
 
 class UsageWriterConflictError(ValueError):
@@ -1404,9 +1427,10 @@ class AgentQuotaService:
         scope_records = {
             key[2]: record for key, record in self._accounts.items() if key[:2] == scope
         }
+        limit = max_active_usage_accounts()
         active = sum(_record_is_active(scope_records, aid, now) for aid in scope_records)
-        if active >= 32:
-            raise UsageAccountLimitError("at most 32 active usage accounts per owner")
+        if active >= limit:
+            raise UsageAccountLimitError(f"at most {limit} active usage accounts per owner")
 
     def _check_account_group_hierarchy(
         self, scope: tuple[int, str], group_id: str, group: AccountGroupSection

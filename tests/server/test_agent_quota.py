@@ -1667,11 +1667,47 @@ def test_status_path_never_touches_store_and_hydrate_failure_is_fail_open(db_uri
     assert tile.read_at == report["captured_at"]
 
 
-def test_account_limit_is_bounded(service):
-    for index in range(32):
+def test_account_limit_is_bounded(service, monkeypatch, caplog):
+    for index in range(128):
         service.report_account(OWNER, f"gw-{index}", usage_report(), now=NOW)
-    with pytest.raises(UsageAccountLimitError):
-        service.report_account(OWNER, "gw-33", usage_report(), now=NOW)
+    with pytest.raises(UsageAccountLimitError, match="128"):
+        service.report_account(OWNER, "gw-128", usage_report(), now=NOW)
+
+    # Configured below floor clamps to 32; invalid value warns and falls back to 128.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "10")
+    low_owner = "low@example.test"
+    for index in range(32):
+        service.report_account(low_owner, f"low-{index}", usage_report(), now=NOW)
+    with pytest.raises(UsageAccountLimitError, match="32"):
+        service.report_account(low_owner, "low-32", usage_report(), now=NOW)
+
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "not-a-number")
+    with caplog.at_level("WARNING"):
+        service.report_account(low_owner, "low-32", usage_report(), now=NOW)
+    assert "OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS" in caplog.text
+
+    # Configured above ceiling clamps to 512.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "9999")
+    high_owner = "high@example.test"
+    for index in range(512):
+        service.report_account(high_owner, f"hi-{index}", usage_report(), now=NOW)
+    with pytest.raises(UsageAccountLimitError, match="512"):
+        service.report_account(high_owner, "hi-512", usage_report(), now=NOW)
+
+    # Silent (>7d) accounts do not consume active slots.
+    monkeypatch.delenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", raising=False)
+    silent_owner = "silent-cap@example.test"
+    for index in range(10):
+        service.report_account(
+            silent_owner, f"old-{index}", usage_report(observed_at=NOW), now=NOW
+        )
+    later = NOW + 8 * 86400
+    for index in range(128):
+        service.report_account(
+            silent_owner, f"new-{index}", usage_report(observed_at=later), now=later
+        )
+    with pytest.raises(UsageAccountLimitError, match="128"):
+        service.report_account(silent_owner, "new-128", usage_report(observed_at=later), now=later)
 
 
 @pytest.mark.parametrize(
@@ -1946,7 +1982,34 @@ def test_expired_rejection_only_account_is_listed_as_disabled(service):
     )
 
 
-def test_rejected_reports_also_respect_account_bound(service):
+@pytest.mark.asyncio
+async def test_account_limit_http_204_and_409(request, db_uri):
+    app = request.getfixturevalue("auth_app")
+    service = app.state.agent_quota_service
+    _make_user(db_uri, OWNER, is_admin=False)
+    now = time.time()
+    for index in range(127):
+        service.report_account(OWNER, f"acct-{index}", usage_report(observed_at=now), now=now)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        ok = await client.put(
+            "/v1/me/usage/accounts/acct-127",
+            json={"schema_version": 1, "observed_at": now, "windows": []},
+            headers=_headers(OWNER),
+        )
+        assert ok.status_code == 204
+        blocked = await client.put(
+            "/v1/me/usage/accounts/acct-128",
+            json={"schema_version": 2, "observed_at": now, "windows": []},
+            headers=_headers(OWNER),
+        )
+        assert blocked.status_code == 409
+        assert "128" in blocked.text
+
+
+def test_rejected_reports_also_respect_account_bound(service, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
     for index in range(32):
         service.note_rejected(OWNER, f"bad-{index}", now=NOW)
     with pytest.raises(UsageAccountLimitError):
