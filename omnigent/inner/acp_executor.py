@@ -3498,6 +3498,14 @@ class AcpExecutor(Executor):
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
         # Stalled IPC has a finite budget even when the agent can run silently.
         async with asyncio.timeout(self._config.init_timeout_s), self._write_lock:
+            if msg.get("method") == _AGENT_METHOD_SESSION_PROMPT:
+                # Stop may be recorded while the prompt is queued for this lock,
+                # before the adapter has forwarded the ACP cancel notification.
+                ctx_cancelled = getattr(executor_turn_context.get(), "cancelled", None)
+                if (isinstance(ctx_cancelled, _AsyncioEvent) and ctx_cancelled.is_set()) or (
+                    self._turn_cancel_event is not None and self._turn_cancel_event.is_set()
+                ):
+                    raise asyncio.CancelledError("ACP prompt cancelled before write")
             self._proc.stdin.write(encoded)
             self._record_prompt_frame("sent", msg)
             await self._proc.stdin.drain()

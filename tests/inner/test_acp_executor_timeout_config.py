@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -294,6 +295,90 @@ async def test_acp_app_stop_completes_and_reaps_unconfirmed_turns(
         assert not closed.is_set()
     else:
         await asyncio.wait_for(closed.wait(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_at", ["setup", "write-lock"])
+async def test_acp_app_stop_prevents_prompt_write(
+    monkeypatch: pytest.MonkeyPatch, blocked_at: str
+) -> None:
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False))
+    stdin = Mock(drain=AsyncMock())
+    executor._proc = Mock(returncode=None, stdin=stdin)
+    executor._initialized = True
+    executor._session_id = "s1"
+    closed = asyncio.Event()
+    monkeypatch.setattr(executor, "close", AsyncMock(side_effect=closed.set))
+    monkeypatch.setattr(acp_harness, "_build_acp_executor", lambda _extension: executor)
+
+    waiting = asyncio.Event()
+    finish_setup = asyncio.Event()
+    lock = executor._write_lock
+    hold_write_lock = blocked_at == "write-lock"
+    if hold_write_lock:
+        await lock.acquire()
+        send = executor._send
+
+        async def observe_send(message: dict) -> None:
+            if message["method"] == "session/prompt":
+                waiting.set()
+            await send(message)
+
+        monkeypatch.setattr(executor, "_send", observe_send)
+    else:
+        interrupt_route = _scaffold.HarnessApp._handle_interrupt_event
+
+        async def sync_tools() -> None:
+            waiting.set()
+            await finish_setup.wait()
+
+        async def finish_setup_at_stop(harness: _scaffold.HarnessApp):
+            response = await interrupt_route(harness)
+            # Resume setup after the scaffold records Stop and before the
+            # adapter's native interrupt task has a chance to run.
+            finish_setup.set()
+            return response
+
+        monkeypatch.setattr(executor, "_sync_session_mcp_tools", sync_tools)
+        monkeypatch.setattr(_scaffold.HarnessApp, "_handle_interrupt_event", finish_setup_at_stop)
+
+    app = acp_harness.create_app()
+    app.state.conversation_id = "conv_acp"
+    endpoint = "/v1/sessions/conv_acp/events"
+    message = {
+        "type": "message",
+        "role": "user",
+        "model": "test-agent",
+        "content": [{"type": "input_text", "text": "Build"}],
+    }
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        turn = asyncio.create_task(client.post(endpoint, json=message))
+        stop: asyncio.Task[httpx.Response] | None = None
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5.0)
+            stop = asyncio.create_task(client.post(endpoint, json={"type": "interrupt"}))
+            if hold_write_lock:
+                cancel_event = executor._turn_cancel_event
+                assert cancel_event is not None
+                await asyncio.wait_for(cancel_event.wait(), timeout=5.0)
+                lock.release()
+                hold_write_lock = False
+            assert (await asyncio.wait_for(stop, timeout=5.0)).status_code == 204
+            response = await asyncio.wait_for(turn, timeout=5.0)
+            assert "event: response.cancelled" in response.text
+            await asyncio.wait_for(closed.wait(), timeout=5.0)
+        finally:
+            if hold_write_lock:
+                lock.release()
+            tasks = [task for task in (turn, stop) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    methods = [json.loads(call.args[0])["method"] for call in stdin.write.call_args_list]
+    assert "session/prompt" not in methods, methods
 
 
 def test_prompt_timeout_malformed_value_fails_loud() -> None:
