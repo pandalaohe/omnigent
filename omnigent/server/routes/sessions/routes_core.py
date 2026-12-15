@@ -2624,11 +2624,18 @@ def register_core_routes(
             recorded_worktree_root,
             worktree_root_fingerprint,
         )
+        from omnigent.server.routes._sessions.helpers import _session_status_from_cache
         from omnigent.server.routes._sessions.orchestration import (
             _collect_descendant_conversation_ids,
         )
         from omnigent.server.routes._workspace_validation import _is_subpath_of
         from omnigent.server.user_preferences_store import read_worktree_archive_preference
+        from omnigent.session_liveness import (
+            KEEP_WARM_LABEL_KEY,
+            MOVING_LIVENESS,
+            derive_liveness,
+            is_keep_warm_label_active,
+        )
         from omnigent.stores.conversation_store import (
             ARCHIVE_KEEP_WORKTREE_LABEL_KEY,
             ARCHIVE_REMOVED_WORKTREE_LABEL_KEY,
@@ -2847,6 +2854,38 @@ def register_core_routes(
                         "files": [],
                     }
 
+        status_now = time.time()
+        online_hosts = await asyncio.to_thread(
+            session_live_state.online_liveness_hosts,
+            getattr(request.app.state, "host_store", None),
+        )
+
+        def blocker_is_active(row: Conversation) -> bool:
+            if row.archived:
+                return False
+            live = _session_status_from_cache(row.id, row.live_status)
+            if (
+                live in ("running", "waiting")
+                or row.background_work_running
+                or (row.task_board_shell_count or 0) > 0
+                or pending_elicitations.count_for(row.id) > 0
+                or (row.pending_elicitation_count or 0) > 0
+            ):
+                return True
+            if live == "failed":
+                return False
+            if row.task_board_liveness is not None:
+                derived = derive_liveness(
+                    row.task_board_liveness,
+                    now=status_now,
+                    online=row.host_id is None or row.host_id in online_hosts,
+                )
+                if derived == "failed":
+                    return False
+                if derived in MOVING_LIVENESS or derived == "keep_warm":
+                    return True
+            return is_keep_warm_label_active(row.labels.get(KEEP_WARM_LABEL_KEY))
+
         states = await asyncio.gather(*(limited_one(row) for row in rows))
         blockers = [
             {
@@ -2858,6 +2897,11 @@ def register_core_routes(
                 ),
                 "state": state["state"],
                 "reason": state["reason"],
+                "active": (
+                    False
+                    if state["reason"] == "descendant access unavailable"
+                    else blocker_is_active(row)
+                ),
             }
             for row, state in zip(rows, states, strict=True)
             if state["state"] in {"dirty", "local", "unknown", "protected", "shared"}
@@ -6988,6 +7032,7 @@ def register_core_routes(
         liveness: Literal["stopped"],
         cursor: str | None = Query(default=None, max_length=96),
         limit: int = Query(default=50, ge=1, le=50),
+        top_level_only: bool = Query(default=False),
     ) -> dict[str, Any]:
         """List the caller's stopped sessions, including failed sessions and children."""
         user_id = _require_user(request, auth_provider)
@@ -7018,6 +7063,7 @@ def register_core_routes(
             now=now,
             limit=limit + 1,
             cursor=boundary,
+            top_level_only=top_level_only,
         )
         ids = [session_id for session_id, _ in rows[:limit]]
 

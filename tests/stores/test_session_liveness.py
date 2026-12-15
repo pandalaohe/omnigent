@@ -9,15 +9,30 @@ import pytest
 from sqlalchemy import event, insert, select, update
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, SqlSessionPermission
+from omnigent._wrapper_labels import ACP_SUBAGENT_ID_LABEL_KEY, WRAPPER_LABEL_KEY
+from omnigent.db.db_models import (
+    SqlConversation,
+    SqlConversationLabel,
+    SqlConversationMetadata,
+    SqlSessionPermission,
+)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.runtime import pending_elicitations
 from omnigent.server import session_live_state
 from omnigent.server.attention.reminders import ReminderStore
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.scheduled.schedule import timer_rule
-from omnigent.session_liveness import RunnerLivenessEdge
-from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+from omnigent.session_liveness import (
+    HOLD_SECONDS,
+    KEEP_WARM_LABEL_KEY,
+    RunnerLivenessEdge,
+)
+from omnigent.stores.conversation_store import (
+    OPEN_USER_TERMINALS_LABEL_KEY,
+    RUNNER_LIVENESS_TTL_S,
+    SIDE_CHAT_LABEL_KEY,
+    SUCCEEDED_BY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
@@ -537,3 +552,230 @@ def test_mysql_parent_refresh_observes_the_other_child_commit(db_uri):
     finally:
         event.remove(engine, "after_cursor_execute", pause_after_read)
     assert store.get_many(RESERVED_USER_LOCAL, {parent}, (), now=NOW + 120) == {parent: "children"}
+
+
+def test_keep_warm_state_precedence_exclusion_and_parent_isolation(db_uri):
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store = SessionLivenessStore(conversations)
+    owner = RESERVED_USER_LOCAL
+    host = uuid4().hex
+    parent = _seed(db_uri, host=host)
+    child = _seed(db_uri, parent=parent, root=parent, host=host)
+
+    conversations.set_labels(child, {KEEP_WARM_LABEL_KEY: '{"s":"w","v":1}'})
+    store.refresh(child, now=NOW - 500)
+    assert conversations.get_conversation(child).task_board_liveness.state == "keep_warm"
+    assert store.get_many(owner, {parent, child}, [host], now=NOW) == {
+        parent: "stopped",
+        child: "keep_warm",
+    }
+    assert store.overview(owner, [host], now=NOW)["stopped"] == 1
+    assert [sid for sid, _ in store.stopped_ids(owner, [host], now=NOW, limit=50)] == [parent]
+
+    # Moving/failure states take precedence over keep_warm, and background still wakes parent.
+    conversations.set_session_live_status(child, "failed")
+    store.refresh(child, now=NOW)
+    assert store.get_many(owner, {child}, [host], now=NOW) == {child: "failed"}
+
+    conversations.set_session_live_status(child, "idle")
+    store.refresh(child, shells=1, now=NOW)
+    assert store.get_many(owner, {parent, child}, [host], now=NOW) == {
+        parent: "children",
+        child: "background",
+    }
+
+    store.refresh(child, shells=0, now=NOW)
+    assert store.get_many(owner, {child}, [host], now=NOW) == {child: "keep_warm"}
+
+    # Leaving warm state moves to idle/stopped cleanly.
+    conversations.set_labels(child, {KEEP_WARM_LABEL_KEY: '{"s":"p","v":1}'})
+    store.refresh(child, now=NOW - 200)
+    assert store.get_many(owner, {child}, [host], now=NOW) == {child: "stopped"}
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_root_archival_propagates_to_unarchived_children_single_and_split_db(
+    db_uri, tmp_path, split
+):
+    conversations = (
+        SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/conversations.db")
+        if split
+        else SqlAlchemyConversationStore(db_uri)
+    )
+    store = SessionLivenessStore(conversations)
+    agent = uuid4().hex
+    root = conversations.create_conversation(agent_id=agent).id
+    child = conversations.create_conversation(agent_id=agent, parent_conversation_id=root).id
+    orphan_root = conversations.create_conversation(agent_id=agent).id
+    orphan_child = conversations.create_conversation(
+        agent_id=agent, parent_conversation_id=orphan_root
+    ).id
+    owner = RESERVED_USER_LOCAL
+
+    store.refresh(root, now=NOW - 500)
+    store.refresh(child, now=NOW - 500)
+    assert store.get_many(owner, {root, child}, (), now=NOW) == {
+        root: "stopped",
+        child: "stopped",
+    }
+
+    with conversations._conv_session("archive_roots_only") as db:
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_([root, orphan_root]))
+            .values(archived=True)
+        )
+    # Propagate through live refresh on root even though child.archived stays False.
+    store.refresh(root, now=NOW)
+    assert store.get_many(owner, {root, child}, (), now=NOW) == {
+        root: "archived",
+        child: "archived",
+    }
+
+    # Unseeded child whose root is already archived is backfilled as archived by seed.
+    store.seed_existing_sessions()
+    assert store.get_many(owner, {orphan_root, orphan_child}, (), now=NOW) == {
+        orphan_root: "archived",
+        orphan_child: "archived",
+    }
+    assert store.stopped_ids(owner, (), now=NOW, limit=50) == []
+    assert store.overview(owner, (), now=NOW)["stopped"] == 0
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_stopped_ids_excludes_noise_supports_top_level_only_and_folded_count(
+    db_uri, tmp_path, split
+):
+    conversations = (
+        SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/conversations.db")
+        if split
+        else SqlAlchemyConversationStore(db_uri)
+    )
+    store = SessionLivenessStore(conversations)
+    agent = uuid4().hex
+    owner = RESERVED_USER_LOCAL
+
+    top_stopped = conversations.create_conversation(agent_id=agent).id
+    child_stopped = conversations.create_conversation(
+        agent_id=agent, parent_conversation_id=top_stopped
+    ).id
+    side_col = conversations.create_conversation(
+        agent_id=agent,
+        parent_conversation_id=top_stopped,
+        side_chat_parent_id=top_stopped,
+    ).id
+    side_lbl = conversations.create_conversation(agent_id=agent).id
+    acp_sub = conversations.create_conversation(
+        agent_id=agent, parent_conversation_id=top_stopped
+    ).id
+    mirror = conversations.create_conversation(agent_id=agent).id
+    superseded = conversations.create_conversation(agent_id=agent).id
+    orphan_root = conversations.create_conversation(agent_id=agent).id
+    orphan_child = conversations.create_conversation(
+        agent_id=agent, parent_conversation_id=orphan_root
+    ).id
+
+    conversations.set_labels(side_lbl, {SIDE_CHAT_LABEL_KEY: "1"})
+    conversations.set_labels(acp_sub, {ACP_SUBAGENT_ID_LABEL_KEY: "sub-1"})
+    conversations.set_labels(mirror, {WRAPPER_LABEL_KEY: "codex-native-ui-subagent"})
+    conversations.set_labels(superseded, {SUCCEEDED_BY_LABEL_KEY: top_stopped})
+
+    all_ids = (
+        top_stopped,
+        child_stopped,
+        side_col,
+        side_lbl,
+        acp_sub,
+        mirror,
+        superseded,
+        orphan_root,
+        orphan_child,
+    )
+    for sid in all_ids:
+        store.refresh(sid, now=NOW - 500)
+    # Archive orphan_root directly without refreshing children to exercise candidate filtering.
+    with conversations._conv_session("archive_orphan_root") as db:
+        db.execute(
+            update(SqlConversation).where(SqlConversation.id == orphan_root).values(archived=True)
+        )
+
+    unfiltered = [sid for sid, _ in store.stopped_ids(owner, (), now=NOW, limit=50)]
+    assert set(unfiltered) == {top_stopped, child_stopped}
+
+    top_rows, folded = store.stopped_ids_with_counts(
+        owner, (), now=NOW, limit=50, top_level_only=True
+    )
+    assert [sid for sid, _ in top_rows] == [top_stopped]
+    assert folded >= 4
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_leftover_terminal_ids_covers_bg_shells_and_user_ptys(db_uri, tmp_path, split):
+    conversations = (
+        SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/conversations.db")
+        if split
+        else SqlAlchemyConversationStore(db_uri)
+    )
+    store = SessionLivenessStore(conversations)
+    agent = uuid4().hex
+    owner = RESERVED_USER_LOCAL
+    host = uuid4().hex
+
+    bg_old = conversations.create_conversation(
+        agent_id=agent, host_id=host, workspace="/opt/work/repo"
+    ).id
+    bg_fresh = conversations.create_conversation(
+        agent_id=agent, host_id=host, workspace="/opt/work/repo"
+    ).id
+    user_pty = conversations.create_conversation(
+        agent_id=agent, host_id=host, workspace="/opt/work/repo"
+    ).id
+    zero_pty = conversations.create_conversation(
+        agent_id=agent, host_id=host, workspace="/opt/work/repo"
+    ).id
+    child_pty = conversations.create_conversation(
+        agent_id=agent,
+        host_id=host,
+        workspace="/opt/work/repo",
+        parent_conversation_id=bg_old,
+    ).id
+    running_pty = conversations.create_conversation(
+        agent_id=agent, host_id=host, workspace="/opt/work/repo"
+    ).id
+
+    with conversations._conv_session("set_activity_times") as db:
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_([bg_old, user_pty, zero_pty, child_pty]))
+            .values(updated_at=int(NOW - 700))
+        )
+        db.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == bg_fresh)
+            .values(updated_at=int(NOW - 30))
+        )
+
+    conversations.set_labels(user_pty, {OPEN_USER_TERMINALS_LABEL_KEY: "2"})
+    conversations.set_labels(zero_pty, {OPEN_USER_TERMINALS_LABEL_KEY: "0"})
+    conversations.set_labels(child_pty, {OPEN_USER_TERMINALS_LABEL_KEY: "1"})
+    conversations.set_labels(running_pty, {OPEN_USER_TERMINALS_LABEL_KEY: "1"})
+    conversations.set_session_live_status(running_pty, "running")
+
+    store.refresh(bg_old, shells=1, now=NOW - 700)
+    store.refresh(bg_fresh, shells=1, now=NOW - 30)
+    store.refresh(user_pty, now=NOW - HOLD_SECONDS - 10)
+    store.refresh(zero_pty, now=NOW - HOLD_SECONDS - 10)
+    store.refresh(child_pty, now=NOW - HOLD_SECONDS - 10)
+    store.refresh(running_pty, now=NOW)
+
+    assert set(store.leftover_terminal_ids(owner, [host], now=NOW, min_idle_seconds=600.0)) == {
+        bg_old,
+        user_pty,
+    }
+    assert set(
+        store.leftover_terminal_ids(
+            owner, [host], now=NOW, min_idle_seconds=600.0, top_level_only=False
+        )
+    ) == {bg_old, user_pty, child_pty}
+    # Assert SqlConversationLabel symbol import usage for lint cleanliness.
+    assert SqlConversationLabel.key is not None

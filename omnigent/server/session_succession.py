@@ -45,7 +45,12 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.child_cap import CHILD_CAP_LABEL_KEY
+from omnigent.server.handover_notes import handover_stable_id
 from omnigent.server.host_registry import RunnerExitReports
+from omnigent.server.routes._sessions.common import (
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _get_runner_client,
     _message_text,
@@ -62,8 +67,10 @@ from omnigent.server.schemas import SessionCreatedEvent
 from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     HANDOVER_ITEM_LABEL_KEY,
+    QUOTA_STOPPED_AT_LABEL_KEY,
     ROTATE_REQUESTED_LABEL_KEY,
     ROTATION_SUCCESSOR_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
     SUCCEEDS_LABEL_KEY,
     ConversationStore,
@@ -1587,6 +1594,137 @@ async def _handover_text(
             return _message_text(item.data.content)
         return None
     return None
+
+
+def _truncate_digest_piece(text: str, limit: int) -> str:
+    """Trim whitespace and collapse a single snippet within *limit* characters."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 3)].rstrip() + "..."
+
+
+def build_extractive_handover_digest(
+    conversation_store: ConversationStore,
+    old_conversation: Conversation,
+    *,
+    max_messages: int = 5,
+    max_chars_per_message: int = 400,
+    max_total_chars: int = 2500,
+) -> str:
+    """Build a deterministic zero-LLM summary from session metadata and recent messages."""
+    labels = old_conversation.labels or {}
+    lines: list[str] = ["Automatic session summary (no explicit note recorded):"]
+    if old_conversation.title:
+        lines.append(f"- Title: {_truncate_digest_piece(old_conversation.title, 160)}")
+    workspace_path = old_conversation.worktree or old_conversation.workspace
+    if workspace_path:
+        branch_part = (
+            f" (branch: {old_conversation.git_branch})" if old_conversation.git_branch else ""
+        )
+        lines.append(f"- Workspace: {workspace_path}{branch_part}")
+    if old_conversation.live_status:
+        lines.append(f"- Last status: {old_conversation.live_status}")
+    err_code = labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY)
+    err_msg = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY)
+    if err_code or err_msg:
+        detail = ": ".join(part for part in (err_code, err_msg) if part)
+        lines.append(f"- Last error: {_truncate_digest_piece(detail, max_chars_per_message)}")
+    if labels.get(RUN_INTERRUPTED_AT_LABEL_KEY):
+        lines.append("- Note: previous run was interrupted by a disconnect.")
+    if labels.get(QUOTA_STOPPED_AT_LABEL_KEY):
+        lines.append("- Note: previous run was stopped at a quota limit.")
+
+    unfinished_todos = [
+        todo
+        for todo in (old_conversation.session_todos or [])
+        if isinstance(todo, dict)
+        and todo.get("status") != "completed"
+        and isinstance(todo.get("content"), str)
+        and todo["content"].strip()
+    ][:5]
+    if unfinished_todos:
+        lines.append("- Open plan items:")
+        for todo in unfinished_todos:
+            status = todo.get("status") or "pending"
+            content = _truncate_digest_piece(str(todo["content"]), 160)
+            lines.append(f"  - [{status}] {content}")
+
+    page = conversation_store.list_items(
+        old_conversation.id,
+        limit=40,
+        order="desc",
+        type="message",
+    )
+    excerpts: list[str] = []
+    for item in page.data:
+        if len(excerpts) >= max_messages:
+            break
+        data = item.data
+        if (
+            not isinstance(data, MessageData)
+            or data.is_meta
+            or data.is_handover_note
+            or data.agent == "system"
+        ):
+            continue
+        raw_text = (_message_text(data.content) or "").strip()
+        if not raw_text:
+            continue
+        speaker = "User" if data.role == "user" else "Assistant"
+        excerpts.append(f"- {speaker}: {_truncate_digest_piece(raw_text, max_chars_per_message)}")
+    if excerpts:
+        lines.append("- Recent messages (oldest to newest):")
+        lines.extend(reversed(excerpts))
+
+    result_lines: list[str] = []
+    total = 0
+    for line in lines:
+        cost = len(line) + (1 if result_lines else 0)
+        if total + cost <= max_total_chars:
+            result_lines.append(line)
+            total += cost
+        else:
+            remaining = max_total_chars - total - (1 if result_lines else 0)
+            if remaining >= 24:
+                result_lines.append(_truncate_digest_piece(line, remaining))
+            break
+    return "\n".join(result_lines) if result_lines else lines[0]
+
+
+async def ensure_extractive_handover_item(
+    conversation_store: ConversationStore,
+    old_conversation: Conversation,
+) -> str | None:
+    """Persist a deterministic summary message and set ``omnigent.handover_item`` if absent."""
+    if (old_conversation.labels or {}).get(HANDOVER_ITEM_LABEL_KEY):
+        return None
+    digest = await asyncio.to_thread(
+        build_extractive_handover_digest,
+        conversation_store,
+        old_conversation,
+    )
+    item = NewConversationItem(
+        type="message",
+        response_id=generate_task_id(),
+        data=MessageData(
+            role="assistant",
+            agent="system",
+            is_handover_note=True,
+            content=[{"type": "output_text", "text": digest}],
+        ),
+        stable_id=handover_stable_id(old_conversation.id, f"extractive:{digest}"),
+    )
+    persisted = await asyncio.to_thread(conversation_store.append, old_conversation.id, [item])
+    summary_item = persisted[0]
+    if not summary_item.deduplicated:
+        _publish_external_conversation_item(old_conversation.id, summary_item)
+    await asyncio.to_thread(
+        conversation_store.set_labels,
+        old_conversation.id,
+        {HANDOVER_ITEM_LABEL_KEY: summary_item.id},
+    )
+    return summary_item.id
 
 
 def _question_text(question: dict[str, Any]) -> str:

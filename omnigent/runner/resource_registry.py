@@ -712,6 +712,7 @@ class SessionResourceRegistry:
         # or stop outliving its turn. Set via
         # :meth:`set_session_background_publisher`.
         self._session_background_publisher: Callable[[str, bool], None] | None = None
+        self._user_terminal_count_publisher: Callable[[str, int], None] | None = None
         self._native_terminal_transfer_listeners: dict[
             str, tuple[Callable[[str, str], None], Callable[[str, str, str | None], None] | None]
         ] = {}
@@ -838,6 +839,33 @@ class SessionResourceRegistry:
         :param publisher: Callable ``(session_id, running) -> None``.
         """
         self._session_background_publisher = publisher
+
+    def set_user_terminal_count_publisher(
+        self,
+        publisher: Callable[[str, int], None] | None,
+    ) -> None:
+        """Install callback ``(session_id, count)`` notified on auxiliary user PTY changes."""
+        self._user_terminal_count_publisher = publisher
+
+    def _user_terminal_count_locked(self, session_id: str) -> int:
+        return sum(
+            1
+            for (sid, res_id), lc in self._terminal_lifecycles.items()
+            if sid == session_id
+            and lc == TerminalLifecycle.AUXILIARY
+            and (sid, res_id) not in self._terminal_roles
+        )
+
+    def user_terminal_count(self, session_id: str) -> int:
+        """Return count of live non-role auxiliary terminals owned by *session_id*."""
+        with self._lock:
+            return self._user_terminal_count_locked(session_id)
+
+    def _publish_user_terminal_count(self, session_id: str, count: int) -> None:
+        publisher = self._user_terminal_count_publisher
+        if publisher is not None:
+            with contextlib.suppress(Exception):
+                publisher(session_id, count)
 
     def set_native_terminal_transfer_listener(
         self,
@@ -2065,6 +2093,13 @@ class SessionResourceRegistry:
                 self._terminal_roles[(session_id, resource_id)] = _TerminalRoleRegistration(
                     resource_role, instance.diagnostic_id
                 )
+            aux_count = (
+                self._user_terminal_count_locked(session_id)
+                if lifecycle == TerminalLifecycle.AUXILIARY and resource_role is None
+                else None
+            )
+        if aux_count is not None:
+            self._publish_user_terminal_count(session_id, aux_count)
         self._start_terminal_activity_watcher(
             session_id,
             terminal_name,
@@ -2811,8 +2846,15 @@ class SessionResourceRegistry:
             else:
                 observed = self._terminal_lifecycles.pop((session_id, terminal_id), None)
                 observed_role = self._terminal_roles.pop((session_id, terminal_id), None)
+            aux_count = (
+                self._user_terminal_count_locked(session_id)
+                if observed == TerminalLifecycle.AUXILIARY and observed_role is None
+                else None
+            )
         if observed is None:
             return
+        if aux_count is not None:
+            self._publish_user_terminal_count(session_id, aux_count)
         if observed != lifecycle:
             _logger.warning(
                 "Terminal lifecycle changed before exit handling: session=%s terminal=%s:%s "
@@ -3064,11 +3106,18 @@ class SessionResourceRegistry:
                 )
                 if closed:
                     with self._lock:
-                        self._terminal_roles.pop((session_id, terminal_id), None)
-                        self._terminal_lifecycles.pop((session_id, terminal_id), None)
+                        removed_role = self._terminal_roles.pop((session_id, terminal_id), None)
+                        removed_lc = self._terminal_lifecycles.pop((session_id, terminal_id), None)
+                        aux_count = (
+                            self._user_terminal_count_locked(session_id)
+                            if removed_lc == TerminalLifecycle.AUXILIARY and removed_role is None
+                            else None
+                        )
                         if poller is not None and self._status_pollers.get(session_id) is poller:
                             del self._status_pollers[session_id]
                     _retire_closed_terminal_poller(poller)
+                    if aux_count is not None:
+                        self._publish_user_terminal_count(session_id, aux_count)
                     return "closed"
                 # The inner close refused without closing. Re-read the key
                 # instead of guessing: a lost race reads as the state it
@@ -3194,6 +3243,17 @@ class SessionResourceRegistry:
                 lifecycle = self._terminal_lifecycles.pop((source_session_id, terminal_id), None)
                 if lifecycle is not None:
                     self._terminal_lifecycles[(target_session_id, terminal_id)] = lifecycle
+                moved_aux_counts = (
+                    (
+                        self._user_terminal_count_locked(source_session_id),
+                        self._user_terminal_count_locked(target_session_id),
+                    )
+                    if lifecycle == TerminalLifecycle.AUXILIARY and role_registration is None
+                    else None
+                )
+            if moved_aux_counts is not None:
+                self._publish_user_terminal_count(source_session_id, moved_aux_counts[0])
+                self._publish_user_terminal_count(target_session_id, moved_aux_counts[1])
             # Move the PTY-status memo with the pane so a post-transfer exit is
             # classified against the right session. Don't clobber a status the
             # target already has from its own terminal.
@@ -3279,8 +3339,15 @@ class SessionResourceRegistry:
             stale_lifecycle_keys = [
                 key for key in self._terminal_lifecycles if key[0] == session_id
             ]
+            had_aux_user = any(
+                self._terminal_lifecycles[key] == TerminalLifecycle.AUXILIARY
+                and key not in self._terminal_roles
+                for key in stale_lifecycle_keys
+            )
             for key in stale_lifecycle_keys:
                 self._terminal_lifecycles.pop(key, None)
+        if had_aux_user:
+            self._publish_user_terminal_count(session_id, 0)
         cancelled: asyncio.CancelledError | None = None
         if self._terminal_registry is not None:
             try:

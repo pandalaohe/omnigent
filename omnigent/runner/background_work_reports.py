@@ -83,6 +83,10 @@ class _BackgroundWorkReports[Value]:
                 generation = self._generation
                 outcome = await self._send(session_id, value, reported_at)
                 if outcome == "rejected":
+                    if self._retry_rejected_without_optional_fields(session_id, value):
+                        sent = None
+                        delay = _RETRY_INITIAL_S
+                        continue
                     if generation == self._generation and self._wanted.get(session_id) == wanted:
                         return
                     delay = _RETRY_INITIAL_S
@@ -98,6 +102,10 @@ class _BackgroundWorkReports[Value]:
         finally:
             self._tasks.pop(session_id, None)
             self._wanted.pop(session_id, None)
+
+    def _retry_rejected_without_optional_fields(self, session_id: str, value: Value) -> bool:
+        del session_id, value
+        return False
 
     def _event_data(self, session_id: str, value: Value, /) -> dict[str, object]:
         raise NotImplementedError
@@ -156,8 +164,8 @@ class BackgroundWorkReporter(_BackgroundWorkReports[bool]):
         return {"running": value}
 
 
-class PendingWorkReporter(_BackgroundWorkReports[int]):
-    """Mirror observed harness work over the bound runner's pending-work event."""
+class PendingWorkReporter(_BackgroundWorkReports[tuple[int, int]]):
+    """Mirror observed harness work and open user PTYs over ``pending_work`` events."""
 
     def __init__(self, post: Post, binding_token: str) -> None:
         super().__init__(
@@ -165,38 +173,102 @@ class PendingWorkReporter(_BackgroundWorkReports[int]):
         )
         self._runner_id = token_bound_runner_id(binding_token)
         self._observed: dict[str, int] = {}
+        self._user_terminals: dict[str, int] = {}
+        self._sent_user_terminals: set[str] = set()
+        self._last_sent_included_user_terminals: dict[str, bool] = {}
+        self._last_rejected_status: dict[str, int] = {}
+        self._user_terminals_unsupported = False
         self._handoffs: dict[str, int] = {}
+
+    def _queue_current(self, session_id: str) -> None:
+        async_calls = self._observed.get(session_id, 0)
+        user_terminals = self._user_terminals.get(session_id, 0)
+        self.report(session_id, (async_calls, user_terminals))
 
     def observe(self, session_id: str, async_calls: int) -> None:
         if self._observed.get(session_id) != async_calls:
             self._observed[session_id] = async_calls
-            self.report(session_id, async_calls)
+            self._queue_current(session_id)
+
+    def observe_user_terminals(self, session_id: str, user_terminals: int) -> None:
+        count = max(0, int(user_terminals))
+        if self._user_terminals.get(session_id, 0) == count and (
+            count > 0 or session_id not in self._user_terminals
+        ):
+            return
+        if count == 0:
+            self._user_terminals.pop(session_id, None)
+        else:
+            self._user_terminals[session_id] = count
+        self._queue_current(session_id)
 
     def forget(self, session_id: str) -> None:
-        if self._observed.pop(session_id, 0):
-            self.report(session_id, 0)
+        had_async = self._observed.pop(session_id, 0) > 0
+        had_terms = self._user_terminals.pop(session_id, 0) > 0 or (
+            session_id in self._sent_user_terminals
+        )
+        if had_async or had_terms:
+            self.report(session_id, (0, 0))
         self._handoffs.pop(session_id, None)
+        self._last_sent_included_user_terminals.pop(session_id, None)
+        self._last_rejected_status.pop(session_id, None)
 
     def resume(self) -> None:
         super().resume()
         self._handoffs.clear()
-        for session_id, async_calls in self._observed.items():
-            self.report(session_id, async_calls)
+        self._user_terminals_unsupported = False
+        self._sent_user_terminals.clear()
+        self._last_sent_included_user_terminals.clear()
+        self._last_rejected_status.clear()
+        for session_id in sorted({*self._observed, *self._user_terminals}):
+            self._queue_current(session_id)
 
-    def _event_data(self, session_id: str, value: int, /) -> dict[str, object]:
-        return {
+    def _retry_rejected_without_optional_fields(
+        self, session_id: str, value: tuple[int, int]
+    ) -> bool:
+        del value
+        if (
+            self._last_sent_included_user_terminals.get(session_id)
+            and self._last_rejected_status.get(session_id) in (400, 422)
+            and not self._user_terminals_unsupported
+        ):
+            self._user_terminals_unsupported = True
+            _logger.info("Server does not accept user_terminals in pending_work; omitting field")
+            self._queue_current(session_id)
+            return True
+        return False
+
+    def _event_data(self, session_id: str, value: tuple[int, int], /) -> dict[str, object]:
+        async_calls, user_terminals = value
+        data: dict[str, object] = {
             "session_id": session_id,
             "runner_id": self._runner_id,
             "handoffs": self._handoffs.get(session_id, 0),
-            "async_calls": value,
+            "async_calls": async_calls,
             "sub_agents": 0,
             "queued_inputs": 0,
             "next_timer_at": None,
         }
+        include_terminals = not self._user_terminals_unsupported and (
+            user_terminals > 0 or session_id in self._sent_user_terminals
+        )
+        self._last_sent_included_user_terminals[session_id] = include_terminals
+        if include_terminals:
+            data["user_terminals"] = user_terminals
+        return data
 
     def _received(self, session_id: str, response: httpx.Response) -> None:
         handoffs = response.headers.get("X-Omnigent-Session-Handoffs", "")
+        if response.is_success:
+            self._last_rejected_status.pop(session_id, None)
+            if self._last_sent_included_user_terminals.get(session_id):
+                if self._user_terminals.get(session_id, 0) > 0:
+                    self._sent_user_terminals.add(session_id)
+                else:
+                    self._sent_user_terminals.discard(session_id)
+            return
+        self._last_rejected_status[session_id] = response.status_code
         if response.status_code == 503 and handoffs.isascii() and handoffs.isdecimal():
             self._handoffs[session_id] = int(handoffs)
-        elif session_id not in self._observed:
+        elif session_id not in self._observed and session_id not in self._user_terminals:
             self._handoffs.pop(session_id, None)

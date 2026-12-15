@@ -5128,3 +5128,81 @@ async def test_status_publication_logs_cached_report_once_per_edge(
                 if report
                 else "raw=busy statusUpdatedAt=123 updatedAt=456"
             ) in row
+
+
+@pytest.mark.asyncio
+async def test_user_terminal_count_tracks_non_role_auxiliary_terminals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Count/publish non-role auxiliary terminals across launch, close, transfer, and cleanup."""
+    terminal_registry = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminal_registry)
+    published: list[tuple[str, int]] = []
+    registry.set_user_terminal_count_publisher(lambda sid, count: published.append((sid, count)))
+
+    user_instance = make_test_terminal_instance("bash", "u1", tmp_path)
+    role_instance = make_test_terminal_instance("codex", "main", tmp_path)
+
+    async def _fake_launch(
+        conversation_id: str,
+        terminal_name: str,
+        session_key: str,
+        spec: TerminalEnvSpec,
+        **_kwargs: object,
+    ) -> TerminalInstance:
+        del spec
+        instance = user_instance if terminal_name == "bash" else role_instance
+        by_conv = terminal_registry._by_conversation.setdefault(conversation_id, {})
+        by_conv[(terminal_name, session_key)] = instance
+        return instance
+
+    async def _fake_close(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    async def _noop_link(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(terminal_registry, "launch", _fake_launch)
+    monkeypatch.setattr(user_instance, "set_conversation_link", _noop_link)
+    monkeypatch.setattr(role_instance, "set_conversation_link", _noop_link)
+    monkeypatch.setattr(user_instance, "start_idle_watcher_thread", lambda *_a, **_k: None)
+    monkeypatch.setattr(role_instance, "start_idle_watcher_thread", lambda *_a, **_k: None)
+
+    user_view = await registry.launch_auxiliary_terminal(
+        "conv_a", "bash", "u1", TerminalEnvSpec(command="bash", args=[])
+    )
+    role_view = await registry.launch_auxiliary_terminal(
+        "conv_a",
+        "codex",
+        "main",
+        TerminalEnvSpec(command="codex", args=[]),
+        resource_role=CODEX_NATIVE_TERMINAL_ROLE,
+    )
+    assert role_view.id
+    assert registry.user_terminal_count("conv_a") == 1
+    assert published == [("conv_a", 1)]
+
+    # Transfer updates both source and target counts.
+    await registry.transfer_terminal("conv_a", "conv_b", user_view.id)
+    assert registry.user_terminal_count("conv_a") == 0
+    assert registry.user_terminal_count("conv_b") == 1
+    assert published[-2:] == [("conv_a", 0), ("conv_b", 1)]
+
+    async def _noop_cleanup(_sid: str) -> None:
+        return None
+
+    # Cleanup drops remaining user terminal count to 0.
+    monkeypatch.setattr(terminal_registry, "cleanup_conversation", _noop_cleanup)
+    await registry.cleanup_session("conv_b")
+    assert registry.user_terminal_count("conv_b") == 0
+    assert published[-1] == ("conv_b", 0)
+
+    # Close updates user count cleanly on detailed close.
+    user_view_2 = await registry.launch_auxiliary_terminal(
+        "conv_c", "bash", "u2", TerminalEnvSpec(command="bash", args=[])
+    )
+    monkeypatch.setattr(terminal_registry, "close", _fake_close)
+    outcome = await registry.close_terminal_detailed("conv_c", user_view_2.id)
+    assert outcome == "closed"
+    assert registry.user_terminal_count("conv_c") == 0
+    assert published[-2:] == [("conv_c", 1), ("conv_c", 0)]

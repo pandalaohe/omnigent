@@ -88,7 +88,11 @@ from omnigent.server.schemas import (
     SessionHandoverRequest,
     SessionSuccessionRequest,
 )
-from omnigent.server.session_succession import advance_succession, commit_succession_move
+from omnigent.server.session_succession import (
+    advance_succession,
+    commit_succession_move,
+    ensure_extractive_handover_item,
+)
 from omnigent.stores import AgentStore
 from omnigent.stores.conversation_store import (
     HANDOVER_ITEM_LABEL_KEY,
@@ -741,6 +745,9 @@ def register_succession_routes(
 
         if old_conversation.parent_conversation_id is not None:
             return {"status": "noop"}
+
+        if body.extractive_handover and not reverse_of:
+            await ensure_extractive_handover_item(conversation_store, old_conversation)
 
         receipt = await asyncio.to_thread(conversation_store.get_succession, session_id, target_id)
         if receipt is None:

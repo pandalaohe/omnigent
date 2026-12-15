@@ -69,6 +69,8 @@ from omnigent.server.session_reply_state import (
 )
 from omnigent.session_liveness import RunnerLivenessEdge
 from omnigent.stores.conversation_store import (
+    OPEN_USER_TERMINALS_LABEL_KEY,
+    QUOTA_STOPPED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -148,6 +150,7 @@ class PendingWork:
     sub_agents: int
     queued_inputs: int
     next_timer_at: float | None
+    user_terminals: int = 0
 
     @property
     def busy(self) -> bool:
@@ -156,6 +159,7 @@ class PendingWork:
 
 _liveness_store: SessionLivenessStore | None = None
 _shell_counts: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_last_user_terminals: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _pending_work_lock = threading.Lock()
 _pending_work: WorkspaceScopedCache[str, dict[str, tuple[int, int, PendingWork]]] = (
     WorkspaceScopedCache()
@@ -258,6 +262,22 @@ def report_pending_work(
         ):
             with _pending_work_lock:
                 _pending_work.setdefault(runner_id, {})[session_id] = (reported_at, handoffs, work)
+            prev_user_terminals = _last_user_terminals.get(session_id)
+            if prev_user_terminals != work.user_terminals:
+                _last_user_terminals[session_id] = work.user_terminals
+                if work.user_terminals > 0:
+                    store.set_labels(
+                        session_id,
+                        {OPEN_USER_TERMINALS_LABEL_KEY: str(work.user_terminals)},
+                    )
+                elif prev_user_terminals is not None:
+                    store.set_labels(session_id, {OPEN_USER_TERMINALS_LABEL_KEY: ""})
+                else:
+                    existing_conv = store.get_conversation(session_id)
+                    if existing_conv is not None and existing_conv.labels.get(
+                        OPEN_USER_TERMINALS_LABEL_KEY
+                    ):
+                        store.set_labels(session_id, {OPEN_USER_TERMINALS_LABEL_KEY: ""})
 
     return _submit_while_owned(session_id, "pending_work", record, handoffs=handoffs)
 
@@ -271,7 +291,13 @@ def clear_pending_work(
 
     def clear() -> None:
         with _pending_work_lock:
-            _pending_work.pop(runner_id, None)
+            cleared_sessions = _pending_work.pop(runner_id, None) or {}
+        for sid, (_, _, pending) in cleared_sessions.items():
+            if pending.user_terminals > 0 or _last_user_terminals.get(sid, 0) > 0:
+                _last_user_terminals[sid] = 0
+                if _store is not None:
+                    with contextlib.suppress(Exception):
+                        _store.set_labels(sid, {OPEN_USER_TERMINALS_LABEL_KEY: ""})
         store.clear_runner_reports(runner_id, connection_at, reconnect=reconnect)
 
     return submit("pending_work_clear", clear)
@@ -309,6 +335,7 @@ def configure(
     _preferences_store = user_preferences_store
     _liveness_store = liveness_store
     _shell_counts.clear()
+    _last_user_terminals.clear()
     with _pending_work_lock:
         _pending_work.clear()
     _last_status.clear()
@@ -487,6 +514,15 @@ def persist_live_status(
                 _logger.warning(
                     "Failed to stamp session failure for %s", session_id, exc_info=True
                 )
+        elif status in ("running", "waiting"):
+            try:
+                previous = store.get_conversation(session_id)
+                if previous is not None and previous.labels.get(QUOTA_STOPPED_AT_LABEL_KEY):
+                    store.set_labels(session_id, {QUOTA_STOPPED_AT_LABEL_KEY: ""})
+            except Exception:
+                _logger.warning(
+                    "Failed to clear quota-stopped marker for %s", session_id, exc_info=True
+                )
         elif transition_at is not None:
             previous = store.get_conversation(session_id)
             if previous is not None and previous.live_status in ("running", "waiting"):
@@ -598,6 +634,7 @@ def forget_live_status(session_id: str) -> None:
     _last_pending.pop(session_id, None)
     _last_blocked_on.pop(session_id, None)
     _shell_counts.pop(session_id, None)
+    _last_user_terminals.pop(session_id, None)
 
 
 def reply_state_session_eligible(conv: Conversation) -> bool:

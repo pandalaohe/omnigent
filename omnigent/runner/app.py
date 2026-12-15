@@ -4516,6 +4516,10 @@ def create_runner_app(
         _release_required_terminal_session(event)
 
     resource_registry.set_terminal_exit_publisher(_publish_terminal_exit)
+    if pending_work_reports is not None:
+        resource_registry.set_user_terminal_count_publisher(
+            pending_work_reports.observe_user_terminals
+        )
 
     from omnigent.runtime.filesystem_registry import (
         FilesystemRegistry,

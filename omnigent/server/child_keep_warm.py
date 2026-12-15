@@ -79,6 +79,7 @@ from omnigent.server.session_collab import collab_owner_for, collab_owners_for
 from omnigent.server.session_live_state import (
     LAST_REAL_TURN_SETTLED_LABEL_KEY,
     RUNNING_SINCE_LABEL_KEY,
+    note_liveness_edge,
 )
 from omnigent.server.session_overrides import (
     AGENT_TEMPLATE_ID_LABEL,
@@ -1131,8 +1132,15 @@ class ChildKeepWarmSweeper:
             return
         for conv in sessions:
             state = _WarmState.parse(conv.labels.get(KEEP_WARM_LABEL))
-            if state is not None and state.s == "w":
+            is_warm = state is not None and state.s == "w"
+            if is_warm:
+                assert state is not None
                 self._tracked[conv.id] = state.w or 0
+            liveness_state = (
+                conv.task_board_liveness.state if conv.task_board_liveness is not None else None
+            )
+            if is_warm != (liveness_state == "keep_warm"):
+                note_liveness_edge(conv.id, propagate=False)
 
     def _scan_labeled_sessions(self) -> list[Conversation]:
         """Page every non-archived session row for the startup seed."""
@@ -1974,6 +1982,8 @@ class ChildKeepWarmSweeper:
         state_warm_after = state is not None and state.s == "w"
         if warm_after != warm_at_previous_tick or (state_warm_before and not state_warm_after):
             _publish_child_status_to_parent(session_id, None)
+        if state_warm_before != state_warm_after:
+            note_liveness_edge(session_id, propagate=False)
         if state is not None and state.s == "w":
             self._tracked[session_id] = state.w or 0
         else:
@@ -2158,8 +2168,11 @@ class ChildKeepWarmSweeper:
             codex_staleness_s=staleness_s,
             cold_after_s=cold_after,
         )
-        if warm_after != warm_before or (state_warm_before and state.s != "w"):
+        state_warm_after = state.s == "w"
+        if warm_after != warm_before or (state_warm_before and not state_warm_after):
             _publish_child_status_to_parent(session_id, None)
+        if state_warm_before != state_warm_after:
+            note_liveness_edge(session_id, propagate=False)
         if state.s == "w":
             self._tracked[session_id] = state.w or 0
         else:

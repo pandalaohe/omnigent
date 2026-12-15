@@ -444,6 +444,8 @@ from omnigent.stores.conversation_store import (
     ARCHIVE_CLOSE_CLAIM_STALE_AFTER_S,
     DELETION_CLAIM_HEARTBEAT_INTERVAL_S,
     DELETION_CLAIM_STALE_AFTER_S,
+    QUOTA_STOPPED_AT_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
@@ -919,6 +921,7 @@ class _PendingWorkReport(BaseModel):
     sub_agents: int = Field(ge=0)
     queued_inputs: int = Field(ge=0)
     next_timer_at: float | None = Field(default=None, ge=0)
+    user_terminals: int = Field(default=0, ge=0)
 
 
 class _SessionEventBodyLimitRoute(APIRoute):
@@ -4205,6 +4208,16 @@ def register_events_routes(
                             sort_keys=True,
                         ),
                     )
+            if stop_conv is not None:
+                cleared_markers = {
+                    key: ""
+                    for key in (RUN_INTERRUPTED_AT_LABEL_KEY, QUOTA_STOPPED_AT_LABEL_KEY)
+                    if (stop_conv.labels or {}).get(key)
+                }
+                if cleared_markers:
+                    await asyncio.to_thread(
+                        conversation_store.set_labels, session_id, cleared_markers
+                    )
             # Stop is non-sticky: no persistent marker is written. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on
@@ -5768,6 +5781,7 @@ def register_events_routes(
                     report.sub_agents,
                     report.queued_inputs,
                     report.next_timer_at,
+                    user_terminals=report.user_terminals,
                 ),
             )
             if await asyncio.wrap_future(future) is not True:

@@ -392,4 +392,67 @@ describe("WorktreeStatusMark", () => {
       }),
     ).toHaveAttribute("data-worktree-state", "dirty");
   });
+
+  it("hides active dirty child blockers in sidebar variant while keeping inactive blockers", () => {
+    hook.mockReturnValue({
+      supported: true,
+      isError: false,
+      isFetching: false,
+      data: {
+        ...base,
+        own: { ...base.own, state: "clean", reason: null },
+        aggregate: { state: "dirty", reason: "descendant worktree needs attention" },
+        blockers: [
+          {
+            session_id: "c-active",
+            title: "Running child",
+            state: "dirty",
+            reason: "uncommitted source files",
+            active: true,
+          },
+        ],
+      },
+    } as unknown as ReturnType<typeof useWorktreeStatus>);
+    const { rerender } = render(
+      <TooltipProvider delayDuration={0}>
+        <WorktreeStatusMark sessionId="one" variant="sidebar" />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+
+    hook.mockReturnValue({
+      supported: true,
+      isError: false,
+      isFetching: false,
+      data: {
+        ...base,
+        own: { ...base.own, state: "clean", reason: null },
+        aggregate: { state: "dirty", reason: "descendant worktree needs attention" },
+        blockers: [
+          {
+            session_id: "c-active",
+            title: "Running child",
+            state: "dirty",
+            reason: "uncommitted source files",
+            active: true,
+          },
+          {
+            session_id: "c-stopped",
+            title: "Stopped child",
+            state: "dirty",
+            reason: "uncommitted source files",
+            active: false,
+          },
+        ],
+      },
+    } as unknown as ReturnType<typeof useWorktreeStatus>);
+    rerender(
+      <TooltipProvider delayDuration={0}>
+        <WorktreeStatusMark sessionId="one" variant="sidebar" />
+      </TooltipProvider>,
+    );
+    expect(
+      screen.getByRole("img", { name: "Child worktree has uncommitted changes" }),
+    ).toHaveAttribute("data-worktree-state", "dirty");
+  });
 });

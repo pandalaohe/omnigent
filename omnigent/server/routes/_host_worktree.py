@@ -13,10 +13,13 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
     HostCreateWorktreeFrame,
@@ -615,3 +618,232 @@ async def list_worktrees_and_match_branch(
         host_registry=host_registry, host_conn=host_conn, repo_path=repo_path
     )
     return worktrees, match_worktree_branch(worktrees, branch)
+
+
+WORKTREE_STATUS_CACHE_TTL_S = 45.0
+_WORKTREE_CACHE_MAX_ENTRIES = 256
+
+_worktree_listing_cache: WorkspaceScopedCache[
+    tuple[str, str], tuple[float, list[dict[str, object]]]
+] = WorkspaceScopedCache()
+_worktree_listing_inflight: WorkspaceScopedCache[
+    tuple[str, str], asyncio.Future[list[dict[str, object]]]
+] = WorkspaceScopedCache()
+
+
+def clear_worktree_status_cache() -> None:
+    """Clear the cached per-repo host worktree listings for tests."""
+    _worktree_listing_cache.clear()
+    _worktree_listing_inflight.clear()
+
+
+async def _cached_worktrees_for_repo(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    host_id: str,
+    repo_path: str,
+    ttl_s: float,
+    now_fn: Callable[[], float],
+) -> list[dict[str, object]]:
+    cache_key = (host_id, worktree_root_fingerprint(repo_path))
+    if ttl_s > 0:
+        cached = _worktree_listing_cache.get(cache_key)
+        if cached is not None and cached[0] > now_fn():
+            return cached[1]
+    inflight = _worktree_listing_inflight.get(cache_key)
+    if inflight is not None and not inflight.done():
+        return await asyncio.shield(inflight)
+
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[list[dict[str, object]]] = loop.create_future()
+    future.add_done_callback(lambda done: done.cancelled() or done.exception())
+    _worktree_listing_inflight[cache_key] = future
+    try:
+        trees = await list_worktrees_on_host(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            repo_path=repo_path,
+            for_cleanup=True,
+            for_status=True,
+        )
+    except Exception as exc:
+        if not future.done():
+            future.set_exception(exc)
+        raise
+    else:
+        if ttl_s > 0:
+            expires_at = now_fn() + ttl_s
+            fanout_keys = [cache_key]
+            seen_keys = {cache_key}
+            for tree in trees:
+                tpath = tree.get("path")
+                if not isinstance(tpath, str):
+                    continue
+                fkey = (host_id, worktree_root_fingerprint(tpath))
+                if fkey not in seen_keys:
+                    seen_keys.add(fkey)
+                    fanout_keys.append(fkey)
+            for fkey in fanout_keys:
+                if (
+                    fkey not in _worktree_listing_cache
+                    and len(_worktree_listing_cache) >= _WORKTREE_CACHE_MAX_ENTRIES
+                ):
+                    oldest = next(iter(_worktree_listing_cache), None)
+                    if oldest is not None:
+                        _worktree_listing_cache.pop(oldest, None)
+                _worktree_listing_cache[fkey] = (expires_at, trees)
+        if not future.done():
+            future.set_result(trees)
+        return trees
+    finally:
+        if _worktree_listing_inflight.get(cache_key) is future:
+            _worktree_listing_inflight.pop(cache_key, None)
+
+
+async def batch_worktree_states_for_sessions(
+    conversations: Iterable[Any],
+    *,
+    host_registry: HostRegistry | None,
+    bindings: Any | None = None,
+    rebuildable_paths_by_session: Mapping[str, Sequence[str]] | None = None,
+    ttl_s: float = WORKTREE_STATUS_CACHE_TTL_S,
+    now_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, str]:
+    """Compute own worktree states with per-repo batching and short TTL cache."""
+    from omnigent.host.frames import CAP_WORKTREE_ARCHIVE_CONTENT, CAP_WORKTREE_SAFE_ARCHIVE
+    from omnigent.server.routes._workspace_validation import _is_subpath_of
+    from omnigent.stores.conversation_store import ARCHIVE_REMOVED_WORKTREE_LABEL_KEY
+    from omnigent.worktree_archive import DEFAULT_REBUILDABLE_PATHS, file_kind, worktree_state
+
+    results: dict[str, str] = {}
+    to_query: list[tuple[Any, str, HostConnection, str]] = []
+
+    for conv in conversations:
+        sid = str(conv.id)
+        path = conv.worktree or conv.workspace
+        if conv.host_id is None or path is None:
+            results[sid] = "none"
+            continue
+        if conv.archived and conv.labels.get(ARCHIVE_REMOVED_WORKTREE_LABEL_KEY) == str(
+            conv.archive_revision
+        ):
+            results[sid] = "removed"
+            continue
+        cleanup_root = recorded_worktree_root(path, conv.labels.get(WORKTREE_ROOT_LABEL_KEY))
+        if cleanup_root is None:
+            results[sid] = "protected"
+            continue
+        if bindings is not None and await asyncio.to_thread(
+            bindings.entry_at_or_under, conv.host_id, cleanup_root
+        ):
+            results[sid] = "protected"
+            continue
+        conn = host_registry.get(conv.host_id) if host_registry is not None else None
+        if (
+            conn is None
+            or CAP_WORKTREE_SAFE_ARCHIVE not in conn.hello.capabilities
+            or CAP_WORKTREE_ARCHIVE_CONTENT not in conn.hello.capabilities
+        ):
+            results[sid] = "unknown"
+            continue
+        to_query.append((conv, conv.host_id, conn, cleanup_root))
+
+    if not to_query:
+        return results
+
+    assert host_registry is not None
+    # Group by (host_id, project_id) and walk sequentially within a group so the first
+    # repo RPC fans out cached entries for every sibling linked worktree in that repo.
+    grouped_targets: dict[
+        tuple[str, str | None], list[tuple[tuple[str, str], HostConnection, str, str]]
+    ] = {}
+    for conv, host_id, conn, cleanup_root in to_query:
+        group_key = (host_id, getattr(conv, "project_id", None))
+        target_key = (host_id, worktree_root_fingerprint(cleanup_root))
+        grouped_targets.setdefault(group_key, []).append((target_key, conn, host_id, cleanup_root))
+
+    trees_by_repo: dict[tuple[str, str], list[dict[str, object]] | None] = {}
+    semaphore = asyncio.Semaphore(4)
+
+    async def fetch_group(
+        targets: list[tuple[tuple[str, str], HostConnection, str, str]],
+    ) -> None:
+        for key, conn, host_id, repo_path in targets:
+            if key in trees_by_repo:
+                continue
+            cached = _worktree_listing_cache.get(key) if ttl_s > 0 else None
+            if cached is not None and cached[0] > now_fn():
+                trees_by_repo[key] = cached[1]
+                continue
+            async with semaphore:
+                if key in trees_by_repo:
+                    continue
+                try:
+                    trees = await _cached_worktrees_for_repo(
+                        host_registry=host_registry,
+                        host_conn=conn,
+                        host_id=host_id,
+                        repo_path=repo_path,
+                        ttl_s=ttl_s,
+                        now_fn=now_fn,
+                    )
+                except (WorktreeProxyError, OSError):
+                    trees_by_repo[key] = None
+                    continue
+            trees_by_repo[key] = trees
+            for tree in trees:
+                tpath = tree.get("path")
+                if isinstance(tpath, str):
+                    trees_by_repo.setdefault(
+                        (host_id, worktree_root_fingerprint(tpath)),
+                        trees,
+                    )
+
+    await asyncio.gather(*(fetch_group(targets) for targets in grouped_targets.values()))
+
+    for conv, host_id, _, cleanup_root in to_query:
+        sid = str(conv.id)
+        path = conv.worktree or conv.workspace
+        trees = trees_by_repo.get((host_id, worktree_root_fingerprint(cleanup_root)))
+        if trees is None:
+            results[sid] = "unknown"
+            continue
+        expected = conv.labels.get(WORKTREE_ROOT_LABEL_KEY)
+        if expected is None and conv.git_branch is not None:
+            expected = worktree_root_fingerprint(path)
+        matches = [
+            tree
+            for tree in trees
+            if isinstance(tree.get("path"), str)
+            and _is_subpath_of(path, tree["path"])
+            and (expected is None or worktree_root_fingerprint(tree["path"]) == expected)
+        ]
+        match = max(matches, key=lambda tree: len(str(tree["path"]))) if matches else None
+        if match is None:
+            results[sid] = "unknown"
+        elif (
+            match.get("is_main")
+            or match.get("detached")
+            or (conv.git_branch is not None and match.get("branch") != conv.git_branch)
+        ):
+            results[sid] = "protected"
+        elif match.get("status_error") or not isinstance(match.get("files"), list):
+            results[sid] = "unknown"
+        else:
+            rebuildable = (
+                rebuildable_paths_by_session.get(sid, DEFAULT_REBUILDABLE_PATHS)
+                if rebuildable_paths_by_session is not None
+                else DEFAULT_REBUILDABLE_PATHS
+            )
+            classified = [
+                {
+                    **file,
+                    "kind": file_kind(str(file["path"]), str(file["status"]), list(rebuildable)),
+                }
+                for file in match["files"]
+                if isinstance(file, dict) and "path" in file and "status" in file
+            ]
+            state = worktree_state(classified)
+            results[sid] = "protected" if conv.git_branch is None else state
+    return results

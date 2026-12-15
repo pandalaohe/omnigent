@@ -193,9 +193,11 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    QUOTA_STOPPED_AT_LABEL_KEY,
     RETAIN_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     ROTATION_SUCCESSOR_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -8453,6 +8455,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
             self._record_scheduled_run_activity(session, conversation_id, fresh_items, now)
+            self._clear_interruption_markers_on_output(session, conversation_id, fresh_items, now)
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -8687,6 +8690,55 @@ class SqlAlchemyConversationStore(ConversationStore):
         if run_id and labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) != run_id:
             _upsert_prepared_labels(
                 session, conversation_id, {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id}, stamp
+            )
+
+    @staticmethod
+    def _clear_interruption_markers_on_output(
+        session: Session,
+        conversation_id: str,
+        fresh_items: list[tuple[int, NewConversationItem]],
+        stamp: int,
+    ) -> None:
+        """Clear interruption/quota markers via CAS when genuine agent output resumes a turn."""
+        if not any(
+            item.type in {"function_call", "function_call_output", "reasoning", "native_tool"}
+            or (
+                item.type == "message"
+                and isinstance(item.data, MessageData)
+                and item.data.role == "assistant"
+                and not item.data.is_meta
+                and not item.data.interrupted
+                and not item.data.is_handover_note
+                and item.data.agent != "system"
+            )
+            for _, item in fresh_items
+        ):
+            return
+        keys = (RUN_INTERRUPTED_AT_LABEL_KEY, QUOTA_STOPPED_AT_LABEL_KEY)
+        labels = dict(
+            session.execute(
+                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(keys),
+                )
+            )
+            .tuples()
+            .all()
+        )
+        for key in keys:
+            current_value = labels.get(key)
+            if not current_value:
+                continue
+            session.execute(
+                update(SqlConversationLabel)
+                .where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == key,
+                    SqlConversationLabel.value == current_value,
+                )
+                .values(value="", updated_at=stamp)
             )
 
     def _fold_latest_activity_error(

@@ -397,6 +397,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SUCCESSION_OPERATION_LABEL_KEYS,
@@ -7774,6 +7775,11 @@ def _truncate_error_message_label(message: str) -> str:
     return f"{summary}{_ELIDED_LOG_LINES_MARKER}{cause_line}"
 
 
+RUN_INTERRUPTION_ERROR_CODES = frozenset(
+    {"runner_disconnected", "runner_interrupted", "session_recovery_failed"}
+)
+
+
 async def _persist_session_status_error_labels(
     session_id: str,
     error: ErrorDetail | None,
@@ -7783,6 +7789,7 @@ async def _persist_session_status_error_labels(
     agent_name: str | None = None,
     item_id: str | None = None,
     turn_id: str | None = None,
+    keep_run_interruption: bool = False,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -7841,6 +7848,13 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_INPUT_STABLE_ID_LABEL_KEY: "",
         }
     )
+    if error is not None:
+        interrupted = error.code in RUN_INTERRUPTION_ERROR_CODES
+        updates[RUN_INTERRUPTED_AT_LABEL_KEY] = (
+            updates[_LAST_TASK_ERROR_AT_LABEL_KEY] if interrupted else ""
+        )
+    elif not keep_run_interruption:
+        updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
     try:
         if error is not None:
             from omnigent.server.turn_recovery import record_interrupted_turn

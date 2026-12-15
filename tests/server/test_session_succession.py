@@ -3007,3 +3007,121 @@ async def test_successor_refusal_exposes_store_reason(
     assert response.json()["error"]["code"] == "conflict"
     assert response.json()["error"]["reason"] == "archived"
     assert f"session={source.id} reason=archived" in caplog.text
+
+
+async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_note(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+) -> None:
+    del runner
+    agent_id = "a" * 32
+    old = store.create_conversation(
+        title="Stopped auth refactor",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        workspace="/opt/work/omnigent/fork/wt-auth",
+        git_branch="feature/auth-retry",
+        harness_override="claude-native",
+    )
+    store.set_session_todos(
+        old.id,
+        [
+            {"content": "Fix refresh race", "status": "in_progress", "activeForm": "Fixing"},
+            {"content": "Done step", "status": "completed", "activeForm": "Done"},
+        ],
+    )
+    store.append(
+        old.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="u1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Debug the token refresh loop."}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="a1",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    content=[{"type": "output_text", "text": "Found lock ordering bug in cache."}],
+                ),
+            ),
+        ],
+    )
+    target = store.create_conversation(
+        title="Successor",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        workspace="/opt/work/omnigent/fork/wt-auth",
+        harness_override="claude-native",
+    )
+
+    resp = await client.post(
+        f"/v1/sessions/{old.id}/succession",
+        json={
+            "target_session_id": target.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    updated_old = store.get_conversation(old.id)
+    assert updated_old is not None and updated_old.labels.get(HANDOVER_ITEM_LABEL_KEY)
+    assert wake.await_count == 1
+    opening = wake.await_args.kwargs.get("text") or wake.await_args.args[-1]
+    assert "Stopped auth refactor" in opening
+    assert "Fix refresh race" in opening
+    assert "Done step" not in opening
+    assert "Found lock ordering bug in cache." in opening
+
+    # Explicit handover item already present must not be overwritten.
+    old_explicit = store.create_conversation(
+        title="Explicit handover session",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    explicit_items = store.append(
+        old_explicit.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="h-explicit",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    is_handover_note=True,
+                    content=[{"type": "output_text", "text": "EXPLICIT_KEEP_TEXT"}],
+                ),
+            )
+        ],
+    )
+    store.set_labels(old_explicit.id, {HANDOVER_ITEM_LABEL_KEY: explicit_items[0].id})
+    target_2 = store.create_conversation(
+        title="Successor 2",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    wake.reset_mock()
+    resp_2 = await client.post(
+        f"/v1/sessions/{old_explicit.id}/succession",
+        json={
+            "target_session_id": target_2.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert resp_2.status_code == 200, resp_2.text
+    preserved = store.get_conversation(old_explicit.id)
+    assert preserved is not None
+    assert preserved.labels.get(HANDOVER_ITEM_LABEL_KEY) == explicit_items[0].id
+    assert wake.await_count == 1
+    opening_2 = wake.await_args.kwargs.get("text") or wake.await_args.args[-1]
+    assert "EXPLICIT_KEEP_TEXT" in opening_2

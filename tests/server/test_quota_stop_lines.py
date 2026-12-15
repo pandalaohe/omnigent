@@ -718,3 +718,19 @@ def test_unknown_model_does_not_guess_a_scoped_stop_or_ignore_its_cancellation(s
     readings = env.service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, None))
     _, lines = session_lines(env.app, session, settings, readings, {}, {}, env.now)
     assert any(line.state == "stop" for _, line in lines) is (patch == "empty")
+
+
+@pytest.mark.asyncio
+async def test_enforce_stop_lines_stamps_quota_stopped_at_and_keeps_it_across_notice(
+    stop_env, monkeypatch
+):
+    from omnigent.stores.conversation_store import QUOTA_STOPPED_AT_LABEL_KEY
+
+    env = stop_env
+    post = AsyncMock(return_value={"queued": False, "stopped": True})
+    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    await enforce_stop_lines(env.app)
+    updated = env.store.get_conversation(env.conv.id)
+    assert updated is not None
+    stamp = updated.labels.get(QUOTA_STOPPED_AT_LABEL_KEY, "")
+    assert stamp.isdigit() and int(stamp) > 0
