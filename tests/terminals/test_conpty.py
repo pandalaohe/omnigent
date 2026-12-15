@@ -89,6 +89,17 @@ def test_windows_environment_precedence_and_case_insensitive_exclusions():
     assert "SSH_AUTH_SOCK" not in env and "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN" not in env
 
 
+def test_windows_terminal_environment_preserves_runner_path_prefix():
+    env = conpty.windows_terminal_environment(
+        {"Path": r"C:\Windows\System32;C:\Tools"},
+        {"PATH": r"C:\Opt\Shims;C:\Windows\System32"},
+        {},
+        [],
+        {},
+    )
+    assert env["PATH"] == r"C:\Opt\Shims;C:\Windows\System32;C:\Tools"
+
+
 def test_replay_trims_to_line_and_tracks_split_mode_sequences():
     state = _OutputState(limit=24)
     state.append(b"discarded line\r\n")

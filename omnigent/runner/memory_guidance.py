@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent.errors import OmnigentError
+from omnigent.inner import _proc
 from omnigent.process_logging import data_dir
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.stores.memory_store import path_in_prefix, validate_path
@@ -228,6 +229,7 @@ async def _git(workspace: str | Path, *args: str) -> str | None:
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        **_proc.no_window_kwargs(),
     )
     try:
         stdout, _ = await asyncio.wait_for(process.communicate(), timeout=_GIT_TIMEOUT_SECONDS)

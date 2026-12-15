@@ -13,7 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent._platform import resolve_cli_binary
-from omnigent.config import load_global_config
+from omnigent.config import global_config_path, load_global_config
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_startup_config import resolve_harness_config
 
@@ -65,7 +65,13 @@ def describe_harness_startup(harness: str) -> HarnessStartup:
     _, overrides = resolve_harness_config(load_global_config())
     entry = overrides.get(harness, {})
     env = _build_runner_env(
-        os.environ, server_url="", runner_id="", binding_token="", workspace="", parent_pid=0
+        os.environ,
+        server_url="",
+        runner_id="",
+        binding_token="",
+        workspace="",
+        parent_pid=0,
+        config_path=global_config_path(),
     )
     name = harness.removesuffix("-native")
     path = env.get("PATH", os.defpath)

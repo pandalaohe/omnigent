@@ -30,6 +30,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
+from omnigent.inner import _proc
 from omnigent.native._native_resume_hint import (
     echo_native_cold_resume_hint,
     echo_native_resume_hint,
@@ -150,6 +151,7 @@ def _run_devin_models_list(
         text=True,
         timeout=timeout_s,
         env=dict(env) if env is not None else None,
+        **_proc.no_window_kwargs(),
     )
     payload = json.loads(completed.stdout)
     if not isinstance(payload, dict):

@@ -49,6 +49,7 @@ import tempfile
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
+from omnigent.inner import _proc
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -413,6 +414,7 @@ class HermesExecutor(Executor):
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._cwd,
                 env=proc_env,
+                **_proc.spawn_kwargs(),
             )
             self._proc = proc
 

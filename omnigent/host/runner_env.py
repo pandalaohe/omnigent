@@ -1,0 +1,198 @@
+"""Host-configured extra environment variables and PATH prefixes for runners.
+
+Reads ``host.runner_env`` from the host's startup ``config.yaml`` on each launch
+so edits take effect without restarting the host daemon. Both fields are
+optional and apply to agent session runners (never ``host_terminals``):
+
+.. code-block:: yaml
+
+    host:
+      runner_env:
+        path_prepend:
+          - /opt/tools/bin
+        env:
+          TOOL_GATE: /opt/tools/bin
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from collections.abc import Mapping, MutableMapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from omnigent._platform import IS_WINDOWS
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+
+_logger = logging.getLogger(__name__)
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_EXACT = frozenset(
+    {
+        *(name.upper() for name in RUNNER_AUTH_SECRET_ENV_VARS),
+        "PATH",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH",
+        "RUNNER_SESSION_ENV_NAMES",
+    }
+)
+_RESERVED_PREFIXES = ("RUNNER_", "OMNIGENT_RUNNER_", "OMNIGENT_HOST_")
+
+
+@dataclass(frozen=True)
+class RunnerEnvConfig:
+    """Validated ``host.runner_env`` overrides for spawned session runners."""
+
+    path_prepend: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(char in value for char in ("\x00", "\r", "\n"))
+
+
+def _is_allowed_env_name(name: str) -> bool:
+    if _ENV_NAME_RE.fullmatch(name) is None:
+        return False
+    upper = name.upper()
+    return upper not in _RESERVED_EXACT and not upper.startswith(_RESERVED_PREFIXES)
+
+
+def _parse_path_prepend(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        _logger.warning(
+            "Ignoring host.runner_env.path_prepend (expected list, got %s)", type(raw).__name__
+        )
+        return ()
+    entries: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or _has_control_chars(item):
+            _logger.warning("Ignoring invalid entry in host.runner_env.path_prepend")
+            continue
+        expanded = os.path.expanduser(item.strip())
+        if os.pathsep in expanded:
+            _logger.warning(
+                "Ignoring host.runner_env.path_prepend entry containing %r", os.pathsep
+            )
+            continue
+        entries.append(expanded)
+    return tuple(entries)
+
+
+def _parse_extra_env(raw: object) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        _logger.warning(
+            "Ignoring host.runner_env.env (expected mapping, got %s)", type(raw).__name__
+        )
+        return ()
+    pairs: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not _is_allowed_env_name(key):
+            _logger.warning("Ignoring disallowed key %r in host.runner_env.env", key)
+            continue
+        if not isinstance(value, str) or _has_control_chars(value):
+            _logger.warning(
+                "Ignoring non-string or unsafe value for %r in host.runner_env.env", key
+            )
+            continue
+        pairs[key] = value
+    return tuple(pairs.items())
+
+
+def load_runner_env_config(config_path: Path | None) -> RunnerEnvConfig:
+    """Load ``host.runner_env`` from *config_path*, returning empty on errors."""
+    if config_path is None or not config_path.exists():
+        return RunnerEnvConfig()
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh)
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        _logger.warning("Could not read host.runner_env (%s)", type(exc).__name__)
+        return RunnerEnvConfig()
+    if not isinstance(cfg, Mapping):
+        return RunnerEnvConfig()
+    host_section = cfg.get("host")
+    if not isinstance(host_section, Mapping):
+        return RunnerEnvConfig()
+    runner_env = host_section.get("runner_env")
+    if runner_env is None:
+        return RunnerEnvConfig()
+    if not isinstance(runner_env, Mapping):
+        _logger.warning(
+            "Ignoring host.runner_env (expected mapping, got %s)", type(runner_env).__name__
+        )
+        return RunnerEnvConfig()
+    return RunnerEnvConfig(
+        path_prepend=_parse_path_prepend(runner_env.get("path_prepend")),
+        env=_parse_extra_env(runner_env.get("env")),
+    )
+
+
+def prepend_path_entries(
+    existing_path: str | None,
+    entries: Sequence[str],
+    *,
+    path_sep: str = os.pathsep,
+    case_insensitive: bool = IS_WINDOWS,
+) -> str:
+    """Prepend *entries* ahead of *existing_path*, deduplicating while keeping order."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_entry: str) -> None:
+        cleaned = raw_entry.strip()
+        if not cleaned:
+            return
+        dedup_key = cleaned.lower() if case_insensitive else cleaned
+        if dedup_key in seen:
+            return
+        seen.add(dedup_key)
+        ordered.append(cleaned)
+
+    for entry in entries:
+        _add(entry)
+    if existing_path:
+        for entry in existing_path.split(path_sep):
+            _add(entry)
+    return path_sep.join(ordered)
+
+
+def apply_runner_env(
+    env: MutableMapping[str, str],
+    config_path: Path | None,
+    *,
+    passthrough_var: str = "OMNIGENT_RUNNER_ENV_PASSTHROUGH",
+) -> None:
+    """Apply ``host.runner_env`` entries and PATH prefixes to *env* in place."""
+    config = load_runner_env_config(config_path)
+    if not config.env and not config.path_prepend:
+        return
+    if config.env:
+        added_names: list[str] = []
+        for key, value in config.env:
+            if IS_WINDOWS:
+                upper = key.upper()
+                for existing in [k for k in env if k.upper() == upper and k != key]:
+                    env.pop(existing, None)
+            env[key] = value
+            added_names.append(key)
+        existing_passthrough = [
+            name.strip() for name in env.get(passthrough_var, "").split(",") if name.strip()
+        ]
+        merged_passthrough = list(dict.fromkeys([*existing_passthrough, *added_names]))
+        env[passthrough_var] = ",".join(merged_passthrough)
+    if config.path_prepend:
+        existing_path: str | None = None
+        if IS_WINDOWS:
+            for key in [k for k in env if k.upper() == "PATH"]:
+                existing_path = env.pop(key)
+        else:
+            existing_path = env.get("PATH")
+        env["PATH"] = prepend_path_entries(existing_path, config.path_prepend)

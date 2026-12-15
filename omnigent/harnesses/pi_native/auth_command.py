@@ -14,6 +14,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from omnigent.harnesses.pi_native.bridge import _atomic_json, _atomic_text
+from omnigent.inner import _proc
 
 _logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ async def refresh_model_auth(auth_dir: Path, *, workspace: Path) -> float:
                 cwd=workspace,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                **_proc.no_window_kwargs(),
             )
         except OSError as error:
             _logger.warning(

@@ -70,6 +70,7 @@ from pathlib import Path
 
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
+from omnigent.inner import _proc
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -936,4 +937,5 @@ async def _create_subprocess_exec(
         cwd=cwd,
         env=env,
         limit=limit,
+        **_proc.spawn_kwargs(),
     )

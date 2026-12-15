@@ -32,6 +32,7 @@ from omnigent.databricks_ai_gateway import (
     is_databricks_ai_gateway_url,
     with_gateway_attribution,
 )
+from omnigent.inner import _proc
 from omnigent.models import model_catalog
 
 if TYPE_CHECKING:
@@ -1040,7 +1041,13 @@ def _configure_opencode_on_demand() -> None:
             }
             # ucode has no use for the host's launch token; don't hand it over.
             configure_env.pop("OMNIGENT_HOST_TOKEN", None)
-            subprocess.run(argv, capture_output=True, timeout=120, env=configure_env)
+            subprocess.run(
+                argv,
+                capture_output=True,
+                timeout=120,
+                env=configure_env,
+                **_proc.no_window_kwargs(),
+            )
     except Exception:
         _logger.info("opencode on-demand ucode configure failed", exc_info=True)
 

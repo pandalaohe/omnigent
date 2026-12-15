@@ -279,7 +279,16 @@ def build_helper_env(
         env.pop(SHARED_ENVIRONMENT_VAR, None)
         return env
 
-    allowed = set(_DEFAULT_ENV_PASSTHROUGH)
+    from omnigent.inner.agent_env import forwarded_session_env_names
+
+    operator_names = {
+        name.strip()
+        for name in parent_env.get("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "").split(",")
+        if name.strip()
+    }
+    allowed = (
+        set(_DEFAULT_ENV_PASSTHROUGH) | operator_names | forwarded_session_env_names(parent_env)
+    )
     if sandbox.env_passthrough is not None:
         allowed.update(sandbox.env_passthrough)
     prefixes = _DEFAULT_ENV_PASSTHROUGH_PREFIXES

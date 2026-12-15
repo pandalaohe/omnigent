@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
+from omnigent.host.runner_env import prepend_path_entries
 from omnigent.inner.async_utils import run_sync_cleanup, run_sync_on_thread
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import OSEnvironment
@@ -94,6 +95,17 @@ def windows_terminal_environment(
     env = {name.upper(): value for name, value in registered.items()}
     for name, value in runner.items():
         env.setdefault(name.upper(), value)
+    runner_path = next((value for key, value in runner.items() if key.upper() == "PATH"), None)
+    registered_path = next(
+        (value for key, value in registered.items() if key.upper() == "PATH"), None
+    )
+    if runner_path is not None and registered_path is not None:
+        env["PATH"] = prepend_path_entries(
+            registered_path,
+            [entry for entry in runner_path.split(";") if entry],
+            path_sep=";",
+            case_insensitive=True,
+        )
     env.update({name.upper(): value for name, value in overrides.items()})
     env = terminal_pane_environment(
         inherit_env=False,

@@ -1149,6 +1149,7 @@ def _build_runner_env(
     elevated_terminals: str | None = None,
     purpose: Literal["host_terminals"] | None = None,
     session_env: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -1262,6 +1263,10 @@ def _build_runner_env(
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    if purpose != "host_terminals" and config_path is not None:
+        from omnigent.host.runner_env import apply_runner_env
+
+        apply_runner_env(env, config_path, passthrough_var=RUNNER_ENV_PASSTHROUGH_ENV_VAR)
     from omnigent.telemetry.environment import preserve_zerobus_opt_outs
 
     preserve_zerobus_opt_outs(env, base_env)
@@ -2688,6 +2693,7 @@ class HostProcess:
             elevated_terminals=self._elevated_terminals_method,
             purpose=frame.purpose,
             session_env=session_env,
+            config_path=self._config_path,
         )
         if frame.inference_config is not None:
             try:

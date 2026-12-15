@@ -9,6 +9,7 @@ import logging
 import os
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.inner import _proc
 from omnigent.runner.background_titles.service import (
     BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS,
     BackgroundTitleContext,
@@ -109,6 +110,7 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **_proc.spawn_kwargs(),
     )
     try:
         async with asyncio.timeout(BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS):

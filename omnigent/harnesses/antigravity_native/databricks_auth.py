@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner import _proc
 
 
 def validate_workspace_host(host: str) -> str:
@@ -64,6 +65,7 @@ class ProfileAuthConfig:
                 text=True,
                 timeout=30,
                 check=False,
+                **_proc.no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             raise ValueError("Databricks profile authentication failed or timed out.") from None

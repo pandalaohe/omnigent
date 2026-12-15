@@ -472,6 +472,7 @@ class QwenExecutor(Executor):
             self._gateway_auth_command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_proc.no_window_kwargs(),
         )
         out, err = await proc.communicate()
         if proc.returncode != 0:

@@ -170,6 +170,32 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
         assert env == parent
 
 
+def test_build_helper_env_active_honors_runner_passthrough_and_keeps_denies() -> None:
+    parent = {
+        "PATH": "/usr/bin",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+            f"TOOL_GATE,{RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR},"
+            f"DBUS_SESSION_BUS_ADDRESS,{HOST_SANDBOX_BACKEND_ENV}"
+        ),
+        "OMNIGENT_RUNNER_SESSION_ENV_NAMES": "SESSION_TOOL",
+        "TOOL_GATE": "/opt/tools/shims",
+        "SESSION_TOOL": "enabled",
+        "UNLISTED_SECRET": "must-not-pass",
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR: "bug-binding-token-secret",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        HOST_SANDBOX_BACKEND_ENV: "phoenix-kubernetes",
+    }
+
+    env = build_helper_env(parent, _active_policy())
+
+    assert env["TOOL_GATE"] == "/opt/tools/shims"
+    assert env["SESSION_TOOL"] == "enabled"
+    assert "UNLISTED_SECRET" not in env
+    assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
+    assert "DBUS_SESSION_BUS_ADDRESS" not in env
+    assert HOST_SANDBOX_BACKEND_ENV not in env
+
+
 # ---------------------------------------------------------------------------
 # _shell_impl — timeout result shape
 # ---------------------------------------------------------------------------

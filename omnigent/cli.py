@@ -4661,13 +4661,20 @@ def _start_cli_runner_process(
         # so we always derive from the binding token — not the
         # stable runner id, which is unrelated to the token.
         resolved_runner_id = token_bound_runner_id(binding_token)
+    from omnigent.host.runner_env import apply_runner_env
+
     env = {
         **os.environ,
         **(extra_env or {}),
-        "RUNNER_SERVER_URL": server_url,
-        RUNNER_ID_ENV_VAR: resolved_runner_id,
-        RUNNER_PARENT_PID_ENV_VAR: str(os.getpid()),
     }
+    apply_runner_env(env, _effective_global_config_path())
+    env.update(
+        {
+            "RUNNER_SERVER_URL": server_url,
+            RUNNER_ID_ENV_VAR: resolved_runner_id,
+            RUNNER_PARENT_PID_ENV_VAR: str(os.getpid()),
+        }
+    )
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
     if workspace_cwd is not None:
         env[RUNNER_WORKSPACE_ENV_VAR] = str(Path(workspace_cwd).expanduser().resolve())
