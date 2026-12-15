@@ -661,7 +661,7 @@ def _evaluate_member(
                         fresh=account_view.freshness == "fresh" and bool(windows),
                         now=now,
                         tiers=tiers,
-                        deciding=deciding_id,
+                        deciding=period or deciding_id,
                     )
                     if (
                         not windows

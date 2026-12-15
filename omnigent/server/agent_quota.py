@@ -192,6 +192,7 @@ class _QuotaResolutionSnapshot:
     tiers: QuotaTiers
     raw_accounts: dict[str, dict[str, Any]]
     raw_account_items: list[tuple[str, dict[str, Any]]]
+    archived_ids: frozenset[str]
     group_decls: dict[str, AccountGroupSection]
     codex_native_pool: str
     display_records: list[tuple[str | None, str, dict[str, Any]]]
@@ -327,7 +328,12 @@ def resolve_pool_scope(
                 return PoolScope(mode="shared")
             if len(group_from_record.hosts) == 1:
                 return PoolScope(mode="exclusive", host_id=group_from_record.hosts[0])
-        rec_host = record.get("host_id")
+        rec_windows_host = ((record.get("sections") or {}).get("windows") or {}).get("host_id")
+        rec_host = (
+            rec_windows_host
+            if isinstance(rec_windows_host, str) and rec_windows_host
+            else record.get("host_id")
+        )
         if isinstance(rec_host, str) and rec_host:
             return PoolScope(mode="exclusive", host_id=rec_host)
     return None
@@ -1943,20 +1949,26 @@ class AgentQuotaService:
         source: str | None,
         session: Session | None,
     ) -> tuple[WriteOutcome, dict[str, Any], dict[str, Any] | None]:
-        if report.parent_account_id is not None:
-            if report.parent_account_id == account_id:
+        effective_parent = report.parent_account_id or (
+            report.pool_relation.parent_account_id if report.pool_relation is not None else None
+        )
+        if effective_parent is not None:
+            if effective_parent == account_id:
                 raise UsagePoolRelationError("account cannot attach to itself as parent")
             with self._lock:
                 workspace = current_workspace_id()
                 owner_accounts = {
                     k[2]: r for k, r in self._accounts.items() if k[:2] == (workspace, owner)
                 }
-            if report.parent_account_id not in owner_accounts:
+            if (
+                report.parent_account_id is not None
+                and report.parent_account_id not in owner_accounts
+            ):
                 raise UsagePoolRelationError(
                     "parent_account_id must name an existing owner account"
                 )
             seen_parents = {account_id}
-            cursor: str | None = report.parent_account_id
+            cursor: str | None = effective_parent
             while cursor is not None:
                 if cursor in seen_parents:
                     raise UsagePoolRelationError("parent_account_id cannot form a cycle")
@@ -2085,6 +2097,14 @@ class AgentQuotaService:
                 stored["status"] = "available"
         elif not _record_is_archived(record):
             stored["status"] = report.status
+        if (previous is None or was_archived) and report.status != "archived":
+            merged_candidate = {
+                "report": stored,
+                "sections": deepcopy(record.get("sections") or {}),
+            }
+            if not _record_is_windowless_attachment(merged_candidate):
+                with self._lock:
+                    self._check_new_account_limit(key[:2], now)
 
         for name in ("windows", "balances"):
             if report.status == "archived":
@@ -2585,6 +2605,7 @@ class AgentQuotaService:
         at: float,
         *,
         session: Session | None = None,
+        emit_event: bool = True,
         **details: Any,
     ) -> None:
         entries = list(record.get("report_log") or [])
@@ -2596,14 +2617,26 @@ class AgentQuotaService:
             _logger.warning("Usage source report: %s", kind)
         entries.append({"kind": kind, "at": at, **details})
         record["report_log"] = entries[-200:]
-        if self.event_store is not None:
-            event = report_log_event(record["account_id"], entries[-1])
-            if event is None:
-                return
-            if session is None:
-                self.event_store.insert_events(owner, [event])
-            else:
-                self.event_store.insert_events_in_session(session, owner, [event])
+        if emit_event:
+            self._emit_report_event(owner, record, entries[-1], session=session)
+
+    def _emit_report_event(
+        self,
+        owner: str,
+        record: dict[str, Any],
+        entry: Mapping[str, Any],
+        *,
+        session: Session | None = None,
+    ) -> None:
+        if self.event_store is None:
+            return
+        event = report_log_event(record["account_id"], dict(entry))
+        if event is None:
+            return
+        if session is None:
+            self.event_store.insert_events(owner, [event])
+        else:
+            self.event_store.insert_events_in_session(session, owner, [event])
 
     def note_rejected(
         self,
@@ -2676,9 +2709,11 @@ class AgentQuotaService:
             stored = dict(record.get("report") or {"schema_version": 2, "observed_at": ts})
             stored["status"] = "archived"
             record["report"] = stored
-            self._append_log(owner, record, "archived", ts, reason=reason)
+            self._append_log(owner, record, "archived", ts, emit_event=False, reason=reason)
             if self.snapshot_store is not None:
                 self.snapshot_store.write(owner, self._account_key(account_id), record)
+            if record.get("report_log"):
+                self._emit_report_event(owner, record, record["report_log"][-1])
             with self._lock:
                 self._accounts[key] = record
                 self._dirty[(key[0], owner, self._account_key(account_id))] = record
@@ -3718,6 +3753,7 @@ class AgentQuotaService:
         agent_cache: AgentCache | None = None,
         choice_state: Any = None,
         running: Any = None,
+        pool_state: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         from omnigent.harness_plugins import native_agents
 
@@ -3810,7 +3846,12 @@ class AgentQuotaService:
                 session_choice_payload["paused"] = paused_items
             if paused_agents:
                 session_choice_payload["paused_agents"] = paused_agents
-        if context.host_id:
+        if pool_state is not None:
+            session_choice_payload["pool_state"] = [
+                dict(entry) if is_detail_visible else {**entry, "group": None, "live_route": None}
+                for entry in pool_state
+            ]
+        elif context.host_id:
             readings = self.pool_readings(
                 QuotaContext(context.owner_id, context.host_id), now=now, record_evidence=False
             )
@@ -4042,7 +4083,9 @@ class AgentQuotaService:
         allow_native_fallback: bool = True,
         account_scopes: Mapping[str, PoolScope | None] | None = None,
         visible_account_ids: set[str] | None = None,
+        archived_member_ids: frozenset[str] | set[str] = frozenset(),
         model: str | None = None,
+        candidate_period: str | None = None,
         member_limits_override: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
         work_type_id: str | None = None,
@@ -4162,6 +4205,16 @@ class AgentQuotaService:
             member_views: dict[str, UsageAccountView] = {}
             for member in decl.members:
                 if member.account_id is not None:
+                    if member.account_id in archived_member_ids:
+                        member_views[member.account_id] = UsageAccountView(
+                            id=member.account_id,
+                            kind="account",
+                            display_name=member.account_id,
+                            state="disabled",
+                            reason="archived",
+                            freshness="none",
+                        )
+                        continue
                     if (
                         not allow_cross_host_members
                         and visible_account_ids is not None
@@ -4197,6 +4250,7 @@ class AgentQuotaService:
                 source=group_sec.get("source") or record.get("source"),
                 declared_by="router",
                 model=model,
+                candidate_period=candidate_period,
                 work_type_id=work_type_id,
                 host_id=host_id,
             )
@@ -4417,10 +4471,16 @@ class AgentQuotaService:
         )
         workspace = current_workspace_id()
         with self._lock:
-            raw_accounts = {
-                key[2]: deepcopy(record)
+            owner_records = [
+                (key[2], record)
                 for key, record in self._accounts.items()
-                if key[:2] == (workspace, owner) and not _record_is_archived(record)
+                if key[:2] == (workspace, owner)
+            ]
+            archived_ids = frozenset(
+                aid for aid, record in owner_records if _record_is_archived(record)
+            )
+            raw_accounts = {
+                aid: deepcopy(record) for aid, record in owner_records if aid not in archived_ids
             }
             group_decls: dict[str, AccountGroupSection] = {}
             for aid, rec in raw_accounts.items():
@@ -4451,6 +4511,7 @@ class AgentQuotaService:
             tiers=tiers,
             raw_accounts=raw_accounts,
             raw_account_items=raw_account_items,
+            archived_ids=archived_ids,
             group_decls=group_decls,
             codex_native_pool=codex_native_pool,
             display_records=display_records,
@@ -4471,6 +4532,7 @@ class AgentQuotaService:
         is_launcher: bool | None = None,
         is_official: bool | None = None,
         model: str | None = None,
+        candidate_period: str | None = None,
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
         work_type_id: str | None = None,
@@ -4614,7 +4676,9 @@ class AgentQuotaService:
             allow_native_fallback=allow_native,
             account_scopes=account_scopes,
             visible_account_ids=visible_account_ids,
+            archived_member_ids=snapshot.archived_ids,
             model=target.model,
+            candidate_period=candidate_period,
             member_limits_override=member_limits,
             member_floors=member_floors,
             work_type_id=work_type_id,
@@ -4644,6 +4708,7 @@ class AgentQuotaService:
                 and chosen_view.group is not None
                 and chosen_view.group.usable > 0
                 and chosen_view.group.pick is not None
+                and chosen_view.group.pick_source == "router"
                 and not chosen_view.group.pick_disagrees
                 and any(
                     member.id == chosen_view.group.pick and member.status == "available"
@@ -4850,6 +4915,7 @@ class AgentQuotaService:
                 is_launcher=q.get("is_launcher"),
                 is_official=q.get("is_official"),
                 model=q.get("model"),
+                candidate_period=q.get("candidate_period"),
                 member_limits=q.get("member_limits", member_limits),
                 member_floors=q.get("member_floors", member_floors),
                 work_type_id=q.get("work_type_id", work_type_id),
@@ -5104,6 +5170,11 @@ class AgentQuotaService:
                         for m in decl.members:
                             if m.account_id is not None and m.account_id in all_owner_map:
                                 target_eval_ids.add(m.account_id)
+        archived_member_ids = (
+            frozenset(aid for aid, rec in all_owner_records if _record_is_archived(rec))
+            if not include_archived
+            else frozenset()
+        )
         all_views_by_id, member_of_map = self._resolve_owner_account_views(
             account_records=all_owner_records,
             display_records=display_records,
@@ -5111,6 +5182,7 @@ class AgentQuotaService:
             settings=settings,
             model_groups=model_groups,
             codex_native_pool=codex_native_pool,
+            archived_member_ids=archived_member_ids,
             now=now,
             target_ids=target_eval_ids,
             host_id=host_id,

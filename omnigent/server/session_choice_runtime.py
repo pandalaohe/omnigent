@@ -58,6 +58,7 @@ from omnigent.server.session_choice import (
     active_on,
     build_pool_state_summary,
     candidate_lines,
+    candidate_period,
     canonical_provider_route,
     check_candidate_limits,
     codex_route_pool,
@@ -2326,11 +2327,15 @@ def with_resolved_quotas(
             is_launcher = provider == "launcher"
             m_prefix, m_sep, _ = (cand.model or "").partition("/")
             route_prefix = m_prefix if m_sep else None
+            host_route = (request.host_routes or {}).get(product) if product else None
+            official_provider = provider == "default" or (
+                product == "antigravity" and provider == "launcher"
+            )
             is_official = bool(
                 product
-                and provider == "default"
-                and not is_launcher
+                and official_provider
                 and route_prefix in {None, product}
+                and (host_route.official if host_route is not None else True)
             )
             queries.append(
                 {
@@ -2341,6 +2346,7 @@ def with_resolved_quotas(
                     "is_launcher": is_launcher,
                     "is_official": is_official,
                     "model": cand.model,
+                    "candidate_period": candidate_period(request, cand.agent_id, cand.model),
                 }
             )
             query_meta.append((key, raw_link, cand))
@@ -2376,6 +2382,7 @@ def with_resolved_quotas(
                     is_launcher=q["is_launcher"],
                     is_official=q["is_official"],
                     model=q["model"],
+                    candidate_period=q.get("candidate_period"),
                     member_limits=member_limits,
                     member_floors=floors,
                     work_type_id=work_type,
@@ -3240,6 +3247,10 @@ async def admit_create(
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
         request = await authorize_agents(app, request)
 
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        can_see_pool_state = (user_id or RESERVED_USER_LOCAL) == owner
+
         def _pool_state_payload() -> list[dict[str, Any]]:
             summary_work = None if named else selected_work_type
             cooldowns_map = state.cooldowns_for(
@@ -3543,7 +3554,7 @@ async def admit_create(
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
-                        "pool_state": _pool_state_payload(),
+                        **({"pool_state": _pool_state_payload()} if can_see_pool_state else {}),
                     },
                 )
             warnings = tuple(
@@ -3612,7 +3623,7 @@ async def admit_create(
                     "code": "session_choice_ask",
                     **payload,
                     "savedRevision": revision,
-                    "pool_state": _pool_state_payload(),
+                    **({"pool_state": _pool_state_payload()} if can_see_pool_state else {}),
                     **({"eligible_work_types": eligible_work_types} if require_work_type else {}),
                     **({"paused": True} if all_paused_ask else {}),
                 },
@@ -3752,6 +3763,57 @@ async def admit_create(
             ),
             pool_state=_pool_state_payload(),
         )
+
+
+async def resolved_pool_state_for_session(
+    app: Any,
+    session: Conversation,
+    *,
+    owner: str,
+    now: float | None = None,
+) -> list[dict[str, Any]] | None:
+    """Build pool_state summary with full live selector inputs when choice is configured."""
+    from omnigent.runner.routing import routing_host_id
+
+    host = routing_host_id(session, app.state.conversation_store)
+    if not host:
+        return None
+    choice_state = peek_state_for(app)
+    if choice_state is None:
+        return None
+    try:
+        settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
+    except HTTPException:
+        return None
+    check_now = time.time() if now is None else now
+    request = await context_request(app, owner, host, settings, session, load_controls=True)
+    readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, check_now)
+    request = await authorize_agents(app, request)
+    request = await asyncio.to_thread(
+        with_resolved_quotas,
+        app,
+        settings,
+        request,
+        floors,
+        check_now,
+    )
+    cooldowns_map = choice_state.cooldowns_for(
+        owner, check_now, host=host, groups=request.provider_groups
+    )
+    entries = build_pool_state_summary(
+        settings,
+        request,
+        readings,
+        running,
+        floors,
+        cooldowns_map,
+        now=check_now,
+        drain_locks=snapshot.locks,
+        settings_revision=snapshot.revision,
+        pool_admissions=choice_state.pool_admission.active(owner, check_now, host=host),
+        route_holds=choice_state.route_holds.active_for(owner, check_now),
+    )
+    return [entry.payload() for entry in entries]
 
 
 async def release_choice(app: Any, session: Conversation, host: str) -> bool:

@@ -144,7 +144,7 @@ def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
         url = ambient or _table(settings.get("env")).get("ANTHROPIC_BASE_URL")
         return _with_endpoints({"default": url}, official=not url)
     if product == "antigravity":
-        return HarnessRoutes(launcher=True)
+        return HarnessRoutes(launcher=True, official=True)
     if product == "pi":
         providers = _table(_json_config(config_home / "models.json").get("providers"))
         return _with_endpoints(

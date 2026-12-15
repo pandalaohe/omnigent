@@ -1285,14 +1285,37 @@ def create_agent_quota_router(
         if conversation is None:
             raise HTTPException(404, "Session not found")
         from omnigent.server.session_choice import peek_state_for
+        from omnigent.server.session_choice_runtime import resolved_pool_state_for_session
+        from omnigent.server.session_collab import collab_owner_for
+
+        requester = user or RESERVED_USER_LOCAL
+        choice_state = peek_state_for(request.app)
+        pool_state_override = None
+        if choice_state is not None:
+            owner = collab_owner_for(conversation, service.conversations, service.permissions)
+            host_row = (
+                service.host_store.get_host(conversation.host_id)
+                if service.host_store is not None and conversation.host_id
+                else None
+            )
+            detail_visible = requester == owner or (
+                host_row is not None and getattr(host_row, "user_id", None) == requester
+            )
+            if detail_visible:
+                pool_state_override = await resolved_pool_state_for_session(
+                    request.app,
+                    conversation,
+                    owner=owner,
+                )
 
         payload = await asyncio.to_thread(
             service.payload,
             conversation,
-            requester_id=user or RESERVED_USER_LOCAL,
+            requester_id=requester,
             agent_store=getattr(request.app.state, "agent_store", None),
             agent_cache=getattr(request.app.state, "agent_cache", None),
-            choice_state=peek_state_for(request.app),
+            choice_state=choice_state,
+            pool_state=pool_state_override,
         )
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 

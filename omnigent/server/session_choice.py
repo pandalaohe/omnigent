@@ -983,6 +983,9 @@ def cxrouter_pool_candidates(
         settings, link.model_copy(update={"model": saved}), product
     )
     configured = (configured_pool, configured_raw)
+    claim_res = request.quota_resolutions.get((link.agent_id, link.model))
+    if claim_res is not None and claim_res.matched_claim:
+        return (configured,)
     route, separator, name = (link.model or "").partition("/")
     if (
         link._bound_pool is not None
@@ -1451,9 +1454,9 @@ def _readings_for_candidate(
     injected_view: UsageAccountView | None = None
     clear_native = claimed is not None and claimed.view is None
     if claimed is not None and claimed.view is not None:
-        if (claimed.matched_claim and pool == configured_pool) or canonical_pool(
-            claimed.view.id, request.provider_groups
-        ) == pool:
+        if (
+            (claimed.matched_claim or claimed.claim_source == "native") and pool == configured_pool
+        ) or canonical_pool(claimed.view.id, request.provider_groups) == pool:
             injected_view = claimed.view
     if not isinstance(readings, EffectiveQuotaReadings):
         if injected_view is not None or clear_native:
@@ -1477,7 +1480,18 @@ def _readings_for_candidate(
         host_capabilities=request.host_capabilities,
     )
     routes = link._bound_routes or (default_route,)
-    scoped = readings.for_routes(routes, pool)
+    source_readings = (
+        EffectiveQuotaReadings(
+            {key: value for key, value in readings.raw.items() if key != pool},
+            readings.state,
+            readings.owner,
+            readings.now,
+            readings.groups,
+        )
+        if clear_native
+        else readings
+    )
+    scoped = source_readings.for_routes(routes, pool)
     if injected_view is not None:
         hold = max(
             (
@@ -1491,9 +1505,6 @@ def _readings_for_candidate(
         )
         if hold is None:
             scoped[pool] = injected_view
-    elif clear_native:
-        scoped = dict(scoped)
-        scoped.pop(pool, None)
     return scoped
 
 
@@ -3105,69 +3116,74 @@ def build_pool_state_summary(
                             )
                         elif link.agent_id in request.unavailable:
                             failure = Skipped(link, "unavailable", pool=pool, raw_pool=raw_pool)
-                        elif link.agent_id in request.routing_host_unready:
-                            catalog = (request.managed_models or {}).get(link.agent_id)
-                            res_meta = link._model_resolution
-                            if not (
-                                catalog
-                                and res_meta is not None
-                                and res_meta.outcome == "mapped"
-                                and res_meta.model in catalog
+                        else:
+                            if link.agent_id in request.routing_host_unready:
+                                catalog = (request.managed_models or {}).get(link.agent_id)
+                                res_meta = link._model_resolution
+                                if not (
+                                    catalog
+                                    and res_meta is not None
+                                    and res_meta.outcome == "mapped"
+                                    and res_meta.model in catalog
+                                ):
+                                    failure = Skipped(
+                                        link, "unavailable", pool=pool, raw_pool=raw_pool
+                                    )
+                            if (
+                                failure is None
+                                and (
+                                    until := (request.link_exclusions or {}).get(link.agent_id, 0)
+                                )
+                                > now
                             ):
                                 failure = Skipped(
-                                    link, "unavailable", pool=pool, raw_pool=raw_pool
+                                    link, "excluded", until, pool=pool, raw_pool=raw_pool
                                 )
-                        elif (
-                            until := (request.link_exclusions or {}).get(link.agent_id, 0)
-                        ) > now:
-                            failure = Skipped(
-                                link, "excluded", until, pool=pool, raw_pool=raw_pool
-                            )
-                        else:
-                            paused_v2 = _paused_skip_v2(settings, link, request, running)
-                            if paused_v2 is not None:
-                                failure = replace(paused_v2, pool=pool, raw_pool=raw_pool)
-                            elif (
-                                len(candidates) == 1
-                                and _legacy_max_running(
-                                    settings,
-                                    link,
-                                    product,
-                                    groups,
-                                    pool_override=pool,
-                                    raw_pool_override=raw_pool,
-                                )
-                                == 0
-                            ):
-                                failure = Skipped(link, "paused", pool=pool, raw_pool=raw_pool)
-                            else:
-                                failure, lines = _evaluate_pool_candidate(
-                                    settings,
-                                    work,
-                                    link,
-                                    request,
-                                    readings,
-                                    running,
-                                    floor_off,
-                                    cooldowns,
-                                    now,
-                                    pool=pool,
-                                    raw_pool=raw_pool,
-                                    include_admission_and_cooldown=True,
-                                    include_request_exclude=True,
-                                    check_running=True,
-                                )
-                                if failure is None:
-                                    failure = _v2_cap_skip(
+                            elif failure is None:
+                                paused_v2 = _paused_skip_v2(settings, link, request, running)
+                                if paused_v2 is not None:
+                                    failure = replace(paused_v2, pool=pool, raw_pool=raw_pool)
+                                elif (
+                                    len(candidates) == 1
+                                    and _legacy_max_running(
                                         settings,
                                         link,
+                                        product,
+                                        groups,
+                                        pool_override=pool,
+                                        raw_pool_override=raw_pool,
+                                    )
+                                    == 0
+                                ):
+                                    failure = Skipped(link, "paused", pool=pool, raw_pool=raw_pool)
+                                else:
+                                    failure, lines = _evaluate_pool_candidate(
+                                        settings,
+                                        work,
+                                        link,
                                         request,
+                                        readings,
                                         running,
+                                        floor_off,
+                                        cooldowns,
                                         now,
                                         pool=pool,
                                         raw_pool=raw_pool,
-                                        lines=lines,
+                                        include_admission_and_cooldown=True,
+                                        include_request_exclude=True,
+                                        check_running=True,
                                     )
+                                    if failure is None:
+                                        failure = _v2_cap_skip(
+                                            settings,
+                                            link,
+                                            request,
+                                            running,
+                                            now,
+                                            pool=pool,
+                                            raw_pool=raw_pool,
+                                            lines=lines,
+                                        )
                         if not lines:
                             lines = candidate_lines(
                                 settings,

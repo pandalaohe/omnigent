@@ -5171,6 +5171,16 @@ async def test_round1_fixes_host_validation_archival_safety_f1_parent_and_claude
             "scoped-win-acct",
             None,
             NOW + 12,
+            host_id=owned_host,
+        ).view
+        is not None
+    )
+    assert (
+        service.resolve_quota(
+            owner,
+            "scoped-win-acct",
+            None,
+            NOW + 12,
             host_id=second_owned_host,
         ).view
         is None
@@ -5199,3 +5209,146 @@ async def test_round1_fixes_host_validation_archival_safety_f1_parent_and_claude
     }
     assert "claude" in with_history_ids
     _ = PoolScope(mode="shared")
+
+
+@pytest.mark.asyncio
+async def test_round2_fixes_router_pick_archival_cap_and_cycle(db_uri, monkeypatch):
+    from omnigent.server.agent_quota import UsagePoolRelationError
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    owner = OWNER
+    service = service_with_store(db_uri)
+    service.usage_enabled = True
+    host_store = HostStore(db_uri)
+    host_id = "e" * 32
+    host_store.upsert_on_connect(host_id, "Owned", owner)
+    service.host_store = host_store
+
+    # 1. Item 4 & 7: Router claim with pick=None cannot clear hold; archived member is disabled.
+    service.report_account(
+        owner,
+        "arch-mem",
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW,
+    )
+    service.report_account(
+        owner,
+        "healthy-mem",
+        UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+        now=NOW,
+    )
+    assert service.archive_account(owner, "arch-mem", now=NOW + 1) is True
+    route_str = f'["{host_id}", "codex-native", "cxrouter"]'
+    holds = RouteHolds()
+    holds.record(
+        owner,
+        RouteHold(route=route_str, state="limited", observed_at=NOW + 2, until=NOW + 600),
+        service.snapshot_store,
+    )
+    service.report_account(
+        owner,
+        "router-nopick",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 5,
+                "fresh_until": NOW + 3600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": host_id,
+                "account_group": {
+                    "members": [{"account_id": "arch-mem"}, {"account_id": "healthy-mem"}],
+                    "pick": "arch-mem",
+                },
+                "route": {"product": "codex", "host_id": host_id, "model_prefixes": ["cxrouter"]},
+            }
+        ),
+        now=NOW + 5,
+    )
+    res_no_pick = service.resolve_quota(
+        owner,
+        "router-nopick",
+        route_str,
+        NOW + 6,
+        host_id=host_id,
+        product="codex",
+        model="cxrouter/gpt-5",
+        route_holds=holds,
+    )
+    assert res_no_pick.view is not None and res_no_pick.view.group is not None
+    assert res_no_pick.view.group.pick == "healthy-mem"
+    assert res_no_pick.view.group.pick_disagrees is True
+    assert res_no_pick.hold_state == "active"
+
+    # 2. Item 9: Snapshot failure during archive writes no durable archived event.
+    before_events = len(service.event_store.read_events(owner)) if service.event_store else 0
+
+    def boom_snapshot(*args, **kwargs):
+        raise OSError("snapshot boom")
+
+    monkeypatch.setattr(service.snapshot_store, "write", boom_snapshot)
+    with pytest.raises(OSError, match="snapshot boom"):
+        service.archive_account(owner, "healthy-mem", now=NOW + 7)
+    monkeypatch.undo()
+    if service.event_store:
+        assert len(service.event_store.read_events(owner)) == before_events
+
+    # 3. Item 8: Reactivating archived row with retained windows hits cap even without windows.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "32")
+    for idx in range(30):
+        service.report_account(
+            owner,
+            f"cap-extra-{idx:02d}",
+            UsageReportV2.model_validate(usage_report().stored() | {"schema_version": 2}),
+            now=NOW + 7,
+        )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            owner,
+            "arch-mem",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW + 8,
+                status="available",
+                parent_account_id="healthy-mem",
+            ),
+            now=NOW + 8,
+        )
+
+    # 4. Item 10: Mixed top-level parent_account_id and pool_relation cycle raises relation error.
+    monkeypatch.setenv("OMNIGENT_USAGE_MAX_ACTIVE_ACCOUNTS", "64")
+    service.report_account(
+        owner,
+        "mix-parent",
+        UsageReportV2(schema_version=2, observed_at=NOW + 9, windows=[]),
+        now=NOW + 9,
+    )
+    service.report_account(
+        owner,
+        "mix-child",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW + 10,
+            source_type="relay",
+            parent_account_id="mix-parent",
+        ),
+        now=NOW + 10,
+    )
+    with pytest.raises(UsagePoolRelationError):
+        service.report_account(
+            owner,
+            "mix-parent",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW + 11,
+                    "pool_relation": {
+                        "parent_account_id": "mix-child",
+                        "pool_id": "pool",
+                        "channel": "metered_cost",
+                        "effective_from_hour": 3600,
+                    },
+                }
+            ),
+            now=NOW + 11,
+        )

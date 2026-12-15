@@ -8596,3 +8596,332 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
         resolved_settings, proxy_link, proxy_req, {"codex": native_view}, "codex"
     )
     assert "codex" not in scoped
+
+
+@pytest.mark.asyncio
+async def test_round2_fixes_refusal_visibility_holds_antigravity_and_readiness(
+    choice_env, monkeypatch
+):
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        EffectiveQuotaReadings,
+        Link,
+        SessionChoice,
+        _readings_for_candidate,
+        build_pool_state_summary,
+        cxrouter_pool_candidates,
+        provider_route,
+        state_for,
+    )
+    from omnigent.server.session_choice_runtime import (
+        admit_create,
+        with_resolved_quotas,
+    )
+    from omnigent.usage.contract import QuotaResolution, UsageAccountView, UsageReportV2
+    from omnigent.usage.route_holds import RouteHold
+    from omnigent.usage.routes import HarnessRoutes, read_harness_routes
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+
+    # 1. Item 1: 409 refusal omits pool_state for collaborator user_id, keeps it for owner.
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+
+    env.settings["limits"]["pool-0"] = {
+        "reserve": {"mode": "total", "window": "7d", "stopPct": 10}
+    }
+    env.settings["limits"]["pool-1"] = {
+        "reserve": {"mode": "total", "window": "7d", "stopPct": 10}
+    }
+    env.settings["workTypes"][0]["ifFull"] = "ask"
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    for pid in ("pool-0", "pool-1"):
+        env.app.state.agent_quota_service.report_account(
+            owner,
+            pid,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": now,
+                    "source": "codex",
+                    "product": "codex",
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "kind": "weekly",
+                            "percent_used": 95.0,
+                            "window_minutes": 10080,
+                            "resets_at": now + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=now,
+        )
+    perms = env.app.state.permission_store
+    if perms is not None:
+        from omnigent.server.auth import LEVEL_READ
+
+        perms.ensure_user("collab@example.test")
+        perms.grant("collab@example.test", env.parent.id, LEVEL_READ)
+    create_body = ProjectSessionCreateRequest(parent_session_id=env.parent.id, work_type="work")
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as owner_exc:
+        async with admit_create(env.app, create_body, env.parent, owner):
+            pass
+    assert isinstance(owner_exc.value.detail, dict)
+    assert isinstance(owner_exc.value.detail.get("pool_state"), list)
+
+    with pytest.raises(HTTPException) as collab_exc:
+        async with admit_create(env.app, create_body, env.parent, "collab@example.test"):
+            pass
+    assert isinstance(collab_exc.value.detail, dict)
+    assert "pool_state" not in collab_exc.value.detail
+
+    # 2. Item 2: matched RouteClaim keeps configured candidate instead of live relay fallback.
+    link = Link(agent=env.agents[0]["id"], model="cxrouter/gpt-5", meter="pool-0")
+    s_live = resolved_settings = SessionChoice.model_validate(env.settings)
+    s_live = s_live.model_copy(
+        update={"codex_route_pools": {"cxrouter": "pool-0", "live-r": "pool-1"}}
+    )
+    from omnigent.host.cxrouter_live_route import LiveRoute
+
+    req_claim = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        harnesses={link.agent_id: "codex-native"},
+        codex_relay_route=LiveRoute("live-r", ("live-r",), now),
+        quota_resolutions={
+            (link.agent_id, link.model): QuotaResolution(
+                view=UsageAccountView(
+                    id="codex-router",
+                    kind="account",
+                    display_name="Router",
+                    state="ok",
+                    freshness="fresh",
+                ),
+                matched_claim=True,
+                claim_source="router",
+            )
+        },
+    )
+    assert cxrouter_pool_candidates(s_live, link, req_claim) == (("pool-0", "pool-0"),)
+
+    # 3. Item 3: QuotaResolution(view=None) strips raw reading BEFORE route hold overlay.
+    state = state_for(env.app)
+
+    route_str = provider_route(HOST, link.agent_id, link.model, product="codex")
+    aq = env.app.state.agent_quota_service
+    state.route_holds.record(
+        owner,
+        RouteHold(route=route_str, state="stopped", observed_at=now, until=now + 600),
+        aq.snapshot_store,
+    )
+    eff = EffectiveQuotaReadings(
+        {
+            "codex": UsageAccountView(
+                id="codex", kind="account", display_name="Codex", state="ok", freshness="fresh"
+            )
+        },
+        state,
+        owner,
+        now,
+    )
+    req_empty = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        quota_resolutions={(link.agent_id, link.model): QuotaResolution()},
+    )
+    scoped_hold = _readings_for_candidate(resolved_settings, link, req_empty, eff, "codex")
+    assert "codex" in scoped_hold and scoped_hold["codex"].state == "stopped"
+
+    # 4. Item 6 + 11: Official Antigravity launcher route + candidate_period group filtering.
+    from pathlib import Path
+
+    from omnigent.host.frames import AntigravityQuotaWindow, AntigravityUsageBuckets
+
+    assert read_harness_routes("antigravity", Path("/opt/work/ag")) == HarnessRoutes(
+        launcher=True, official=True
+    )
+    ag_id = env.agents[1]["id"]
+    ag_settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {HOST: {"work": [[{"links": [{"agent": ag_id, "model": "gemini-3-pro"}]}]]}},
+        }
+    )
+    aq.note_antigravity_usage(
+        owner,
+        HOST,
+        AntigravityUsageBuckets.model_validate(
+            {
+                "gemini": {"5h": AntigravityQuotaWindow(percent_used=20.0, resets_at=now + 3600)},
+                "claude-gpt": {},
+            }
+        ),
+    )
+    ag_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={ag_id: "antigravity"},
+        harnesses={ag_id: "antigravity"},
+        host_routes={"antigravity": HarnessRoutes(launcher=True, official=True)},
+    )
+    ag_resolved = with_resolved_quotas(env.app, ag_settings, ag_req, {}, now, work_type="work")
+    ag_res = ag_resolved.quota_resolutions.get((ag_id, "gemini-3-pro"))
+    assert ag_res is not None and ag_res.view is not None
+    ag_scoped = _readings_for_candidate(
+        ag_settings,
+        Link(agent=ag_id, model="gemini-3-pro"),
+        ag_resolved,
+        {},
+        "antigravity:gemini-3-pro",
+    )
+    assert "antigravity:gemini-3-pro" in ag_scoped
+    ag_meter_link = Link(agent=ag_id, model="gemini-3-pro", meter="gemini")
+    ag_meter_req = (
+        ag_resolved.model_copy(
+            update={
+                "quota_resolutions": {(ag_id, "gemini-3-pro"): ag_res},
+            }
+        )
+        if hasattr(ag_resolved, "model_copy")
+        else ChoiceRequest(
+            owner=owner,
+            host=HOST,
+            products={ag_id: "antigravity"},
+            harnesses={ag_id: "antigravity"},
+            quota_resolutions={(ag_id, "gemini-3-pro"): ag_res},
+        )
+    )
+    assert "gemini" in _readings_for_candidate(
+        ag_settings, ag_meter_link, ag_meter_req, {}, "gemini"
+    )
+
+    # Item 11: candidate_period flows through with_resolved_quotas to group evaluation.
+    aq.report_account(
+        owner,
+        "period-mem",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 10.0,
+                        "window_minutes": 300,
+                        "resets_at": now + 3000,
+                    },
+                    {
+                        "id": "7d-spark",
+                        "kind": "weekly_model",
+                        "models": ["spark"],
+                        "percent_used": 100.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    },
+                ],
+            }
+        ),
+        now=now,
+    )
+    aq.report_account(
+        owner,
+        "period-grp",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "product": "codex",
+                "account_group": {
+                    "members": [{"account_id": "period-mem"}],
+                    "bucket": "period-grp",
+                },
+            }
+        ),
+        now=now,
+    )
+    period_settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {"agent": link.agent_id, "model": "m1", "meter": "period-grp"}
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    period_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        quota_periods={(link.agent_id, None): "7d-spark"},
+    )
+    p_resolved = with_resolved_quotas(
+        env.app, period_settings, period_req, {}, now, work_type="work"
+    )
+    p_res = p_resolved.quota_resolutions.get((link.agent_id, "m1"))
+    assert p_res is not None and p_res.view is not None and p_res.view.state == "exhausted"
+
+    # 5. Item 12: unready host overcome by managed model still enforces exclusion.
+    from omnigent.models.model_reference import ModelResolution
+
+    unready_settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": link.agent_id,
+                                        "model": "mapped-m",
+                                        "meter": "pool-0",
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    unready_req = ChoiceRequest(
+        owner=owner,
+        host=HOST,
+        products={link.agent_id: "codex"},
+        routing_host_unready=frozenset({link.agent_id}),
+        managed_models={link.agent_id: frozenset({"mapped-m"})},
+        link_exclusions={link.agent_id: now + 300},
+    )
+    object.__setattr__(
+        unready_settings.hosts[HOST]["work"][0][0].links[0],
+        "_model_resolution",
+        ModelResolution(saved="mapped-m", model="mapped-m", row_id="mapped-m", outcome="mapped"),
+    )
+    entries = build_pool_state_summary(unready_settings, unready_req, {}, {}, {}, {}, now=now)
+    assert entries and entries[0].admission == "unavailable" and entries[0].clears_at == now + 300
