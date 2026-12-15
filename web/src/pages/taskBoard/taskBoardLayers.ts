@@ -14,6 +14,8 @@ export const BOARD_OPEN_ITEM_PARAM = "detail";
 interface Layer {
   kind: "panel" | "modal" | "sheet" | "sidebar";
   id: string;
+  // Selection local to a history entry, separate from the public detail parameter.
+  selection?: string;
   fromLinkedPanel?: boolean;
 }
 const EMPTY_LAYERS: Layer[] = [];
@@ -104,20 +106,36 @@ export function useTaskBoardLayers(canonicalSearch?: string) {
     navigate(-count);
   }
 
-  function openPanel(id: string, origin: "page" | "panel" | "replace") {
-    if (item === id && top?.kind !== "modal") return;
-    const entry: Layer = { kind: "panel", id, fromLinkedPanel: panelIndex < 0 && item !== null };
+  function openPanel(id: string, origin: "page" | "panel" | "replace", selection?: string) {
+    if (item === id && top?.kind !== "modal" && top?.selection === selection) return;
+    const entry: Layer = {
+      kind: "panel",
+      id,
+      selection,
+      fromLinkedPanel: panelIndex < 0 && item !== null,
+    };
     if (top?.kind === "modal") {
       write([...layers.slice(0, -1), entry], id, true);
     } else if (origin === "panel") {
       write([...layers, entry], id, retiredModal);
+    } else if (
+      origin === "page" &&
+      panelIndex >= 0 &&
+      (selection !== undefined || layers[panelIndex].selection !== undefined)
+    ) {
+      // Starting a different selection retires its entire predecessor, including
+      // any child detail still in Forward. Replacing just the parent mixes them.
+      entry.fromLinkedPanel = layers[panelIndex].fromLinkedPanel;
+      rewind(historyLayers.length - panelIndex, () =>
+        write([...layers.slice(0, panelIndex), entry], id, false),
+      );
     } else if (panelIndex >= 0) {
       const keep = origin === "replace" ? layers.length : panelIndex + 1;
       entry.fromLinkedPanel = layers[keep - 1].fromLinkedPanel;
       rewind(historyLayers.length - keep, () =>
         write([...layers.slice(0, keep - 1), entry], id, true),
       );
-    } else if (item !== null) {
+    } else if (item !== null && selection === undefined) {
       write(layers, id, true);
     } else {
       write([...layers, entry], id, retiredModal);
@@ -169,6 +187,7 @@ export function useTaskBoardLayers(canonicalSearch?: string) {
 
   return {
     item,
+    selection: layers.findLast((layer) => layer.kind === "panel")?.selection,
     top,
     hasSheet: layers.some((layer) => layer.kind === "sheet"),
     canStepBack:

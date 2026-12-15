@@ -715,7 +715,7 @@ def test_task_board_status_and_detail_layout(
         path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
     )
     tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
-    side_tl = page.get_by_role("dialog", name="Selected item details")
+    side_tl = page.get_by_role("complementary", name="Selected item details")
     expect(side_tl).to_be_visible()
     assert "#tab=tl" in page.url
     details_box = side_tl.bounding_box()

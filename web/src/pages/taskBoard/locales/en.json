@@ -367,6 +367,8 @@
   "routes.origin.manual": "Manual",
   "routes.relationReported": "Reported relationship",
   "routes.relationUndated": "No relationship date supplied",
+  "routes.explain.next": "{{to}} follows {{from}} in the task sequence.",
+  "routes.explain.dependency": "{{to}} depends on {{from}}.",
   "routes.relationTitle": "About this connection",
   "routes.orderHelpTitle": "By order",
   "routes.timeHelpTitle": "Current detail: {{level}}",
