@@ -24,17 +24,125 @@ KIND_MINUTES = {"daily": 1440, "weekly": 10080, "weekly_model": 10080, "monthly"
 MemberStatus = Literal["available", "exhausted", "held", "unread", "disabled"]
 
 
-def quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
-    """Return used percentage and period duration in seconds for pace calculation."""
-    used = window.percent_used
-    if used is None and window.used_value is not None and window.limit_value:
-        used = max(0.0, min(100.0, window.used_value / window.limit_value * 100))
-    minutes = window.window_minutes or KIND_MINUTES.get(window.kind)
+def _window_duration_inputs(
+    percent_used: float | None,
+    used_value: float | None,
+    limit_value: float | None,
+    window_minutes: int | None,
+    kind: str,
+    resets_at: float | None,
+    now: float,
+) -> tuple[float | None, float]:
+    used = percent_used
+    if used is None and used_value is not None and limit_value:
+        used = max(0.0, min(100.0, used_value / limit_value * 100))
+    minutes = window_minutes or KIND_MINUTES.get(kind)
     if minutes:
         return used, float(minutes) * 60
-    if used is not None and used >= 100 and window.resets_at is not None:
-        return used, max(1.0, float(window.resets_at) - now)
+    if used is not None and used >= 100 and resets_at is not None:
+        return used, max(1.0, float(resets_at) - now)
     return used, 0.0
+
+
+def quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
+    """Return used percentage and period duration in seconds for pace calculation."""
+    return _window_duration_inputs(
+        window.percent_used,
+        window.used_value,
+        window.limit_value,
+        window.window_minutes,
+        window.kind,
+        window.resets_at,
+        now,
+    )
+
+
+def model_matches(target_model: str, prefix: str) -> bool:
+    """Return whether normalized *target_model* matches *prefix* or a trailing token."""
+    norm_prefix = prefix.strip().lower()
+    if not norm_prefix:
+        return False
+    return (
+        target_model == norm_prefix
+        or target_model.startswith(norm_prefix)
+        or target_model.endswith((f"-{norm_prefix}", f"_{norm_prefix}"))
+    )
+
+
+def _period_matches(window: UsageWindowView, period: str) -> bool:
+    needle = period.strip()
+    if not needle:
+        return False
+    return (
+        window.id == needle
+        or window.id.partition(" (")[0] == needle
+        or (window.label or "").partition(" (")[0] == needle
+    )
+
+
+def windows_for_model(
+    windows: Sequence[UsageWindowView],
+    model: str | None,
+    *,
+    period: str | None = None,
+) -> tuple[list[UsageWindowView], bool]:
+    """Filter *windows* for *model*/*period* while always preserving shared hard limits."""
+    source_had_any = bool(windows)
+    if not source_had_any:
+        return [], False
+    from omnigent.models.model_override import canonical_model_spelling
+
+    target_model = ""
+    if model:
+        _, sep, remainder = model.strip().partition("/")
+        raw_model = remainder if sep and remainder else model.strip()
+        target_model = canonical_model_spelling(raw_model).lower()
+    filtered = [
+        w
+        for w in windows
+        if (w.models and target_model and any(model_matches(target_model, p) for p in w.models))
+        or (not w.models and w.kind != "weekly_model")
+        or (period is not None and _period_matches(w, period))
+    ]
+    return filtered, True
+
+
+def _recompute_filtered_quota(
+    windows: Sequence[UsageWindowView],
+    *,
+    fresh: bool,
+    now: float,
+    tiers: QuotaTiers,
+    deciding: str | None,
+) -> tuple[str, str | None, float | None]:
+    if not fresh:
+        return "unknown", deciding, None
+    quota_windows = [
+        Window(
+            w.id,
+            *_window_duration_inputs(
+                w.percent_used,
+                w.used_value,
+                w.limit_value,
+                w.window_minutes,
+                w.kind,
+                w.resets_at,
+                now,
+            ),
+            w.resets_at,
+            w._read_at or now,
+        )
+        for w in windows
+        if w._is_fresh is not False
+    ]
+    effective_deciding = (
+        deciding
+        if deciding is not None
+        and any(w.id == deciding or w.id.partition(" (")[0] == deciding for w in windows)
+        else None
+    )
+    quota = agent_quota(quota_windows, tiers, now, deciding_period=effective_deciding)
+    return quota.state, quota.deciding_window, quota.pace_pct
 
 
 def build_window_views(
@@ -121,6 +229,7 @@ def build_window_views(
                 limit_value=None if past_reset else window.limit_value,
                 unit=window.unit,
                 note=window.note,
+                models=list(window.models) if window.models else None,
                 past_reset=past_reset,
             )
         )
@@ -245,6 +354,8 @@ def _evaluate_member(
     tiers: QuotaTiers,
     now: float,
     declaration_read_at: float | None = None,
+    model: str | None = None,
+    period: str | None = None,
 ) -> _EvaluatedMember:
     member_id = member.member_id
     is_inline = member.inline_id is not None
@@ -280,9 +391,24 @@ def _evaluate_member(
                 None,
                 window_timestamps=window_timestamps,
             )
-            member_state = quota.state if router_fresh else "unknown"
-            deciding_id = quota.deciding_window if router_fresh else None
-            pace_pct = quota.pace_pct if router_fresh else None
+            if model is not None or period is not None:
+                windows, source_has_windows = windows_for_model(windows, model, period=period)
+                if source_has_windows and not windows:
+                    member_state = "unknown"
+                    deciding_id = None
+                    pace_pct = None
+                else:
+                    member_state, deciding_id, pace_pct = _recompute_filtered_quota(
+                        windows,
+                        fresh=router_fresh,
+                        now=now,
+                        tiers=tiers,
+                        deciding=None,
+                    )
+            else:
+                member_state = quota.state if router_fresh else "unknown"
+                deciding_id = quota.deciding_window if router_fresh else None
+                pace_pct = quota.pace_pct if router_fresh else None
             read_at = declaration_read_at
             readable = router_fresh and member_state != "unknown"
         else:
@@ -293,10 +419,8 @@ def _evaluate_member(
             label = member.label or member_id
         else:
             label = member.label or account_view.display_name or member_id
-            windows = list(account_view.windows)
-            member_state = account_view.state
+            raw_windows = list(account_view.windows)
             deciding_id = account_view.deciding_window
-            pace_pct = account_view.pace_pct
             read_at = account_view.read_at
             if account_view.state == "disabled":
                 entry = GroupMemberView(
@@ -306,23 +430,47 @@ def _evaluate_member(
                     status="disabled",
                     state="disabled",
                     advisory=advisory,
-                    windows=windows,
+                    windows=raw_windows,
                 )
                 return _EvaluatedMember(
                     entry=entry,
-                    windows=windows,
+                    windows=raw_windows,
                     state="disabled",
                     deciding_window=deciding_id,
-                    pace_pct=pace_pct,
+                    pace_pct=account_view.pace_pct,
                     read_at=read_at,
                     has_exhausted_window=False,
                     deciding_ref=None,
                     account_view=account_view,
                 )
+            if model is not None or period is not None:
+                windows, source_has_windows = windows_for_model(raw_windows, model, period=period)
+                if source_has_windows and not windows:
+                    member_state = "unknown"
+                    deciding_id = None
+                    pace_pct = None
+                else:
+                    member_state, deciding_id, pace_pct = _recompute_filtered_quota(
+                        windows,
+                        fresh=account_view.freshness == "fresh" and bool(windows),
+                        now=now,
+                        tiers=tiers,
+                        deciding=deciding_id,
+                    )
+                    if (
+                        not windows
+                        and account_view.state == "exhausted"
+                        and not source_has_windows
+                    ):
+                        member_state = "exhausted"
+            else:
+                windows = raw_windows
+                member_state = account_view.state
+                pace_pct = account_view.pace_pct
             readable = (
                 account_view.quota_source_rejection is None
                 and account_view.freshness == "fresh"
-                and account_view.state != "unknown"
+                and member_state != "unknown"
             )
 
     deciding_ref = _deciding_window(windows, deciding_id) if readable else None
@@ -420,6 +568,8 @@ def account_group_view(
     read_at: float | None = None,
     source: str | None = None,
     declared_by: Literal["router", "user", "import"] = "router",
+    model: str | None = None,
+    candidate_period: str | None = None,
 ) -> UsageAccountView:
     """Combine declared member account views into one authoritative UsageAccountView."""
     resolved_limits: Mapping[str, Any] = (
@@ -435,6 +585,8 @@ def account_group_view(
             tiers=resolved_tiers,
             now=now,
             declaration_read_at=read_at,
+            model=model,
+            period=candidate_period,
         )
         for member in declaration.members
     ]

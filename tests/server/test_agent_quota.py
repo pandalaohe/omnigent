@@ -4136,3 +4136,63 @@ def test_reported_account_native_fallback_requires_official_route(service):
     assert official is not None
     assert official.freshness == "fresh"
     assert official.windows[0].percent_used == pytest.approx(25.0)
+
+
+def test_native_windows_annotates_codex_spark_and_claude_weekly_model():
+    from omnigent.server.agent_quota import _native_windows
+
+    codex_snap = {
+        "captured_at": NOW,
+        "limits": [
+            {
+                "limit_id": "codex",
+                "windows": [
+                    {
+                        "kind": "primary",
+                        "used_percent": 12,
+                        "window_duration_mins": 300,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            },
+            {
+                "limit_id": "codex_spark",
+                "windows": [
+                    {
+                        "kind": "primary",
+                        "used_percent": 90,
+                        "window_duration_mins": 300,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            },
+        ],
+    }
+    c_windows = _native_windows(codex_snap, "codex")
+    by_id = {w.id: w for w in c_windows}
+    assert by_id["codex-primary"].models is None
+    assert by_id["codex_spark-primary"].models == ["codex-spark", "codex_spark"]
+
+    claude_snap = {
+        "captured_at": NOW,
+        "windows": [
+            {
+                "id": "sonnet-wk",
+                "label": "Sonnet",
+                "kind": "weekly_model",
+                "used_percent": 20,
+                "duration_mins": 10080,
+            },
+            {
+                "id": "custom-wk",
+                "label": "Fable",
+                "kind": "weekly_model",
+                "used_percent": 10,
+                "duration_mins": 10080,
+            },
+        ],
+    }
+    cl_windows = _native_windows(claude_snap, "claude")
+    cl_by_id = {w.id: w for w in cl_windows}
+    assert cl_by_id["sonnet-wk"].models == ["claude-sonnet"]
+    assert cl_by_id["custom-wk"].models is None

@@ -1865,3 +1865,109 @@ async def test_s5_review_round2_fixes_mixed_admission_source_balance_and_scale(
     calls = 0
     assert service.resolve_quota_view(scale_owner, "target-pool", None, NOW) is not None
     assert calls == 1
+
+
+def test_windows_for_model_tile_line_and_account_group_view_model_scoping():
+    from omnigent.quota_pace import QuotaTiers
+    from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.usage.account_groups import account_group_view, windows_for_model
+    from omnigent.usage.contract import (
+        AccountGroupSection,
+        GroupMember,
+        UsageAccountView,
+        UsageWindowView,
+    )
+
+    shared_7d = UsageWindowView(
+        id="codex-secondary",
+        kind="weekly",
+        percent_used=40.0,
+        remaining_pct=60.0,
+        window_minutes=10080,
+        resets_at=NOW + 86400,
+        state="ok",
+    )
+    spark_5h = UsageWindowView(
+        id="codex_spark-primary",
+        kind="session",
+        percent_used=100.0,
+        remaining_pct=0.0,
+        window_minutes=300,
+        resets_at=NOW + 3600,
+        state="exhausted",
+        models=["codex-spark", "codex_spark"],
+    )
+    account = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Codex Pro",
+        product="codex",
+        state="exhausted",
+        deciding_window="codex_spark-primary",
+        freshness="fresh",
+        read_at=NOW,
+        windows=[shared_7d, spark_5h],
+    )
+    filtered, had_any = windows_for_model(account.windows, "cxrouter/gpt-6.2-sol")
+    assert had_any is True
+    assert [w.id for w in filtered] == ["codex-secondary"]
+
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "window": "codex-secondary", "stopPct": 4.0}}
+    )
+    assert (
+        tile_line(limits, account, None, NOW, candidate_model="cxrouter/gpt-6.2-sol").state == "ok"
+    )
+    assert (
+        tile_line(limits, account, None, NOW, candidate_model="gpt-5.3-codex-spark").state
+        == "exhausted"
+    )
+
+    decl = AccountGroupSection(members=[GroupMember(account_id="codex-pro")], pick="codex-pro")
+    grp_other = account_group_view(
+        "codex-router",
+        decl,
+        {"codex-pro": account},
+        router_fresh=True,
+        now=NOW,
+        tiers=QuotaTiers(),
+        model="gpt-6.2-sol",
+    )
+    assert grp_other.state == "ok"
+    assert grp_other.group is not None and grp_other.group.members[0].status == "available"
+
+    grp_spark = account_group_view(
+        "codex-router",
+        decl,
+        {"codex-pro": account},
+        router_fresh=True,
+        now=NOW,
+        tiers=QuotaTiers(),
+        model="gpt-5.3-codex-spark",
+    )
+    assert grp_spark.state == "exhausted"
+    assert grp_spark.group is not None and grp_spark.group.members[0].status == "exhausted"
+
+    # Only spark window exists -> other model evaluates unknown, never exhausted.
+    spark_only = account.model_copy(
+        update={
+            "state": "ok",
+            "windows": [
+                spark_5h.model_copy(
+                    update={"percent_used": 0.0, "remaining_pct": 100.0, "state": "ok"}
+                )
+            ],
+        }
+    )
+    empty_proj = tile_line(TileLimits(), spark_only, None, NOW, candidate_model="gpt-6.2-sol")
+    assert (empty_proj.state, empty_proj.reason) == ("unknown", "no_matching_model_window")
+    grp_empty = account_group_view(
+        "codex-router",
+        decl,
+        {"codex-pro": spark_only},
+        router_fresh=True,
+        now=NOW,
+        tiers=QuotaTiers(),
+        model="gpt-6.2-sol",
+    )
+    assert grp_empty.group is not None and grp_empty.group.members[0].status == "unread"

@@ -37,6 +37,7 @@ _MemberId = Annotated[
 ]
 _EndpointId = Annotated[str, Field(pattern=r"^ep-[0-9a-f]{12}$")]
 _NonEmptyText = Annotated[str, Field(min_length=1, max_length=128)]
+_ModelPrefix = Annotated[str, Field(min_length=1, max_length=64)]
 _Number = Annotated[StrictFloat | StrictInt, Field(allow_inf_nan=False)]
 
 
@@ -56,6 +57,7 @@ class UsageWindow(BaseModel):
     limit_value: Annotated[_Number, Field(ge=0)] | None = None
     unit: str | None = Field(default=None, max_length=24)
     note: str | None = Field(default=None, max_length=64)
+    models: Annotated[list[_ModelPrefix], Field(max_length=32)] | None = None
 
     @model_validator(mode="after")
     def has_measurement(self) -> UsageWindow:
@@ -559,6 +561,7 @@ class UsageWindowView(BaseModel):
     limit_value: float | None = None
     unit: str | None = None
     note: str | None = None
+    models: list[str] | None = None
     past_reset: bool = False
     _read_at: float | None = PrivateAttr(default=None)
     _is_fresh: bool | None = PrivateAttr(default=None)

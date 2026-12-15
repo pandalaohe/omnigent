@@ -48,6 +48,7 @@ from omnigent.server.session_choice_external import (
     ExternalAdmissionState,
     PoolAdmissionState,
 )
+from omnigent.usage.account_groups import windows_for_model
 from omnigent.usage.contract import PoolScope
 from omnigent.usage.route_holds import RouteHolds
 
@@ -1164,6 +1165,9 @@ def tile_line(
     reading: UsageAccountView | None,
     floor_off: FloorOff | None,
     now: float,
+    *,
+    candidate_model: str | None = None,
+    candidate_period: str | None = None,
 ) -> TileLine:
     """Evaluate the base quota lines unless the entire pool's evidence has aged out."""
     if reading is not None and reading.state == "disabled":
@@ -1261,7 +1265,12 @@ def tile_line(
         return replace(enriched, released=released_flag)
 
     released = floor_off is not None and floor_off_active(floor_off, reading, now)
-    window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
+    filtered_windows, source_has_windows = windows_for_model(
+        reading.windows, candidate_model, period=candidate_period
+    )
+    if source_has_windows and not filtered_windows:
+        return replace(result, reason="no_matching_model_window", released=released)
+    window = next((w for w in filtered_windows if reserve and w.id == reserve.window), None)
     if window is not None and window._read_at is not None:
         result = replace(result, read_at=window._read_at)
     window_is_stale = window is not None and window._is_fresh is False
@@ -1279,7 +1288,7 @@ def tile_line(
     )
     is_stale = (
         reading.freshness != "fresh"
-        if reading.windows
+        if filtered_windows
         else reading.balance_freshness != "fresh" or not reading.balances
     )
 
@@ -1314,7 +1323,7 @@ def tile_line(
     )
     full = [
         w
-        for w in reading.windows
+        for w in filtered_windows
         if not w.past_reset
         and w._is_fresh is not False
         and (w.resets_at is None or w.resets_at > now)
@@ -1336,7 +1345,7 @@ def tile_line(
             )
         if is_stale:
             return effective_line if effective_line is not None else result
-    elif not live_balance and (full or not reading.windows):
+    elif not live_balance and (full or not source_has_windows):
         base = effective_line if usable and effective_line is not None else result
         return replace(
             base,
@@ -1615,7 +1624,13 @@ def candidate_lines(
             )[0]
         )
     return tuple(
-        (cap, tile_line(cap, readings.get(pool), floor_off.get(pool), now)) for cap in limits
+        (
+            cap,
+            tile_line(
+                cap, readings.get(pool), floor_off.get(pool), now, candidate_model=link.model
+            ),
+        )
+        for cap in limits
     )
 
 

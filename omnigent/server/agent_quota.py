@@ -908,13 +908,31 @@ def _minutes(value: object) -> int | None:
     return int(value)
 
 
+def _codex_limit_models(limit_id: str) -> list[str] | None:
+    low = limit_id.strip().lower()
+    if low in {"", "codex", "default"}:
+        return None
+    return list(dict.fromkeys([low.replace("_", "-"), low]))
+
+
+def _claude_weekly_models(window_id: str, label: str, kind: str) -> list[str] | None:
+    if kind != "weekly_model":
+        return None
+    text = f"{window_id} {label}".lower()
+    for family in ("sonnet", "opus", "haiku"):
+        if family in text:
+            return [f"claude-{family}"]
+    return None
+
+
 def _native_windows(snapshot: dict[str, Any], product: str) -> list[UsageWindow]:
     result: list[UsageWindow] = []
     if product == "codex" and isinstance(snapshot.get("limits"), list):
         for bucket in snapshot["limits"]:
             if not isinstance(bucket, dict):
                 continue
-            limit_id = bucket.get("limit_id", "codex")
+            limit_id = str(bucket.get("limit_id") or "codex")
+            bucket_models = _codex_limit_models(limit_id)
             for index, raw in enumerate(bucket.get("windows") or []):
                 if not isinstance(raw, dict):
                     continue
@@ -936,6 +954,7 @@ def _native_windows(snapshot: dict[str, Any], product: str) -> list[UsageWindow]
                         percent_used=raw.get("used_percent"),
                         window_minutes=int(minutes),
                         resets_at=raw.get("resets_at"),
+                        models=list(bucket_models) if bucket_models is not None else None,
                     )
                 )
         return result
@@ -950,16 +969,26 @@ def _native_windows(snapshot: dict[str, Any], product: str) -> list[UsageWindow]
             raw.get(field) is None for field in ("used_value", "used_percent")
         ):
             continue
+        window_id = _safe_id(raw.get("id") or label, f"window-{index}")
+        resolved_kind = (
+            raw.get("kind")
+            if raw.get("kind") in {"session", "weekly", "weekly_model", "monthly"}
+            else "weekly"
+            if label == "w"
+            else "session"
+            if label == "5h"
+            else "other"
+        )
+        raw_models = raw.get("models") if isinstance(raw.get("models"), list) else None
+        inferred_models = (
+            _claude_weekly_models(window_id, label, str(resolved_kind))
+            if product == "claude" and raw_models is None
+            else raw_models
+        )
         result.append(
             UsageWindow(
-                id=_safe_id(raw.get("id") or label, f"window-{index}"),
-                kind=raw.get("kind")
-                if raw.get("kind") in {"session", "weekly", "weekly_model", "monthly"}
-                else "weekly"
-                if label == "w"
-                else "session"
-                if label == "5h"
-                else "other",
+                id=window_id,
+                kind=resolved_kind,
                 label=raw.get("aria_label") or label,
                 percent_used=raw.get("used_percent"),
                 window_minutes=minutes,
@@ -967,6 +996,7 @@ def _native_windows(snapshot: dict[str, Any], product: str) -> list[UsageWindow]
                 used_value=raw.get("used_value"),
                 limit_value=raw.get("limit_value"),
                 unit=raw.get("unit"),
+                models=inferred_models,
             )
         )
     return result
@@ -3697,6 +3727,7 @@ class AgentQuotaService:
         allow_native_fallback: bool = True,
         account_scopes: Mapping[str, PoolScope | None] | None = None,
         visible_account_ids: set[str] | None = None,
+        model: str | None = None,
     ) -> tuple[dict[str, UsageAccountView], dict[str, list[str]]]:
         from omnigent.models.model_reference import canonical_pool, canonical_pool_values
 
@@ -3844,6 +3875,7 @@ class AgentQuotaService:
                 read_at=group_read_at,
                 source=group_sec.get("source") or record.get("source"),
                 declared_by="router",
+                model=model,
             )
             combined.plan = base_leaf.plan
             combined.band = base_leaf.band
@@ -4134,6 +4166,7 @@ class AgentQuotaService:
             allow_native_fallback=allow_native,
             account_scopes=account_scopes,
             visible_account_ids=visible_account_ids,
+            model=target.model,
         )
         for aid, view in all_views.items():
             view.member_of = list(member_of_override.get(aid, ()))
