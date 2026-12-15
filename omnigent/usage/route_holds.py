@@ -149,6 +149,10 @@ class RouteHolds:
         with self._lock:
             return self._holds.get(owner, {}).get(route)
 
+    def active_for(self, owner: str, now: float) -> tuple[RouteHold, ...]:
+        with self._lock:
+            return tuple(hold for hold in self._holds.get(owner, {}).values() if hold.active(now))
+
     def has_routes(self, owner: str) -> bool:
         with self._lock:
             return bool(self._holds.get(owner))

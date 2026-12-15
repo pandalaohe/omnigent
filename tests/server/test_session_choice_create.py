@@ -8016,3 +8016,127 @@ def test_pool_admission_blocks_match_policy_pool_product_model_and_resolved_read
         assert skipped.why == "pool_unavailable"
         assert skipped_pool == "krill"
         assert skipped.clears_at == pytest.approx(now + 600)
+
+
+@pytest.mark.asyncio
+async def test_create_200_and_409_include_all_candidate_pool_state_and_skipped_lines(choice_env):
+    from omnigent.usage.contract import UsageReport
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    ag_one = await create_test_agent(
+        env.client,
+        name="p-one",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    ag_two = await create_test_agent(
+        env.client,
+        name="p-two",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+        include_llm=False,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "claude",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 95.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work", "ifFull": "ask"}],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [{"links": [{"agent": ag_one["id"], "meter": "codex"}]}],
+                    [{"links": [{"agent": ag_two["id"], "meter": "claude"}]}],
+                ]
+            }
+        },
+        "limitRules": [
+            {
+                "id": "r-cx",
+                "agent": ag_one["id"],
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 10},
+            },
+            {
+                "id": "r-cl",
+                "agent": ag_two["id"],
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 10},
+            },
+        ],
+    }
+    env.prefs.replace_session_choice(owner, settings, env.prefs.session_choice(owner)["revision"])
+    res_ok = await create(env, require_work_type=True, title="ok-child")
+    assert res_ok.status_code == 201, res_ok.text
+    pool_state = res_ok.json()["session_choice"]["pool_state"]
+    assert {entry["pool"] for entry in pool_state} == {"codex", "claude"}
+
+    # Now put codex into stop line -> 409 carries all candidate pool_state + skipped[].lines.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now + 1,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 95.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now + 1,
+    )
+    res_409 = await create(env, require_work_type=True, title="blocked-child")
+    assert res_409.status_code == 409, res_409.text
+    detail = res_409.json()["detail"]
+    assert {entry["pool"] for entry in detail["pool_state"]} == {"codex", "claude"}
+    assert all(entry["admission"] == "stop" for entry in detail["pool_state"])
+    assert all(
+        "lines" in skipped_item and skipped_item["lines"] for skipped_item in detail["skipped"]
+    )

@@ -1212,7 +1212,10 @@ class SysSessionCreateTool(Tool):
             "sys_session_get_history / sys_session_get_info or drive it "
             "with sys_session_send for children or sys_session_message for independent sessions."
             " May be refused by session restrictions; "
-            "report the need to your parent in your final output."
+            "report the need to your parent in your final output. "
+            "Before creating your first child on a host, call "
+            "sys_session_choice_read(target_host=<host>, summary_only=true) once to see "
+            "candidate pool state; normal creates run in one round and attach pool_state."
         )
 
     def get_schema(self) -> dict[str, Any]:

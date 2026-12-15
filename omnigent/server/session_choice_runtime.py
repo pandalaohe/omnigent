@@ -7,9 +7,9 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC
 from typing import Any, Literal
 
@@ -55,6 +55,7 @@ from omnigent.server.session_choice import (
     _paused_skip_v2,
     _pool_limits_for,
     active_on,
+    build_pool_state_summary,
     candidate_lines,
     canonical_provider_route,
     check_candidate_limits,
@@ -782,7 +783,11 @@ def relay_pool_label(
 
 
 def choice_labels(
-    choice: Choice, pool_route: str, pool_label: str | None = None
+    choice: Choice,
+    pool_route: str,
+    pool_label: str | None = None,
+    *,
+    pool_state: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     payload = {**choice.payload(), "poolRoute": pool_route}
     if choice.raw_pool is not None and choice.raw_pool != choice.pool:
@@ -790,6 +795,8 @@ def choice_labels(
     # Display only: the relay's live route, never the selector's pool.
     if pool_label is not None:
         payload["poolLabel"] = pool_label
+    if pool_state:
+        payload["pool_state"] = [dict(item) for item in pool_state]
     return _payload_labels(payload)
 
 
@@ -2316,6 +2323,7 @@ class CreateChoice:
     inherit_default_effort: bool = False
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
     pool_label: str | None = None
+    pool_state: list[dict[str, Any]] = field(default_factory=list)
 
     async def default_effort(
         self, app: Any, project_config: dict | None, harness: str | None, model: str | None
@@ -2387,7 +2395,15 @@ class CreateChoice:
             if agent_key_for_harness(canonicalize_harness(harness) or harness) == "codex"
             else None
         )
-        return {**choice_labels(self.choice, self.pool_route, label), SLOT_LABEL: marker}
+        return {
+            **choice_labels(
+                self.choice,
+                self.pool_route,
+                label,
+                pool_state=self.pool_state,
+            ),
+            SLOT_LABEL: marker,
+        }
 
 
 def _first_named_chain_link(
@@ -3056,6 +3072,29 @@ async def admit_create(
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
         request = await authorize_agents(app, request)
 
+        def _pool_state_payload() -> list[dict[str, Any]]:
+            summary_work = None if named else selected_work_type
+            cooldowns_map = state.cooldowns_for(
+                owner, now, host=host, groups=request.provider_groups
+            )
+            return [
+                entry.payload()
+                for entry in build_pool_state_summary(
+                    settings,
+                    request,
+                    readings,
+                    running,
+                    floors,
+                    cooldowns_map,
+                    now=now,
+                    work_type=summary_work,
+                    drain_locks={} if named else snapshot.locks,
+                    settings_revision=revision,
+                    pool_admissions=state.pool_admission.active(owner, now, host=host),
+                    route_holds=state.route_holds.active_for(owner, now),
+                )
+            ]
+
         if named:
             request = replace(request, preview=True)
         elif body.model_override is not None:
@@ -3324,6 +3363,7 @@ async def admit_create(
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
+                        "pool_state": _pool_state_payload(),
                     },
                 )
             warnings = tuple(
@@ -3364,6 +3404,22 @@ async def admit_create(
                         pool_override=item.pool,
                         raw_pool_override=item.raw_pool,
                     ),
+                    "lines": [
+                        asdict(line)
+                        for _, line in (
+                            item.lines
+                            or candidate_lines(
+                                settings,
+                                item.link,
+                                request,
+                                readings,
+                                floors,
+                                now,
+                                pool_override=item.pool,
+                                raw_pool_override=item.raw_pool,
+                            )
+                        )
+                    ],
                 }
                 for item in choice.skipped
             ]
@@ -3376,6 +3432,7 @@ async def admit_create(
                     "code": "session_choice_ask",
                     **payload,
                     "savedRevision": revision,
+                    "pool_state": _pool_state_payload(),
                     **({"eligible_work_types": eligible_work_types} if require_work_type else {}),
                     **({"paused": True} if all_paused_ask else {}),
                 },
@@ -3513,6 +3570,7 @@ async def admit_create(
                 if body.host_type != "managed" and inherited_snapshot is None
                 else None
             ),
+            pool_state=_pool_state_payload(),
         )
 
 

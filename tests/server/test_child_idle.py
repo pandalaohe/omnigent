@@ -2351,3 +2351,94 @@ async def test_post_idle_checkin_defers_when_post_render_recheck_raises(
         assert f"{FOLLOWUP_PREFIX}{item.id}" not in store.get_conversation(parent.id).labels
     finally:
         pending_elicitations.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_child_idle_checkin_includes_pools_summary_line(
+    harness: _Harness, db_uri: str
+) -> None:
+    from omnigent.server.agent_quota import AgentQuotaService
+    from omnigent.server.session_choice import (
+        PoolStateEntry,
+        format_pools_line,
+    )
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+    from omnigent.usage.contract import UsageReport
+
+    entry = PoolStateEntry(
+        host="h1",
+        pool="codex",
+        admission="admitted",
+        remaining_pct=68.0,
+        window="7d",
+        freshness="fresh",
+        read_at=1000.0,
+        age_s=120.0,
+        source="router_group",
+        group={
+            "id": "codex-router",
+            "pick": "official",
+            "pick_source": "router",
+            "usable": 1,
+            "total": 2,
+            "next_available_at": None,
+        },
+    )
+    line = format_pools_line("TMB", [entry], stale_children=["impl-1"])
+    assert line.startswith("Pools (TMB): ")
+    assert "codex=admitted 68% 7d" in line
+    assert "[official 1/2, 2m]" in line
+    assert "stale_rev=[impl-1]" in line
+
+    # Exercise end-to-end ChildIdleSweeper._flush check-in appending Pools (<host>): ...
+    now = float(harness.now)
+    host_id = "1" * 32
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(host_id, "h1", "local")
+    quota = AgentQuotaService(
+        harness.store,
+        None,
+        harness.prefs,
+        None,
+        host_store,
+        UsageSnapshotStore(db_uri),
+    )
+    quota.report_account(
+        "local",
+        "codex",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 32.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    harness.sweeper._app.state.host_store = host_store
+    harness.sweeper._app.state.agent_quota_service = quota
+    harness.sweeper._app.state.conversation_store = harness.store
+    harness.settings(
+        idleThresholdSeconds=60, minGapSeconds=0, mergeWindowSeconds=0, repeatSeconds=0
+    )
+    parent = harness.store.create_conversation(
+        title="mother-pools", host_id=host_id, workspace="/opt/work/project"
+    )
+    harness.owned.add(parent.id)
+    harness.child(title="worker-1", parent=parent)
+    await harness.sweeper._tick()
+    harness.now += 120
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert "Pools (h1):" in harness.calls[0][1]
+    assert "codex=admitted 68% 7d" in harness.calls[0][1]

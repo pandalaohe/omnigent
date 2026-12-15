@@ -1869,3 +1869,94 @@ async def test_cxrouter_v1_notice_respects_reserve_exempt_and_control_model_map(
     )
     assert notice_mapped.status_code == 200, notice_mapped.text
     assert notice_mapped.json()["pool"] == "codex-pro"
+
+
+@pytest.mark.asyncio
+async def test_summary_only_preflight_schema_configured_and_unconfigured_advisory(preview_env):
+    from omnigent.runner.tool_dispatch import _execute_session_choice_tool
+    from omnigent.tools.builtins.session_choice import SysSessionChoiceReadTool
+
+    env = preview_env
+    tool = SysSessionChoiceReadTool()
+    assert "summary_only" in tool.properties
+    assert "summary_only" in tool.tool_description
+
+    # Unconfigured host still yields advisory native + passive hold entries when summary_only=True.
+    now = time.time()
+    env.app.state.agent_quota_service.note_reading(
+        OWNER,
+        HOST,
+        "codex",
+        {
+            "captured_at": now,
+            "limits": [
+                {
+                    "limit_id": "codex",
+                    "windows": [
+                        {
+                            "kind": "secondary",
+                            "used_percent": 30.0,
+                            "window_duration_mins": 10080,
+                            "resets_at": now + 86400,
+                        }
+                    ],
+                }
+            ],
+        },
+        now=now,
+    )
+    unconf = await env.client.get(URL, params={"target_host": HOST, "summary_only": "true"})
+    assert unconf.status_code == 200, unconf.text
+    data = unconf.json()
+    assert data["reason"] == "session_choice_disabled"
+    assert "hosts" not in data
+    assert "presets" not in data
+    codex_row = next(e for e in data["poolState"] if e["pool"] == "codex")
+    assert codex_row["source"] == "native"
+    assert codex_row["freshness"] == "fresh"
+    assert codex_row["remaining_pct"] == pytest.approx(70.0)
+
+    # Configured two models with different per-model rules never coalesce.
+    prefs = env.app.state.user_preferences_store
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "links": [
+                                {"agent": env.agent, "model": "model-x"},
+                                {"agent": env.agent, "model": "model-y"},
+                            ]
+                        }
+                    ]
+                ]
+            }
+        },
+        "limitRules": [
+            {
+                "id": "mx",
+                "agent": env.agent,
+                "model": "model-x",
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 10},
+            },
+            {
+                "id": "my",
+                "agent": env.agent,
+                "model": "model-y",
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 25},
+            },
+        ],
+    }
+    prefs.replace_session_choice(OWNER, settings, prefs.session_choice(OWNER)["revision"])
+    raw_tool_out = await _execute_session_choice_tool(
+        "sys_session_choice_read",
+        json.dumps({"target_host": HOST, "summary_only": True}),
+        server_client=env.client,
+    )
+    conf_data = json.loads(raw_tool_out)
+    assert len(conf_data["poolState"]) == 2
+    assert {e["stop_line_pct"] for e in conf_data["poolState"]} == {10.0, 25.0}

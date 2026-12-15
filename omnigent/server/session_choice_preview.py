@@ -626,6 +626,7 @@ async def scoped_choice_diagnostics(
     profile: str | None = None,
     caller_id: str | None = None,
     enforce_host_owner: bool = False,
+    summary_only: bool = False,
 ) -> dict[str, Any]:
     """Return read-only admission diagnostics scoped to *target_host* / *project* / *profile*."""
     from omnigent.calling_defaults import default_agent_for_host_or_legacy
@@ -684,6 +685,20 @@ async def scoped_choice_diagnostics(
         "off" if override == "off" else ({"pin": pin} if pin is not None else None)
     )
     if host_id is None:
+        if summary_only:
+            return {
+                "mode": "scoped",
+                "revision": saved.revision,
+                "savedRevision": saved.revision,
+                "enabled": settings.enabled,
+                "policyActive": False,
+                "available": False,
+                "reason": "target_host_required",
+                "targetHost": None,
+                "requestedProfile": profile,
+                "poolState": [],
+                "poolAdmission": [],
+            }
         return {
             "mode": "scoped",
             "revision": saved.revision,
@@ -889,6 +904,48 @@ async def scoped_choice_diagnostics(
         if project_obj is not None
         else None
     )
+    from omnigent.server.session_choice import build_pool_state_summary
+
+    summary_entries = build_pool_state_summary(
+        settings,
+        choice_request,
+        readings,
+        running,
+        floors,
+        cooldowns,
+        now=now,
+        work_type=matched_wt.id if (profile is not None and matched_wt is not None) else None,
+        drain_locks=locks,
+        settings_revision=saved.revision,
+        pool_admissions=state.pool_admission.active(owner, now, host=host_id)
+        if state is not None
+        else (),
+        route_holds=state.route_holds.active_for(owner, now) if state is not None else (),
+    )
+    pool_state = [entry.payload() for entry in summary_entries]
+    host_info = {
+        "id": host_id,
+        "name": getattr(host_row, "name", None) or host_id,
+        "online": host_live,
+        "status": getattr(host_row, "status", None),
+    }
+    pool_admission_payload = (
+        state.pool_admission.payload(owner, now, host=host_id) if state else []
+    )
+    if summary_only:
+        return {
+            "mode": "scoped",
+            "revision": saved.revision,
+            "savedRevision": saved.revision,
+            "enabled": settings.enabled,
+            "policyActive": active_on(settings, host_id),
+            "available": available,
+            "reason": reason,
+            "targetHost": host_info,
+            "requestedProfile": profile,
+            "poolState": pool_state,
+            "poolAdmission": pool_admission_payload,
+        }
     return {
         "mode": "scoped",
         "revision": saved.revision,
@@ -897,12 +954,7 @@ async def scoped_choice_diagnostics(
         "policyActive": active_on(settings, host_id),
         "available": available,
         "reason": reason,
-        "targetHost": {
-            "id": host_id,
-            "name": getattr(host_row, "name", None) or host_id,
-            "online": host_live,
-            "status": getattr(host_row, "status", None),
-        },
+        "targetHost": host_info,
         "project": project_view,
         "requestedProfile": profile,
         "profileMatched": profile_matched,
@@ -914,7 +966,8 @@ async def scoped_choice_diagnostics(
         "pausedAgents": paused_agents,
         "exclusions": exclusions,
         "cooldowns": cooldowns,
-        "poolAdmission": state.pool_admission.payload(owner, now, host=host_id) if state else [],
+        "poolAdmission": pool_admission_payload,
+        "poolState": pool_state,
         "floors": floors_view,
         "runtime": stored.get("runtime"),
         "capabilities": capabilities,

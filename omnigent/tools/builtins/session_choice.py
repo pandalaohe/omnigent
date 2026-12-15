@@ -69,7 +69,9 @@ class SysSessionChoiceReadTool(_ChoiceTool):
         "explicit single-scope and multi-member Agent/Host/Model limit rules, legacy pool limits, "
         "ability order, supported document capabilities, active drain locks, pool cooldowns, "
         "and fresh pool admission observations. "
-        "Pass target_host, project, or profile for scoped target diagnostics."
+        "Pass target_host, project, or profile for scoped target diagnostics. "
+        "Before creating the first child on a host, call with target_host=<host> and "
+        "summary_only=true once for a compact candidate pool snapshot."
     )
     properties = {
         "target_host": {
@@ -86,6 +88,13 @@ class SysSessionChoiceReadTool(_ChoiceTool):
             "type": "string",
             "minLength": 1,
             "description": "Optional work_type profile id or alias to inspect.",
+        },
+        "summary_only": {
+            "type": "boolean",
+            "description": (
+                "When true (used with target_host), return a compact poolState and "
+                "poolAdmission summary without full policy tier definitions."
+            ),
         },
     }
 

@@ -446,7 +446,7 @@ _KNOWN_CHOICE_409_CODES = frozenset(
 _F1_LEGACY_PASSTHROUGH_CHOICE_409_CODES = frozenset(
     {"agent_stopped", "agent_reserved", "agent_excluded"}
 )
-_CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile"})
+_CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile", "summary_only"})
 
 
 def _optional_receipt_fields(data: Mapping[str, object]) -> dict[str, object]:
@@ -10037,6 +10037,11 @@ async def _execute_session_choice_tool(
                         if not isinstance(value, str) or not value.strip():
                             raise ValueError(f"{key} must be a non-empty string")
                         query[key] = value.strip()
+                if "summary_only" in args:
+                    summary_only = args["summary_only"]
+                    if not isinstance(summary_only, bool):
+                        raise ValueError("summary_only must be a boolean")
+                    query["summary_only"] = "true" if summary_only else "false"
                 if not query:
                     response = await server_client.get(url, timeout=60.0)
                 else:
