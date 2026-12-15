@@ -394,6 +394,10 @@ NOT_SESSION_SCOPED: frozenset[str] = frozenset(
         "task_board_attention",
         "task_board_attention_events",
         "task_board_follows",
+        "task_board_asks",
+        "task_board_ask_links",
+        "task_board_acceptance_offers",
+        "task_board_organizer_queue",
         "attention_reminders",
         "attention_deliveries",
     }

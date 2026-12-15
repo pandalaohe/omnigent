@@ -651,3 +651,68 @@ class ProjectAttentionSettings(_Settings):
     max_nudges: int = Field(default=2, ge=0, le=100)
     close_gate: Literal["off", "remind", "block"] = "remind"
     done_unticked_nudge: bool = True
+
+
+DEFAULT_ORGANIZER_PROMPT = (
+    "Group newly changed or unlinked tasks into concise user Asks inside this project, "
+    "suggest tentative matches with a brief reason, and write one or two factual sentences "
+    "summarizing what changed since the last digest. Rely only on provided task fields and "
+    "session states; never invent progress or completion claims."
+)
+
+DEFAULT_ORGANIZER_INJECTIONS = (
+    "Input includes: project metadata, open/recently-changed Asks, unlinked candidate items, "
+    "and active/recent delivery notes. Return structured suggestions and factual Ask/project "
+    "summaries."
+)
+
+OrganizerCadence = Literal["daily", "6h", "2h", "manual", "off"]
+OrganizerProjectCadence = Literal["inherit", "daily", "6h", "2h", "manual", "off"]
+
+
+class TaskBoardOrganizerSettings(BaseModel):
+    """Per-user Organizer schedule, auto-accept window, and model/prompt preferences."""
+
+    # Tolerate keys written by newer builds so rollbacks keep preference reads intact.
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Literal["builtin", "custom"] = "builtin"
+    agent_id: str = Field(default="", max_length=128)
+    connection: str = Field(default="server-llm", max_length=48)
+    model_row: str = Field(default="", max_length=200)
+    model: str = Field(default="", max_length=200)
+    cadence: OrganizerCadence = "daily"
+    project_cadences: dict[str, OrganizerProjectCadence] = Field(default_factory=dict)
+    auto_accept_days: Literal[0, 3, 7] = 3
+    backfill_days: Literal[0, 7, 30] = 7
+    prompt: str = Field(default="", max_length=4000)
+    injections: str = Field(default="", max_length=4000)
+    timeout_seconds: int = Field(default=60, ge=10, le=300)
+
+    @field_validator("project_cadences")
+    @classmethod
+    def validate_project_cadences(
+        cls, value: dict[str, OrganizerProjectCadence]
+    ) -> dict[str, OrganizerProjectCadence]:
+        if len(value) > 200:
+            raise ValueError("project_cadences supports at most 200 project entries")
+        cleaned: dict[str, OrganizerProjectCadence] = {}
+        for key, cadence in value.items():
+            if not isinstance(key, str) or not 1 <= len(key) <= 72 or not key.strip():
+                raise ValueError("project_cadences keys must be 1..72 non-blank characters")
+            cleaned[key] = cadence
+        return cleaned
+
+
+def parse_organizer_settings(value: Any) -> TaskBoardOrganizerSettings:
+    """Parse stored organizer preferences leniently with safe defaults."""
+    return TaskBoardOrganizerSettings.model_validate(value if isinstance(value, dict) else {})
+
+
+def read_user_organizer_settings(
+    user_preferences_store: Any | None, owner: str
+) -> TaskBoardOrganizerSettings:
+    """Load the owner's organizer settings from ``user_preferences_store``."""
+    envelope = user_preferences_store.get(owner) if user_preferences_store is not None else None
+    raw = (envelope or {}).get("settings", {}).get("task_board_organizer", {})
+    return parse_organizer_settings(raw)

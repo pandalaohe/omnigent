@@ -35,6 +35,7 @@ from omnigent.server.task_board.models import (
     utc_timestamp,
 )
 from omnigent.server.task_board.overview import read_task_board_overview
+from omnigent.server.task_board.settings import read_user_organizer_settings
 from omnigent.server.task_board.tree import read_task_board_tree
 from omnigent.stores.task_board_store import (
     SEARCH_TEXT_LIMIT,
@@ -169,9 +170,32 @@ def create_task_board_router(
             report = parse_report(
                 bytes(body), request.headers.get("content-type", ""), store.limits
             )
+            auto_accept_days = 3
+            display = (report.group or {}).get("omnigent.ai:sourceDisplay") or {}
+            snapshot_op = (display.get("snapshot") or {}).get("operation")
+            needs_auto_accept = (
+                snapshot_op == "publish"
+                or (
+                    isinstance(report.group, dict)
+                    and report.group.get("omnigent.ai:shadow") is False
+                )
+                or any("omnigent.ai:acceptance" in task for task in report.tasks)
+            )
+            if needs_auto_accept:
+                organizer_settings = await asyncio.to_thread(
+                    read_user_organizer_settings,
+                    getattr(request.app.state, "user_preferences_store", None),
+                    owner,
+                )
+                auto_accept_days = organizer_settings.auto_accept_days
             before_write_ts = datetime.now(UTC).timestamp()
             outcome = await asyncio.to_thread(
-                store.write, owner, source_id, report, project_owner=project_owner
+                store.write,
+                owner,
+                source_id,
+                report,
+                project_owner=project_owner,
+                auto_accept_days=auto_accept_days,
             )
         except ReportError as error:
             if error.status in {413, 422}:
@@ -751,6 +775,9 @@ def create_task_board_router(
                 headers={"Cache-Control": "no-store"},
             )
 
+    from omnigent.server.routes.task_attention import add_task_digest_routes
+
+    add_task_digest_routes(router, store, auth_provider)
     if native_attention:
         from omnigent.server.routes.task_attention import add_task_attention_routes
         from omnigent.stores.task_board_attention_store import AttentionStore

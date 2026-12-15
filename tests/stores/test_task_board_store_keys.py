@@ -1321,9 +1321,9 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
             f"work grew with data: {small_counts} -> {large_counts}"
         )
         # One close moves the scope, close-hour and project counter rows (read + write each),
-        # reads the item's stored file rows once, and clears any stale board mark on the changed
-        # reported ref via PK lookup.
-        assert large_counts["delta_write"] <= 19
+        # reads the item's stored file rows once, clears any stale board mark on the changed
+        # reported ref via PK lookup, and runs 1 batched Ask-link check + 1 organizer queue upsert.
+        assert large_counts["delta_write"] <= 21
         assert large_counts["read_counts"] == 1
         assert large_counts["read_scope_counts"] == 1
 

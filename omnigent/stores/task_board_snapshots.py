@@ -281,6 +281,11 @@ def apply_snapshot(
             if state.get("phase") == "staging" and isinstance(state.get("_follow_pending"), dict)
             else None
         )
+        prior_digest_pending = (
+            state.get("_digest_pending")
+            if state.get("phase") == "staging" and isinstance(state.get("_digest_pending"), dict)
+            else None
+        )
         state = {
             "phase": "staging",
             "id": header["id"],
@@ -295,6 +300,8 @@ def apply_snapshot(
             state["shadow"] = True
         if prior_follow_pending is not None:
             state["_follow_pending"] = prior_follow_pending
+        if prior_digest_pending is not None:
+            state["_digest_pending"] = prior_digest_pending
         receipts = {}
         outcome = SnapshotOutcome()
     else:

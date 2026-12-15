@@ -248,12 +248,24 @@ async def execute_task_tool(
         elif action == "close":
             uid = native_uid_from_ref(str(args["ref"]))
             payload = {"disposition": args["disposition"]}
-            if "reason" in args:
-                payload["reason"] = args["reason"]
+            for key in ("reason", "offer_acceptance", "delivery_summary", "delivery_ref"):
+                if key in args:
+                    payload[key] = args[key]
             resp = await server_client.post(
                 "/v1/me/tasks/native/close",
                 params={"uid": uid},
                 json=payload,
+                headers=headers,
+                timeout=_TIMEOUT_S,
+            )
+        elif action == "offer":
+            offer_payload: dict[str, Any] = {}
+            for key in ("ask_id", "ref", "delivery_summary", "delivery_ref"):
+                if key in args and args[key] is not None:
+                    offer_payload[key] = args[key]
+            resp = await server_client.post(
+                "/v1/me/tasks/offers",
+                json=offer_payload,
                 headers=headers,
                 timeout=_TIMEOUT_S,
             )

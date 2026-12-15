@@ -135,6 +135,10 @@ def _check_native_fields(arguments: Mapping[str, object], *, allow_null: bool) -
                 _require_nonblank_str(group["name"], "group.name", 64)
     if "owner" in arguments:
         _check_owner(arguments["owner"], allow_null=allow_null)
+    if "ask_id" in arguments:
+        ask_id = arguments["ask_id"]
+        if not (ask_id is None and allow_null):
+            _require_nonblank_str(ask_id, "ask_id", 128)
 
 
 def validate_task_arguments(arguments: Mapping[str, object]) -> str:
@@ -153,6 +157,7 @@ def validate_task_arguments(arguments: Mapping[str, object]) -> str:
             "series",
             "group",
             "owner",
+            "ask_id",
         },
         "get": {"ref", "source"},
         "list": {"project", "source", "state", "label", "owner", "text", "limit"},
@@ -170,13 +175,24 @@ def validate_task_arguments(arguments: Mapping[str, object]) -> str:
             "group",
             "owner",
             "expected_sequence",
+            "ask_id",
         },
         "comment": {"ref", "text"},
-        "close": {"ref", "disposition", "reason"},
+        "close": {
+            "ref",
+            "disposition",
+            "reason",
+            "offer_acceptance",
+            "delivery_summary",
+            "delivery_ref",
+        },
+        "offer": {"ask_id", "ref", "delivery_summary", "delivery_ref"},
         "reopen": {"ref"},
     }
     if not isinstance(action, str) or action not in allowed:
-        raise ValueError("action must be create, get, list, update, comment, close or reopen")
+        raise ValueError(
+            "action must be create, get, list, update, comment, close, offer or reopen"
+        )
     unexpected = set(arguments) - {"action"} - allowed[action]
     if unexpected:
         raise ValueError(f"Unexpected arguments for {action}: {', '.join(sorted(unexpected))}")
@@ -236,6 +252,33 @@ def validate_task_arguments(arguments: Mapping[str, object]) -> str:
             raise ValueError("close requires disposition: done, cancelled or duplicate")
         if "reason" in arguments:
             _check_optional_str(arguments["reason"], "reason", 2000, allow_null=False)
+        if "offer_acceptance" in arguments:
+            offer_flag = arguments["offer_acceptance"]
+            if type(offer_flag) is not bool:
+                raise ValueError("offer_acceptance must be a boolean")
+            if offer_flag and arguments.get("disposition") != "done":
+                raise ValueError("offer_acceptance requires disposition: done")
+        if "delivery_summary" in arguments:
+            _check_optional_str(
+                arguments["delivery_summary"], "delivery_summary", 500, allow_null=True
+            )
+        if "delivery_ref" in arguments:
+            _check_optional_str(arguments["delivery_ref"], "delivery_ref", 255, allow_null=True)
+    elif action == "offer":
+        if "ask_id" not in arguments and "ref" not in arguments:
+            raise ValueError("offer requires ask_id or ref")
+        if "ask_id" in arguments:
+            _require_nonblank_str(arguments["ask_id"], "ask_id", 128)
+        if "ref" in arguments:
+            parsed = _check_ref(arguments["ref"])
+            if isinstance(parsed, SessionRef):
+                raise ValueError("offer requires a task ref, not a session ref")
+        if "delivery_summary" in arguments:
+            _check_optional_str(
+                arguments["delivery_summary"], "delivery_summary", 500, allow_null=True
+            )
+        if "delivery_ref" in arguments:
+            _check_optional_str(arguments["delivery_ref"], "delivery_ref", 255, allow_null=True)
     elif action == "reopen":
         if "ref" not in arguments or not isinstance(arguments["ref"], str):
             raise ValueError("reopen requires ref")
@@ -387,8 +430,9 @@ class SysTaskTool(Tool):
     @classmethod
     def description(cls) -> str:
         return (
-            "Create, get, list, update, comment, close, or reopen task-board items. "
-            "list reads native and external items; write actions target native tasks only."
+            "Create, get, list, update, comment, close, offer acceptance, or reopen task-board "
+            "items. list reads native and external items; write actions target native tasks and "
+            "acceptance offers."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -409,6 +453,7 @@ class SysTaskTool(Tool):
                                 "update",
                                 "comment",
                                 "close",
+                                "offer",
                                 "reopen",
                             ],
                         },
@@ -469,6 +514,10 @@ class SysTaskTool(Tool):
                             "enum": ["done", "cancelled", "duplicate"],
                         },
                         "reason": {"type": "string", "maxLength": 2000},
+                        "ask_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+                        "offer_acceptance": {"type": "boolean"},
+                        "delivery_summary": {"type": ["string", "null"], "maxLength": 500},
+                        "delivery_ref": {"type": ["string", "null"], "maxLength": 255},
                         "source": {"type": "string", "maxLength": 64},
                         "state": {"type": "string", "enum": ["open", "closed", "all"]},
                         "label": {"type": "string", "minLength": 1, "maxLength": 128},
