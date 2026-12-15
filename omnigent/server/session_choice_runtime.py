@@ -911,9 +911,12 @@ def _reported_route(app: Any, owner: str, route: str) -> bool:
 def _hydrate_route_holds(
     app: Any, state: ChoiceState, owner: str, now: float, *, prune=True
 ) -> None:
+    store = _route_snapshot_store(app)
+    if store is None:
+        return
     state.route_holds.hydrate(
         owner,
-        _route_snapshot_store(app),
+        store,
         now,
         prune=prune,
         visible=lambda route: _reported_route(app, owner, route),

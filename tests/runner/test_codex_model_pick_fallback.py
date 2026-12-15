@@ -27,6 +27,7 @@ from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 from tests.runner.conftest import (
     REAL_CODEX_LAUNCH_CATALOG,
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
@@ -117,6 +118,7 @@ async def codex_launch_harness(
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     # Catalog fingerprints also include Codex's source config and credential files.
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    (tmp_path / "workspace").mkdir()
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://runner.test")
     monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
@@ -184,8 +186,12 @@ async def codex_launch_harness(
             if set(body) == {"external_session_id"}:
                 # A fork records the Codex thread it minted.
                 return httpx.Response(200, json={})
-            if set(body) == {"labels"} and set(body["labels"]) == {"omnigent.launched_model"}:
-                # Recording the concrete launched model never mutates model_override.
+            if (
+                set(body) == {"labels"}
+                and body["labels"]
+                and set(body["labels"]) <= {"omnigent.launched_model", LAUNCHED_ENDPOINT_LABEL}
+            ):
+                # Recording the launched model or endpoint never mutates model_override.
                 snapshot.setdefault("labels", {}).update(body["labels"])
                 return httpx.Response(200, json={})
         assert request.method == "POST", "fallback must never unconditionally PATCH the pick"
@@ -390,7 +396,11 @@ async def test_profile_launch_validates_the_pick_against_its_workspace_listing(
         harness.workspace_models.side_effect = live_listing
     else:
         harness.workspace_models.return_value = live_listing
-    cached_state = None if cached_listing is None else SimpleNamespace(codex_models=cached_listing)
+    cached_state = (
+        None
+        if cached_listing is None
+        else SimpleNamespace(codex_models=cached_listing, agent=lambda _name: None)
+    )
     monkeypatch.setattr(
         "omnigent.onboarding.ucode_state.read_ucode_state", lambda _host: cached_state
     )

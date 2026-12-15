@@ -1372,6 +1372,46 @@ async def test_antigravity_progress_does_not_spend_the_parent_wake(
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
 
+def test_unregister_subagent_work_resets_terminal_identity_unless_drained() -> None:
+    from omnigent.entities.subagent_terminal import TerminalEnvelope
+
+    parent_id, child_id = "parent_unreg", "child_unreg"
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    terminal = TerminalEnvelope.from_data(
+        child_id, parent_id=parent_id, status="completed", data={"response_id": "agy-route:1"}
+    )
+    try:
+        subagent_work.register_subagent_work(
+            parent_session_id=parent_id,
+            child_session_id=child_id,
+            agent="antigravity",
+            title="worker",
+        )
+        first = subagent_work.mark_subagent_work_terminal(
+            child_id, status="completed", output="DONE", terminal=terminal
+        )
+        assert first.delivered_now is True
+        subagent_work.unregister_subagent_work(child_id)
+
+        subagent_work.register_subagent_work(
+            parent_session_id=parent_id,
+            child_session_id=child_id,
+            agent="antigravity",
+            title="worker",
+        )
+        second = subagent_work.mark_subagent_work_terminal(
+            child_id, status="completed", output="DONE", terminal=terminal
+        )
+        assert second.delivered_now is True
+        subagent_work.unregister_subagent_work(child_id, remember_drained_delivery=True)
+
+        assert terminal.identity_key in subagent_work._seen_subagent_terminal_ids[child_id]
+    finally:
+        subagent_work.unregister_subagent_work_for_session(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
 @pytest.mark.asyncio
 async def test_antigravity_failed_output_reaches_parent() -> None:
     """The existing runner event route preserves a native failure's quota reason."""

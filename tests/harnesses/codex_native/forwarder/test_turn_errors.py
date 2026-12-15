@@ -485,6 +485,7 @@ async def test_handle_event_surfaces_non_retrying_error_notification(tmp_path: P
                     "status": "failed",
                     "response_id": "codex_turn_123",
                     "output": "You've hit your usage limit.",
+                    "failure_context": {"provider_error_type": "usageLimitExceeded"},
                 },
             },
         )
@@ -2123,6 +2124,7 @@ async def test_system_error_after_a_reported_error_is_not_repeated(tmp_path: Pat
                 "response_id": "codex_turn_1",
                 "output": "You've hit your usage limit.",
                 "native_turn_generation": 1,
+                "failure_context": {"provider_error_type": "usageLimitExceeded"},
             }
         ),
     ]
