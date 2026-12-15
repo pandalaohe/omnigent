@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { StatusEntries, StatusEntry } from "./SystemStatusEntries";
 import type { SystemHostStatusEntry } from "@/hooks/useSystemStatus";
@@ -42,13 +42,19 @@ function report(writer: string, running: number): SystemHostStatusEntry {
 }
 
 it("features the first writer by name, keeps health separate and omits unmeasured queues", () => {
-  render(<StatusEntries entries={[report("second", 4), report("first", 6)]} nowMs={nowMs} />);
-  expect(screen.getByText("工作坑位")).toBeVisible();
+  const secondary = report("second", 4);
+  secondary.presentation!.detail = "not queue head";
+  render(<StatusEntries entries={[secondary, report("first", 6)]} nowMs={nowMs} />);
+  expect(screen.getByText("测试池")).toBeVisible();
   expect(screen.getByText("Turbo · 超基础 +2")).toBeVisible();
   expect(screen.getAllByText("注意")).toHaveLength(2);
   expect(screen.getByText("更新于 12 秒前")).toBeVisible();
   expect(screen.getByText("空闲 19 GiB")).toBeVisible();
   expect(screen.getByText("second")).toBeVisible();
+  const other = within(screen.getByTestId("host-status-entry-second"));
+  expect(other.getByText("排队中，前面还有任务")).toBeVisible();
+  fireEvent.click(other.getByText("查看详情"));
+  expect(other.queryByText("not queue head")).toBeNull();
   const kinds = screen.getAllByRole("listitem");
   expect(kinds[0]).toHaveTextContent("测试2· 排 120");
   expect(kinds[1]).toHaveTextContent(/^构建2$/);
@@ -58,7 +64,7 @@ it("features the first writer by name, keeps health separate and omits unmeasure
   expect(screen.getAllByText(/Check memory/)[0]).toBeVisible();
 });
 
-it("keeps labeled metrics and health duration visible with slots before opening details", () => {
+it("keeps slot metrics visible and uses a generic message for an unknown wait reason", () => {
   const entry = report("worker", 6);
   entry.since = "2026-12-13T00:00:00Z";
   entry.reason = "Under pressure";
@@ -69,21 +75,88 @@ it("keeps labeled metrics and health duration visible with slots before opening 
   expect(screen.getByText("3 秒", { selector: "dd" })).toBeVisible();
   expect(screen.getByText("已持续 3 小时")).toBeVisible();
   expect(screen.getByText("更新于 12 秒前")).toBeVisible();
-  expect(screen.getByText("Under pressure")).not.toBeVisible();
+  expect(screen.getByText("等待测试池放行")).toBeVisible();
+  expect(screen.queryByText("Under pressure")).toBeNull();
   expect(screen.getByText(/Check memory/)).not.toBeVisible();
   fireEvent.click(screen.getByText("查看详情"));
-  expect(screen.getByText("Under pressure")).toBeVisible();
+  expect(screen.queryByText("Under pressure")).toBeNull();
   expect(screen.getByText(/Check memory/)).toBeVisible();
 });
 
-it("stays at normal speed at base and replaces missing data with a placeholder", () => {
+it("translates the host's queue-position reason without showing its diagnostic suffix", () => {
+  const entry = {
+    ...report("worker", 2),
+    value: "run 2 · base 2 · loan 0 · queue 2",
+    reason: "not queue head · P 75% · mem 6.1G",
+    presentation: null,
+  };
+  render(<StatusEntries entries={[entry]} nowMs={nowMs} />);
+  expect(screen.getByText("排队中，前面还有任务")).toBeVisible();
+  fireEvent.click(screen.getByText("查看详情"));
+  expect(screen.queryByText(/not queue head|mem 6\.1G/)).toBeNull();
+});
+
+it("stays at normal speed at base and keeps the empty slot when the report expires", () => {
   const view = render(<StatusEntries entries={[report("jobs", 4)]} nowMs={nowMs} />);
   expect(screen.queryByText(/Turbo/)).toBeNull();
   expect(screen.getByText("注意")).toBeVisible();
   view.rerender(<StatusEntries entries={[]} nowMs={nowMs} />);
-  expect(screen.getByText("工作坑位")).toBeVisible();
-  expect(screen.getByText("暂无上报")).toBeVisible();
-  expect(screen.queryByText("排队")).toBeNull();
+  expect(screen.getByText("测试池")).toBeVisible();
+  expect(screen.getAllByText("暂无上报")).toHaveLength(2);
+  const emptyPool = within(screen.getByText("测试池").parentElement!);
+  expect(emptyPool.getAllByText("—")).toHaveLength(4);
+});
+
+it("shows only reported test counts and the pause reason in either admission mode", () => {
+  const legacy = {
+    ...report("test-reporter", 0),
+    label: "batch_queue",
+    value: "4/9 run · 7 queued · 12 GiB free · OOM 1/1h · maintenance",
+    reason: "index-mismatch 1; slots-full",
+    presentation: null,
+  };
+  const view = render(
+    <StatusEntries entries={[legacy]} nowMs={nowMs} testIdPrefix="server-status" />,
+  );
+  const pool = within(screen.getByTestId("server-test-pool"));
+  expect(pool.getByText("4", { selector: "dd" })).toBeVisible();
+  expect(pool.getByText("7", { selector: "dd" })).toBeVisible();
+  expect(pool.getByText("等待空闲坑位")).toBeVisible();
+  expect(
+    [...pool.getByText("运行中", { selector: "dt" }).closest("dl")!.querySelectorAll("dt")].map(
+      (element) => element.textContent,
+    ),
+  ).toEqual(["运行中", "排队", "基础", "借用"]);
+  expect(pool.getAllByText("—")).toHaveLength(2);
+  expect(pool.queryByText(/4\/9|index-mismatch|slots-full/)).toBeNull();
+  fireEvent.click(pool.getByText("查看详情"));
+  expect(pool.getByText("12 GiB")).toBeVisible();
+  expect(pool.getByText("1 次 / 小时")).toBeVisible();
+  fireEvent.click(pool.getByText("查看详情"));
+  const measured: SystemHostStatusEntry = {
+    ...legacy,
+    value: "cannot parse opaque report",
+    reason: "CPU budget reached",
+    presentation: {
+      label: "Test pool",
+      state: "warn",
+      metrics: [
+        { label: "Running", unit: "count", value: 2 },
+        { label: "Queued", unit: "count", value: 3 },
+        { label: "CPU pause threshold", unit: "count", value: 19 },
+      ],
+    },
+  };
+  view.rerender(<StatusEntries entries={[measured]} nowMs={nowMs} testIdPrefix="server-status" />);
+  expect(pool.getByText("2", { selector: "dd" })).toBeVisible();
+  expect(pool.getByText("3", { selector: "dd" })).toBeVisible();
+  expect(pool.getByText("等待 CPU 负载回落")).toBeVisible();
+  expect(pool.queryByText("CPU budget reached")).toBeNull();
+  fireEvent.click(pool.getByText("查看详情"));
+  expect(pool.getByText("19", { selector: "dd" })).toBeVisible();
+  view.rerender(<StatusEntries entries={[]} nowMs={nowMs} testIdPrefix="server-status" />);
+  expect(screen.getByText("测试池")).toBeVisible();
+  expect(screen.getAllByText("暂无上报")).toHaveLength(2);
 });
 
 function show(
@@ -123,9 +196,13 @@ it.each([
     null,
     ["6 / 8", "129", "5.0 GiB", "0 次 / 小时", "读数"],
   ],
-  ["run 1 · base 2 · loan 0 · queue 0", null, ["并发额度", "运行中", "借用", "排队", "读数"]],
-  ["1 alert · service", "heartbeat stale 211s > 120s", ["心跳", "3 分 31 秒", "2 分钟", "告警"]],
-  ["1 alert · worker", "worker:restarts=4", ["服务重启", "4", "告警"]],
+  ["run 1 · base 2 · loan 0 · queue 0", null, ["测试池", "运行中", "借用", "排队", "读数"]],
+  [
+    "1 alert · service",
+    "heartbeat stale 211s > 120s",
+    ["主机监控", "3 分 31 秒", "2 分钟", "告警"],
+  ],
+  ["1 alert · worker", "worker:restarts=4", ["主机监控", "4", "告警"]],
   ["unknown=ok", "open this alert log", ["待确认"]],
   ["2048 B/s", null, ["2.0 KiB/秒", "读数"]],
 ] as const)("formats %s without guessing a healthy state", (value, reason, labels) => {

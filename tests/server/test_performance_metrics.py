@@ -1144,6 +1144,40 @@ def test_server_machine_sampler_reads_linux_proc_deltas_swap_rate_and_psi(tmp_pa
     assert second.memory_pressure["grade"] == "critical"
 
 
+def test_server_machine_cpu_one_minute_uses_counter_deltas_and_requires_coverage(
+    tmp_path: Path,
+) -> None:
+    stat = tmp_path / "stat"
+    sampler = ServerMachineSampler(
+        platform_name="linux",
+        proc_stat_path=stat,
+        proc_meminfo_path=tmp_path / "meminfo",
+        proc_vmstat_path=tmp_path / "vmstat",
+        proc_psi_path=tmp_path / "pressure",
+        page_size=4096,
+    )
+
+    def sample(at: float, busy: int, total: int) -> ServerMachineSnapshot:
+        stat.write_text(f"cpu {busy} 0 0 {total - busy} 0\n", encoding="ascii")
+        return sampler.sample(at)
+
+    assert sample(0, 0, 0).cpu_pct_60s is None
+    assert sample(20, 200, 200).cpu_pct_60s is None
+    assert sample(50, 200, 500).cpu_pct_60s is None
+    window = sample(70, 200, 700)
+    # At t=10, 100 of the first 200 busy ticks have elapsed. The next 60 seconds
+    # therefore contain 100 busy ticks out of 600, even though the last sample is idle.
+    assert window.cpu_pct == 0.0
+    assert window.cpu_pct_60s == 16.67
+
+    reset = sample(85, 10, 20)
+    assert reset.cpu_pct is None
+    assert reset.cpu_pct_60s is None
+    assert sample(115, 160, 320).cpu_pct_60s is None
+    assert sample(145, 310, 620).cpu_pct_60s == 50.0
+    assert sample(225, 310, 1420).cpu_pct_60s is None
+
+
 def test_server_machine_sampler_handles_missing_proc_files_gracefully(tmp_path: Path) -> None:
     """Missing Linux proc files degrade individual fields without raising."""
     sampler = ServerMachineSampler(

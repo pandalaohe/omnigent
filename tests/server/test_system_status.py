@@ -997,6 +997,24 @@ def test_load_lines_validation_is_atomic(tmp_path: Path, patch: object) -> None:
     assert hub._lines_revision == revision
 
 
+def test_host_load_distinguishes_a_missing_rolling_cpu_sample_from_idle(tmp_path: Path) -> None:
+    hub = SystemStatusHub(tmp_path, None)
+    now = float(int(time.time()))
+    _connect(hub, host_id="host_a", now=now)
+    frame = replace(_frame(cpu_pct=0.0), sampled_at=datetime.fromtimestamp(now, UTC).isoformat())
+    modern = replace(frame, machine=replace(frame.machine, memory_pressure="unknown"))
+
+    hub.ingest(host_id="host_a", workspace_id=0, frame=modern, now=now)
+    assert hub.host_load(0, "host_a", now=now)["cpu_pct"] == {"10s": None, "60s": None}
+
+    idle = replace(modern, machine=replace(modern.machine, cpu_pct_10s=0.0))
+    hub.ingest(host_id="host_a", workspace_id=0, frame=idle, now=now)
+    assert hub.host_load(0, "host_a", now=now)["cpu_pct"] == {"10s": 0.0, "60s": None}
+
+    hub.ingest(host_id="host_a", workspace_id=0, frame=frame, now=now)
+    assert hub.host_load(0, "host_a", now=now)["cpu_pct"] == {"10s": 0.0, "60s": None}
+
+
 def test_host_load_report_history_and_change_drain(tmp_path: Path, monkeypatch) -> None:
     hub = SystemStatusHub(tmp_path, None)
     now = float(int(time.time()))
@@ -2123,6 +2141,7 @@ def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_en
     monkeypatch.setattr(system_status.time, "time", lambda: now)
     machine = ServerMachineSnapshot(
         cpu_pct=62.5,
+        cpu_pct_60s=60.5,
         mem_available=10 * _GIB,
         mem_total=32 * _GIB,
         swap_used=3 * _GIB,
@@ -2194,6 +2213,7 @@ def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_en
         )
         server = view["server"]
         assert server["machine"]["cpu_pct"] == 62.5
+        assert server["machine"]["cpu_pct_60s"] == 60.5
         assert server["machine"]["mem_available"] == 10 * _GIB
         assert server["machine"]["mem_total"] == 32 * _GIB
         assert server["machine"]["swap_used"] == 3 * _GIB
@@ -2210,6 +2230,7 @@ def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_en
         )
         assert history is not None and len(history) == 1
         assert history[0]["machine_cpu_pct"] == 62.5
+        assert history[0]["machine_cpu_pct_60s"] == 60.5
         assert history[0]["memory_pressure"] == "warn"
         assert history[0]["load_per_core"] == pytest.approx(0.5)
 

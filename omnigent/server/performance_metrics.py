@@ -40,6 +40,7 @@ from omnigent.host.memory_pressure import (
 from omnigent.process_logging import log_record_display_fields
 
 _DEFAULT_WINDOWS_SECONDS = (1.0, 10.0, 30.0)
+_MACHINE_CPU_WINDOW_S = 60.0
 # Event-loop delay samples (one per watchdog heartbeat, ~1 s) kept for the 60 s window.
 _LOOP_DELAY_WINDOW_S = 60.0
 _LOOP_DELAY_MAX_SAMPLES = 120
@@ -493,6 +494,7 @@ class ServerMachineSnapshot:
     swapout_per_s: float | None = None
     memory_pressure: dict[str, Any] | None = None
     sampled_at: str | None = None
+    cpu_pct_60s: float | None = None
 
 
 def parse_proc_stat_cpu(text: str) -> tuple[float, float] | None:
@@ -590,7 +592,7 @@ class ServerMachineSampler:
                 self._page_size = 4096
         self._wall_clock = wall_clock
         self._lock = Lock()
-        self._prev_cpu: tuple[float, float] | None = None
+        self._cpu_samples: deque[tuple[float, float, float]] = deque(maxlen=240)
         self._known_grade: str | None = None
         self._swap_rate = SwapRate()
         self._last_swap_mono: float | None = None
@@ -674,15 +676,7 @@ class ServerMachineSampler:
             else None
         )
         with self._lock:
-            cpu_pct: float | None = None
-            if cpu_counters is not None:
-                prev = self._prev_cpu
-                self._prev_cpu = cpu_counters
-                if prev is not None:
-                    busy_delta = cpu_counters[0] - prev[0]
-                    total_delta = cpu_counters[1] - prev[1]
-                    if total_delta > 0.0 and -1e-6 <= busy_delta <= total_delta + 1e-6:
-                        cpu_pct = round(max(0.0, min(100.0, busy_delta / total_delta * 100.0)), 2)
+            cpu_pct, cpu_pct_60s = self._record_cpu(now_mono, cpu_counters)
 
             if self._last_swap_mono is None or now_mono - self._last_swap_mono >= 5.0:
                 self._last_swap_mono = now_mono
@@ -703,6 +697,7 @@ class ServerMachineSampler:
         )
         return ServerMachineSnapshot(
             cpu_pct=cpu_pct,
+            cpu_pct_60s=cpu_pct_60s,
             mem_available=mem_avail,
             mem_total=mem_total,
             swap_used=swap_used,
@@ -711,6 +706,41 @@ class ServerMachineSampler:
             memory_pressure=pressure_dict,
             sampled_at=sampled_at,
         )
+
+    def _record_cpu(
+        self, now: float, counters: tuple[float, float] | None
+    ) -> tuple[float | None, float | None]:
+        samples = self._cpu_samples
+        if counters is None:
+            samples.clear()
+            return None, None
+        busy, total = counters
+        latest = None
+        if samples:
+            prev_at, prev_busy, prev_total = samples[-1]
+            latest = _cpu_delta_pct(busy - prev_busy, total - prev_total)
+            if latest is None or not 0 < now - prev_at <= _MACHINE_CPU_WINDOW_S:
+                samples.clear()
+        samples.append((now, busy, total))
+        cutoff = now - _MACHINE_CPU_WINDOW_S
+        while len(samples) > 1 and samples[1][0] <= cutoff:
+            samples.popleft()
+        start, start_busy, start_total = samples[0]
+        if start > cutoff:
+            return latest, None
+        if start < cutoff:
+            # Interpolate at the edge of the window between the two retained samples.
+            edge, edge_busy, edge_total = samples[1]
+            fraction = (cutoff - start) / (edge - start)
+            start_busy += (edge_busy - start_busy) * fraction
+            start_total += (edge_total - start_total) * fraction
+        return latest, _cpu_delta_pct(busy - start_busy, total - start_total)
+
+
+def _cpu_delta_pct(busy_delta: float, total_delta: float) -> float | None:
+    if total_delta <= 0 or not -1e-6 <= busy_delta <= total_delta + 1e-6:
+        return None
+    return round(max(0.0, min(100.0, busy_delta / total_delta * 100.0)), 2)
 
 
 @dataclass(frozen=True)
