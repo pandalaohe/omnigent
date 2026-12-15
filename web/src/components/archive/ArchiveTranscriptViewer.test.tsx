@@ -27,7 +27,10 @@ vi.mock("@/lib/routing", () => ({
   useNavigate: () => vi.fn(),
   useRebasePath: () => (path: string) => path,
 }));
-vi.mock("@/lib/itemsToBlocks", () => ({ itemsToBlocks: (items: unknown[]) => items }));
+vi.mock("@/lib/itemsToBlocks", () => ({
+  itemsToBlocks: (items: { type?: string }[]) =>
+    items.filter((item) => item.type !== "resource_event"),
+}));
 vi.mock("@/lib/renderItems", () => ({
   buildBubbles: (items: { id: string; text?: string }[]) =>
     items.map((item) => ({
@@ -131,6 +134,46 @@ describe("ArchiveTranscriptViewer", () => {
     expect(mocks.fetchWindow).toHaveBeenCalledWith("conv_archive", "msg_hit");
     expect(mocks.fetchPage).not.toHaveBeenCalled();
     expect(screen.getByText("Showing the matching conversation window")).toBeInTheDocument();
+  });
+
+  it("places only the focused file-open event in the archive window as literal text", async () => {
+    const path = "reports/[notes](notes.md).html";
+    const event = (id: string, target: string) => ({
+      id,
+      type: "resource_event",
+      event_type: "artifact.open_request",
+      resource_type: "panel_open",
+      resource: { path: target },
+    });
+    mocks.fetchWindow.mockResolvedValueOnce({
+      items: [
+        { id: "before" },
+        event("other_open", "reports/other.md"),
+        event("target_open", path),
+        { id: "after" },
+      ],
+      anchorId: "target_open",
+      hasOlder: true,
+      hasNewer: true,
+    });
+    renderViewer({
+      ...conversation,
+      search_match: {
+        item_id: "target_open",
+        response_id: "response",
+        created_at: 123,
+        snippet: "",
+      },
+    });
+
+    const row = (await screen.findByText(path)).closest("article");
+    expect(row).toHaveAttribute("data-archive-match", "true");
+    expect(row).toHaveAttribute("data-archive-item", "target_open");
+    expect(row).toHaveTextContent("File open requested");
+    expect(row?.querySelector("a")).toBeNull();
+    expect(row?.previousElementSibling).toHaveAttribute("data-archive-item", "before");
+    expect(row?.nextElementSibling).toHaveAttribute("data-archive-item", "after");
+    expect(screen.queryByText(/other_open|reports\/other/)).not.toBeInTheDocument();
   });
 
   it("loads earlier messages when the reader scrolls upward at the top", async () => {

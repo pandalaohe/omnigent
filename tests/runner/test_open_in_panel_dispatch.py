@@ -116,8 +116,9 @@ async def test_open_in_panel_without_subscribers_is_not_delivered() -> None:
     result = json.loads(await _dispatch(handler))
     assert result["status"] == "not_delivered"
     assert result["subscribers"] == 0
-    assert "not queued" in result["message"]
-    assert "retry" in result["message"]
+    assert "will not open automatically" in result["message"]
+    assert "On supported servers, check Files > Session documents" in result["message"]
+    assert "Retry with the session open only for immediate display" in result["message"]
 
 
 @pytest.mark.asyncio

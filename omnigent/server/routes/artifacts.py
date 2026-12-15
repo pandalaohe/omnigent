@@ -36,6 +36,7 @@ import re
 import secrets
 import time
 import urllib.parse
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from html.parser import HTMLParser
 from pathlib import Path
@@ -56,6 +57,7 @@ from omnigent.entities.comment_location import (
     TEXT_ANCHOR_PREFIX,
     parse_text_anchor,
 )
+from omnigent.entities.conversation import NewConversationItem, ResourceEventData
 from omnigent.entities.element_annotation import (
     ELEMENT_ANCHOR_PREFIX,
     is_element_anchor_prefix,
@@ -1622,7 +1624,8 @@ def register_artifact_routes(
         """
         Ask every subscribed web client to open a file in the preview panel.
 
-        Publishes ``artifact.open_request`` on the session stream. The event
+        Records the normalized path in session history and publishes
+        ``artifact.open_request`` on the session stream. The live event
         carries only the normalized path and its base — never a URL — so each
         client mints its own artifact link with its own authorization.
 
@@ -1640,6 +1643,22 @@ def register_artifact_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         absolute, target = _normalize_artifact_path(raw_path, body.get("base"))
+        await asyncio.to_thread(
+            conversation_store.append,
+            session_id,
+            [
+                NewConversationItem(
+                    type="resource_event",
+                    response_id=session_id,
+                    data=ResourceEventData(
+                        event_type="artifact.open_request",
+                        resource_type="panel_open",
+                        resource_id=uuid.uuid4().hex,
+                        resource={"path": target},
+                    ),
+                )
+            ],
+        )
         event = ArtifactOpenRequestEvent(
             type="artifact.open_request",
             path=target,

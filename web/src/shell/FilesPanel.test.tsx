@@ -27,6 +27,7 @@ vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
 import { useSession } from "@/hooks/useSession";
+import { type SessionDocument, useSessionDocuments } from "@/hooks/useSessionDocuments";
 import { FilesPanel, fileListStatus, revealFolderInFilesPanel } from "./FilesPanel";
 import { FilesPanelDrawer } from "./FilesPanelDrawer";
 import { FolderTree } from "./FolderTree";
@@ -87,6 +88,9 @@ vi.mock("@/hooks/useSessionReconnect", () => ({
 vi.mock("@/hooks/useSession", () => ({
   useSession: vi.fn(() => ({ session: { hostId: "host_test" } })),
 }));
+vi.mock("@/hooks/useSessionDocuments", () => ({
+  useSessionDocuments: vi.fn(),
+}));
 
 const useAllFilesMock = vi.mocked(useWorkspaceAllFiles);
 const useAsleepMock = vi.mocked(useWorkspaceAsleep);
@@ -95,6 +99,7 @@ const useDirectoryMock = vi.mocked(useWorkspaceDirectory);
 const useDirectoriesMock = vi.mocked(useWorkspaceDirectories);
 const useEnvironmentMock = vi.mocked(useWorkspaceEnvironment);
 const useSearchMock = vi.mocked(useWorkspaceFileSearch);
+const useSessionDocumentsMock = vi.mocked(useSessionDocuments);
 const fetchAllFilesMock = vi.mocked(fetchWorkspaceAllFiles);
 const allFilesRefetchMock = vi.fn(() => Promise.resolve());
 const changedFilesRefetchMock = vi.fn(() => Promise.resolve());
@@ -225,6 +230,7 @@ function renderPanel({
   isSearching = false,
   isSearchPlaceholder = false,
   isSearchTruncated = false,
+  visible,
   reachable = null,
   onFileSelect = vi.fn(),
   listsLoaded = true,
@@ -241,6 +247,7 @@ function renderPanel({
   isSearching?: boolean;
   isSearchPlaceholder?: boolean;
   isSearchTruncated?: boolean;
+  visible?: boolean;
   reachable?: {
     unconfined: boolean;
     roots: { path: string; access: string; origin: string }[];
@@ -270,7 +277,7 @@ function renderPanel({
     searchResult(treeSearchResults, isSearching, isSearchPlaceholder, isSearchTruncated),
   );
 
-  return render(panelAt(conversationId, { flatView, onFileSelect, showHidden, onClose }));
+  return render(panelAt(conversationId, { flatView, onFileSelect, showHidden, onClose, visible }));
 }
 
 /** A fresh routed FilesPanel element, so rerenders re-read the hook mocks. */
@@ -297,9 +304,25 @@ function panelAt(conversationId: string, props: Partial<ComponentProps<typeof Fi
   );
 }
 
+function emptyDocumentsResult(): ReturnType<typeof useSessionDocuments> {
+  return {
+    documents: [],
+    isLoading: false,
+    isError: false,
+    isTruncated: false,
+    hasMore: false,
+    isFetching: false,
+    loadMore: vi.fn(),
+    refresh: vi.fn(),
+    refreshLatest: vi.fn(),
+  };
+}
+
 beforeEach(() => {
   useAllFilesMock.mockReset();
   useAsleepMock.mockReturnValue(false);
+  useSessionDocumentsMock.mockReset();
+  useSessionDocumentsMock.mockReturnValue(emptyDocumentsResult());
   useChangedFilesMock.mockReset();
   useDirectoryMock.mockReset();
   useDirectoriesMock.mockClear();
@@ -2413,4 +2436,181 @@ describe("FilesPanel activeFilePath highlighting", () => {
       expect(screen.getByRole("button", { name: "other.ts" })).not.toHaveAttribute("aria-current");
     },
   );
+});
+
+describe("FilesPanel tree split layout", () => {
+  const document = (overrides: Partial<SessionDocument> = {}): SessionDocument => ({
+    sessionId: "conv_layout",
+    title: "Layout session",
+    path: "docs/Guide.md",
+    itemId: "item_1",
+    createdAt: Math.floor(new Date(2026, 7, 20, 10, 0).getTime() / 1000),
+    source: "open",
+    ...overrides,
+  });
+
+  it("keeps the path bar above the two layers and toggles each with aria-expanded", () => {
+    useSessionDocumentsMock.mockReturnValue({
+      ...emptyDocumentsResult(),
+      documents: [document()],
+    });
+    renderPanel({
+      conversationId: "conv_layout",
+      files: [file("docs/Guide.md")],
+      workingDir: "/opt/work/proj",
+    });
+
+    expect(useSessionDocumentsMock).toHaveBeenCalledWith("conv_layout");
+    const pathBar = screen.getByTestId("browse-location-path");
+    const directory = screen.getByRole("button", { name: "Directory" });
+    const documents = screen.getByRole("button", { name: /Session documents/ });
+    expect(directory).toHaveAttribute("aria-expanded", "true");
+    expect(documents).toHaveAttribute("aria-expanded", "true");
+    expect(documents).toHaveTextContent("1");
+    expect(
+      pathBar.compareDocumentPosition(directory) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      pathBar.compareDocumentPosition(documents) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    fireEvent.click(directory);
+    expect(directory).toHaveAttribute("aria-expanded", "true");
+    expect(documents).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("searchbox", { name: "Search all files" })).toBeInTheDocument();
+    expect(screen.queryByRole("searchbox", { name: "Session documents" })).toBeNull();
+
+    fireEvent.click(directory);
+    expect(directory).toHaveAttribute("aria-expanded", "true");
+    expect(documents).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(documents);
+    expect(directory).toHaveAttribute("aria-expanded", "false");
+    expect(documents).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("searchbox", { name: "Search all files" })).toBeNull();
+    expect(screen.getByRole("searchbox", { name: "Session documents" })).toBeInTheDocument();
+
+    fireEvent.click(documents);
+    expect(directory).toHaveAttribute("aria-expanded", "true");
+    expect(documents).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("keeps directory search and glob filters when layers collapse and reopen", () => {
+    renderPanel({
+      conversationId: "conv_layout_filters",
+      files: [file("docs/Guide.md")],
+      workingDir: "/opt/work/proj",
+    });
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search all files" }), {
+      target: { value: "Guide" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show search filters" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "files to include" }), {
+      target: { value: "*.md" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Session documents/ }));
+    expect(screen.queryByRole("searchbox", { name: "Search all files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Directory" }));
+
+    expect(screen.getByRole("searchbox", { name: "Search all files" })).toHaveValue("Guide");
+    expect(screen.getByRole("textbox", { name: "files to include" })).toHaveValue("*.md");
+  });
+
+  it("reveals the directory layer when a folder is revealed while documents are focused", () => {
+    renderPanel({
+      conversationId: "conv_layout_reveal",
+      files: [],
+      workingDir: "/opt/work/proj",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Session documents/ }));
+    expect(screen.getByRole("button", { name: "Directory" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    act(() => revealFolderInFilesPanel("conv_layout_reveal", "/opt/work/proj/docs"));
+    expect(screen.getByRole("button", { name: "Directory" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(screen.getByRole("searchbox", { name: "Search all files" })).toBeInTheDocument();
+  });
+
+  it("reveals the directory layer when a folder path is typed while documents are focused", async () => {
+    renderPanel({
+      conversationId: "conv_layout_typed",
+      files: [],
+      workingDir: "/opt/work/proj",
+      reachable: {
+        unconfined: true,
+        roots: [{ path: "/opt/work/proj", access: "write", origin: "cwd" }],
+      },
+    });
+    fetchAllFilesMock.mockResolvedValue({ available: true, data: [dir("src")], truncated: false });
+    fireEvent.click(screen.getByRole("button", { name: /Session documents/ }));
+    expect(screen.getByRole("button", { name: "Directory" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    fireEvent.click(screen.getByTestId("browse-location-path"));
+    const input = screen.getByRole("textbox", { name: "File or folder path" });
+    fireEvent.change(input, { target: { value: "src" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Directory" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      ),
+    );
+  });
+
+  it("refreshes documents with the header refresh action", async () => {
+    const refresh = vi.fn();
+    useSessionDocumentsMock.mockReturnValue({
+      ...emptyDocumentsResult(),
+      refresh,
+    });
+    renderPanel({
+      conversationId: "conv_layout_refresh",
+      files: [],
+      workingDir: "/opt/work/proj",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh files" }));
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  });
+
+  it("loads history on the first visible open and refreshes it when the mounted tree reopens", () => {
+    const refreshLatest = vi.fn();
+    useSessionDocumentsMock.mockReturnValue({ ...emptyDocumentsResult(), refreshLatest });
+    const view = renderPanel({ conversationId: "conv_visibility", files: [], visible: false });
+    expect(useSessionDocumentsMock).toHaveBeenLastCalledWith(undefined);
+
+    view.rerender(panelAt("conv_visibility", { visible: true }));
+    expect(useSessionDocumentsMock).toHaveBeenLastCalledWith("conv_visibility");
+    expect(refreshLatest).not.toHaveBeenCalled();
+
+    view.rerender(panelAt("conv_visibility", { visible: false }));
+    expect(refreshLatest).not.toHaveBeenCalled();
+    view.rerender(panelAt("conv_visibility", { visible: true }));
+    expect(refreshLatest).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps document controls and the hook out of the Changed view", () => {
+    renderPanel({
+      conversationId: "conv_layout_changes",
+      flatView: true,
+      files: [],
+      changedFiles: [changedFile("src/App.tsx")],
+    });
+
+    expect(useSessionDocumentsMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Directory" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Session documents/ })).toBeNull();
+  });
 });

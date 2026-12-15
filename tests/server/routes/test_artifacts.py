@@ -34,6 +34,7 @@ from PIL import Image
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import generate_file_id, get_or_create_engine, now_epoch
 from omnigent.entities import Conversation, ResolvedAccess, SessionPermission
+from omnigent.entities.conversation import NewConversationItem, ResourceEventData
 from omnigent.entities.element_annotation import ELEMENT_ANCHOR_PREFIX, parse_element_anchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.connect import HostProcess
@@ -121,7 +122,7 @@ _MIB = 1024 * 1024
 
 
 class _ConversationStore:
-    """Minimal in-memory conversation store with the label methods mint uses."""
+    """In-memory conversation lookup, labels, and append recording."""
 
     def __init__(self, conversations: dict[str, Conversation], storage_location: str = "") -> None:
         """Store the canned conversations, a lock, and observed workspace ids.
@@ -133,6 +134,11 @@ class _ConversationStore:
         self.storage_location = storage_location
         self._lock = threading.Lock()
         self.seen_workspaces: list[int] = []
+        self.appended: list[tuple[str, NewConversationItem]] = []
+
+    def append(self, conversation_id: str, items: list[NewConversationItem]) -> None:
+        """Record the items a route would persist."""
+        self.appended.extend((conversation_id, item) for item in items)
 
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         """Record the ambient workspace, then return the conversation or ``None``."""
@@ -2113,6 +2119,44 @@ async def test_open_absolute_path_carries_host_base(client: httpx.AsyncClient) -
     assert event["base"] == "host"
 
 
+@pytest.mark.parametrize(
+    ("request_body", "target"),
+    [
+        ({"path": "reports/notes.md"}, "reports/notes.md"),
+        ({"path": "//workspace/reports/notes.md", "base": "host"}, "/workspace/reports/notes.md"),
+    ],
+)
+async def test_open_records_path_without_viewers(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    request_body: dict[str, str],
+    target: str,
+) -> None:
+    """A normalized request is durable even when no session stream is listening."""
+    resp = await client.post(f"/v1/sessions/{_SESSION_ID}/artifacts/open", json=request_body)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"viewers": 0}
+    [(session_id, item)] = app.state.test_store.appended
+    assert session_id == item.response_id == _SESSION_ID
+    assert item.type == "resource_event"
+    assert isinstance(item.data, ResourceEventData)
+    assert item.data.event_type == "artifact.open_request"
+    assert item.data.resource_type == "panel_open"
+    assert item.data.resource == {"path": target}
+
+
+@pytest.mark.parametrize("path", [None, "", "reports/../notes.md", "reports//notes.md"])
+async def test_open_does_not_record_an_invalid_path(
+    client: httpx.AsyncClient, app: FastAPI, path: str | None
+) -> None:
+    """Validation stops before writing the conversation."""
+    resp = await client.post(f"/v1/sessions/{_SESSION_ID}/artifacts/open", json={"path": path})
+
+    assert resp.status_code == 400
+    assert app.state.test_store.appended == []
+
+
 async def test_open_requires_edit_level(client: httpx.AsyncClient, app: FastAPI) -> None:
     """A read-only viewer cannot ask the UI to open files."""
     _set_viewer(app)
@@ -2123,6 +2167,7 @@ async def test_open_requires_edit_level(client: httpx.AsyncClient, app: FastAPI)
     )
 
     assert resp.status_code == 403
+    assert app.state.test_store.appended == []
 
 
 # ── Label hygiene ───────────────────────────────────────────────────
