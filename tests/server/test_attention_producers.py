@@ -5171,3 +5171,43 @@ async def test_r2_review_fixes_receipt_pointer_digest_reservation_patch_and_cond
         k for t, o, c, k in seen_host_keys if t == f"session:{sid}" and c == "inbox"
     ]
     assert inbox_key_calls == [host_ownership_key(0, None)]
+
+
+def test_star_and_close_grouped_native_task_without_project_through_full_app(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Full app maps InvalidUuidError to 404; grouped projectless tasks must star and close."""
+    app = _build_app(db_uri, tmp_path)
+    client = TestClient(app)
+
+    created = client.post(
+        "/v1/me/tasks/native",
+        json={
+            "title": "Grouped task",
+            "project": None,
+            "group": {"id": "kit-45032f", "name": "kit release"},
+        },
+    )
+    assert created.status_code == 200
+    uid = created.json()["uid"]
+    ref = f"native/{uid}"
+
+    starred = client.patch(
+        "/v1/me/tasks/attention/item",
+        params={"ref": ref},
+        json={"star": 1, "reason": "important"},
+    )
+    assert starred.status_code == 200
+
+    att_item = client.get("/v1/me/tasks/attention/item", params={"ref": ref})
+    assert att_item.status_code == 200
+    att_list = client.get("/v1/me/tasks/attention")
+    assert att_list.status_code == 200
+
+    closed = client.post(
+        "/v1/me/tasks/native/close",
+        params={"uid": uid},
+        json={"disposition": "done", "reason": "done"},
+    )
+    assert closed.status_code == 200
+    assert closed.json()["progress"] == "completed"

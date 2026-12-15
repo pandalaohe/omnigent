@@ -30,7 +30,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
 from omnigent.util.session_lifecycle import is_session_closed
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, parse_uuid, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -104,14 +104,14 @@ def _item_project_id(
 ) -> str | None:
     raw_project = item.get("omnigent.ai:project")
     group = item.get("omnigent.ai:group")
+    group_id = group.get("id") if isinstance(group, dict) else None
     if parsed.source_id == "native":
-        if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
-            return raw_project
-        if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
-            return group["id"]
+        for candidate in (raw_project, group_id):
+            if isinstance(candidate, str) and (project_id := parse_uuid(candidate)) is not None:
+                return project_id
         return None
-    if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
-        return raw_project
+    if isinstance(raw_project, str) and (project_id := parse_uuid(raw_project)) is not None:
+        return project_id
     for span in reversed(spans):
         sid = _span_session_id(span)
         if not sid:
@@ -122,8 +122,8 @@ def _item_project_id(
         conv = conversation_store.get_conversation(live_sid) if live_sid is not None else None
         if conv is not None and conv.project_id:
             return conv.project_id
-    if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
-        return group["id"]
+    if isinstance(group_id, str):
+        return parse_uuid(group_id)
     return None
 
 
@@ -136,11 +136,12 @@ def resolve_coordinator_session(
     permission_store: PermissionStore | None = None,
 ) -> str | None:
     """Resolve a project's live coordinator session id, following ``succeeded_by``."""
-    if not project_id or project_store is None:
+    normalized = parse_uuid(project_id) if project_id else None
+    if normalized is None or project_store is None:
         return None
-    project = project_store.get(project_id, user_id=owner)
+    project = project_store.get(normalized, user_id=owner)
     if project is None and owner == RESERVED_USER_LOCAL:
-        project = project_store.get(project_id, user_id=None)
+        project = project_store.get(normalized, user_id=None)
     if project is None:
         return None
     raw_orch = (project.config or {}).get("orchestration")
@@ -196,10 +197,11 @@ def resolve_star_target(
         conversation_store=conversation_store,
         permission_store=permission_store,
     )
-    if project_id and project_store is not None:
-        project = project_store.get(project_id, user_id=owner)
+    normalized_project = parse_uuid(project_id) if project_id else None
+    if normalized_project and project_store is not None:
+        project = project_store.get(normalized_project, user_id=owner)
         if project is None and owner == RESERVED_USER_LOCAL:
-            project = project_store.get(project_id, user_id=None)
+            project = project_store.get(normalized_project, user_id=None)
         if project is not None:
             raw_att = (project.config or {}).get("orchestration", {}).get("attention") or {}
             settings = ProjectAttentionSettings.model_validate(raw_att)

@@ -49,6 +49,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -194,7 +195,12 @@ class AttentionDispatcher:
                         permission_store=self._permission_store,
                     )
                 else:
-                    project = self._project_store.get(project_id, user_id=None)
+                    normalized_project = parse_uuid(project_id)
+                    project = (
+                        self._project_store.get(normalized_project, user_id=None)
+                        if normalized_project is not None
+                        else None
+                    )
                     if project is not None:
                         raw_orch = (project.config or {}).get("orchestration")
                         raw_att = raw_orch.get("attention") if isinstance(raw_orch, dict) else None
