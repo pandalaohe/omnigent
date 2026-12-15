@@ -1896,5 +1896,57 @@ async def test_round2_coordinator_reconciles_unexpired_intent_wake(tmp_path: Pat
     assert reconciled is not None and reconciled.state == WakeState.LIVE
 
 
+async def test_runner_handles_stub_resource_registry_without_feature_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runner turn setup tolerates test resource registries lacking ``_feature_flags``."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "discussions")
+    harness = _ScriptedHarnessClient(
+        [
+            'data: {"type":"response.created","response":{"id":"resp_stub_1"}}\n\n',
+            'data: {"type":"response.completed","response":{"id":"resp_stub_1"}}\n\n',
+        ]
+    )
+
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    no_flags_reg = SessionResourceRegistry()
+    del no_flags_reg._feature_flags
+
+    async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(spec_version=1, name="member", instructions="Base prompt")
+
+    runner_app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        resource_registry=no_flags_reg,
+        spec_resolver=_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=runner_app), base_url="http://runner"
+    ) as rclient:
+        r_create = await rclient.post(
+            "/v1/sessions",
+            json={"session_id": "conv_stub_reg", "agent_id": "member"},
+        )
+        assert r_create.status_code == 201, r_create.text
+        r_evt = await rclient.post(
+            "/v1/sessions/conv_stub_reg/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+                "harness": "codex",
+            },
+        )
+        assert r_evt.status_code in (200, 202), r_evt.text
+        for _ in range(50):
+            if harness.posted_bodies:
+                break
+            await asyncio.sleep(0.01)
+    assert len(harness.posted_bodies) == 1
+
+
 async def _async_val(val: Any) -> Any:
     return val

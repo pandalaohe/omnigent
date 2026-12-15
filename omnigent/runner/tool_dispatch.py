@@ -931,6 +931,20 @@ def _positive_cap_generation(capability: _JsonObject | None) -> bool:
     return isinstance(gen, int) and not isinstance(gen, bool) and gen > 0
 
 
+def discussions_flag_enabled(resource_registry: SessionResourceRegistry | None) -> bool:
+    """Resolve ``Feature.DISCUSSIONS`` safely when a stub registry omits ``_feature_flags``."""
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    feat_flags = (
+        getattr(resource_registry, "_feature_flags", None)
+        if resource_registry is not None
+        else None
+    )
+    if feat_flags is not None:
+        return bool(feat_flags.enabled(Feature.DISCUSSIONS))
+    return resolve_feature_flags().enabled(Feature.DISCUSSIONS)
+
+
 def filter_discussion_tool_schemas(
     schemas: list[_JsonObject],
     *,
@@ -9448,18 +9462,7 @@ async def _execute_discussion_tool(
     discussion_capability: _JsonObject | None,
 ) -> str:
     """Execute ``sys_discussion_contribute`` or ``sys_discussion_moderate`` with gate."""
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
-
-    if resource_registry is not None:
-        feat_flags = getattr(resource_registry, "_feature_flags", None)
-        flag_on = (
-            bool(feat_flags.enabled(Feature.DISCUSSIONS))
-            if feat_flags is not None
-            else resolve_feature_flags().enabled(Feature.DISCUSSIONS)
-        )
-    else:
-        flag_on = resolve_feature_flags().enabled(Feature.DISCUSSIONS)
-    if not flag_on:
+    if not discussions_flag_enabled(resource_registry):
         return json.dumps({"error": f"{tool_name} is disabled by Feature.DISCUSSIONS"})
     if not _positive_cap_generation(discussion_capability):
         return json.dumps({"error": f"{tool_name} requires an active turn discussion_capability"})

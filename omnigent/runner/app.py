@@ -12047,7 +12047,7 @@ def create_runner_app(
                 if cached_spec is not None:
                     _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
                     try:
-                        from omnigent.server.feature_flags import Feature
+                        from omnigent.runner.tool_dispatch import discussions_flag_enabled
                         from omnigent.tools.manager import (
                             ToolManager,
                         )
@@ -12065,8 +12065,7 @@ def create_runner_app(
                             skill_registry=_tmgr_registry,
                             terminal_access_requests_enabled=server_client is not None,
                             discussions_enabled=bool(
-                                resource_registry._feature_flags.enabled(Feature.DISCUSSIONS)
-                                and _disc_cap_gen > 0
+                                discussions_flag_enabled(resource_registry) and _disc_cap_gen > 0
                             ),
                         )
                         built.extend(_tmgr.get_tool_schemas())
@@ -12154,11 +12153,11 @@ def create_runner_app(
             sync_terminal_access_state(conv, allow_terminals=_session_allow_terminals[conv])
 
         from omnigent.runner.tool_dispatch import (
+            discussions_flag_enabled,
             filter_discussion_tool_schemas,
             filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
-        from omnigent.server.feature_flags import Feature as _DiscFeature
 
         _turn_allow_terminals = _session_allow_terminals.get(conv, True)
         _spec_tools = filter_workflow_tool_schemas(
@@ -12171,7 +12170,7 @@ def create_runner_app(
         )
         _spec_tools = filter_discussion_tool_schemas(
             _spec_tools,
-            enabled=resource_registry._feature_flags.enabled(_DiscFeature.DISCUSSIONS),
+            enabled=discussions_flag_enabled(resource_registry),
             capability=_turn_disc_cap,
         )
         # Request-driven harnesses should not advertise browser tools when no
