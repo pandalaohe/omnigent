@@ -1920,6 +1920,25 @@ async def test_duplicate_interrupt_preserves_original_cancel_grace_deadline(
 
 
 @pytest.mark.asyncio
+async def test_interrupt_aborts_stdin_when_cancel_write_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "ACP_CANCEL_GRACE_SECONDS", 0.05)
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False))
+    stdin = Mock()
+    executor._proc = Mock(returncode=None, stdin=stdin)
+    executor._session_id = "s1"
+    waiting = asyncio.Event()
+
+    async def send(_message):
+        await waiting.wait()
+
+    monkeypatch.setattr(executor, "_send", send)
+    assert not await asyncio.wait_for(executor.interrupt_session("s1"), timeout=5.0)
+    stdin.transport.abort.assert_called_once_with()
+
+
+@pytest.mark.asyncio
 async def test_interrupt_noop_without_session() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     assert await ex.interrupt_session("ignored") is False
@@ -6822,6 +6841,41 @@ def _acp_update_frame(session_id: str, update: dict[str, object]) -> dict[str, o
         "method": "session/update",
         "params": {"sessionId": session_id, "update": update},
     }
+
+
+@pytest.mark.asyncio
+async def test_agy_prompt_write_ends_when_stdout_closes() -> None:
+    # Consume only one byte from a frame larger than the pipe buffer. The peer
+    # closes stdout while its stdin is open and the harness is draining its write.
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import os, time; os.read(0, 1); os.close(1); time.sleep(30)",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False))
+    executor._proc = proc
+    executor._initialized = True
+    executor._session_id = "s1"
+    executor._stdout_eof_event = asyncio.Event()
+    executor._reader_task = asyncio.create_task(executor._read_stdout())
+    try:
+        events = await asyncio.wait_for(
+            _collect_events(
+                executor.run_turn([{"role": "user", "content": "x" * (1024 * 1024)}], [], "")
+            ),
+            timeout=5.0,
+        )
+        assert executor._stdout_eof_event.is_set()
+        assert proc.returncode is None
+        assert isinstance(events[-1], ExecutorError)
+        assert "ACP subprocess closed stdout" in events[-1].message
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        await executor._reader_task
 
 
 @pytest.mark.asyncio

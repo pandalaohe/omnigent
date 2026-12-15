@@ -203,6 +203,63 @@ async def test_acp_app_only_uses_explicit_harness_watchdogs(
             reply.cancel()
 
 
+@pytest.mark.asyncio
+async def test_acp_app_stop_ends_prompt_without_cancel_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import acp_executor
+
+    monkeypatch.setattr(acp_executor, "ACP_CANCEL_GRACE_SECONDS", 0.05)
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False))
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "s1"
+    closed = asyncio.Event()
+    close = AsyncMock(side_effect=closed.set)
+    monkeypatch.setattr(executor, "close", close)
+    monkeypatch.setattr(acp_harness, "_build_acp_executor", lambda _extension: executor)
+
+    prompt_sent = asyncio.Event()
+    methods: list[str] = []
+
+    async def send(message: dict) -> None:
+        methods.append(message["method"])
+        if message["method"] == "session/prompt":
+            prompt_sent.set()
+
+    monkeypatch.setattr(executor, "_send", send)
+    app = acp_harness.create_app()
+    app.state.conversation_id = "conv_acp"
+    endpoint = "/v1/sessions/conv_acp/events"
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        turn = asyncio.create_task(
+            client.post(
+                endpoint,
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "Build"}],
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(prompt_sent.wait(), timeout=5.0)
+            interrupt = await client.post(endpoint, json={"type": "interrupt"})
+            assert interrupt.status_code == 204
+            response = await asyncio.wait_for(turn, timeout=5.0)
+            assert "event: response.cancelled" in response.text
+            assert "session/cancel" in methods
+        finally:
+            if not turn.done():
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)
+
+    # A session that ignored Stop must be retired before it can be reused.
+    await asyncio.wait_for(closed.wait(), timeout=5.0)
+
+
 def test_prompt_timeout_malformed_value_fails_loud() -> None:
     result = subprocess.run(
         [sys.executable, "-c", _PRINT_TIMEOUT],

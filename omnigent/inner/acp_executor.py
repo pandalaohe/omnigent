@@ -3301,6 +3301,11 @@ class AcpExecutor(Executor):
                     pending_fut.add_done_callback(
                         lambda fut: fut.exception() if not fut.cancelled() else None
                     )
+            # The peer may close stdout while it still holds stdin open. Abort
+            # buffered writes so a caller blocked in drain also observes EOF.
+            stdin = getattr(process, "stdin", None)
+            if stdin is not None:
+                stdin.transport.abort()
             self._context_source.transport_ended(process, generation)
 
     async def _read_stdout_unobserved(self) -> None:
@@ -3315,13 +3320,6 @@ class AcpExecutor(Executor):
             while True:
                 raw_line = await self._proc.stdout.readline()
                 if not raw_line:
-                    # EOF — the subprocess exited. Wake in-flight futures so
-                    # run_turn fails fast instead of blocking until idle timeout.
-                    if self._stdout_eof_event is not None:
-                        self._stdout_eof_event.set()
-                    for fut in self._pending.values():
-                        if not fut.done():
-                            fut.set_exception(EOFError("ACP subprocess closed stdout"))
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -3490,7 +3488,8 @@ class AcpExecutor(Executor):
         """Write one newline-terminated JSON message to the agent's stdin."""
         assert self._proc and self._proc.stdin
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
-        async with self._write_lock:
+        # Stalled IPC has a finite budget even when the agent can run silently.
+        async with asyncio.timeout(self._config.init_timeout_s), self._write_lock:
             self._proc.stdin.write(encoded)
             self._record_prompt_frame("sent", msg)
             await self._proc.stdin.drain()
@@ -6114,7 +6113,8 @@ class AcpExecutor(Executor):
                 try:
                     wrote_bytes = True
                     self._proc.stdin.write(encoded)
-                    await self._proc.stdin.drain()
+                    async with asyncio.timeout(self._config.init_timeout_s):
+                        await self._proc.stdin.drain()
                 except asyncio.CancelledError as exc:
                     if not wrote_bytes:
                         if self._pending_steer is pending_entry:
@@ -8365,18 +8365,29 @@ class AcpExecutor(Executor):
         permission_requests: dict[asyncio.Task[bool], _AcpJsonObject] = {}
 
         try:
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": _AGENT_METHOD_SESSION_PROMPT,
-                    "params": {
-                        "sessionId": session_id,
-                        "prompt": prompt_blocks,
-                        "_meta": {_META_INPUT_ITEM_ID: input_item_id},
-                    },
-                }
-            )
+            try:
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": _AGENT_METHOD_SESSION_PROMPT,
+                        "params": {
+                            "sessionId": session_id,
+                            "prompt": prompt_blocks,
+                            "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                        },
+                    }
+                )
+            except (ConnectionError, TimeoutError) as exc:
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError from exc
+                message = (
+                    "ACP subprocess closed stdout"
+                    if self._is_stdout_closed()
+                    else f"ACP prompt write failed: {describe_exception(exc)}"
+                )
+                yield ExecutorError(message=message, retryable=True)
+                return
             if sending_browser_guidance:
                 self._browser_guidance_sent = True
             if sending_panel_guidance:
@@ -8413,6 +8424,9 @@ class AcpExecutor(Executor):
             agy_error_notice: TextChunk | None = None
 
             while True:
+                cancel_deadline = self._cancel_grace_deadline
+                if cancel_deadline is not None and self._is_stdout_closed():
+                    raise asyncio.CancelledError("ACP transport closed during Stop")
                 while req_id in self._handed_off_prompts:
                     new_req_id, new_fut, old_resp = self._handed_off_prompts.pop(req_id)
                     old_result = old_resp.get("result", {}) if isinstance(old_resp, dict) else {}
@@ -8569,6 +8583,9 @@ class AcpExecutor(Executor):
                     if notification is None:
                         continue
                 else:
+                    if cancel_deadline is not None and loop.time() >= cancel_deadline:
+                        # The adapter reaps the executor on cancellation without a prompt reply.
+                        raise asyncio.CancelledError("ACP agent did not confirm Stop")
                     if not self._queue.empty():
                         notification = self._queue.get_nowait()
                     else:
@@ -8586,7 +8603,9 @@ class AcpExecutor(Executor):
                             max(running_tool_deadlines.values(), default=deadline),
                         )
                         remaining = effective_deadline - now
-                        if permission_requests:
+                        if cancel_deadline is not None:
+                            remaining = cancel_deadline - loop.time()
+                        elif permission_requests:
                             # A pending card pauses the prompt idle clock.
                             remaining = max(remaining, self._poll_interval_s)
                         elif remaining <= 0:
@@ -8963,24 +8982,35 @@ class AcpExecutor(Executor):
         ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
         Best-effort: a no-op (returns ``False``) if there's no live session.
         """
-        if self._proc is None or self._proc.returncode is not None or self._session_id is None:
+        proc = self._proc
+        if proc is None or proc.returncode is not None or self._session_id is None:
             return False
+        # Start the grace before the cancel write, which may itself be blocked.
+        # Duplicate interrupts share the original deadline, even during reap.
+        if self._cancel_grace_deadline is None:
+            self._cancel_grace_deadline = (
+                asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+            )
+        deadline = self._cancel_grace_deadline
         if self._turn_cancel_event is not None:
             self._turn_cancel_event.set()
+            self._wake_turn()
         try:
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": _CLIENT_NOTIFICATION_SESSION_CANCEL,
-                    "params": {"sessionId": self._session_id},
-                }
-            )
-            # Duplicate interrupts share the original deadline, even during reap.
-            if self._cancel_grace_deadline is None:
-                self._cancel_grace_deadline = (
-                    asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+            async with asyncio.timeout_at(deadline):
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": _CLIENT_NOTIFICATION_SESSION_CANCEL,
+                        "params": {"sessionId": self._session_id},
+                    }
                 )
             return True
+        except TimeoutError:
+            # A blocked cancel can be queued behind a blocked prompt write. Closing
+            # that pipe releases both and the cancelled turn retires the executor.
+            if proc.stdin is not None:
+                proc.stdin.transport.abort()
+            return False
         except Exception as exc:  # noqa: BLE001
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
             return False
