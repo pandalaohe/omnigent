@@ -1316,6 +1316,7 @@ def create_agent_quota_router(
             agent_cache=getattr(request.app.state, "agent_cache", None),
             choice_state=choice_state,
             pool_state=pool_state_override,
+            include_pool_state=True,
         )
         return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 

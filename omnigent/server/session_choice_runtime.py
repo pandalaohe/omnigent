@@ -2278,7 +2278,7 @@ def with_resolved_quotas(
             (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
         )
         host_tiers = settings.hosts.get(request.host, {})
-        links: list[Link] = list(extra_links)
+        links: list[Link] = []
         if work_type is not None and work_type in host_tiers:
             for tier in host_tiers[work_type]:
                 for row in tier:
@@ -2288,6 +2288,9 @@ def with_resolved_quotas(
                 for tier in wt_tiers:
                     for row in tier:
                         links.extend(row.links)
+        for preset in settings.presets:
+            links.extend(preset.links)
+        links.extend(extra_links)
         if not links:
             return request
         member_limits = {

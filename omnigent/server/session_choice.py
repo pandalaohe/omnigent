@@ -1452,7 +1452,16 @@ def _readings_for_candidate(
     configured_pool = pool_of(settings, link, product, request.provider_groups)
     claimed = request.quota_resolutions.get((link.agent_id, link.model))
     injected_view: UsageAccountView | None = None
-    clear_native = claimed is not None and claimed.view is None
+    m_prefix, m_sep, _ = (link.model or "").partition("/")
+    proxied_link = bool(m_sep and m_prefix and m_prefix != product)
+    native_pool_target = (
+        pool == product
+        or pool in {"codex", "claude", "antigravity", "gemini", "claude-gpt"}
+        or pool.startswith("native:")
+    )
+    clear_native = (
+        claimed is not None and claimed.view is None and proxied_link and native_pool_target
+    )
     if claimed is not None and claimed.view is not None:
         if (
             (claimed.matched_claim or claimed.claim_source == "native") and pool == configured_pool

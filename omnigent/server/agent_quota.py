@@ -3754,6 +3754,7 @@ class AgentQuotaService:
         choice_state: Any = None,
         running: Any = None,
         pool_state: Sequence[dict[str, Any]] | None = None,
+        include_pool_state: bool = False,
     ) -> dict[str, Any]:
         from omnigent.harness_plugins import native_agents
 
@@ -3851,7 +3852,7 @@ class AgentQuotaService:
                 dict(entry) if is_detail_visible else {**entry, "group": None, "live_route": None}
                 for entry in pool_state
             ]
-        elif context.host_id:
+        elif context.host_id and (include_pool_state or choice_state is not None):
             readings = self.pool_readings(
                 QuotaContext(context.owner_id, context.host_id), now=now, record_evidence=False
             )
