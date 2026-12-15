@@ -69,12 +69,15 @@ from omnigent.server.session_reply_state import (
 )
 from omnigent.session_liveness import RunnerLivenessEdge
 from omnigent.stores.conversation_store import (
-    OPEN_USER_TERMINALS_LABEL_KEY,
     QUOTA_STOPPED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     LabelGroupChange,
+)
+from omnigent.stores.session_liveness_store import (
+    clear_user_terminals_label,
+    sync_user_terminals_label,
 )
 from omnigent.util.uuid import uuid_to_bytes
 
@@ -159,7 +162,7 @@ class PendingWork:
 
 _liveness_store: SessionLivenessStore | None = None
 _shell_counts: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
-_last_user_terminals: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_last_user_terminals: WorkspaceScopedCache[str, tuple[str, float, int]] = WorkspaceScopedCache()
 _failed_user_terminal_sync: WorkspaceScopedCache[str, tuple[str, float, int]] = (
     WorkspaceScopedCache()
 )
@@ -255,8 +258,12 @@ def report_pending_work(
             return
         with _pending_work_lock:
             existing = _pending_work.get(runner_id, {}).get(session_id)
-            if existing is not None and existing[0] >= reported_at:
-                return
+            if existing is not None:
+                existing_rep, _, _, existing_conn = existing
+                if existing_conn > connection_at or (
+                    existing_conn == connection_at and existing_rep >= reported_at
+                ):
+                    return
             retrying_label_sync = _failed_user_terminal_sync.get(session_id) == (
                 runner_id,
                 connection_at,
@@ -278,25 +285,21 @@ def report_pending_work(
                     work.busy,
                     work.next_timer_at,
                     connection_at=connection_at,
+                    has_user_terminals=work.user_terminals > 0,
                 ),
             )
         if refreshed:
-            prev_user_terminals = _last_user_terminals.get(session_id)
-            if prev_user_terminals != work.user_terminals:
+            term_state = (runner_id, connection_at, work.user_terminals)
+            if _last_user_terminals.get(session_id) != term_state:
                 try:
-                    if work.user_terminals > 0:
-                        store.set_labels(
-                            session_id,
-                            {OPEN_USER_TERMINALS_LABEL_KEY: str(work.user_terminals)},
-                        )
-                    elif prev_user_terminals is not None:
-                        store.set_labels(session_id, {OPEN_USER_TERMINALS_LABEL_KEY: ""})
-                    else:
-                        existing_conv = store.get_conversation(session_id)
-                        if existing_conv is not None and existing_conv.labels.get(
-                            OPEN_USER_TERMINALS_LABEL_KEY
-                        ):
-                            store.set_labels(session_id, {OPEN_USER_TERMINALS_LABEL_KEY: ""})
+                    sync_user_terminals_label(
+                        store,
+                        session_id,
+                        runner_id=runner_id,
+                        connection_at=connection_at,
+                        reported_at=reported_at,
+                        user_terminals=work.user_terminals,
+                    )
                 except Exception:
                     with _pending_work_lock:
                         _failed_user_terminal_sync[session_id] = (
@@ -305,7 +308,7 @@ def report_pending_work(
                             reported_at,
                         )
                     raise
-                _last_user_terminals[session_id] = work.user_terminals
+                _last_user_terminals[session_id] = term_state
             with _pending_work_lock:
                 _failed_user_terminal_sync.pop(session_id, None)
                 _pending_work.setdefault(runner_id, {})[session_id] = (
@@ -353,26 +356,44 @@ def clear_pending_work(
         db_cleared_ids = set(
             store.clear_runner_reports(runner_id, connection_at, reconnect=reconnect)
         )
-        candidate_ids = set(db_cleared_ids)
+        for sid in db_cleared_ids:
+            prev_entry = _last_user_terminals.get(sid)
+            if prev_entry is not None and prev_entry[0] == runner_id:
+                prev_match = (
+                    prev_entry[1] < connection_at if reconnect else prev_entry[1] <= connection_at
+                )
+                if prev_match:
+                    _last_user_terminals.pop(sid, None)
+            with _pending_work_lock:
+                failed = _failed_user_terminal_sync.get(sid)
+                if failed is not None and failed[0] == runner_id:
+                    failed_match = (
+                        failed[1] < connection_at if reconnect else failed[1] <= connection_at
+                    )
+                    if failed_match:
+                        _failed_user_terminal_sync.pop(sid, None)
+        candidate_ids: set[str] = set()
         for sid, (_, _, pending, _) in cleared_sessions.items():
-            if pending.user_terminals > 0 or _last_user_terminals.get(sid, 0) > 0:
+            if sid in db_cleared_ids:
+                continue
+            prev_entry = _last_user_terminals.get(sid)
+            if pending.user_terminals > 0 or (
+                prev_entry is not None and prev_entry[0] == runner_id and prev_entry[2] > 0
+            ):
                 candidate_ids.add(sid)
         if candidate_ids and _store is not None:
             runner_map = _store.get_runner_ids(sorted(candidate_ids))
             for sid in sorted(candidate_ids):
                 if runner_map.get(sid) != runner_id:
                     continue
-                if sid not in db_cleared_ids:
-                    existing_conv = _store.get_conversation(sid)
-                    if existing_conv is None or not existing_conv.labels.get(
-                        OPEN_USER_TERMINALS_LABEL_KEY
-                    ):
-                        _last_user_terminals.pop(sid, None)
-                        with _pending_work_lock:
-                            _failed_user_terminal_sync.pop(sid, None)
-                        continue
                 try:
-                    _store.set_labels(sid, {OPEN_USER_TERMINALS_LABEL_KEY: ""})
+                    clear_user_terminals_label(
+                        _store,
+                        sid,
+                        runner_id=runner_id,
+                        connection_at=connection_at,
+                        reconnect=reconnect,
+                    )
                 except Exception:
                     _logger.warning(
                         "Failed to clear open user terminals label for runner %s session %s",
@@ -382,7 +403,9 @@ def clear_pending_work(
                     )
                     _last_user_terminals.pop(sid, None)
                 else:
-                    _last_user_terminals[sid] = 0
+                    prev_entry = _last_user_terminals.get(sid)
+                    if prev_entry is not None and prev_entry[0] == runner_id:
+                        _last_user_terminals.pop(sid, None)
                     with _pending_work_lock:
                         _failed_user_terminal_sync.pop(sid, None)
 

@@ -66,6 +66,7 @@ from omnigent.server.runner_session_init import runner_archive_states_for_conver
 from omnigent.server.schemas import SessionCreatedEvent
 from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
+    EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
     HANDOVER_ITEM_LABEL_KEY,
     QUOTA_STOPPED_AT_LABEL_KEY,
     ROTATE_REQUESTED_LABEL_KEY,
@@ -73,6 +74,7 @@ from omnigent.stores.conversation_store import (
     RUN_INTERRUPTED_AT_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
     SUCCEEDS_LABEL_KEY,
+    ConversationLabelConditionFailed,
     ConversationStore,
     LabelGroupChange,
     SessionSuccession,
@@ -144,6 +146,7 @@ async def commit_succession_move(
     *,
     reverse_of: bool,
     allow_empty: bool,
+    extractive_handover: bool = False,
 ) -> None:
     async def move() -> None:
         async with AsyncExitStack() as locks:
@@ -157,6 +160,7 @@ async def commit_succession_move(
                 receipt_id,
                 reverse_of=reverse_of,
                 allow_empty=allow_empty,
+                extractive_handover=extractive_handover,
             )
 
     # Cancelling the HTTP waiter cannot stop a move already running in a thread.
@@ -1123,6 +1127,16 @@ async def _phase_open(
             _retarget_scheduled_tasks, receipt, conversation_store, scheduled_task_store
         )
 
+    if old_conversation.labels.get(
+        EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY
+    ) == receipt.id and not old_conversation.labels.get(HANDOVER_ITEM_LABEL_KEY):
+        await ensure_extractive_handover_item(conversation_store, old_conversation)
+        refreshed_old = await asyncio.to_thread(
+            conversation_store.get_conversation, receipt.old_id
+        )
+        if refreshed_old is not None:
+            old_conversation = refreshed_old
+
     handover = await _handover_text(conversation_store, old_conversation)
     children = await _direct_children(receipt, conversation_store)
     child_states: dict[str, str] = {}
@@ -1696,7 +1710,7 @@ async def ensure_extractive_handover_item(
     conversation_store: ConversationStore,
     old_conversation: Conversation,
 ) -> str | None:
-    """Persist a deterministic summary message and set ``omnigent.handover_item`` if absent."""
+    """Persist a deterministic summary message and set ``omnigent.handover_item`` atomically."""
     fresh = await asyncio.to_thread(conversation_store.get_conversation, old_conversation.id)
     target = fresh or old_conversation
     if (target.labels or {}).get(HANDOVER_ITEM_LABEL_KEY):
@@ -1706,11 +1720,6 @@ async def ensure_extractive_handover_item(
         conversation_store,
         target,
     )
-    before_append = await asyncio.to_thread(
-        conversation_store.get_conversation, old_conversation.id
-    )
-    if before_append is not None and (before_append.labels or {}).get(HANDOVER_ITEM_LABEL_KEY):
-        return None
     item = NewConversationItem(
         type="message",
         response_id=generate_task_id(),
@@ -1722,25 +1731,16 @@ async def ensure_extractive_handover_item(
         ),
         stable_id=handover_stable_id(old_conversation.id, f"extractive:{digest}"),
     )
-    persisted = await asyncio.to_thread(conversation_store.append, old_conversation.id, [item])
-    summary_item = persisted[0]
-    stored = await asyncio.to_thread(
-        conversation_store.insert_label_if_absent,
-        old_conversation.id,
-        HANDOVER_ITEM_LABEL_KEY,
-        summary_item.id,
-    )
-    won = stored == summary_item.id
-    if not won and stored == "":
-        won = await asyncio.to_thread(
-            conversation_store.compare_and_set_label,
+    try:
+        persisted = await asyncio.to_thread(
+            conversation_store.append,
             old_conversation.id,
-            HANDOVER_ITEM_LABEL_KEY,
-            "",
-            summary_item.id,
+            [item],
+            claim_absent_label=HANDOVER_ITEM_LABEL_KEY,
         )
-    if not won:
+    except ConversationLabelConditionFailed:
         return None
+    summary_item = persisted[0]
     if not summary_item.deduplicated:
         _publish_external_conversation_item(old_conversation.id, summary_item)
     return summary_item.id

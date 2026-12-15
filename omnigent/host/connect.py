@@ -16,6 +16,7 @@ import contextlib
 import errno
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -5763,6 +5764,8 @@ class HostProcess:
             status="ok",
         )
 
+    _WORKTREE_BATCH_STATUS_BUDGET_S = 8.0
+
     async def _handle_list_worktrees(
         self,
         frame: HostListWorktreesFrame,
@@ -5776,6 +5779,8 @@ class HostProcess:
         :returns: Result frame with worktrees on success, or
             ``status: "failed"`` with an error message.
         """
+        started = time.monotonic()
+        batch_deadline = started + self._WORKTREE_BATCH_STATUS_BUDGET_S
         try:
             worktrees = await self._run_host_subprocess_in_thread(
                 lambda: list_worktrees(
@@ -5792,32 +5797,69 @@ class HostProcess:
                 error=exc.message,
             )
         rows: list[dict[str, object]] = []
-        for wt in worktrees:
-            row: dict[str, object] = {
-                "path": wt.path,
-                "branch": wt.branch,
-                "is_main": wt.is_main,
-                "detached": wt.detached,
-                "updated_at": wt.updated_at,
-            }
-            if (
-                frame.for_status
-                and not wt.is_main
-                and (
-                    frame.for_all_status
-                    or Path(frame.repo_path) == Path(wt.path)
-                    or Path(wt.path) in Path(frame.repo_path).parents
-                )
-            ):
-                try:
-                    row.update(
-                        await self._run_host_subprocess_in_thread(
-                            lambda path=wt.path: read_worktree_status(path)
-                        )
+        primary_indices: list[int] = []
+        sibling_indices: list[int] = []
+        req_path = Path(frame.repo_path)
+        for index, wt in enumerate(worktrees):
+            rows.append(
+                {
+                    "path": wt.path,
+                    "branch": wt.branch,
+                    "is_main": wt.is_main,
+                    "detached": wt.detached,
+                    "updated_at": wt.updated_at,
+                }
+            )
+            if frame.for_status and not wt.is_main:
+                wt_path = Path(wt.path)
+                if req_path == wt_path or wt_path in req_path.parents:
+                    primary_indices.append(index)
+                elif frame.for_all_status:
+                    sibling_indices.append(index)
+
+        for idx in primary_indices:
+            path = worktrees[idx].path
+            try:
+                rows[idx].update(
+                    await self._run_host_subprocess_in_thread(
+                        lambda path=path: read_worktree_status(path)
                     )
+                )
+            except WorktreeError:
+                rows[idx]["status_error"] = True
+
+        if sibling_indices:
+            try:
+                status_params = inspect.signature(read_worktree_status).parameters
+                supports_timeout = "timeout" in status_params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in status_params.values()
+                )
+            except (TypeError, ValueError):
+                supports_timeout = False
+            for idx in sibling_indices:
+                remaining = batch_deadline - time.monotonic()
+                if remaining < 0.25:
+                    break
+                path = worktrees[idx].path
+                call = (
+                    (lambda path=path, rem=remaining: read_worktree_status(path, timeout=rem))
+                    if supports_timeout
+                    else (lambda path=path: read_worktree_status(path))
+                )
+                try:
+                    status_payload = await asyncio.wait_for(
+                        self._run_host_subprocess_in_thread(call),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    break
                 except WorktreeError:
-                    row["status_error"] = True
-            rows.append(row)
+                    if time.monotonic() >= batch_deadline:
+                        break
+                    rows[idx]["status_error"] = True
+                else:
+                    rows[idx].update(status_payload)
+
         return HostListWorktreesResultFrame(
             request_id=frame.request_id,
             status="ok",

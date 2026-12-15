@@ -57,6 +57,7 @@ from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStor
 from omnigent.stores.conversation_store import (
     ARCHIVE_DELETE_WORKTREE_LABEL_KEY,
     ARCHIVE_REMOVED_WORKTREE_LABEL_KEY,
+    EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
     HANDOVER_ITEM_LABEL_KEY,
     ROTATE_REQUESTED_LABEL_KEY,
     ROTATION_SUCCESSOR_LABEL_KEY,
@@ -3011,6 +3012,7 @@ async def test_successor_refusal_exposes_store_reason(
 
 async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_note(
     client: httpx.AsyncClient,
+    succession_app: FastAPI,
     store: SqlAlchemyConversationStore,
     runner: _FakeRunnerClient,
     wake: AsyncMock,
@@ -3213,3 +3215,68 @@ async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_not
     raced = store.get_conversation(race_old.id)
     assert raced is not None
     assert raced.labels.get(HANDOVER_ITEM_LABEL_KEY) == winner_id[0]
+    assert [
+        item
+        for item in store.list_items(race_old.id, limit=50).data
+        if getattr(item.data, "is_handover_note", False)
+    ] == []
+
+    # R2-7b: crash between commit_succession_move and HTTP ensure_extractive_handover_item
+    # still generates the extractive handover in _phase_open upon receipt resume.
+    crash_old = store.create_conversation(
+        title="Crash recovery old",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    store.append(
+        crash_old.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp-u1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Inspect the recovery marker."}],
+                ),
+            )
+        ],
+    )
+    crash_target = store.create_conversation(
+        title="Crash recovery target",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    crash_receipt_id = uuid4().hex
+    await ss_mod.commit_succession_move(
+        store,
+        crash_old.id,
+        crash_target.id,
+        crash_receipt_id,
+        reverse_of=False,
+        allow_empty=True,
+        extractive_handover=True,
+    )
+    committed_old = store.get_conversation(crash_old.id)
+    assert committed_old is not None
+    assert committed_old.labels.get(EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY) == crash_receipt_id
+    assert not committed_old.labels.get(HANDOVER_ITEM_LABEL_KEY)
+
+    wake.reset_mock()
+    resumed = await ss_mod.advance_succession(
+        crash_receipt_id,
+        conversation_store=store,
+        runner_router=succession_app.state.runner_router,
+        peer_message_store=succession_app.state.peer_message_store,
+    )
+    assert resumed.phase == "done"
+    after_resume_old = store.get_conversation(crash_old.id)
+    assert after_resume_old is not None
+    assert after_resume_old.labels.get(HANDOVER_ITEM_LABEL_KEY)
+    opening_items = store.list_items(crash_target.id, limit=50).data
+    assert any(
+        "Inspect the recovery marker." in getattr(item.data, "message", "")
+        for item in opening_items
+    )
+    assert wake.await_count == 1

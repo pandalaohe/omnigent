@@ -562,13 +562,23 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
 
 
 def read_worktree_status(
-    path: str, rebuildable_paths: list[str] | None = None
+    path: str, rebuildable_paths: list[str] | None = None, *, timeout: float | None = None
 ) -> dict[str, object]:
     """Read filename-only dirt and informational merge state for one linked tree."""
+    deadline = time.monotonic() + timeout if timeout is not None else None
+
+    def _step_timeout() -> float:
+        if deadline is None:
+            return _FOLDER_FACTS_GIT_TIMEOUT_S
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorktreeError("git status timed out")
+        return max(0.2, min(_FOLDER_FACTS_GIT_TIMEOUT_S, remaining))
+
     status = _run_git(
         ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"],
         cwd=path,
-        timeout=_FOLDER_FACTS_GIT_TIMEOUT_S,
+        timeout=_step_timeout(),
         optional_locks=False,
     )
     if status.returncode != 0:
@@ -598,11 +608,17 @@ def read_worktree_status(
             index += 1  # NUL porcelain adds the old name after a rename/copy.
         index += 1
     main = _main_work_tree(path)
-    target = _run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=main)
+    target = _run_git(
+        ["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=main, timeout=_step_timeout()
+    )
     merge_target = target.stdout.strip() if target.returncode == 0 else None
     merged: bool | None = None
     if merge_target is not None:
-        merged_result = _run_git(["merge-base", "--is-ancestor", "HEAD", merge_target], cwd=path)
+        merged_result = _run_git(
+            ["merge-base", "--is-ancestor", "HEAD", merge_target],
+            cwd=path,
+            timeout=_step_timeout(),
+        )
         if merged_result.returncode in (0, 1):
             merged = merged_result.returncode == 0
     return {"files": files, "merged": merged, "merge_target": merge_target}

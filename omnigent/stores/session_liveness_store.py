@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
@@ -56,15 +57,109 @@ from omnigent.session_liveness import (
     stored_state,
 )
 from omnigent.stores.conversation_store import (
+    OPEN_USER_TERMINALS_GEN_LABEL_KEY,
     OPEN_USER_TERMINALS_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SIDE_CHAT_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
+    ConversationStore,
+    LabelGroupChange,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
+_logger = logging.getLogger(__name__)
 SessionRow = SqlConversationMetadata
 _UNCONDITIONAL_CHILD = ("inbox", "parent_wait", "running", "children", "background")
+_MAX_PENDING_REPORTED_AT = 2**63 - 1
+
+
+def _parse_terminal_generation(raw: str | None) -> tuple[str, float, int] | None:
+    if not raw:
+        return None
+    parts = raw.rsplit("|", 2)
+    if len(parts) != 3:
+        return None
+    runner_id, conn_text, rep_text = parts
+    try:
+        return runner_id, float(conn_text), int(rep_text)
+    except ValueError:
+        return None
+
+
+def sync_user_terminals_label(
+    conversations: ConversationStore,
+    session_id: str,
+    *,
+    runner_id: str,
+    connection_at: float,
+    reported_at: int,
+    user_terminals: int,
+) -> None:
+    """Persist ``omnigent.open_user_terminals`` under the lock with generation fencing."""
+    new_gen = f"{runner_id}|{connection_at!r}|{reported_at}"
+
+    def change(current: dict[str, str]) -> LabelGroupChange:
+        cur = _parse_terminal_generation(current.get(OPEN_USER_TERMINALS_GEN_LABEL_KEY))
+        if cur is not None:
+            cur_runner, cur_conn, cur_rep = cur
+            if cur_runner == runner_id and (
+                cur_conn > connection_at or (cur_conn == connection_at and cur_rep > reported_at)
+            ):
+                return LabelGroupChange({}, set())
+        if (
+            user_terminals == 0
+            and not current.get(OPEN_USER_TERMINALS_LABEL_KEY)
+            and not current.get(OPEN_USER_TERMINALS_GEN_LABEL_KEY)
+        ):
+            return LabelGroupChange({}, set())
+        return LabelGroupChange(
+            {
+                OPEN_USER_TERMINALS_LABEL_KEY: str(user_terminals) if user_terminals > 0 else "",
+                OPEN_USER_TERMINALS_GEN_LABEL_KEY: new_gen,
+            },
+            set(),
+        )
+
+    conversations.mutate_label_group(session_id, OPEN_USER_TERMINALS_LABEL_KEY, change)
+
+
+def clear_user_terminals_label(
+    conversations: ConversationStore,
+    session_id: str,
+    *,
+    runner_id: str,
+    connection_at: float,
+    reconnect: bool,
+) -> None:
+    """Clear ``omnigent.open_user_terminals`` under the lock only if its generation matches."""
+
+    def change(current: dict[str, str]) -> LabelGroupChange:
+        if not current.get(OPEN_USER_TERMINALS_LABEL_KEY) and not current.get(
+            OPEN_USER_TERMINALS_GEN_LABEL_KEY
+        ):
+            return LabelGroupChange({}, set())
+        cur = _parse_terminal_generation(current.get(OPEN_USER_TERMINALS_GEN_LABEL_KEY))
+        if cur is not None:
+            cur_runner, cur_conn, _ = cur
+            if cur_runner != runner_id:
+                return LabelGroupChange({}, set())
+            if reconnect and not (cur_conn < connection_at):
+                return LabelGroupChange({}, set())
+            if not reconnect and not (cur_conn <= connection_at):
+                return LabelGroupChange({}, set())
+        tombstone_conn = cur[1] if cur is not None else (0.0 if reconnect else connection_at)
+        tombstone_gen = (
+            f"{runner_id}|{tombstone_conn!r}|{_MAX_PENDING_REPORTED_AT}" if tombstone_conn else ""
+        )
+        return LabelGroupChange(
+            {
+                OPEN_USER_TERMINALS_LABEL_KEY: "",
+                OPEN_USER_TERMINALS_GEN_LABEL_KEY: tombstone_gen,
+            },
+            set(),
+        )
+
+    conversations.mutate_label_group(session_id, OPEN_USER_TERMINALS_LABEL_KEY, change)
 
 
 def _earliest(*values: float | None) -> float | None:
@@ -230,7 +325,9 @@ class SessionLivenessStore:
                         row.liveness_pending_busy = runner_edge.busy
                         row.liveness_pending_wake_at = runner_edge.wake_at
                         row.liveness_pending_active = (
-                            runner_edge.busy or runner_edge.wake_at is not None
+                            runner_edge.busy
+                            or runner_edge.wake_at is not None
+                            or runner_edge.has_user_terminals
                         )
                 bound_report = (
                     row.runner_id is not None and row.liveness_pending_runner == row.runner_id
@@ -239,10 +336,12 @@ class SessionLivenessStore:
                 child_wake = None
                 child_wake_any = None
                 child_idle_until = None
+                has_stale_archived_child = False
                 if child_ids:
                     children = session.execute(
                         select(
                             SessionRow.liveness_state,
+                            SessionRow.liveness_archived,
                             SessionRow.idle_since,
                             SessionRow.next_wake_at,
                             SessionRow.child_idle_until,
@@ -250,6 +349,8 @@ class SessionLivenessStore:
                         ).where(SessionRow.workspace_id == workspace, SessionRow.id.in_(child_ids))
                     )
                     for child in children:
+                        if child.liveness_state == "archived" or child.liveness_archived:
+                            has_stale_archived_child = True
                         if child.liveness_state in _UNCONDITIONAL_CHILD:
                             child_active = True
                             child_wake_any = _earliest(child_wake_any, child.next_wake_at)
@@ -363,7 +464,11 @@ class SessionLivenessStore:
                 if (
                     current == session_id
                     and own.root_conversation_id == current
-                    and (effective_archived or "liveness_archived" in changed)
+                    and (
+                        effective_archived
+                        or "liveness_archived" in changed
+                        or (not effective_archived and has_stale_archived_child)
+                    )
                 ):
                     cascade_root[:] = [(current, effective_archived)]
                 if not changed:
@@ -378,22 +483,29 @@ class SessionLivenessStore:
         if committed and cascade_root:
             root_id, target_archived = cascade_root[0]
             with self._conversations._conv_session("list_root_descendants_liveness") as ap_session:
-                descendant_ids = [
-                    str(did)
-                    for did in ap_session.scalars(
-                        select(conv.id)
-                        .where(
-                            conv.workspace_id == workspace,
-                            conv.root_conversation_id == root_id,
-                            conv.id != root_id,
-                            conv.agent_id.is_not(None),
-                        )
-                        .order_by(conv.id)
-                    ).all()
-                ]
+                descendant_rows = ap_session.execute(
+                    select(conv.id, conv.parent_conversation_id)
+                    .where(
+                        conv.workspace_id == workspace,
+                        conv.root_conversation_id == root_id,
+                        conv.id != root_id,
+                        conv.agent_id.is_not(None),
+                    )
+                    .order_by(conv.id)
+                ).all()
+            descendant_ids = [str(row.id) for row in descendant_rows]
+            parent_by_id = {
+                str(row.id): (
+                    str(row.parent_conversation_id)
+                    if row.parent_conversation_id is not None
+                    else None
+                )
+                for row in descendant_rows
+            }
+            stale_ids: list[str] = []
             for chunk in batched(descendant_ids, 200):
                 with self._conversations._session("check_descendants_liveness") as session:
-                    stale_ids = [
+                    stale_ids.extend(
                         str(sid)
                         for sid in session.scalars(
                             select(SessionRow.id)
@@ -407,11 +519,43 @@ class SessionLivenessStore:
                             )
                             .order_by(SessionRow.id)
                         ).all()
-                    ]
-                for did in stale_ids:
+                    )
+            stale_set = set(stale_ids)
+            if target_archived:
+                for did in sorted(stale_set):
                     # Each descendant locks only its own row (propagate=False, leaf-only) after
                     # the root lock is released, avoiding root-to-leaf lock-order inversions.
                     self.refresh(did, now=as_of, propagate=False)
+            elif stale_set:
+                # Reconcile descendants bottom-up so restored active children/grandchildren
+                # feed into their parent rollups, then recompute root_id once at the end.
+                children_by_parent: dict[str, list[str]] = defaultdict(list)
+                for did, pid in parent_by_id.items():
+                    if pid is not None:
+                        children_by_parent[pid].append(did)
+                depth: dict[str, int] = {}
+                frontier: list[tuple[str, int]] = [(root_id, 0)]
+                visited = {root_id}
+                while frontier:
+                    next_frontier: list[tuple[str, int]] = []
+                    for node_id, d in frontier:
+                        for child_id in children_by_parent.get(node_id, ()):
+                            if child_id not in visited:
+                                visited.add(child_id)
+                                depth[child_id] = d + 1
+                                next_frontier.append((child_id, d + 1))
+                    frontier = next_frontier
+                to_refresh = set(stale_set)
+                for did in stale_set:
+                    ancestor = parent_by_id.get(did)
+                    while (
+                        ancestor is not None and ancestor != root_id and ancestor not in to_refresh
+                    ):
+                        to_refresh.add(ancestor)
+                        ancestor = parent_by_id.get(ancestor)
+                for did in sorted(to_refresh, key=lambda sid: (-depth.get(sid, 1), sid)):
+                    self.refresh(did, now=as_of, propagate=False)
+                self.refresh(root_id, now=as_of, propagate=False)
         return committed
 
     def pending_report_matches(
@@ -467,6 +611,22 @@ class SessionLivenessStore:
             if not rows:
                 return cleared_ids
             for session_id, reported_at, previous_connection in rows:
+                try:
+                    clear_user_terminals_label(
+                        self._conversations,
+                        str(session_id),
+                        runner_id=runner_id,
+                        connection_at=connection_at,
+                        reconnect=reconnect,
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Failed to clear open user terminals label for runner %s session %s",
+                        runner_id,
+                        session_id,
+                        exc_info=True,
+                    )
+                    continue
                 if self.refresh(
                     session_id,
                     runner_edge=RunnerLivenessEdge(
@@ -489,6 +649,7 @@ class SessionLivenessStore:
             select(
                 SessionRow.workspace_id,
                 SessionRow.id,
+                SessionRow.runner_id,
                 SessionRow.liveness_pending_runner,
                 SessionRow.liveness_pending_reported_at,
                 connection,
@@ -505,8 +666,25 @@ class SessionLivenessStore:
         with self._conversations._session("expired_runner_reports") as session:
             reports = session.execute(query).all()
         cleared = 0
-        for workspace, session_id, runner_id, reported_at, connection_at in reports:
+        for workspace, session_id, row_runner_id, runner_id, reported_at, connection_at in reports:
             with workspace_scope(workspace):
+                if runner_id is not None and row_runner_id == runner_id:
+                    try:
+                        clear_user_terminals_label(
+                            self._conversations,
+                            str(session_id),
+                            runner_id=runner_id,
+                            connection_at=connection_at,
+                            reconnect=False,
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Failed to clear expired user terminals for runner %s session %s",
+                            runner_id,
+                            session_id,
+                            exc_info=True,
+                        )
+                        continue
                 cleared += self.refresh(
                     session_id,
                     now=as_of,
@@ -520,7 +698,7 @@ class SessionLivenessStore:
                 )
         return cleared
 
-    def _seed_archived_rows(self, archived: FromClause) -> None:
+    def _seed_archived_rows(self, archived: FromClause, *, only_unseeded: bool = False) -> None:
         grants = SqlSessionPermission
         owner = (
             select(func.min(grants.user_id))
@@ -532,13 +710,18 @@ class SessionLivenessStore:
             .correlate(archived)
             .scalar_subquery()
         )
+        seeded_filter = (
+            SessionRow.liveness_seeded.is_(False)
+            if only_unseeded
+            else or_(
+                SessionRow.liveness_seeded.is_(False),
+                SessionRow.liveness_archived.is_(False),
+            )
+        )
         statement = (
             update(SessionRow)
             .where(
-                or_(
-                    SessionRow.liveness_seeded.is_(False),
-                    SessionRow.liveness_archived.is_(False),
-                ),
+                seeded_filter,
                 SessionRow.workspace_id == archived.c.workspace_id,
                 SessionRow.id == archived.c.id,
             )
@@ -624,7 +807,7 @@ class SessionLivenessStore:
                         )
                         for row in archived_rows
                     ]
-                    self._seed_archived_rows(union_all(*sources).subquery())
+                    self._seed_archived_rows(union_all(*sources).subquery(), only_unseeded=True)
             for workspace, session_id in pending:
                 if stop is not None and stop.is_set():
                     return
@@ -635,7 +818,7 @@ class SessionLivenessStore:
 
         if split:
             # Also repair already-seeded sessions (e.g. from earlier slices) whose own or root
-            # row is archived in the split AP database.
+            # row is archived in the split AP database, rechecking under SessionRow lock.
             last_workspace: int | None = None
             last_id: str | None = None
             while stop is None or not stop.is_set():
@@ -669,19 +852,11 @@ class SessionLivenessStore:
                     archived_rows = ap_session.execute(
                         archived.where(tuple_(conv.workspace_id, conv.id).in_(batch_keys))
                     ).all()
-                if archived_rows:
-                    sources = [
-                        select(
-                            literal(row.workspace_id, conv.workspace_id.type).label(
-                                "workspace_id"
-                            ),
-                            source_id(row.id).label("id"),
-                            source_id(row.root_conversation_id).label("root_conversation_id"),
-                            literal(row.updated_at, conv.updated_at.type).label("updated_at"),
-                        )
-                        for row in archived_rows
-                    ]
-                    self._seed_archived_rows(union_all(*sources).subquery())
+                for row in archived_rows:
+                    if stop is not None and stop.is_set():
+                        return
+                    with workspace_scope(row.workspace_id):
+                        self.refresh(row.id, propagate=False)
 
     @staticmethod
     def _owner_scope(owner: str):
@@ -798,18 +973,28 @@ class SessionLivenessStore:
         workspace = current_workspace_id()
         accepted: set[str] = set()
         side_chat_ids: set[str] = set()
-        if exclude_mirrors:
+        meta_root_by_id: dict[str, str | None] = {}
+        if exclude_mirrors or top_level_only:
             with self._conversations._session("filter_liveness_side_chats") as meta_session:
-                side_chat_ids = {
-                    str(sid)
-                    for sid in meta_session.scalars(
-                        select(SessionRow.id).where(
-                            SessionRow.workspace_id == workspace,
-                            SessionRow.id.in_(ids),
-                            SessionRow.side_chat_parent_id.is_not(None),
-                        )
+                meta_rows = meta_session.execute(
+                    select(
+                        SessionRow.id,
+                        SessionRow.side_chat_parent_id,
+                        SessionRow.liveness_root_id,
+                    ).where(
+                        SessionRow.workspace_id == workspace,
+                        SessionRow.id.in_(ids),
                     )
-                }
+                ).all()
+            for meta_row in meta_rows:
+                msid = str(meta_row.id)
+                if meta_row.side_chat_parent_id is not None:
+                    side_chat_ids.add(msid)
+                meta_root_by_id[msid] = (
+                    str(meta_row.liveness_root_id)
+                    if meta_row.liveness_root_id is not None
+                    else None
+                )
         with self._conversations._conv_session("filter_liveness_candidates") as ap_session:
             convs = ap_session.execute(
                 select(
@@ -882,7 +1067,9 @@ class SessionLivenessStore:
                 ):
                     continue
             if top_level_only and (
-                row.parent_conversation_id is not None or str(row.root_conversation_id) != sid
+                row.parent_conversation_id is not None
+                or str(row.root_conversation_id) != sid
+                or meta_root_by_id.get(sid) != sid
             ):
                 continue
             accepted.add(sid)

@@ -177,6 +177,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
     COMPACTION_COUNT_CAP,
     CREATED_BY_SESSION_LABEL_KEY,
+    EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
@@ -7974,6 +7975,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         items: list[NewConversationItem],
         *,
         while_label: str | tuple[str, str] | None = None,
+        claim_absent_label: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -8089,6 +8091,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
                 if present is None or (expected_value is not None and present != expected_value):
+                    raise ConversationLabelConditionFailed
+
+            if claim_absent_label is not None:
+                from omnigent.stores.conversation_store import ConversationLabelConditionFailed
+
+                existing_claim = session.scalar(
+                    select(SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == claim_absent_label,
+                    )
+                )
+                if existing_claim:
                     raise ConversationLabelConditionFailed
 
             stable_ids = list(
@@ -8452,6 +8467,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     and has_new_conversation_activity
                 ):
                     conv_row.updated_at = now
+            if claim_absent_label is not None and persisted:
+                _upsert_labels(
+                    session, conversation_id, {claim_absent_label: persisted[0].id}, now
+                )
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
             self._record_scheduled_run_activity(session, conversation_id, fresh_items, now)
@@ -11330,6 +11349,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         reverse_of: bool = False,
         allow_empty: bool = False,
+        extractive_handover: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Move old's still-unarchived direct children and their subtrees under new.
 
@@ -11545,7 +11565,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationLabel.value == new_id,
                     )
                 )
-            _upsert_labels(ap_sess, old_id, {SUCCEEDED_BY_LABEL_KEY: new_id}, now)
+            old_updates = {SUCCEEDED_BY_LABEL_KEY: new_id}
+            if extractive_handover and not reverse_of:
+                old_updates[EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY] = receipt_id
+            _upsert_labels(ap_sess, old_id, old_updates, now)
             successor_labels = {SUCCEEDS_LABEL_KEY: old_id}
             if candidates or SUCCESSION_PARENT_HISTORY_LABEL_KEY in old_labels:
                 successor_labels[SUCCESSION_PARENT_HISTORY_LABEL_KEY] = "1"

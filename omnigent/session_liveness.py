@@ -67,6 +67,7 @@ class RunnerLivenessEdge:
     clear: bool = False
     connection_at: float = 0.0
     stale_before: int | None = None
+    has_user_terminals: bool = False
 
 
 def stored_state(

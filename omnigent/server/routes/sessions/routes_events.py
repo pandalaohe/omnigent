@@ -444,6 +444,7 @@ from omnigent.stores.conversation_store import (
     ARCHIVE_CLOSE_CLAIM_STALE_AFTER_S,
     DELETION_CLAIM_HEARTBEAT_INTERVAL_S,
     DELETION_CLAIM_STALE_AFTER_S,
+    OPEN_USER_TERMINALS_GEN_LABEL_KEY,
     OPEN_USER_TERMINALS_LABEL_KEY,
     QUOTA_STOPPED_AT_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
@@ -4212,7 +4213,9 @@ def register_events_routes(
             if stop_conv is not None:
                 marker_keys = [RUN_INTERRUPTED_AT_LABEL_KEY, QUOTA_STOPPED_AT_LABEL_KEY]
                 if stopped_runtime or not stop_delivered:
-                    marker_keys.append(OPEN_USER_TERMINALS_LABEL_KEY)
+                    marker_keys.extend(
+                        (OPEN_USER_TERMINALS_LABEL_KEY, OPEN_USER_TERMINALS_GEN_LABEL_KEY)
+                    )
                 cleared_markers = {
                     key: "" for key in marker_keys if (stop_conv.labels or {}).get(key)
                 }

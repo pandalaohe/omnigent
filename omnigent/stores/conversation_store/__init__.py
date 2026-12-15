@@ -504,6 +504,10 @@ QUOTA_STOPPED_AT_LABEL_KEY = "omnigent.quota_stopped_at"
 # Server-owned: open interactive auxiliary terminal count reported by the bound
 # runner's pending-work heartbeat; ``""`` when 0 or cleared on disconnect.
 OPEN_USER_TERMINALS_LABEL_KEY = "omnigent.open_user_terminals"
+OPEN_USER_TERMINALS_GEN_LABEL_KEY = "omnigent.open_user_terminals.gen"
+# Persisted intent flag on old_id linking a committed succession move receipt to
+# an extractive handover summary so resume generates it before opening.
+EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY = "omnigent.extractive_handover_requested"
 
 # Every ACP thread id this session has bound, oldest first, comma-separated.
 # The live id's own label (``omnigent.acp.session_id``) is overwritten on each
@@ -787,6 +791,8 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         ARTIFACT_LINK_KEY_LABEL,
         ROTATION_SUCCESSOR_LABEL_KEY,
         OPEN_USER_TERMINALS_LABEL_KEY,
+        OPEN_USER_TERMINALS_GEN_LABEL_KEY,
+        EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
     }
 )
 
@@ -835,6 +841,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     RUN_INTERRUPTED_AT_LABEL_KEY,
     QUOTA_STOPPED_AT_LABEL_KEY,
     OPEN_USER_TERMINALS_LABEL_KEY,
+    OPEN_USER_TERMINALS_GEN_LABEL_KEY,
+    EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
 }
 
 
@@ -1869,6 +1877,7 @@ class ConversationStore(ABC):
         items: list[NewConversationItem],
         *,
         while_label: str | tuple[str, str] | None = None,
+        claim_absent_label: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -2242,6 +2251,7 @@ class ConversationStore(ABC):
         *,
         reverse_of: bool = False,
         allow_empty: bool = False,
+        extractive_handover: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Move old's still-unarchived direct children and their subtrees under new.
 

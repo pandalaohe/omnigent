@@ -760,6 +760,7 @@ def register_succession_routes(
                         body.allow_empty
                         or target_conversation.labels.get(SUCCEEDS_LABEL_KEY) == session_id
                     ),
+                    extractive_handover=body.extractive_handover,
                 )
             except SuccessionRefusedError as exc:
                 if exc.code == "already_succeeded":

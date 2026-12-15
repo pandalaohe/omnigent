@@ -5458,6 +5458,99 @@ async def test_list_worktrees_for_all_status_reads_sibling_worktrees(
         assert "files" not in by_path[wt_b]
 
 
+async def test_list_worktrees_batch_budget_preserves_requested_when_sibling_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Requested tree runs first and stays intact even if a sibling exhausts the batch budget."""
+    import time as time_mod
+
+    from omnigent.host import git_worktree as gw_mod
+    from omnigent.host.git_worktree import WorktreeError, WorktreeInfo
+
+    host = _make_host_process()
+    main_path = "/opt/work/sample-app"
+    wt_slow_before = "/opt/work/sample-app/.worktrees/wt-0-slow"
+    wt_fast_after = "/opt/work/sample-app/.worktrees/wt-1-fast"
+    wt_requested = "/opt/work/sample-app/.worktrees/wt-2-requested"
+    monkeypatch.setattr(
+        "omnigent.host.connect.list_worktrees",
+        lambda **_kwargs: [
+            WorktreeInfo(path=main_path, branch="main", is_main=True, detached=False),
+            WorktreeInfo(
+                path=wt_slow_before, branch="feature/slow", is_main=False, detached=False
+            ),
+            WorktreeInfo(path=wt_fast_after, branch="feature/fast", is_main=False, detached=False),
+            WorktreeInfo(path=wt_requested, branch="feature/req", is_main=False, detached=False),
+        ],
+    )
+    clock = [100.0]
+
+    class _FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return clock[0]
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(time_mod, name)
+
+    monkeypatch.setattr("omnigent.host.connect.time", _FakeTime())
+    read_order: list[str] = []
+
+    def _read_status(path: str, *, timeout: float | None = None) -> dict[str, object]:
+        read_order.append(path)
+        if path == wt_slow_before:
+            clock[0] += host._WORKTREE_BATCH_STATUS_BUDGET_S + 1.0
+            raise TimeoutError("sibling exceeded remaining batch budget")
+        return {
+            "files": [{"path": f"{path.rsplit('/', 1)[-1]}.py", "status": " M"}],
+            "merged": False,
+            "merge_target": "main",
+            "seen_timeout": timeout,
+        }
+
+    monkeypatch.setattr("omnigent.host.connect.read_worktree_status", _read_status)
+    result = await host._handle_list_worktrees(
+        HostListWorktreesFrame(
+            request_id="status-budget",
+            repo_path=wt_requested,
+            for_cleanup=True,
+            for_status=True,
+            for_all_status=True,
+        )
+    )
+    assert result.status == "ok"
+    assert result.worktrees is not None
+    # Requested tree runs first; slow sibling hits budget and stops remaining siblings.
+    assert read_order == [wt_requested, wt_slow_before]
+    by_path = {str(item["path"]): item for item in result.worktrees}
+    assert isinstance(by_path[wt_requested].get("files"), list)
+    assert "files" not in by_path[wt_slow_before]
+    assert "status_error" not in by_path[wt_slow_before]
+    assert "files" not in by_path[wt_fast_after]
+    assert "status_error" not in by_path[wt_fast_after]
+
+    # Verify read_worktree_status enforces the step deadline across git invocations.
+    gw_clock = [50.0]
+
+    class _FakeGwTime:
+        @staticmethod
+        def monotonic() -> float:
+            return gw_clock[0]
+
+    monkeypatch.setattr(gw_mod, "time", _FakeGwTime())
+
+    def _slow_git(_args, *, cwd, timeout=None, optional_locks=True):
+        del cwd, optional_locks
+        assert timeout is not None and timeout <= 1.0
+        gw_clock[0] += 1.5
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(gw_mod, "_run_git", _slow_git)
+    monkeypatch.setattr(gw_mod, "_main_work_tree", lambda _p: wt_requested)
+    with pytest.raises(WorktreeError, match="timed out"):
+        gw_mod.read_worktree_status(wt_requested, timeout=1.0)
+
+
 async def test_cancelled_account_probe_request_does_not_block_disconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
