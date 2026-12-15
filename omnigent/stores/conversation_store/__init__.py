@@ -4425,6 +4425,7 @@ class ConversationStore(ABC):
         *,
         preserve_host_binding: str | None = None,
         retention_guard: Any | None = None,
+        deleted_blob_keys_out: set[str] | None = None,
     ) -> bool:
         """
         Delete a conversation and all its items.

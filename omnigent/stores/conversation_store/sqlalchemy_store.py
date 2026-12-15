@@ -14777,6 +14777,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         preserve_host_binding: str | None = None,
         retention_guard: Any | None = None,
+        deleted_blob_keys_out: set[str] | None = None,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -14858,6 +14859,18 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise RetentionGuardError(
                 "split_database",
                 "Guarded retention deletion requires a single shared database.",
+            )
+
+        if retention_guard is None:
+            from omnigent.server.session_archive_tables import preflight_discussion_delete_guards
+
+            def preflight_discussions(meta_sess: Session) -> None:
+                preflight_discussion_delete_guards(meta_sess, current_workspace_id(), expected_ids)
+
+            run_write_transaction(
+                self._session_immediate,
+                "delete_conversation_discussion_preflight",
+                preflight_discussions,
             )
 
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str], bool] | None:
@@ -14993,6 +15006,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             from omnigent.server.session_archive_tables import (
                 RetentionGuardError,
                 delete_conversation_base_rows,
+                delete_discussion_base_rows,
                 delete_omnigent_base_rows,
                 table_for_name,
             )
@@ -15113,6 +15127,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "Phantom journal entry detected during guarded deletion",
                     )
 
+                delete_discussion_base_rows(
+                    ap_sess,
+                    workspace_id,
+                    subtree_ids,
+                    deleted_blob_keys=retention_guard.deleted_blob_keys,
+                    expected_owned_counts=verified_counts,
+                )
+
                 for host in ap_hosts:
                     task_id = retained_tasks.get(host.host_id)
                     if task_id is not None:
@@ -15187,7 +15209,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .order_by(SqlHost.host_id)
                 .with_for_update()
             ).all()
-            from omnigent.server.session_archive_tables import delete_omnigent_base_rows
+            from omnigent.server.session_archive_tables import (
+                delete_discussion_base_rows,
+                delete_omnigent_base_rows,
+            )
 
             def _live_sessions(candidates: set[str]) -> set[str]:
                 if not candidates:
@@ -15217,6 +15242,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _live_sessions,
                     root_conversation_id=conversation_id,
                     preserve_host_binding=preserve_host_binding,
+                )
+                delete_discussion_base_rows(
+                    session,
+                    current_workspace_id(),
+                    batch_ids,
+                    deleted_blob_keys=deleted_blob_keys_out,
                 )
 
             for host in hosts:

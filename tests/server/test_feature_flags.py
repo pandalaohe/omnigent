@@ -78,6 +78,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
+        "discussions": False,
     }
 
 
@@ -546,3 +547,10 @@ def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         assert not factory_enabled(Failing())
     assert "factory gate failed" in caplog.text
+
+
+def test_discussions_is_off_by_default_and_env_overridable() -> None:
+    flags = resolve_feature_flags({})
+    assert not flags.enabled(Feature.DISCUSSIONS)
+    assert flags.frontend_dict()["discussions"] is False
+    assert resolve_feature_flags({FEATURES_ENV_VAR: "discussions"}).enabled(Feature.DISCUSSIONS)

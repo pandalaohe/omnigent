@@ -5187,6 +5187,78 @@
         "title": "CompletedEvent",
         "type": "object"
       },
+      "ContributeToolRequest": {
+        "properties": {
+          "cites": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cites",
+            "type": "array"
+          },
+          "evidence": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "ops": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ops",
+            "type": "array"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          },
+          "stance": {
+            "enum": [
+              "propose",
+              "agree",
+              "object",
+              "clarify",
+              "interject_reply"
+            ],
+            "title": "Stance",
+            "type": "string"
+          },
+          "text": {
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "turn_token": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Turn Token",
+            "type": "string"
+          },
+          "wake_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Wake Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "turn_token",
+          "wake_id",
+          "stance",
+          "text"
+        ],
+        "title": "ContributeToolRequest",
+        "type": "object"
+      },
       "ConversationDeleted": {
         "description": "Confirmation payload returned after deleting a conversation.",
         "properties": {
@@ -5467,6 +5539,41 @@
           "path"
         ],
         "title": "CreateDirectoryRequest",
+        "type": "object"
+      },
+      "CreateDiscussionRequest": {
+        "properties": {
+          "question": {
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "seats": {
+            "items": {
+              "$ref": "#/components/schemas/_SeatSpecInput"
+            },
+            "maxItems": 8,
+            "minItems": 3,
+            "title": "Seats",
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/_SettingsInput"
+          },
+          "starting_session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Starting Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "starting_session_id",
+          "question",
+          "seats"
+        ],
+        "title": "CreateDiscussionRequest",
         "type": "object"
       },
       "CreateInboxItemRequest": {
@@ -6149,6 +6256,101 @@
           }
         },
         "title": "DigestPreviewBody",
+        "type": "object"
+      },
+      "DiscussionActionRequest": {
+        "properties": {
+          "action": {
+            "enum": [
+              "pause",
+              "resume",
+              "end",
+              "interject",
+              "answer_ask"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "ask_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Id"
+          },
+          "choice": {
+            "anyOf": [
+              {
+                "enum": [
+                  "extend_rounds",
+                  "extend_minutes",
+                  "extend_both",
+                  "custom",
+                  "wrap_up"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice"
+          },
+          "minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minutes"
+          },
+          "rounds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rounds"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "DiscussionActionRequest",
         "type": "object"
       },
       "ElicitationAnswerer": {
@@ -9872,6 +10074,78 @@
           }
         },
         "title": "ModelUsage",
+        "type": "object"
+      },
+      "ModerateToolRequest": {
+        "properties": {
+          "closing_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closing Summary"
+          },
+          "ops": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ops",
+            "type": "array"
+          },
+          "owes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owes"
+          },
+          "phase": {
+            "enum": [
+              "synthesis",
+              "closing"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          },
+          "turn_token": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Turn Token",
+            "type": "string"
+          },
+          "wake_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Wake Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "turn_token",
+          "wake_id",
+          "phase"
+        ],
+        "title": "ModerateToolRequest",
         "type": "object"
       },
       "NativeFields": {
@@ -30890,6 +31164,130 @@
         "title": "_ProjectStandingApprovalPatch",
         "type": "object"
       },
+      "_SeatSpecInput": {
+        "properties": {
+          "letter": {
+            "maxLength": 8,
+            "minLength": 1,
+            "title": "Letter",
+            "type": "string"
+          },
+          "role": {
+            "default": "member",
+            "enum": [
+              "moderator",
+              "member"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "letter",
+          "session_id"
+        ],
+        "title": "_SeatSpecInput",
+        "type": "object"
+      },
+      "_SettingsInput": {
+        "properties": {
+          "at_limit": {
+            "default": "ask",
+            "enum": [
+              "ask",
+              "cut"
+            ],
+            "title": "At Limit",
+            "type": "string"
+          },
+          "early_stop_no_change": {
+            "default": true,
+            "title": "Early Stop No Change",
+            "type": "boolean"
+          },
+          "early_stop_resolved": {
+            "default": true,
+            "title": "Early Stop Resolved",
+            "type": "boolean"
+          },
+          "extend_minutes_step": {
+            "default": 5,
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Extend Minutes Step",
+            "type": "integer"
+          },
+          "extend_rounds_step": {
+            "default": 1,
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Extend Rounds Step",
+            "type": "integer"
+          },
+          "max_minutes": {
+            "default": 10,
+            "format": "int64",
+            "maximum": 30.0,
+            "minimum": 5.0,
+            "title": "Max Minutes",
+            "type": "integer"
+          },
+          "max_rounds": {
+            "default": 5,
+            "format": "int64",
+            "maximum": 8.0,
+            "minimum": 2.0,
+            "title": "Max Rounds",
+            "type": "integer"
+          },
+          "max_seats": {
+            "default": 6,
+            "format": "int64",
+            "maximum": 8.0,
+            "minimum": 3.0,
+            "title": "Max Seats",
+            "type": "integer"
+          },
+          "seat_ready_timeout_s": {
+            "default": 600,
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Seat Ready Timeout S",
+            "type": "integer"
+          },
+          "seat_sourcing": {
+            "default": "starter",
+            "enum": [
+              "reuse",
+              "starter",
+              "fresh_others",
+              "fresh_all"
+            ],
+            "title": "Seat Sourcing",
+            "type": "string"
+          },
+          "summary_to_seats": {
+            "default": false,
+            "title": "Summary To Seats",
+            "type": "boolean"
+          },
+          "turn_timeout_s": {
+            "default": 300,
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Turn Timeout S",
+            "type": "integer"
+          }
+        },
+        "title": "_SettingsInput",
+        "type": "object"
+      },
       "_SettingsPatch": {
         "additionalProperties": false,
         "properties": {
@@ -32657,6 +33055,336 @@
         "summary": "Test Model",
         "tags": [
           "dictation"
+        ]
+      }
+    },
+    "/v1/discussions": {
+      "post": {
+        "operationId": "create_discussion_route_v1_discussions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDiscussionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Discussion Route V1 Discussions Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Discussion Route",
+        "tags": [
+          "discussions"
+        ]
+      }
+    },
+    "/v1/discussions/{discussion_id}": {
+      "get": {
+        "operationId": "get_discussion_route_v1_discussions__discussion_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "discussion_id",
+            "required": true,
+            "schema": {
+              "title": "Discussion Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Discussion Route V1 Discussions  Discussion Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Discussion Route",
+        "tags": [
+          "discussions"
+        ]
+      }
+    },
+    "/v1/discussions/{discussion_id}/actions": {
+      "post": {
+        "operationId": "discussion_action_route_v1_discussions__discussion_id__actions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "discussion_id",
+            "required": true,
+            "schema": {
+              "title": "Discussion Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscussionActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Discussion Action Route V1 Discussions  Discussion Id  Actions Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Discussion Action Route",
+        "tags": [
+          "discussions"
+        ]
+      }
+    },
+    "/v1/discussions/{discussion_id}/contribute": {
+      "post": {
+        "operationId": "contribute_tool_route_v1_discussions__discussion_id__contribute_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "discussion_id",
+            "required": true,
+            "schema": {
+              "title": "Discussion Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContributeToolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Contribute Tool Route V1 Discussions  Discussion Id  Contribute Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Contribute Tool Route",
+        "tags": [
+          "discussions"
+        ]
+      }
+    },
+    "/v1/discussions/{discussion_id}/evidence/{ev_num}/full": {
+      "get": {
+        "operationId": "get_evidence_full_route_v1_discussions__discussion_id__evidence__ev_num__full_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "discussion_id",
+            "required": true,
+            "schema": {
+              "title": "Discussion Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ev_num",
+            "required": true,
+            "schema": {
+              "title": "Ev Num",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Evidence Full Route V1 Discussions  Discussion Id  Evidence  Ev Num  Full Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Evidence Full Route",
+        "tags": [
+          "discussions"
+        ]
+      }
+    },
+    "/v1/discussions/{discussion_id}/moderate": {
+      "post": {
+        "operationId": "moderate_tool_route_v1_discussions__discussion_id__moderate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "discussion_id",
+            "required": true,
+            "schema": {
+              "title": "Discussion Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModerateToolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Moderate Tool Route V1 Discussions  Discussion Id  Moderate Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Moderate Tool Route",
+        "tags": [
+          "discussions"
         ]
       }
     },
@@ -53652,6 +54380,78 @@
         "summary": "Update Comment",
         "tags": [
           "comments"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/discussions": {
+      "get": {
+        "operationId": "list_session_discussions_route_v1_sessions__session_id__discussions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Session Discussions Route V1 Sessions  Session Id  Discussions Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Session Discussions Route",
+        "tags": [
+          "discussions"
         ]
       }
     },

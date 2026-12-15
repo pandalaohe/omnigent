@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import inspect
 import itertools
 import json
 import secrets
@@ -2932,6 +2933,11 @@ def register_events_routes(
             )
         if any(key in body.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS):
             raise OmnigentError("Startup metadata is server-owned", code=ErrorCode.FORBIDDEN)
+        if any(
+            key in body.data
+            for key in ("discussion_capability", "discussion_wake", "_discussion_capability")
+        ):
+            raise OmnigentError("Discussion capability is server-owned", code=ErrorCode.FORBIDDEN)
         if not trusted_peer and (
             any(
                 key in body.data
@@ -7048,6 +7054,11 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
             input_timing=input_timing,
+            discussion_wake=(
+                getattr(request.state, "discussion_wake", None)
+                if isinstance(request, Request)
+                else None
+            ),
         )
         if not dispatch.forwarded and (
             comment_ids
@@ -7082,6 +7093,10 @@ def register_events_routes(
             response["native_receipt_pending"] = True
         if dispatch.item_id is not None:
             response["item_id"] = dispatch.item_id
+        if getattr(dispatch, "response_id", None) is not None:
+            response["response_id"] = dispatch.response_id
+        if getattr(dispatch, "turn_id", None) is not None:
+            response["turn_id"] = dispatch.turn_id
         # Native-terminal web message: hand back the pending-input id. It
         # identifies the snapshot's replayed bubble on rebind and is the
         # cleared_pending_id the consume event carries to drop it. Clients
@@ -7358,6 +7373,7 @@ def register_events_routes(
         app_state.standing_approval_post_event = post_standing_approval_notice
         app_state.host_restart_post_event = _post_event_impl
         app_state.quota_stop_post_event = _post_event_impl
+        app_state.discussion_post_event_impl = _post_event_impl
 
     # ── GET /sessions/{session_id}/stream ────────────────────────
 
@@ -7779,10 +7795,19 @@ def register_events_routes(
             owners = await _collect_descendant_conversation_ids_paged(
                 conversation_store, session_id
             )
+            discussion_blob_keys: set[str] = set()
             try:
                 if retention_guard is not None:
                     deleted = await conversation_store.delete_conversation(
                         session_id, retention_guard=retention_guard
+                    )
+                elif (
+                    "deleted_blob_keys_out"
+                    in inspect.signature(conversation_store.delete_conversation).parameters
+                ):
+                    deleted = await conversation_store.delete_conversation(
+                        session_id,
+                        deleted_blob_keys_out=discussion_blob_keys,
                     )
                 else:
                     deleted = await conversation_store.delete_conversation(session_id)
@@ -7836,6 +7861,17 @@ def register_events_routes(
                     await _delete_session_tree_files(
                         file_store, artifact_store, session_id, owners
                     )
+            if artifact_store is not None and discussion_blob_keys:
+                for bkey in sorted(discussion_blob_keys):
+                    try:
+                        await asyncio.to_thread(artifact_store.delete, bkey)
+                    except Exception as exc:
+                        _logger.warning(
+                            "Failed to clean discussion artifact blob %s for %s: %s",
+                            bkey,
+                            session_id,
+                            type(exc).__name__,
+                        )
             # The session is gone, so is its launch-progress state. Failed
             # launches are retained in the cache for reload visibility while
             # the session exists; without this eviction every deleted

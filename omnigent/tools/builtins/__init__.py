@@ -355,6 +355,8 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "sys_task": None,
     "sys_attention": None,
     "sys_digest": None,
+    "sys_discussion_contribute": None,
+    "sys_discussion_moderate": None,
 }
 
 # Hindsight long-term memory (optional ``hindsight`` extra). Registered only

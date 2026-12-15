@@ -12297,6 +12297,8 @@ async def _forward_event_to_runner(
     notice_input_delivery: Mapping[str, object] | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
     attention_hub: Any | None = None,
+    discussion_wake: Mapping[str, Any] | None = None,
+    turn_identity_out: dict[str, str] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12553,6 +12555,26 @@ async def _forward_event_to_runner(
     runner_body.pop("runtime_notice", None)
     runner_body.pop("_approval_notice", None)
     runner_body.pop("_queue_own_turn", None)
+    runner_body.pop("discussion_capability", None)
+    if discussion_wake is not None:
+        raw_eph = discussion_wake.get("ephemeral_evidence")
+        eph_payload: Any = (
+            {str(k): dict(v) for k, v in raw_eph.items() if isinstance(v, dict)}
+            if isinstance(raw_eph, dict)
+            else list(raw_eph or [])
+        )
+        runner_body["discussion_capability"] = {
+            "discussion_id": discussion_wake.get("discussion_id"),
+            "wake_id": discussion_wake.get("wake_id"),
+            "turn_token": discussion_wake.get("turn_token"),
+            "generation": discussion_wake.get("generation", 0),
+            "turn_phase": discussion_wake.get("turn_phase"),
+            "seat_letter": discussion_wake.get("seat_letter"),
+            "ephemeral_evidence": eph_payload,
+        }
+        if isinstance(body.data.get("stable_id"), str):
+            runner_body.setdefault("input_id", body.data["stable_id"])
+            runner_body.setdefault("turn_id", f"turn_{body.data['stable_id']}")
     if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
         runner_body["runtime_notice"] = True
     if approval_notice:
@@ -13105,6 +13127,21 @@ async def _forward_event_to_runner(
             await apply_input_identity(persisted_items[0].id)
         if persisted_items is None:
             raise RuntimeError("persisted_items missing after runner acceptance")
+        if turn_identity_out is not None:
+            try:
+                _fwd_json = _forward_resp.json()
+            except (ValueError, TypeError):
+                _fwd_json = None
+            if (
+                isinstance(_fwd_json, dict)
+                and isinstance(_fwd_json.get("response_id"), str)
+                and _fwd_json["response_id"]
+            ):
+                turn_identity_out["response_id"] = str(_fwd_json["response_id"])
+            if isinstance(runner_body.get("turn_id"), str) and runner_body["turn_id"]:
+                turn_identity_out["turn_id"] = str(runner_body["turn_id"])
+            if isinstance(runner_body.get("input_id"), str) and runner_body["input_id"]:
+                turn_identity_out["input_id"] = str(runner_body["input_id"])
         launched_model_seq = _next_launched_model_seq(session_id)
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
@@ -13691,6 +13728,7 @@ async def _dispatch_session_event_to_runner_impl(
     resolved_question_content: list[dict[str, Any]] | None = None,
     attention_hub: Any | None = None,
     input_timing: Callable[[str], None] | None = None,
+    discussion_wake: Mapping[str, Any] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -14449,6 +14487,7 @@ async def _dispatch_session_event_to_runner_impl(
     live_change = _live_settings_change(session_id) if confirmed_settings_turn else None
     guard = live_change.lock if live_change is not None else contextlib.nullcontext()
     sdk_delivery_outcomes: list[str] = []
+    sdk_turn_identity: dict[str, str] = {}
     async with guard:
         if confirmed_settings_turn:
             # A settings PATCH can finish while this input awaits admission.
@@ -14519,6 +14558,8 @@ async def _dispatch_session_event_to_runner_impl(
                 allow_terminals=resolved_allow_terminals,
                 notice_input_delivery=notice_input_delivery or None,
                 attention_hub=attention_hub,
+                discussion_wake=discussion_wake,
+                turn_identity_out=sdk_turn_identity,
                 **resolved_options,
             )
             sdk_notice_forwarded = True
@@ -14560,6 +14601,8 @@ async def _dispatch_session_event_to_runner_impl(
         item_id=item_id,
         pending_id=None,
         delivery_outcome=sdk_delivery_outcomes[0] if sdk_delivery_outcomes else None,
+        response_id=sdk_turn_identity.get("response_id"),
+        turn_id=sdk_turn_identity.get("turn_id"),
     )
 
 
@@ -15391,6 +15434,18 @@ def _resolve_attention_hub(conversation_store: Any, explicit_hub: Any | None = N
     return getattr(_get_relay_auto_rotation_app_state(conversation_store), "attention_hub", None)
 
 
+def _resolve_discussion_store(
+    conversation_store: Any, explicit_app_state: Any | None = None
+) -> Any | None:
+    if explicit_app_state is not None:
+        store = getattr(explicit_app_state, "discussion_store", None)
+        if store is not None:
+            return store
+    return getattr(
+        _get_relay_auto_rotation_app_state(conversation_store), "discussion_store", None
+    )
+
+
 async def _finalize_ride_along_safe(
     hub: Any | None,
     claim_task: asyncio.Task[Any] | None,
@@ -16035,7 +16090,35 @@ async def _relay_runner_stream_once(
                         continue
 
                     # Track the turn's response_id from lifecycle
-                    # events so persisted items share one id.
+                    # events so persisted items share one id and live
+                    # discussion wakes bind the runner's real response_id.
+                    if evt_type in ("response.created", "response.in_progress"):
+                        _wake_rid = (event.get("response") or {}).get("id")
+                        if isinstance(_wake_rid, str) and _wake_rid:
+                            _disc_store = _resolve_discussion_store(
+                                conversation_store, auto_rotation_app_state
+                            )
+                            if _disc_store is not None:
+                                try:
+                                    _live_wake = await asyncio.to_thread(
+                                        _disc_store.get_live_wake_for_session, session_id
+                                    )
+                                    if (
+                                        _live_wake is not None
+                                        and _live_wake.response_id != _wake_rid
+                                    ):
+                                        await asyncio.to_thread(
+                                            _disc_store.update_wake_turn_identity,
+                                            _live_wake.wake_id,
+                                            response_id=_wake_rid,
+                                            now_ms=int(time.time() * 1000),
+                                        )
+                                except Exception:  # noqa: BLE001
+                                    _logger.debug(
+                                        "Discussion wake response_id bind skipped for session=%s",
+                                        session_id,
+                                        exc_info=True,
+                                    )
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
                         resp_obj = event.get("response", {})
