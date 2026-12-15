@@ -1,0 +1,329 @@
+.tb-route-map {
+  min-width: 0;
+  max-width: 100%;
+  font:
+    13px/1.4 system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.tb-route-map button,
+.tb-route-map summary,
+.tb-tl-page .tb-filter-control,
+.tb-tl .tb-tl-source {
+  min-width: 44px;
+  min-height: 44px;
+  cursor: pointer;
+}
+.tb-route-map button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.tb-route-map button:focus-visible,
+.tb-route-map summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.tb-route-map .rt-tools,
+.tb-route-map .rt-tools > div,
+.tb-route-map .rt-project,
+.tb-route-map .rt-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tb-route-map .rt-tools {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding-block: 4px;
+}
+.tb-route-map .rt-tools > div {
+  flex-wrap: wrap;
+}
+.tb-route-map .rt-tools button,
+.tb-route-map .rt-pair button,
+.tb-tl .tb-tl-source {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  padding: 4px 9px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.tb-route-map .rt-tools svg,
+.tb-route-map .rt-project svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.tb-route-map .rt-tools button:not(:disabled):hover,
+.tb-route-map button[aria-pressed="true"],
+.tb-route-map .rt-pair button:hover,
+.tb-tl .tb-tl-source:hover {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+.tb-route-map .rt-axis {
+  position: relative;
+  height: 38px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted-foreground);
+  overflow: hidden;
+}
+.tb-route-map .rt-axis > * {
+  position: absolute;
+  top: 8px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.tb-route-map .rt-axis strong {
+  color: white;
+  background: #b42e55;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.tb-route-map .rt-plot {
+  position: relative;
+  isolation: isolate;
+  background: color-mix(in srgb, var(--muted) 27%, transparent);
+  overflow: visible;
+}
+.tb-route-map .rt-plot > svg {
+  position: absolute;
+  inset: 0;
+  fill: none;
+}
+.tb-route-map .rt-grid {
+  stroke: var(--border);
+  opacity: 0.58;
+}
+.tb-route-map .rt-now {
+  stroke: #e85279;
+  stroke-dasharray: 3 4;
+}
+.tb-route-map .rt-project {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  padding: 0 8px;
+  background: var(--muted);
+  text-align: left;
+}
+.tb-route-map .rt-project[aria-expanded="false"] svg {
+  transform: rotate(-90deg);
+}
+.tb-route-map .rt-project b,
+.tb-route-map .rt-group > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tb-route-map .rt-project span {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  flex: none;
+}
+.tb-route-map .rt-group {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  border-left: 3px solid;
+  border-bottom: 1px solid var(--border);
+}
+.tb-route-map .rt-group span {
+  max-width: 155px;
+  margin: 0 7px;
+  font-weight: 650;
+}
+.tb-route-map i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 50%;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.tb-route-map .rt-stop {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 0;
+  height: 44px;
+  border: 0;
+  background: none;
+  border-radius: 24px;
+}
+.tb-route-map .rt-marker {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border-radius: 9999px;
+  background: var(--card);
+  border: 4px solid currentColor;
+  box-shadow: 0 0 0 2px var(--card);
+}
+.tb-route-map [data-state="running"] .rt-marker {
+  width: 27px;
+  height: 27px;
+  box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 20%, transparent);
+  background: currentColor;
+  outline: 4px solid var(--card);
+  outline-offset: -8px;
+}
+.tb-route-map [data-state="user"] .rt-marker {
+  border-radius: 4px;
+  background: #d99416;
+  transform: rotate(45deg);
+  border-color: var(--foreground);
+  border-width: 2px;
+}
+.tb-route-map [data-state="failed"] .rt-marker {
+  color: white;
+  background: #b5273f;
+  border-color: #b5273f;
+  font-weight: bold;
+  width: 24px;
+  height: 24px;
+}
+.tb-route-map [data-state="cluster"] .rt-marker {
+  width: 100%;
+  height: 28px;
+  background: var(--card);
+  color: var(--foreground);
+  border: 3px solid var(--foreground);
+  font-weight: 700;
+}
+.tb-route-map .rt-stop:is(:hover, :focus-visible) .rt-marker {
+  outline: 2px solid var(--foreground);
+  outline-offset: 3px;
+}
+.tb-route-map .rt-label {
+  position: absolute;
+  height: 15px;
+  font:
+    700 12px/15px system-ui,
+    sans-serif;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  color: var(--foreground);
+}
+.tb-route-map .rt-relations {
+  border-bottom: 1px solid var(--border);
+  padding-block: 4px;
+}
+.tb-route-map .rt-relations summary {
+  line-height: 44px;
+}
+.tb-route-map .rt-pair {
+  margin-bottom: 6px;
+}
+.tb-route-map .rt-pair button {
+  flex: 1;
+}
+.tb-route-map .rt-pair button:nth-child(2) {
+  flex: 0 1 100px;
+}
+.tb-tl-page .tb-tl-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.tb-tl-page .tb-tl-legend button,
+.tb-tl-page .tb-tl-legend a,
+.tb-tl-pop button,
+.tb-tl-pop a {
+  min-height: 44px;
+  min-width: 44px;
+}
+.tb-tl-page .tb-tl-page-head {
+  flex-wrap: wrap;
+}
+.tb-tl-page .tb-filter-control {
+  max-width: 100%;
+}
+.tb-route-map[data-phone] .rt-group {
+  align-items: flex-start;
+}
+.tb-route-map[data-phone] .rt-group span {
+  margin-top: 4px;
+  max-width: 90%;
+  background: var(--card);
+  border-radius: 4px;
+  padding-inline: 4px;
+}
+.tb-route-map[data-phone] .rt-tools > div {
+  gap: 4px;
+}
+
+.tb-route-map .rt-overview {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  isolation: isolate;
+  border-radius: 8px;
+  background: var(--muted);
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+}
+.tb-route-map .rt-overview button {
+  border-radius: 7px;
+  padding: 4px;
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+.tb-route-map .rt-overview .rt-window {
+  position: absolute;
+  inset-block: 0;
+  width: 33.33%;
+  z-index: -1;
+  border-radius: 6px;
+  border: 1px solid #ce367a;
+  background: color-mix(in srgb, #ce367a 14%, transparent);
+}
+.tb-route-map .rt-overview button[aria-pressed="true"] {
+  font-weight: 700;
+  color: var(--background);
+  background: var(--foreground);
+}
+.tb-route-dialog .tb-side-panel-body {
+  min-height: 0;
+  overflow: auto;
+  padding: 0;
+}
+.tb-route-dialog button,
+.tb-route-dialog a {
+  min-height: 44px;
+  min-width: 44px;
+}
+.tb-route-dialog header button {
+  flex-shrink: 0;
+}
+.tb-route-map .rt-hit {
+  cursor: pointer;
+  pointer-events: stroke;
+}
+.tb-route-map g:hover .rt-connection {
+  stroke-width: 6px;
+}
+.tb-route-map .rt-stop {
+  max-width: 100%;
+}
+.tb-stopped-chip {
+  min-height: 44px;
+}

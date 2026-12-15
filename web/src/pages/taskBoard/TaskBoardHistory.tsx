@@ -1144,7 +1144,7 @@ function HistorySummary({
               count: activityNumber(rows.length),
             })}
           </h3>
-          <span>{t("g6.hierarchyHint", { count: activityNumber(totals.closed) })}</span>
+          <span>{t("g6.cardsCount", { count: activityNumber(totals.closed) })}</span>
         </div>
         <div className="s-cols" aria-hidden="true">
           <span />
@@ -1274,7 +1274,6 @@ function HistorySummary({
         })}
         {!rows.length && !missingProjects && <p className="hq-empty">{t("hq.noProjects")}</p>}
         <ActivityPages page={current} total={rows.length} size={10} onChange={setPage} />
-        <p className="hq-note">{t("hq.scopeNote")}</p>
         {missingProjects && (
           <p className="hq-note" role="status">
             {t("hq.loading")}
@@ -1534,9 +1533,7 @@ function HistoryQuery({
         </div>
         {historyNeedsBound(draft) && <p className="hq-hint">{t("hq.needsBound")}</p>}
       </form>
-      {request === null ? (
-        <p className="hq-empty">{t("hq.idle")}</p>
-      ) : (
+      {request !== null && (
         <div className="hq-results">
           <div className="hq-results-head">
             <span role="status">

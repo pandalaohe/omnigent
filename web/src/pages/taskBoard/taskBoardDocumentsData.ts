@@ -26,8 +26,10 @@ export interface DocFileEntry {
   project_key: string;
   group_id: string;
   host: string | null;
+  host_id?: string | null;
   name: string;
   path: string;
+  host_path?: string | null;
   ext: string;
   kind: DocKind;
   size: number | null;
@@ -227,44 +229,102 @@ export function docHostPath(file: Pick<DocFileEntry, "host" | "path">): string {
   return file.host ? `${file.host}:${file.path}` : file.path;
 }
 
+export interface PickLiveSessionOptions {
+  hostId?: string | null;
+  hostAliases?: Readonly<Record<string, string>>;
+  workedBy?: readonly { session?: string; host?: string | null }[];
+}
+
 export function pickLiveSessionForHost(
   sessions: readonly BoardSession[],
   hostNameOrId: string | null,
   preferredSessionIds: readonly string[] = [],
-  hosts: readonly Pick<SystemStatusHost, "host_id" | "name">[] = [],
+  hosts: readonly (Pick<SystemStatusHost, "host_id" | "name"> & { state?: string })[] = [],
+  options?: PickLiveSessionOptions,
 ): { session: BoardSession | null; hostId: string | null } {
-  const matchedHost = hostNameOrId
-    ? hosts.find((host) => host.name === hostNameOrId || host.host_id === hostNameOrId)
-    : undefined;
-  const resolvedHostId = matchedHost?.host_id ?? hostNameOrId ?? null;
-  if (!hostNameOrId) return { session: null, hostId: null };
+  const rawLabel = hostNameOrId?.trim() || "";
+  const labelLower = rawLabel.toLowerCase();
+  const explicitHostId = options?.hostId?.trim() || null;
+  if (!rawLabel && !explicitHostId) return { session: null, hostId: null };
 
   const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+  const reverseAliasHostId =
+    labelLower && options?.hostAliases
+      ? Object.entries(options.hostAliases).find(
+          ([, alias]) => alias.trim().toLowerCase() === labelLower,
+        )?.[0]
+      : undefined;
+
+  let matchedHost = explicitHostId
+    ? hosts.find((host) => host.host_id === explicitHostId)
+    : ((rawLabel
+        ? hosts.find((host) => host.host_id === rawLabel || host.name === rawLabel)
+        : undefined) ??
+      (labelLower
+        ? hosts.find((host) => host.name.trim().toLowerCase() === labelLower)
+        : undefined) ??
+      (reverseAliasHostId ? hosts.find((host) => host.host_id === reverseAliasHostId) : undefined));
+
+  let workedHostId: string | null = null;
+  if (!explicitHostId && !matchedHost && !reverseAliasHostId && labelLower && options?.workedBy) {
+    for (const span of options.workedBy) {
+      if (span.host?.trim().toLowerCase() !== labelLower || !span.session) continue;
+      const workedSession = sessionMap.get(span.session);
+      const hid = workedSession ? sessionHostId(workedSession, sessionMap) : undefined;
+      if (hid) {
+        workedHostId = hid;
+        matchedHost = hosts.find((host) => host.host_id === hid);
+        break;
+      }
+    }
+  }
+
+  const resolvedHostId = explicitHostId
+    ? explicitHostId
+    : (matchedHost?.host_id ?? reverseAliasHostId ?? workedHostId ?? null);
+
+  if (matchedHost?.state && matchedHost.state !== "online") {
+    return { session: null, hostId: matchedHost.host_id };
+  }
+
   const preferred = new Set(preferredSessionIds);
+  const hostOnlineOf = (session: BoardSession) =>
+    session.hostObservation?.hostOnline ?? session.host_online;
+  const runnerOnlineOf = (session: BoardSession) =>
+    session.hostObservation?.runnerOnline ?? session.runner_online;
+
   const candidates = sessions.filter((session) => {
     if (session.archived || session.status === "archived") return false;
-    if (session.host_online === false || session.runner_online === false) return false;
+    if (hostOnlineOf(session) === false || runnerOnlineOf(session) === false) return false;
     const hostId = sessionHostId(session, sessionMap);
+    if (resolvedHostId !== null) return hostId === resolvedHostId;
     return (
-      hostId === resolvedHostId ||
-      hostId === hostNameOrId ||
-      session.host_id === hostNameOrId ||
-      session.effective_host_id === hostNameOrId
+      rawLabel !== "" &&
+      (hostId === rawLabel ||
+        session.host_id === rawLabel ||
+        session.effective_host_id === rawLabel)
     );
   });
 
   if (candidates.length === 0) {
-    return { session: null, hostId: matchedHost?.host_id ?? null };
+    return {
+      session: null,
+      hostId: resolvedHostId,
+    };
   }
   candidates.sort((a, b) => {
     const prefDiff = Number(preferred.has(b.id)) - Number(preferred.has(a.id));
     if (prefDiff !== 0) return prefDiff;
+    const runnerDiff = Number(runnerOnlineOf(b) === true) - Number(runnerOnlineOf(a) === true);
+    if (runnerDiff !== 0) return runnerDiff;
+    const runningDiff = Number(b.status === "running") - Number(a.status === "running");
+    if (runningDiff !== 0) return runningDiff;
     return (b.updated_at ?? 0) - (a.updated_at ?? 0);
   });
   const chosen = candidates[0]!;
   return {
     session: chosen,
-    hostId: matchedHost?.host_id ?? sessionHostId(chosen, sessionMap) ?? null,
+    hostId: resolvedHostId ?? sessionHostId(chosen, sessionMap) ?? null,
   };
 }
 

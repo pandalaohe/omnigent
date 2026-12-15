@@ -115,6 +115,114 @@ def test_project_settings_save_footer_layout(
     expect(dialog).to_be_hidden()
 
 
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_system_work_slots_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime.now(UTC)
+
+    def report(running: int, queued: int, state: str) -> dict[str, Any]:
+        return {
+            "writer": "worker",
+            "label": "Jobs",
+            "value": f"{running} running",
+            "since": (now - timedelta(hours=3)).isoformat(),
+            "reason": None,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "presentation": {
+                "label": "Work slots",
+                "state": state,
+                "metrics": [
+                    {"label": "Free memory", "value": 19, "unit": "GiB"},
+                    {"label": "Wait", "value": 180, "unit": "s"},
+                ],
+                "slots": {
+                    "schema": 1,
+                    "base": 4,
+                    "running": running,
+                    "queued": queued,
+                    "updated_at": (now - timedelta(seconds=12)).isoformat(),
+                    "kinds": [
+                        {"id": "test", "running": running - 1, "queued": queued},
+                        {"id": "build", "running": 1},
+                        {"id": "render", "label": "Render", "running": 0, "queued": 0},
+                    ],
+                    "note": "Waiting for capacity" if queued else "Ready",
+                },
+            },
+        }
+
+    browser_contract.json("/v1/system/history", {"points": []})
+    browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 1,
+            "level": "ok",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp(),
+                "last_point": None,
+                "status_entries": [report(6, 120, "warn")],
+            },
+            "hosts": [
+                {
+                    "host_id": name,
+                    "name": name,
+                    "state": "online",
+                    "since": now.timestamp(),
+                    "last_snapshot": None,
+                    "last_runner_count": 0,
+                    "status_entries": entries,
+                }
+                for name, entries in [("Builder", [report(4, 0, "ok")]), ("Laptop", [])]
+            ],
+            "monitor_overhead": {
+                "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
+                "hosts": {},
+            },
+        },
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
+    page.goto(appearance_url + "/system")
+    expect(page.get_by_role("heading", name="System status", exact=True)).to_be_visible()
+    server = page.get_by_test_id("system-status-server-card")
+    expect(server.get_by_text("Turbo", exact=False)).to_be_visible()
+    expect(server.get_by_text("Warning", exact=True)).to_be_visible()
+    expect(server.get_by_text(re.compile(r"^for 3 h\b"))).to_be_visible()
+    expect(server.get_by_text("Free memory", exact=True)).to_be_visible()
+    expect(server.get_by_text("19 GiB", exact=True)).to_be_visible()
+    expect(server.get_by_text("3 min", exact=True)).to_be_visible()
+    expect(page.get_by_test_id("host-card-Builder").get_by_text("Normal")).to_be_visible()
+    expect(
+        page.get_by_test_id("host-card-Laptop").get_by_text("No current report")
+    ).to_be_visible()
+    expect(page.get_by_text("Work slots", exact=True)).to_have_count(3)
+    shots = Path(output_path)
+    for card in [
+        server,
+        page.get_by_test_id("host-card-Builder"),
+        page.get_by_test_id("host-card-Laptop"),
+    ]:
+        card.scroll_into_view_if_needed()
+        assert_layout(card, f"work-slots-{width}", shots)
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.get_by_role("heading", name="System status", exact=True).scroll_into_view_if_needed()
+    page.screenshot(path=shots / f"work-slots-{width}.png", animations="disabled")
+    if width == 390:
+        page.get_by_test_id("host-card-Laptop").scroll_into_view_if_needed()
+        page.screenshot(path=shots / "work-slots-hosts-390.png", animations="disabled")
+    server.get_by_text("View details").click()
+    expect(server.get_by_text("6 running")).to_be_visible()
+
+
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
 def test_task_board_status_and_detail_layout(
     page: Page,
@@ -386,6 +494,7 @@ def test_task_board_status_and_detail_layout(
     continue_requests: list[str] = []
     stopped_session = {
         "id": "stopped-review",
+        "reply_state": "needs_reply",
         "title": "Stopped retry review",
         "status": "idle",
         "foreground_status": "idle",
@@ -422,7 +531,13 @@ def test_task_board_status_and_detail_layout(
                     }
                 ]
                 if "archived_only=true" in request.url
-                else [stopped_session]
+                else [
+                    {
+                        key: value
+                        for key, value in stopped_session.items()
+                        if key not in ("linked_task", "last_message_preview")
+                    }
+                ]
             ),
             "has_more": False,
             "last_id": None,
@@ -599,16 +714,14 @@ def test_task_board_status_and_detail_layout(
         path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
     )
     tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
-    side_tl = page.get_by_role("complementary", name="Selected item details")
+    side_tl = page.get_by_role("dialog", name="Selected item details")
     expect(side_tl).to_be_visible()
     assert "#tab=tl" in page.url
     details_box = side_tl.bounding_box()
     assert details_box
-    assert abs(details_box["y"] + details_box["height"] - height) <= 1, details_box
-    if width > 760:
-        header_box = page.locator(".tb-page-header").bounding_box()
-        assert header_box
-        assert details_box["y"] >= header_box["y"] + header_box["height"] - 1
+    assert details_box["y"] >= 0 and details_box["y"] + details_box["height"] <= height + 1
+    assert details_box["x"] >= 0 and details_box["x"] + details_box["width"] <= width + 1
+    assert side_tl.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     side_tl.get_by_role("button", name="Close details panel", exact=True).click()
     assert "#tab=tl" in page.url
     expect(page.get_by_role("radio", name="Timeline", exact=True)).to_be_checked()
@@ -652,7 +765,19 @@ def test_task_board_status_and_detail_layout(
     expect(detail).to_have_count(0)
     expect(stopped_chip).to_be_focused()
 
-    overview_region.get_by_role("button", name=re.compile(r"^Moving 0")).click()
+    unattended_tile = overview_region.get_by_role("button", name=re.compile(r"^Nobody working "))
+    unattended_tile.click()
+    expect(unattended_tile).to_have_attribute("aria-pressed", "true")
+    expect(overview_region.get_by_role("region", name="Nobody working")).to_be_visible()
+    expect(page.get_by_role("complementary", name="Selected item details")).to_have_count(0)
+
+    moving_tile = overview_region.get_by_role("button", name=re.compile(r"^Moving 0"))
+    moving_tile.click()
+    expect(moving_tile).to_have_attribute("aria-pressed", "true")
+    moving_region = overview_region.get_by_role("region", name="Moving")
+    expect(moving_region).to_be_visible()
+    expect(overview_region).to_be_visible()
+    moving_region.get_by_role("button", name="View in Sessions", exact=True).click()
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     scopes = sessions_region.get_by_role("group", name="Session scope")
     expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
@@ -1167,7 +1292,13 @@ def test_task_board_sessions_and_hosts_layout(
 
 
 def _rail_usage_account(
-    index: int, name: str, percent: float | None, now_epoch: float
+    index: int,
+    name: str,
+    percent: float | None,
+    now_epoch: float,
+    *,
+    has_windows: bool = True,
+    state: str | None = None,
 ) -> dict[str, Any]:
     def window(window_id: str, used: float | None, minutes: int) -> dict[str, Any]:
         return {
@@ -1181,12 +1312,13 @@ def _rail_usage_account(
             "resets_at": int(now_epoch + 3 * 3600),
             "time_left_s": 3 * 3600,
             "pace_pct": None,
-            "state": "ok",
+            "state": "ok" if used is not None else "stale",
             "ahead_pts": None,
             "used_value": None,
         }
 
-    fresh = percent is not None
+    fresh = percent is not None and (state is None or state == "ok")
+    effective_state = state if state is not None else ("ok" if fresh else "stale")
     return {
         "id": f"account-{index}",
         "kind": "native",
@@ -1196,8 +1328,10 @@ def _rail_usage_account(
         "product": "codex",
         "details_url": None,
         "renews_at": None,
-        "state": "ok" if fresh else "stale",
-        "reason": None if fresh else "stale_report",
+        "state": effective_state,
+        "reason": "silent_account"
+        if effective_state == "disabled"
+        else (None if fresh else "stale_report"),
         "deciding_window": "7d",
         "pace_pct": None,
         "read_at": int(now_epoch - 60),
@@ -1205,7 +1339,13 @@ def _rail_usage_account(
         "freshness": "fresh" if fresh else "old",
         "mark": None,
         "period": None,
-        "windows": [window("7d", percent, 10_080), window("5h", 9.0, 300)] if fresh else [],
+        "windows": (
+            [window("7d", percent, 10_080), window("5h", 9.0, 300)]
+            if fresh
+            else [window("7d", None, 10_080)]
+        )
+        if has_windows
+        else [],
         "hosts": [],
     }
 
@@ -1343,6 +1483,11 @@ def test_task_board_overview_rail_squeeze_and_account_order(
         for index, name in enumerate(names)
     ]
     accounts.append(_rail_usage_account(7, "Stale example", None, now_epoch))
+    accounts.append(_rail_usage_account(8, "Hidden example", 52.0, now_epoch))
+    accounts.append(
+        _rail_usage_account(9, "Cost only gateway", None, now_epoch, has_windows=False)
+    )
+    accounts.append(_rail_usage_account(10, "Silent disabled", None, now_epoch, state="disabled"))
     browser_contract.json(
         "/v1/me/usage",
         {
@@ -1355,12 +1500,29 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     )
     # The account order is stored with the board preferences on the server.
     stored: dict[str, Any] = {"defaultView": "overview"}
+    usage_context: dict[str, Any] = {
+        "version": 6,
+        "showProviderUsageLimits": True,
+        "overrides": {},
+        "lastProviderUsageLimits": {},
+        "board": {
+            "enabled": True,
+            "density": "std",
+            "bands": [],
+            "windows": {},
+            "renewals": {},
+            "hidden": ["account-8"],
+        },
+    }
 
     def me(_request: Any) -> dict[str, Any]:
         return {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+            "preferences": {
+                "version": 1,
+                "settings": {"task_board": dict(stored), "usage_context": usage_context},
+            },
         }
 
     def save(request: Any) -> dict[str, Any]:
@@ -1396,9 +1558,15 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     expect(rail.get_by_role("link")).to_have_count(0)
     host_toggle = rail.get_by_role("button", name=re.compile("3 more hosts"))
     expect(host_toggle).to_have_attribute("aria-expanded", "false")
-    expect(host_toggle).to_contain_text("usage steps aside while open")
     usage_toggle = rail.get_by_role("button", name=re.compile("2 more accounts"))
     expect(usage_toggle).to_contain_text("1 without a reading")
+    no_reading_folded = usage.get_by_role("button", name="No reading 1")
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "false")
+    no_reading_folded.click()
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "true")
+    expect(usage.get_by_text("Stale example", exact=True)).to_be_visible()
+    no_reading_folded.click()
+    expect(no_reading_folded).to_have_attribute("aria-expanded", "false")
     toggle_box_ok("3 more hosts")
     toggle_box_ok("2 more accounts")
     assert_layout(rail, f"task-board-rail-folded-{width}", shots)
@@ -1419,11 +1587,23 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     rail.get_by_role("button", name=re.compile("2 more accounts")).click()
     expect(hosts).to_have_count(0)
     expect(usage.get_by_role("listitem")).to_have_count(7)
-    expect(usage.get_by_text(re.compile("No reading: Stale example"))).to_be_visible()
+    expect(usage.get_by_text("Hidden example")).to_have_count(0)
+    expect(usage.get_by_text("Cost only gateway")).to_have_count(0)
+    expect(usage.get_by_text("Silent disabled")).to_have_count(0)
+    no_reading_toggle = usage.get_by_role("button", name="No reading 1")
+    expect(no_reading_toggle).to_have_attribute("aria-expanded", "false")
+    expect(usage.get_by_text("Stale example")).to_have_count(0)
     fold_usage = rail.get_by_role("button", name=re.compile("Fold usage"))
     expect(fold_usage).to_be_focused()
     assert_layout(rail, f"task-board-rail-usage-open-{width}", shots)
     shoot("usage-open")
+    no_reading_toggle.click()
+    expect(no_reading_toggle).to_have_attribute("aria-expanded", "true")
+    expect(usage.get_by_text("Stale example", exact=True)).to_be_visible()
+    reason_re = re.compile(r"expired|unavailable|paused", re.IGNORECASE)
+    expect(usage.get_by_text(reason_re)).to_have_count(0)
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    assert_layout(rail, f"task-board-rail-usage-unreadable-{width}", shots)
     fold_usage.click()
     expect(hosts).to_be_visible()
 
@@ -1451,6 +1631,217 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     page.reload()
     expect(usage.get_by_role("listitem").nth(2)).to_contain_text("Kimi Code")
     page.screenshot(path=str(shots / f"task-board-rail-page-{width}.png"), full_page=True)
+
+
+def _drag_handle_to_row(page: Page, handle: Any, target_row: Any, *, is_touch: bool) -> None:
+    handle.scroll_into_view_if_needed()
+    target_row.scroll_into_view_if_needed()
+    start = handle.bounding_box()
+    dest = target_row.bounding_box()
+    assert start is not None and dest is not None
+    hx = start["x"] + start["width"] / 2
+    hy = start["y"] + start["height"] / 2
+    target_y = dest["y"] + dest["height"] / 2
+    if not is_touch:
+        page.mouse.move(hx, hy)
+        page.mouse.down()
+        page.mouse.move(hx, hy + (-6 if target_y < hy else 6))
+        for step in range(1, 9):
+            page.mouse.move(hx, hy + (target_y - hy) * step / 8)
+            page.wait_for_timeout(16)
+        page.mouse.up()
+        page.wait_for_timeout(80)
+        return
+
+    session = page.context.new_cdp_session(page)
+    try:
+        point = {"x": round(hx), "y": round(hy), "id": 1}
+        session.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
+        expect(handle).to_have_attribute("aria-pressed", "true")
+        for step in range(1, 9):
+            session.send(
+                "Input.dispatchTouchEvent",
+                {
+                    "type": "touchMove",
+                    "touchPoints": [{**point, "y": round(hy + (target_y - hy) * step / 8)}],
+                },
+            )
+            page.wait_for_timeout(20)
+        session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    finally:
+        session.detach()
+    page.wait_for_timeout(80)
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "is_touch"),
+    [
+        (1280, 800, False),
+        pytest.param(
+            390,
+            844,
+            True,
+            marks=pytest.mark.browser_context_args(has_touch=True, is_mobile=True),
+        ),
+    ],
+)
+def test_task_board_quota_drag_reorder_desktop_and_phone(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+    is_touch: bool,
+) -> None:
+    """Overview usage reorder mode and Display settings support pointer and touch drag."""
+    now_epoch = time.time()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        empty_task_board_overview(now_iso),
+    )
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
+    browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [_rail_host("alpha", "spare", now_epoch)],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    names = [
+        "Codex team workspace",
+        "Claude personal plan with a long account name",
+        "Gemini",
+        "Kimi Code",
+        "DeepSeek gateway",
+        "Example research pool",
+        "Example batch pool",
+    ]
+    accounts = [
+        _rail_usage_account(index, name, [98, 44, 31, 21.5, 12, 6, 3][index], now_epoch)
+        for index, name in enumerate(names)
+    ]
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "schema_version": 1,
+            "generated_at": int(now_epoch),
+            "tiers": {},
+            "accounts": accounts,
+            "agents": {},
+        },
+    )
+    stored: dict[str, Any] = {"defaultView": "overview"}
+
+    def me(_request: Any) -> dict[str, Any]:
+        return {
+            "user_id": "local",
+            "is_admin": True,
+            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+        }
+
+    def save(request: Any) -> dict[str, Any]:
+        stored.update(json.loads(request.post_data)["value"])
+        return {"version": 1, "settings": {"task_board": dict(stored)}}
+
+    browser_contract.json("/v1/me", me)
+    browser_contract.json("/v1/me/preferences", lambda request: me(request)["preferences"])
+    browser_contract.json("/v1/me/preferences/task_board", save, method="PATCH")
+
+    shots = Path(output_path)
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+
+    def shoot(target: Any, filename: str) -> None:
+        page.set_viewport_size({"width": width, "height": 2400})
+        target.screenshot(path=str(shots / filename))
+        page.set_viewport_size({"width": width, "height": height})
+
+    rail = page.get_by_role("complementary", name="Hosts and usage", exact=True)
+    usage = rail.get_by_role("region", name="Usage", exact=True)
+    expect(usage).to_be_visible()
+
+    # Flow 1: Overview Usage rail drag-to-reorder.
+    usage.get_by_role("button", name="Reorder", exact=True).click()
+    assert_layout(rail, f"quota-drag-rail-before-{width}", shots)
+    shoot(rail, f"quota-drag-rail-before-{width}.png")
+
+    _drag_handle_to_row(
+        page,
+        usage.get_by_role("button", name="Drag Kimi Code to reorder", exact=True),
+        usage.get_by_role("listitem").first,
+        is_touch=is_touch,
+    )
+    expect(usage.get_by_role("listitem").first).to_contain_text("Kimi Code")
+    assert_layout(rail, f"quota-drag-rail-after-{width}", shots)
+    shoot(rail, f"quota-drag-rail-after-{width}.png")
+
+    usage.get_by_role("button", name="Done", exact=True).click()
+    deadline = time.monotonic() + 10
+    while stored.get("quotaOrder", [None])[0] != "account-3" and time.monotonic() < deadline:
+        page.wait_for_timeout(100)
+    assert stored.get("quotaOrder", [None])[0] == "account-3", stored
+    page.reload()
+    expect(usage.get_by_role("listitem").first).to_contain_text("Kimi Code")
+
+    # Flow 2: Display settings -> Account order drag-to-reorder.
+    page.get_by_role("button", name="Settings", exact=True).click()
+    display = page.get_by_role("region", name="Settings", exact=True)
+    order_list = display.get_by_role("list", name="Account order", exact=True)
+    quota_section = order_list.locator("xpath=ancestor::section[1]")
+    expect(order_list).to_be_visible()
+    assert_layout(quota_section, f"quota-drag-settings-before-{width}", shots)
+    shoot(quota_section, f"quota-drag-settings-before-{width}.png")
+
+    _drag_handle_to_row(
+        page,
+        order_list.get_by_role("button", name="Drag Gemini to reorder", exact=True),
+        order_list.get_by_role("listitem").first,
+        is_touch=is_touch,
+    )
+    expect(order_list.get_by_role("listitem").first).to_contain_text("Gemini")
+    assert_layout(quota_section, f"quota-drag-settings-after-{width}", shots)
+    shoot(quota_section, f"quota-drag-settings-after-{width}.png")
+
+    deadline = time.monotonic() + 10
+    while stored.get("quotaOrder", [None])[0] != "account-2" and time.monotonic() < deadline:
+        page.wait_for_timeout(100)
+    assert stored.get("quotaOrder", [None])[0] == "account-2", stored
+    page.reload()
+    expect(order_list.get_by_role("listitem").first).to_contain_text("Gemini")
+    page.goto(appearance_url + "/frame/task-board")
+    expect(usage.get_by_role("listitem").first).to_contain_text("Gemini")
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
@@ -1657,6 +2048,19 @@ def test_layout_probe_checks_text_on_an_intentional_hit_area(page: Page, output_
     assert 'button "More actions" ↔ text "Open a session"' in str(outcome.value)
 
 
+def _inside_card(control: Any, card: dict[str, float]) -> bool:
+    """Whether *control* sits horizontally inside *card* (no phone overflow)."""
+    return bool(
+        control.evaluate(
+            """(element, box) => {
+                const row = element.getBoundingClientRect();
+                return row.left >= box.x - 1 && row.right <= box.x + box.width + 1;
+            }""",
+            card,
+        )
+    )
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 @pytest.mark.parametrize("section", _SETTINGS)
 def test_settings_layout(
@@ -1757,10 +2161,10 @@ def test_settings_layout(
         {
             "object": "session_archive",
             "archive_dir": "/opt/work/omnigent/cold",
-            "retention_months": 2,
-            "retention_months_config_default": 2,
-            "retention_months_override": None,
-            "retention_months_max": 120,
+            "retention_days": 60,
+            "retention_days_config_default": 60,
+            "retention_days_override": None,
+            "retention_days_max": 3650,
             "dry_run": True,
             "state": "dry-run",
             "folder_ready": True,
@@ -1772,6 +2176,22 @@ def test_settings_layout(
             "cutoff": 1790812800,
             "cutoff_iso": "2026-10-01T00:00:00Z",
             "last_run": {"mode": "dry-run", "trees_packed": 0, "sessions_deleted": 0, "errors": 0},
+            "auto_archive": {
+                "days": 7,
+                "days_config_default": 7,
+                "days_override": None,
+                "child_days": 7,
+                "child_days_config_default": 7,
+                "child_days_override": None,
+                "max_days": 3650,
+                "dry_run": True,
+                "state": "dry-run",
+                "last_run": {
+                    "mode": "dry-run",
+                    "would_archive": 12,
+                    "excluded_counts": {"busy": 2, "pinned": 1},
+                },
+            },
             "months": [
                 {
                     "month": "2026-09",
@@ -1782,6 +2202,27 @@ def test_settings_layout(
                     "restored_tree_count": 0,
                 }
             ],
+        },
+    )
+    browser_contract.json(
+        "/v1/session-archive/auto-archive-preview",
+        method="POST",
+        body={
+            "object": "session_auto_archive_preview",
+            "days": 7,
+            "child_days": 7,
+            "total_count": 12,
+            "top_level_count": 2,
+            "child_count": 10,
+            "scanned_count": 44,
+            "truncated": False,
+            "excluded_counts": {"busy": 3, "scheduled_or_timer": 1},
+            "refreshed_count": 0,
+            "orphaned_under_archived": 4,
+            "candidates": [],
+            "dry_run": True,
+            "state": "dry-run",
+            "ran_at": 1790604800,
         },
     )
     browser_contract.json(
@@ -1921,6 +2362,33 @@ def test_settings_layout(
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
+    if section == "admin":
+        # The idle auto-archive row sits beside the cold-archive row: its two day
+        # inputs and both buttons must stay inside the card horizontally at phone
+        # width, and a control below the fold must not fail a viewport check.
+        auto = main.get_by_test_id("settings-group-admin-session-archive")
+        card = auto.bounding_box()
+        assert card is not None
+        for name in ("Top-level idle days", "Child idle days"):
+            control = auto.get_by_role("spinbutton", name=name)
+            control.scroll_into_view_if_needed()
+            box = control.bounding_box()
+            assert box is not None
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
+        for name in ("Save idle windows", "Preview idle archive"):
+            control = auto.get_by_role("button", name=name)
+            control.scroll_into_view_if_needed()
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
+        # A real preview answer, so the screenshot carries the rendered summary.
+        preview = auto.get_by_role("button", name="Preview idle archive")
+        preview.scroll_into_view_if_needed()
+        preview.click()
+        result = page.get_by_test_id("session-auto-archive-preview-result")
+        result.scroll_into_view_if_needed()
+        expect(result).to_contain_text("Would archive 12 sessions (2 top-level, 10 child).")
+        assert _inside_card(result, card), "the preview summary leaves the card"
+        auto.scroll_into_view_if_needed()
+        page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "mcp":
         main.get_by_role("button", name="Add service").click()
@@ -4463,3 +4931,347 @@ def test_task_board_documents_layout(
         docs_root.get_by_role("button", name="Back").click()
         assert_layout(docs_root, f"task-board-documents-list-{width}", shots)
         page.screenshot(path=str(shots / f"task-board-documents-list-{width}.png"), full_page=True)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_rendering_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Tasks tab state icons, one-line reasons, summary, and ? legend fit desktop and phone."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    now_epoch = int(time.time())
+    chat.seed_transcript(1)
+    chat.update_session(status="running")
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json("/v1/workflows", list_payload([]))
+
+    entries = [
+        {
+            "id": "j0",
+            "position": 0,
+            "created_at": now_epoch - 600,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {
+                "name": "Ship Tasks tab P1a rendering",
+                "version": 1,
+                "source": "agent",
+                "steps": [
+                    {
+                        "id": "fetch",
+                        "name": "Fetch upstream diff",
+                        "goal": "Check fork drift",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "review",
+                        "name": "Confirm rollout window",
+                        "goal": "Pick deploy slot",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "render",
+                        "name": "Build state icons and legend",
+                        "goal": "Replace numbered circles",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "hold",
+                        "name": "Wait for child session slot",
+                        "goal": "Hold until worker slot clears",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "pack",
+                        "name": "Verify Chinese UI pack keys",
+                        "goal": "Check missing keys",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "smoke",
+                        "name": "Run mobile layout check",
+                        "goal": "Verify 390px viewport",
+                        "depends_on": ["render"],
+                    },
+                    {
+                        "id": "deploy",
+                        "name": "Publish preview build",
+                        "goal": "Upload preview bundle",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "notify",
+                        "name": "Send release summary",
+                        "goal": "Post rollout receipt",
+                        "depends_on": ["deploy"],
+                    },
+                ],
+            },
+        },
+        {
+            "id": "j1",
+            "position": 1,
+            "created_at": now_epoch - 540,
+            "scheduled_task_run_id": None,
+            "step": "fetch",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "done", "text": "Checked 14 changed files"},
+        },
+        {
+            "id": "j2",
+            "position": 2,
+            "created_at": now_epoch - 480,
+            "scheduled_task_run_id": None,
+            "step": "review",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {
+                "status": "needs_input",
+                "text": "Pick whether to ship tonight or tomorrow",
+            },
+        },
+        {
+            "id": "j3",
+            "position": 3,
+            "created_at": now_epoch - 300,
+            "scheduled_task_run_id": None,
+            "step": "render",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "started", "text": "Updating row detail lines and state legend"},
+        },
+        {
+            "id": "j4",
+            "position": 4,
+            "created_at": now_epoch - 240,
+            "scheduled_task_run_id": None,
+            "step": "deploy",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "failed", "text": "Registry timed out on upload"},
+        },
+        {
+            "id": "j5",
+            "position": 5,
+            "created_at": now_epoch - 180,
+            "scheduled_task_run_id": None,
+            "step": "hold",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "queued", "text": "Waiting for child session slot"},
+        },
+    ]
+    newest_first = list(reversed(entries))
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": newest_first,
+            "first_id": newest_first[0]["id"],
+            "last_id": newest_first[-1]["id"],
+            "has_more": False,
+        },
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    assert_layout(preview, f"tasks-preview-{width}", shots)
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    expect(panel.get_by_text("1 / 8 completed")).to_be_visible()
+    expect(panel.get_by_text("1 queued")).to_be_visible()
+    expect(panel.get_by_text("Ready to start")).to_be_visible()
+    expect(panel.get_by_text("Waiting for Build state icons and legend to finish")).to_be_visible()
+    expect(panel.get_by_text("Can't start · Publish preview build failed")).to_be_visible()
+    # Every row detail stays clamped to one line (line-clamp-1, ~20px line height).
+    for detail_text in (
+        "Pick whether to ship tonight or tomorrow",
+        "Waiting for child session slot",
+        "Updating row detail lines and state legend",
+        "Waiting for Build state icons and legend to finish",
+    ):
+        box = panel.get_by_text(detail_text).bounding_box()
+        assert box is not None and box["height"] <= 26, (detail_text, box)
+    assert_layout(panel, f"tasks-tab-active-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-tab-active-{width}.png"), full_page=False)
+
+    legend_trigger = panel.get_by_test_id("tasks-legend-trigger")
+    expect(legend_trigger).to_be_visible()
+    legend_trigger.click()
+    legend = page.get_by_test_id("tasks-legend-popover")
+    expect(legend).to_be_visible()
+    for state_label in (
+        "In progress",
+        "Waiting for you",
+        "Queued",
+        "Ready",
+        "Not started",
+        "Paused",
+        "Completed",
+        "Failed",
+        "Can't start",
+    ):
+        expect(legend.get_by_text(state_label, exact=True)).to_be_visible()
+    legend_box = legend.bounding_box()
+    assert legend_box is not None
+    assert legend_box["x"] >= 0
+    assert legend_box["x"] + legend_box["width"] <= width
+    assert legend_box["y"] >= 0
+    assert legend_box["y"] + legend_box["height"] <= height
+    page.screenshot(path=str(shots / f"tasks-tab-legend-{width}.png"), full_page=False)
+    page.keyboard.press("Escape")
+    expect(legend).to_have_count(0)
+
+    chat.emit_idle()
+    expect(panel.get_by_role("img", name="Paused")).to_be_visible(timeout=5_000)
+    expect(
+        panel.get_by_text(re.compile(r"Started .* ago · Updating row detail lines"))
+    ).to_be_visible()
+    assert_layout(panel, f"tasks-tab-paused-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-tab-paused-{width}.png"), full_page=False)
+
+    # Bind the original question to this wait, never merely to the repeated step name.
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": "review-card",
+                "params": {
+                    "mode": "form",
+                    "phase": "workflow_request_input",
+                    "message": "Pick the rollout window",
+                    "journal_step": "review",
+                    "journal_entry_id": "j2",
+                    "ask_user_question": {
+                        "questions": [
+                            {
+                                "question": "Which window works?",
+                                "options": [
+                                    {"label": "Tonight", "description": ""},
+                                    {"label": "Tomorrow", "description": ""},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            },
+        }
+    )
+    first = panel.get_by_test_id("tasks-row").first
+    expect(first).to_have_attribute("data-step-id", "review")
+    jump = first.get_by_test_id("tasks-row-show-in-chat")
+    if width >= 768:
+        # Approach the pinned row from its progress segment, including the open card.
+        panel.get_by_test_id("tasks-progress-segment").nth(1).hover()
+        progress_card = page.get_by_test_id("tasks-progress-card")
+        expect(progress_card).to_contain_text("Confirm rollout window")
+        progress_card.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+        card_box = progress_card.bounding_box()
+        row_box = first.bounding_box()
+        target = jump.bounding_box()
+        assert card_box and row_box and target
+        page.screenshot(path=str(shots / f"tasks-hover-{width}.png"))
+        page.mouse.move(target["x"] + target["width"] / 2, target["y"] + target["height"] / 2)
+        assert jump.evaluate("el => el.matches(':hover')"), (card_box, row_box)
+        assert 0 <= card_box["y"] < card_box["y"] + card_box["height"] <= row_box["y"]
+    jump.click()
+    card = page.locator('[data-elicitation-id="review-card"]')
+    expect(card).to_have_attribute("data-task-wait", "Needs your action")
+    expect(card).to_be_focused()
+    expect(card).to_be_in_viewport()
+    expect(drawer).to_have_attribute("data-state", "open" if width >= 768 else "closed")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    page.screenshot(path=str(shots / f"tasks-wait-{width}.png"))
+
+    def append(entry: dict) -> None:
+        chat.emit(
+            {
+                "event": "session.journal.appended",
+                "data": {"conversation_id": sid, "entry": entry},
+            }
+        )
+
+    extra = [
+        {"id": f"check-{n}", "name": f"Check {n}", "depends_on": [], "goal": None}
+        for n in range(52)
+    ]
+    append(
+        {
+            **entries[0],
+            "id": "revision",
+            "position": 6,
+            "content": {
+                **entries[0]["content"],
+                "version": 2,
+                "steps": [*entries[0]["content"]["steps"], *extra],
+            },
+        }
+    )
+    for index, step in enumerate(extra, 7):
+        append({**entries[1], "id": f"j{index}", "position": index, "step": step["id"]})
+    expect(preview).to_contain_text("Unfinished 7")
+    if width < 768:
+        preview.click()
+        expect(drawer).to_have_attribute("data-state", "open")
+        drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    expect(panel.get_by_test_id("tasks-summary")).to_have_text("Unfinished 7")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+    folded = panel.get_by_role("button", name="Completed (53)")
+    expect(folded).to_have_attribute("aria-expanded", "false")
+    assert_layout(panel, f"tasks-long-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-long-{width}.png"))
+    folded.click()
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(60)
+    expect(panel.get_by_test_id("tasks-row").nth(7)).to_have_attribute("data-step-id", "fetch")
+    folded.click()
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)

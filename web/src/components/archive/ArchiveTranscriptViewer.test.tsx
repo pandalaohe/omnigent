@@ -312,4 +312,22 @@ describe("ArchiveTranscriptViewer", () => {
     expect(await screen.findByText("Pi")).toHaveAttribute("title", "conv_archive");
     expect(screen.queryByText("pi-rpc")).toBeNull();
   });
+
+  it("renders preserved digest and notice on cold sessions without fetching items", () => {
+    renderViewer({
+      ...conversation,
+      id: "conv_cold_1",
+      root_id: "conv_cold_1",
+      title: "Cold session digest",
+      storage_tier: "cold",
+      archive_month: "2026-09",
+      digest_text: "Opening intent: verify FTS parity\nLatest outcome: 4 DBs passed",
+    });
+
+    expect(screen.getByTestId("archive-cold-preview")).toBeInTheDocument();
+    expect(screen.getByText("Cold")).toBeInTheDocument();
+    expect(screen.getByText("2026-09")).toBeInTheDocument();
+    expect(screen.getByText(/Opening intent: verify FTS parity/)).toBeInTheDocument();
+    expect(mocks.fetchPage).not.toHaveBeenCalled();
+  });
 });

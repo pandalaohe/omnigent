@@ -30,6 +30,7 @@ import {
   registerStartWorkflow,
   registerStopWork,
   registerTaskAction,
+  registerTaskReceipt,
   useSessionTasksActions,
 } from "@/store/sessionTasksActions";
 import { journalEntry, journalPlan } from "@/test/journalFixtures";
@@ -183,6 +184,111 @@ afterEach(() => {
 });
 
 describe("TasksPanel", () => {
+  it("folds only completed plan steps, resets on band changes and keeps large plans unfinished first", () => {
+    const steps = Array.from({ length: 60 }, (_, index): [string] => [`task-${index}`]);
+    const plan = (size: number) =>
+      showJournal([
+        journalPlan(0, ...steps.slice(0, size)),
+        status(1, "task-0", "done"),
+        status(2, "task-1", "failed"),
+      ]);
+    plan(8);
+    const { rerender } = renderPanel();
+    const resize = (size: number) => {
+      plan(size);
+      rerender(<TasksPanel conversationId="conv" active />);
+    };
+    const order = () => screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId);
+    expect(order()).toHaveLength(8);
+    resize(9);
+    expect(order()).toHaveLength(8);
+    fireEvent.click(screen.getByText("Show completed (1)"));
+    expect(order()[0]).toBe("task-0");
+    resize(8);
+    expect(screen.queryByRole("button", { name: /Show completed|Hide completed/ })).toBeNull();
+    resize(50);
+    expect(order()).toHaveLength(49);
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("1 / 50 completed");
+    resize(51);
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("Unfinished 50");
+    resize(60);
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("Unfinished 59");
+    expect(order()[0]).toBe("task-1");
+    fireEvent.click(screen.getByText("Completed (1)"));
+    expect(order().at(-1)).toBe("task-0");
+  });
+
+  it("pins only an exact own workflow question and drops its action on accepted response", () => {
+    showJournal([journalPlan(0, ["first"], ["review"]), status(10, "review", "needs_input")]);
+    const question = {
+      type: "elicitation",
+      phase: "workflow_request_input",
+      elicitationId: "card",
+      status: "pending",
+      journalStep: "review",
+      journalEntryId: "e10",
+    };
+    const bind = (extra: object) =>
+      setSession({
+        blocks: [{ ...question, ...extra }] as unknown as ConversationState["blocks"],
+        loadingConversation: false,
+      });
+    bind({ journalEntryId: "old" });
+    renderPanel();
+    const first = () => screen.getAllByTestId("tasks-row")[0]!;
+    expect(first().dataset.stepId).toBe("first");
+    bind({ targetSessionId: "child" });
+    expect(first().dataset.stepId).toBe("first");
+    bind({});
+    expect(first().dataset.stepId).toBe("review");
+    fireEvent.click(within(first()).getByTestId("tasks-row-show-in-chat"));
+    expect(screen.getByTestId("search").textContent).toContain("message=card");
+    bind({ status: "responded", response: { action: "accept" } });
+    expect(within(first()).getByText("Awaiting verification")).toBeTruthy();
+    expect(screen.queryByText("I've handled this")).toBeNull();
+  });
+
+  it("retries a manual report with one stable ID and keeps reply-only actions out of receipts", async () => {
+    const wait = status(21, "manual", "needs_input");
+    Object.assign(wait.content, { user_action: "manual_receipt", message_id: "original" });
+    const reply = status(22, "reply", "needs_input");
+    Object.assign(reply.content, { user_action: "reply_only" });
+    showJournal([journalPlan(0, ["first"], ["manual"], ["reply"]), wait, reply]);
+    const send = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const view = renderPanel();
+    expect(screen.queryByText("I've handled this")).toBeNull();
+    let withdraw!: () => void;
+    act(() => {
+      withdraw = registerTaskReceipt("conv", send);
+    });
+    onTestFinished(() => act(withdraw));
+    const [manual, replyOnly] = screen.getAllByTestId("tasks-row");
+    expect(manual!.dataset.stepId).toBe("manual");
+    expect(replyOnly!.dataset.stepId).toBe("reply");
+    fireEvent.click(within(manual!).getByTestId("tasks-row-show-in-chat"));
+    expect(screen.getByTestId("search").textContent).toContain("message=original");
+    fireEvent.click(screen.getByText("I've handled this"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Send failed");
+    fireEvent.click(screen.getByText("I've handled this"));
+    expect(await screen.findByText("Awaiting verification")).toBeTruthy();
+    expect(send.mock.calls[0]).toEqual([
+      expect.stringContaining("recheck_of=e21"),
+      expect.stringMatching(/^[0-9a-f]{32}$/),
+    ]);
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    showJournal([
+      journalPlan(0, ["first"], ["manual"], ["reply"]),
+      wait,
+      reply,
+      status(23, "manual", "done"),
+    ]);
+    view.rerender(<TasksPanel conversationId="conv" active />);
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId)).toEqual([
+      "reply",
+      "first",
+      "manual",
+    ]);
+  });
   it("says where tasks come from, and links to starting a workflow when the composer can", async () => {
     showJournal([]);
     renderPanel();
@@ -354,8 +460,10 @@ describe("TasksPanel", () => {
     expect(within(rows[2]).queryByRole("button")).toBeNull();
     // The list says nothing about what waits on what, so its strip's gaps mean nothing either.
     expect(screen.getByTestId("tasks-progress").dataset.links).toBeUndefined();
-    expect(within(rows[2]).getByRole("img", { name: "Not started" }).textContent).toBe("3");
-    expect(screen.getByTestId("tasks-summary").textContent).toBe("1 of 3 finished");
+    const waitingGlyph = within(rows[2]).getByRole("img", { name: "Not started" });
+    expect(waitingGlyph.textContent).toBe("");
+    expect(waitingGlyph).toHaveAttribute("title", "Not started");
+    expect(screen.getByTestId("tasks-summary").textContent).toBe("1 / 3 completed");
     expect(screen.queryByTestId("tasks-plan-name")).toBeNull();
 
     setSession({ sessionStatus: "idle" });
@@ -424,9 +532,12 @@ describe("TasksPanel", () => {
     expect(steps[0].textContent).toContain("p95 434 ms");
     expect(steps[3].textContent).toContain("Waiting for you");
     expect(steps[3].textContent).toContain("The test database is down: wait, or skip it?");
-    expect(within(steps[4]).getByRole("img", { name: "Not started" }).textContent).toBe("5");
-    // The failed try counts as finished; the count beside the summary names it.
-    expect(screen.getByTestId("tasks-summary").textContent).toBe("3 of 5 finished");
+    const waitingGlyph = within(steps[4]).getByRole("img", { name: "Not started" });
+    expect(waitingGlyph.textContent).toBe("");
+    expect(waitingGlyph).toHaveAttribute("title", "Not started");
+    expect(steps[4].textContent).toContain("Waiting for tests to finish");
+    // Summary counts completed steps honestly and names failed steps beside it.
+    expect(screen.getByTestId("tasks-summary").textContent).toBe("2 / 5 completed");
     expect(screen.getByText("1 failed")).toBeTruthy();
   });
 
@@ -444,8 +555,11 @@ describe("TasksPanel", () => {
     renderPanel();
     const steps = screen.getAllByTestId("tasks-row");
     expect(steps.map((step) => step.dataset.state)).toEqual(["done", "ready", "ready", "waiting"]);
-    expect(within(steps[1]).getByRole("img", { name: "Ready" }).textContent).toBe("2");
-    expect(within(steps[1]).getByText("Ready")).toBeTruthy();
+    const readyGlyph = within(steps[1]).getByRole("img", { name: "Ready" });
+    expect(readyGlyph.textContent).toBe("");
+    expect(readyGlyph).toHaveAttribute("title", "Ready");
+    expect(within(steps[1]).getByText("Ready to start")).toBeTruthy();
+    expect(steps[3]).toHaveTextContent("Waiting for batch and pool to finish");
     expect(screen.getByTestId("tasks-progress").dataset.links).toBe("true");
     const segments = screen.getAllByTestId("tasks-progress-segment");
     // Hovering batch arcs it to profile, which it waits on, and ship, which waits on it.
@@ -559,7 +673,9 @@ describe("TasksPanel", () => {
     fireEvent.blur(segments[1]);
     fireEvent.focus(segments[2]);
     await waitFor(() =>
-      expect(screen.getByTestId("tasks-progress-card")).toHaveTextContent("Waiting on cache"),
+      expect(screen.getByTestId("tasks-progress-card")).toHaveTextContent(
+        "Waiting for cache to finish",
+      ),
     );
   });
 
@@ -664,6 +780,24 @@ describe("TasksPanel", () => {
       expect(within(video).getByTestId("tasks-row-history")).toBeTruthy();
     },
   );
+
+  it("reveals a completed task before applying a chat marker focus", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      const steps = Array.from({ length: 9 }, (_, i): [string] => [`row-${i}`]);
+      showJournal([journalPlan(0, ...steps), status(1, "row-2", "done")]);
+      renderPanel();
+      expect(screen.getAllByTestId("tasks-row")).toHaveLength(8);
+      act(() => openTasksTab("conv", "row-2"));
+      await waitFor(() =>
+        expect(screen.getAllByTestId("tasks-row")[2]).toHaveAttribute("data-flash", "true"),
+      );
+      expect(scroll.mock.contexts[0]).toHaveAttribute("data-step-id", "row-2");
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
 
   it("scrolls to and highlights the task a chat marker asks for", async () => {
     const scrollIntoView = vi.fn();
@@ -943,7 +1077,7 @@ describe("TasksPanel", () => {
       setSession({ backgroundTaskCount: 0 });
       expect(screen.queryByTestId("plan-stopping")).toBeNull();
       expect(screen.getByTestId("plan-continue")).toBeInTheDocument();
-      expect(screen.getByTestId("tasks-paused")).toHaveTextContent("Stopped");
+      expect(screen.getByTestId("tasks-paused")).toHaveTextContent("Paused");
     });
 
     it("restores Stop when the session doesn't take the stop message", async () => {
@@ -1109,10 +1243,10 @@ describe("TasksPanel", () => {
     expect(screen.queryByTestId("tasks-plan-graph")).toBeNull();
   });
 
-  it("says every task finished when the last one failed", () => {
+  it("counts completed and failed separately when the last task failed", () => {
     showJournal([journalPlan(0, ["a"], ["b"]), status(1, "a", "done"), status(2, "b", "failed")]);
     renderPanel();
-    expect(screen.getByTestId("tasks-summary").textContent).toBe("All 2 tasks finished");
+    expect(screen.getByTestId("tasks-summary").textContent).toBe("1 / 2 completed");
     expect(screen.getByText("1 failed")).toBeTruthy();
   });
 
@@ -1121,11 +1255,15 @@ describe("TasksPanel", () => {
     renderPanel();
     const step = () => screen.getByTestId("tasks-row");
     expect(step().dataset.state).toBe("stopped");
-    expect(step().textContent).toMatch(/Started .+ ago/);
+    expect(step().textContent).toMatch(/Started .+ ago, nobody working/);
+    expect(within(step()).getByRole("img", { name: "Paused" })).toHaveAttribute("title", "Paused");
 
     setSession({ sessionStatus: "running" });
     expect(step().dataset.state).toBe("running");
-    expect(within(step()).getByRole("img", { name: "Running" })).toBeTruthy();
+    expect(within(step()).getByRole("img", { name: "In progress" })).toHaveAttribute(
+      "title",
+      "In progress",
+    );
   });
 
   it("counts a running task's time up every second", () => {
@@ -1349,10 +1487,10 @@ describe("TasksPanel", () => {
     expect(screen.getByText("1 waiting for you")).toBeTruthy();
   });
 
-  it("says an idle list stopped while a task could run, or that an automation's run ended", () => {
+  it("says an idle list paused while a task could run, or that an automation's run ended", () => {
     showJournal([journalPlan(0, ["a"], ["b", ["a"]]), status(1, "a", "done", "ok")]);
     const { unmount } = renderPanel();
-    expect(screen.getByTestId("tasks-paused").textContent).toBe("· Stopped");
+    expect(screen.getByTestId("tasks-paused").textContent).toBe("· Paused");
     setSession({ sessionStatus: "running" });
     expect(screen.queryByTestId("tasks-paused")).toBeNull();
     unmount();
@@ -1461,8 +1599,9 @@ describe("TasksPanel", () => {
     ]);
     renderPanel();
     const [ready, waiting] = screen.getAllByTestId("tasks-row");
-    expect(ready).toHaveTextContent(`Ready · ${preview}`);
-    expect(waiting).toHaveTextContent(preview);
+    // Rows show the state reason; the goal preview lives in the hover card and full Markdown in history.
+    expect(ready).toHaveTextContent("Ready to start");
+    expect(waiting).toHaveTextContent("Waiting for Rerun the test to finish");
     fireEvent.focus(screen.getAllByTestId("tasks-progress-segment")[1]);
     const card = await screen.findByTestId("tasks-progress-card");
     expect(card).toHaveTextContent(preview);
@@ -1525,7 +1664,7 @@ describe("TasksPanel", () => {
     expect(within(docs).getByText(ended(doneWithoutStart))).toBeTruthy();
     fireEvent.focus(screen.getAllByTestId("tasks-progress-segment")[0]);
     expect(await screen.findByTestId("tasks-progress-card")).toHaveTextContent(
-      `Done · ${ended(done)}`,
+      `Completed · ${ended(done)}`,
     );
   });
 
@@ -1568,5 +1707,218 @@ describe("TasksPanel", () => {
     renderPanel();
     expect(screen.queryByText(/workers? running/)).toBeNull();
     expect(screen.queryByRole("button", { name: /older/ })).toBeNull();
+  });
+
+  it("renders semantic state icons with tooltips (no numbered circles), including blocked Can't start", () => {
+    showJournal([
+      journalPlan(
+        0,
+        ["done-step"],
+        ["run-step"],
+        ["ask-step"],
+        ["ready-step", ["done-step"]],
+        ["wait-step", ["run-step"]],
+        ["fail-step"],
+        ["blocked-step", ["fail-step"]],
+      ),
+      status(1, "done-step", "done", "Merged"),
+      status(2, "run-step", "started", "Running tests"),
+      status(3, "ask-step", "needs_input", "Approve deploy"),
+      status(4, "fail-step", "failed", "Build broke"),
+    ]);
+    setSession({ sessionStatus: "running" });
+    renderPanel();
+    const rows = screen.getAllByTestId("tasks-row");
+    const expected = [
+      "Completed",
+      "In progress",
+      "Waiting for you",
+      "Ready",
+      "Not started",
+      "Failed",
+      "Can't start",
+    ];
+    rows.forEach((row, index) => {
+      const glyph = within(row).getByRole("img", { name: expected[index] });
+      expect(glyph).toHaveAttribute("title", expected[index]);
+      expect(glyph.textContent).toBe("");
+      expect(glyph.querySelector("svg")).not.toBeNull();
+    });
+    expect(screen.getByTestId("tasks-summary")).toHaveTextContent("1 / 7 completed");
+    expect(screen.getByText("1 waiting for you")).toBeInTheDocument();
+    expect(screen.getByText("1 in progress")).toBeInTheDocument();
+    expect(screen.getByText("1 failed")).toBeInTheDocument();
+  });
+
+  it("opens the state legend on hover, pins on click, and closes on outside click or Escape", async () => {
+    showJournal([journalPlan(0, ["build"]), status(1, "build", "started")]);
+    renderPanel();
+    const trigger = screen.getByTestId("tasks-legend-trigger");
+    expect(screen.queryByTestId("tasks-legend-popover")).toBeNull();
+
+    // Hover opens the legend, and leaving closes it when unpinned.
+    fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
+    const popover = await screen.findByTestId("tasks-legend-popover");
+    expect(popover).toHaveTextContent("What each icon means");
+    for (const label of [
+      "In progress",
+      "Waiting for you",
+      "Queued",
+      "Ready",
+      "Not started",
+      "Paused",
+      "Completed",
+      "Failed",
+      "Can't start",
+    ]) {
+      expect(within(popover).getByText(label)).toBeInTheDocument();
+    }
+    fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
+    await waitFor(() => expect(screen.queryByTestId("tasks-legend-popover")).toBeNull());
+
+    // Hover + click pins the legend so pointer leave keeps it open.
+    fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
+    await screen.findByTestId("tasks-legend-popover");
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("data-pinned", "true");
+    fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 200);
+    });
+    expect(screen.getByTestId("tasks-legend-popover")).toBeInTheDocument();
+
+    // Pressing Escape closes the pinned legend.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("tasks-legend-popover")).toBeNull());
+    expect(trigger).not.toHaveAttribute("data-pinned");
+
+    // Re-pinning and clicking outside closes the pinned legend.
+    fireEvent.click(trigger);
+    await screen.findByTestId("tasks-legend-popover");
+    expect(trigger).toHaveAttribute("data-pinned", "true");
+    fireEvent.pointerDown(document.body);
+    fireEvent.mouseDown(document.body);
+    fireEvent.click(document.body);
+    await waitFor(() => expect(screen.queryByTestId("tasks-legend-popover")).toBeNull());
+    expect(trigger).not.toHaveAttribute("data-pinned");
+  });
+
+  it("omits duplicate elapsed time when a running step has no status text", () => {
+    vi.useFakeTimers();
+    try {
+      const start = status(1, "build", "started");
+      vi.setSystemTime((start.created_at + 95) * 1000);
+      showJournal([journalPlan(0, ["build"]), start]);
+      setSession({ sessionStatus: "running" });
+      renderPanel();
+      const row = screen.getByTestId("tasks-row");
+      expect(row).toHaveTextContent("In progress for 1m 35s");
+      expect(within(row).getAllByText("1m 35s")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows Respond in the chat instead of stale started text when a live prompt pauses a running step", () => {
+    showJournal([journalPlan(0, ["build"]), status(1, "build", "started", "Running unit tests")]);
+    setSession({
+      sessionStatus: "running",
+      blocks: [
+        {
+          id: "e1",
+          type: "elicitation",
+          elicitationId: "e1",
+          mode: "form",
+          message: "Approve?",
+          status: "pending",
+        },
+      ] as unknown as ConversationState["blocks"],
+    });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row).toHaveAttribute("data-state", "needs_input");
+    expect(row).toHaveTextContent("Waiting for you · Respond in the chat");
+    expect(row.textContent).not.toContain("Running unit tests");
+  });
+
+  it("scopes step history after an explicit plan clear when a step ID is reused", () => {
+    showJournal([
+      journalPlan(0, ["ship"]),
+      status(1, "ship", "started", "Old attempt"),
+      status(2, "ship", "done", "Old finish"),
+      journalEntry(3, {
+        kind: "plan",
+        content: { name: "", version: 2, source: "agent", steps: [], cleared: true },
+      }),
+      journalPlan(4, ["ship"]),
+      status(5, "ship", "started", "Fresh attempt"),
+    ]);
+    setSession({ sessionStatus: "running" });
+    renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Show ship history" }));
+    const history = screen.getByRole("list", { name: "ship history" });
+    expect(history).toHaveTextContent("Fresh attempt");
+    expect(history.textContent).not.toContain("Old attempt");
+    expect(history.textContent).not.toContain("Old finish");
+    expect(within(history).queryByTestId("tasks-history-restart")).toBeNull();
+  });
+
+  it("shows the empty view after an explicit plan clear when native todos are empty", () => {
+    showJournal([
+      journalPlan(0, ["ship"]),
+      status(1, "ship", "done"),
+      journalEntry(2, {
+        kind: "plan",
+        content: { name: "", version: 2, source: "agent", steps: [], cleared: true },
+      }),
+    ]);
+    setSession({ todos: [] });
+    renderPanel();
+    expect(screen.getByText("No tasks yet")).toBeInTheDocument();
+    expect(screen.queryByTestId("tasks-row")).toBeNull();
+  });
+
+  it("renders a queued step with Clock glyph, amber color, summary count, no play button on idle, and Start now recheck", async () => {
+    const taskAction = vi.fn();
+    const withdraw = registerTaskAction("conv", taskAction);
+    try {
+      showJournal([
+        journalPlan(0, ["hold"], ["after", ["hold"]]),
+        status(1, "hold", "queued", "Waiting for child slot"),
+      ]);
+      setSession({ sessionStatus: "idle" });
+      renderPanel();
+
+      const [hold, after] = screen.getAllByTestId("tasks-row");
+      expect(hold).toHaveAttribute("data-state", "queued");
+      const glyph = within(hold).getByRole("img", { name: "Queued" });
+      expect(glyph).toHaveClass("text-amber-600");
+      expect(glyph.querySelector("svg.lucide-clock")).not.toBeNull();
+      expect(within(hold).getByText("Waiting for child slot")).toBeInTheDocument();
+      expect(within(after).getByText("Waiting for hold to finish")).toBeInTheDocument();
+
+      expect(screen.getByTestId("tasks-summary")).toHaveTextContent("0 / 2 completed");
+      expect(screen.getByText("1 queued")).toBeInTheDocument();
+      expect(screen.queryByTestId("tasks-paused")).toBeNull();
+      expect(screen.queryByTestId("plan-continue")).toBeNull();
+
+      // Clicking the queued row opens its chat marker.
+      expect(within(hold).getByTestId("tasks-row-show-in-chat")).toBeInTheDocument();
+
+      // Hover card shows Queued and the hold reason.
+      fireEvent.focus(screen.getAllByTestId("tasks-progress-segment")[0]);
+      const card = await screen.findByTestId("tasks-progress-card");
+      expect(card).toHaveTextContent(/Queued ·/);
+      expect(card).toHaveTextContent("Waiting for child slot");
+
+      // The ⋯ menu offers Start now and sends recheck (not Run).
+      fireEvent.pointerDown(within(hold).getByTestId("tasks-row-menu"), { button: 0 });
+      const startNow = await screen.findByTestId("tasks-row-recheck");
+      expect(startNow).toHaveTextContent("Start now");
+      fireEvent.click(startNow);
+      expect(taskAction).toHaveBeenCalledWith("recheck", "hold");
+    } finally {
+      withdraw();
+    }
   });
 });

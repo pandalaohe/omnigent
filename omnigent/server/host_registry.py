@@ -48,6 +48,7 @@ from omnigent.host.cxrouter_live_route import LiveRoute
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
     CAP_KEEP_WARM,
+    CAP_WAIT_PROBE_V1,
     HarnessAdmission,
     HostAgentSettingsResultFrame,
     HostContextInventoryV2ResultFrame,
@@ -60,6 +61,8 @@ from omnigent.host.frames import (
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
     HostSkillsResultFrame,
+    HostWaitProbeFrame,
+    HostWaitProbeResultFrame,
     HostWorkspaceReplyFrame,
     encode_host_frame,
 )
@@ -252,6 +255,11 @@ def _fail_pending_worktrees(conn: HostConnection) -> None:
         conn.pending_list_worktrees,
     ):
         _fail_pending_inventory(pending, conn.host_id)
+
+
+def _fail_pending_wait_probes(conn: HostConnection) -> None:
+    """Wake batched wait-probe callers as soon as their tunnel can no longer reply."""
+    _fail_pending_inventory(conn.pending_wait_probes, conn.host_id)
 
 
 def _fail_pending_clones(conn: HostConnection) -> None:
@@ -559,6 +567,9 @@ class HostConnection:
     :param pending_mcp_servers: Per-``request_id`` futures for MCP inventory requests.
     :param pending_skill_content: Per-request futures for transient SKILL.md reads.
     :param pending_mcp_tools: Per-request futures for lazy MCP discovery.
+    :param pending_wait_probes: Per-``request_id`` futures for batched
+        ``host.wait_probe`` requests. Resolved when the host sends
+        ``host.wait_probe_result``.
     """
 
     workspace_id: int
@@ -671,6 +682,9 @@ class HostConnection:
         default_factory=dict
     )
     pending_restarts: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    pending_wait_probes: dict[str, asyncio.Future[HostWaitProbeResultFrame]] = field(
+        default_factory=dict
+    )
     pending_plugins: dict[str, asyncio.Future[HostPluginsResultFrame]] = field(
         default_factory=dict
     )
@@ -909,6 +923,7 @@ class HostRegistry:
                 _fail_pending_folder_facts(old)
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
+                _fail_pending_wait_probes(old)
                 _fail_pending_harness_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
@@ -971,6 +986,7 @@ class HostRegistry:
         _fail_pending_folder_facts(removed)
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
+        _fail_pending_wait_probes(removed)
         _fail_pending_harness_rpcs(removed)
         return True
 
@@ -1121,6 +1137,23 @@ class HostRegistry:
             return False
         return CAP_KEEP_WARM in conn.hello.capabilities
 
+    def host_supports_wait_probe(self, host_id: str, workspace_id: int | None = None) -> bool:
+        """Whether the connected host answers batched ``host.wait_probe`` requests.
+
+        Reads the ``wait_probe_v1`` capability the host advertised in its hello
+        frame. Fails CLOSED: an offline/unknown host reads unsupported, because
+        the server only batches durable waits onto a host it can see and that
+        promised to observe them.
+
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :param workspace_id: Tenant partition; defaults to
+            :func:`current_workspace_id`.
+        :returns: ``True`` only for a connected host advertising
+            ``wait_probe_v1``.
+        """
+        conn = self.get(host_id, workspace_id)
+        return conn is not None and CAP_WAIT_PROBE_V1 in conn.hello.capabilities
+
     def record_gateway_inference(
         self,
         host_id: str,
@@ -1258,3 +1291,42 @@ class HostRegistry:
                 return await asyncio.wait_for(future, timeout=timeout_s)
             finally:
                 conn.pending_harness_account_probes.pop(request_id, None)
+
+    async def request_wait_probes(
+        self,
+        conn: HostConnection,
+        probes: list[dict[str, Any]],
+        *,
+        deadline_s: float = 12.0,
+        timeout_s: float = 15.0,
+    ) -> HostWaitProbeResultFrame:
+        """Send one batched wait-probe RPC and return the host's settled results.
+
+        :param conn: The host connection that advertised ``wait_probe_v1``.
+        :param probes: Serialized probes (``wait_id`` / ``spec`` / ``cwd``).
+        :param deadline_s: Host-side observation budget for the whole batch.
+        :param timeout_s: Server-side bound on the round-trip, above
+            ``deadline_s`` so the host's own partial answer arrives first.
+        :returns: The host's ``host.wait_probe_result`` frame.
+        :raises ConnectionError: If the tunnel is replaced or disconnects first.
+        :raises TimeoutError: If no result frame arrives within ``timeout_s``.
+        """
+        request_id = secrets.token_hex(8)
+        future: asyncio.Future[HostWaitProbeResultFrame] = (
+            asyncio.get_running_loop().create_future()
+        )
+        conn.pending_wait_probes[request_id] = future
+        try:
+            self.send_text(
+                conn,
+                encode_host_frame(
+                    HostWaitProbeFrame(
+                        request_id=request_id,
+                        probes=probes,
+                        deadline_s=deadline_s,
+                    )
+                ),
+            )
+            return await asyncio.wait_for(future, timeout=timeout_s)
+        finally:
+            conn.pending_wait_probes.pop(request_id, None)

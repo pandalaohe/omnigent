@@ -522,6 +522,12 @@ export interface Conversation {
    * id OR the label during the dual-read transition.
    */
   project_id?: string | null;
+  storage_tier?: "hot" | "cold";
+  archive_month?: string | null;
+  root_id?: string | null;
+  digest_text?: string | null;
+  snippet?: string | null;
+  cold_url?: string | null;
 }
 
 export interface ConversationsPage {
@@ -531,6 +537,8 @@ export interface ConversationsPage {
   has_more: boolean;
   /** Primary page boundary, before family expansion; absent on older servers. */
   page_boundary?: Pick<Conversation, "id" | "created_at" | "updated_at"> | null;
+  /** Set when /v1/sessions/search returned 501 split-DB and fell back to hot /v1/sessions. */
+  coldSearchUnavailable?: boolean;
 }
 
 // ── Deleting-session tombstones ───────────────────────────────────────
@@ -1175,6 +1183,113 @@ async function fetchArchivedConversationsPage(
     requestSignal && timeoutSignal
       ? AbortSignal.any([requestSignal, timeoutSignal])
       : (requestSignal ?? timeoutSignal);
+
+  const readMarker = muteReadMarker();
+  const trimmedQuery = filters.searchQuery?.trim() ?? "";
+  let coldSearchUnavailable = false;
+  if (trimmedQuery) {
+    const searchDateField =
+      filters.dateField === "created_at"
+        ? "created_at"
+        : filters.dateField === "archived_at"
+          ? "archived_at"
+          : "updated_at";
+    const searchSortField = filters.sortField;
+    const searchParams = new URLSearchParams({
+      query: trimmedQuery,
+      scope: filters.searchScope === "title" ? "title" : "index",
+      tier: "all",
+      include_archived: "true",
+      archived_only: "true",
+      visibility: "all",
+      date_field: searchDateField,
+      sort: filters.sortField === "title" ? "relevance" : "recent",
+      sort_field: searchSortField,
+      sort_order: filters.order,
+      limit: String(ARCHIVED_PAGE_SIZE),
+    });
+    if (after) searchParams.set("cursor", after);
+    if (filters.project) searchParams.set("project", filters.project);
+    if (filters.hostId) searchParams.set("host_id", filters.hostId);
+    if (filters.agentName) searchParams.set("agent_name", filters.agentName);
+    const bounds = {
+      ...archivedAgeBounds(searchDateField, filters.agePreset, filters.ageReferenceSeconds),
+      ...archivedCalendarBounds(searchDateField, filters.dateRange),
+    };
+    const datePrefix = searchDateField.replace("_at", "");
+    const boundAfter = bounds[`${datePrefix}_after`];
+    const boundBefore = bounds[`${datePrefix}_before`];
+    if (boundAfter) searchParams.set("after", boundAfter);
+    if (boundBefore) searchParams.set("before", boundBefore);
+    const searchRes = await authenticatedFetch(`/v1/sessions/search?${searchParams.toString()}`, {
+      signal,
+      headers: PERMISSION_TIERS_PROTOCOL_HEADERS,
+    });
+    ensureCurrentConnection();
+    if (searchRes.ok) {
+      const searchBody = (await searchRes.json()) as {
+        results: {
+          session_id: string;
+          root_id: string;
+          url?: string | null;
+          title: string;
+          storage_tier: "hot" | "cold";
+          archived: boolean;
+          archive_month?: string | null;
+          project?: string | null;
+          agent_name?: string | null;
+          host_id?: string | null;
+          git_branch?: string | null;
+          created_at: number;
+          updated_at: number;
+          archived_at?: number | null;
+          snippet?: string;
+          digest_text?: string;
+        }[];
+        has_more: boolean;
+        next_cursor?: string | null;
+      };
+      const mapped: Conversation[] = (searchBody.results ?? [])
+        .filter((hit) => hit.archived || hit.storage_tier === "cold")
+        .map((hit) => {
+          const labels: Record<string, string> = hit.project ? { omni_project: hit.project } : {};
+          return {
+            id: hit.session_id,
+            object: "conversation",
+            title: hit.title,
+            created_at: hit.created_at,
+            updated_at: hit.updated_at,
+            archived: hit.archived,
+            archived_at: hit.archived_at ?? null,
+            labels,
+            permission_level: null,
+            host_id: hit.host_id ?? null,
+            agent_name: hit.agent_name ?? null,
+            project_id: null,
+            storage_tier: hit.storage_tier,
+            archive_month: hit.archive_month ?? null,
+            root_id: hit.root_id,
+            digest_text: hit.digest_text ?? null,
+            snippet: hit.snippet ?? null,
+            cold_url: hit.url ?? null,
+          };
+        });
+      const page: ConversationsPage = {
+        data: mapped,
+        first_id: mapped.at(0)?.id ?? null,
+        last_id: searchBody.next_cursor ?? null,
+        has_more: Boolean(searchBody.has_more),
+      };
+      return applySessionTombstones(page, readMarker);
+    }
+    if (searchRes.status !== 404 && searchRes.status !== 501) {
+      throw await apiErrorFromResponse(searchRes);
+    }
+    if (searchRes.status === 501) {
+      coldSearchUnavailable = true;
+    }
+  }
+
   const needsArchivedAtPreflight =
     !archivedAtCapabilityConfirmed && usesArchivedAt && filters.sortField !== "archived_at";
   if (needsArchivedAtPreflight) {
@@ -1197,7 +1312,6 @@ async function fetchArchivedConversationsPage(
     archivedAtCapabilityConfirmed = true;
   }
 
-  const readMarker = muteReadMarker();
   let params = buildParams(archivedAtQuerySupported);
   let res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
     signal,
@@ -1224,6 +1338,7 @@ async function fetchArchivedConversationsPage(
   return {
     ...page,
     data: page.data.filter((conversation) => conversation.archived === true),
+    ...(coldSearchUnavailable ? { coldSearchUnavailable: true } : {}),
   };
 }
 

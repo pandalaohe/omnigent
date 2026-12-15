@@ -2587,11 +2587,11 @@ body {
 
 /* Mobile typography and sidebar geometry. The root remains at the global 16px
  * so rem-based controls and spacing keep the same scale across viewports. */
-/* Mobile defaults to 15px when no preference is saved. An inline value from
+/* Mobile defaults to 14px when no preference is saved. An inline value from
  * the Appearance setting overrides this directly, without rescaling. */
 :root {
   @variant max-md {
-    --desktop-ui-font-size: 15px;
+    --desktop-ui-font-size: 14px;
     --mobile-ui-font-size: var(--desktop-ui-font-size);
     --omnigent-header-height: 44px;
     --ui-ramp-anchor: var(--mobile-ui-font-size);
@@ -2617,11 +2617,42 @@ body {
   }
 }
 
-/* Rows take a 40px floor at every mobile width, under the 44px touch target. */
+/* Mobile sidebar rows and header controls stay compact without disturbing desktop or chat-header targets. */
 .conversations-sidebar .sidebar-row {
   @variant max-md {
-    --radius-otto-button: 12px;
-    min-height: 40px;
+    &:is(:root, :root *) {
+      --radius-otto-button: 10px;
+      min-height: 32px;
+      padding-block: 4px;
+    }
+  }
+}
+
+.conversations-sidebar [data-header-controls] :is(button, a) {
+  @variant max-md {
+    &:is(:root, :root *) {
+      min-width: 30px;
+      min-height: 30px;
+    }
+  }
+}
+
+.conversations-sidebar h2 > button:not(.sidebar-row) {
+  @variant max-md {
+    &:is(:root, :root *) {
+      min-height: 30px;
+      padding-block: 3px;
+    }
+  }
+}
+
+/* Keep scroll-list hit areas inside horizontal bounds so right-edge controls never expand scrollWidth. */
+.conversations-sidebar :is(nav, [data-testid="sidebar-primary-nav"]) .phone-hit-area {
+  @variant phone {
+    &::after {
+      width: 100%;
+      height: max(100%, 36px);
+    }
   }
 }
 

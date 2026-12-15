@@ -46,6 +46,23 @@ def test_a_plan_change_names_what_it_added_and_removed_by_task_id() -> None:
         "Fix the test",
         1,
     )
+    cleared = {"name": "", "steps": [], "cleared": True}
+    assert plan_change(None, cleared) is None
+    assert plan_change(cleared, cleared) is None
+    assert plan_change(first, cleared) == {
+        "change": "cleared",
+        "name": "Ship",
+        "tasks": 0,
+        "added": [],
+        "removed": ["A", "B"],
+    }
+    assert plan_change(cleared, first) == {
+        "change": "made",
+        "name": "Ship",
+        "tasks": 2,
+        "added": [],
+        "removed": [],
+    }
 
 
 def test_a_to_do_marks_starting_and_completing_matched_by_id_or_position() -> None:

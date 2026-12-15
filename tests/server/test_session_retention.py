@@ -46,7 +46,7 @@ def env(
     archive_dir = tmp_path / "cold-archive"
     archive_dir.mkdir()
     config: dict[str, object] = {
-        "session_retention_months": 2,
+        "session_retention_days": 60,
         "session_archive_dir": str(archive_dir),
     }
     monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
@@ -229,11 +229,13 @@ async def test_hold_refusal_preserves_files_and_blobs(
     "config,mode",
     [
         ({}, "off"),
-        ({"session_retention_months": 0}, "off"),
-        ({"session_retention_days": 90}, "off"),
-        ({"session_retention_months": 2, "session_retention_dry_run": True}, "dry-run"),
-        ({"session_retention_months": 2, "session_retention_dry_run": "false"}, "dry-run"),
-        ({"session_retention_months": 2, "session_retention_dry_run": None}, "dry-run"),
+        ({"session_retention_days": 0}, "off"),
+        ({"session_retention_months": 2}, "off"),
+        ({"session_retention_days": 90}, "on"),
+        ({"session_retention_days": 90, "session_retention_dry_run": True}, "dry-run"),
+        ({"session_retention_days": 60, "session_retention_dry_run": True}, "dry-run"),
+        ({"session_retention_days": 60, "session_retention_dry_run": "false"}, "dry-run"),
+        ({"session_retention_days": 60, "session_retention_dry_run": None}, "dry-run"),
     ],
 )
 async def test_off_and_dry_run(env: SimpleNamespace, config: dict, mode: str) -> None:

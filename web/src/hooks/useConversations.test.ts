@@ -758,11 +758,20 @@ describe("useArchivedConversations", () => {
     );
   });
 
-  it("pushes archive filters, age bounds, and sort to the server", async () => {
+  it("pushes archive search filters to /v1/sessions/search and falls back on 501 split-db", async () => {
     const now = 2_000_000_000_000;
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now);
     fetchMock.mockResolvedValueOnce(
-      mockResponse({ data: [], first_id: null, last_id: null, has_more: false }),
+      mockResponse({
+        object: "list",
+        results: [],
+        total_returned: 0,
+        has_more: false,
+        next_cursor: null,
+        search_mode: "native_fts",
+        cold_included: true,
+        timed_out: false,
+      }),
     );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
@@ -787,27 +796,60 @@ describe("useArchivedConversations", () => {
       { wrapper },
     );
 
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    const probe = new URL(fetchMock.mock.calls[0][0] as string, "http://test");
-    expect(probe.searchParams.get("sort_by")).toBe("archived_at");
-    const [requestUrl, requestInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const [requestUrl, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
     const url = new URL(requestUrl, "http://test");
+    expect(url.pathname).toBe("/v1/sessions/search");
+    expect(url.searchParams.get("query")).toBe("Omnigent");
+    expect(url.searchParams.get("scope")).toBe("index");
+    expect(url.searchParams.get("tier")).toBe("all");
+    expect(url.searchParams.get("include_archived")).toBe("true");
     expect(url.searchParams.get("archived_only")).toBe("true");
-    expect(url.searchParams.get("visibility")).toBe("archived");
-    expect(url.searchParams.get("search_query")).toBe("Omnigent");
-    expect(url.searchParams.get("search_scope")).toBe("content");
+    expect(url.searchParams.get("date_field")).toBe("archived_at");
+    expect(url.searchParams.get("sort_field")).toBe("created_at");
+    expect(url.searchParams.get("sort_order")).toBe("asc");
     expect(url.searchParams.get("project")).toBe("Core");
     expect(url.searchParams.get("host_id")).toBe("host-win");
     expect(url.searchParams.get("agent_name")).toBe("codex-native");
-    expect(url.searchParams.get("sort_by")).toBe("created_at");
-    expect(url.searchParams.get("order")).toBe("asc");
     expect(url.searchParams.get("limit")).toBe("20");
-    expect(url.searchParams.get("after")).toBe("cursor-page-2");
-    expect(url.searchParams.get("archived_before")).toBe(
-      String(Math.floor(now / 1000) - 90 * 86_400),
-    );
+    expect(url.searchParams.get("cursor")).toBe("cursor-page-2");
+    expect(url.searchParams.get("before")).toBe(String(Math.floor(now / 1000) - 90 * 86_400));
     expect(requestInit.signal).toBeInstanceOf(AbortSignal);
     nowSpy.mockRestore();
+  });
+
+  it("sets coldSearchUnavailable when /v1/sessions/search falls back on 501", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { code: "search_index_unavailable_split_db" } },
+          { ok: false, status: 501 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ data: [], first_id: null, last_id: null, has_more: false }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ data: [], first_id: null, last_id: null, has_more: false }),
+      );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+
+    const rendered = renderHook(
+      () =>
+        useArchivedConversations({
+          searchQuery: "needle",
+          searchScope: "content",
+          dateField: "archived_at",
+          sortField: "archived_at",
+          agePreset: "any",
+          order: "desc",
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+    expect(rendered.result.current.data?.coldSearchUnavailable).toBe(true);
   });
 
   it("cancels an obsolete archive search when the query changes", async () => {

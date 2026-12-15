@@ -69,6 +69,13 @@
   font-weight: 500;
 }
 
+.tb-docs-tree-all,
+.tb-docs-tree-projects,
+.tb-docs-tree-proj,
+.tb-docs-tree-hint {
+  flex-shrink: 0;
+}
+
 .tb-docs-tree-projects {
   display: flex;
   flex-direction: column;
@@ -354,6 +361,7 @@
   padding: 24px 12px;
   font-size: 13px;
   color: var(--muted-foreground);
+  flex-shrink: 0;
 }
 
 .tb-docs-list-msg--err,
@@ -362,6 +370,7 @@
 }
 
 .tb-docs-task {
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--background);
@@ -552,12 +561,14 @@
 }
 
 .tb-docs-more {
+  flex-shrink: 0;
   display: flex;
   justify-content: center;
   padding: 4px 0;
 }
 
 .tb-docs-ended-tasks {
+  flex-shrink: 0;
   margin-top: 4px;
   border: 1px dashed var(--border);
   border-radius: 8px;
@@ -661,9 +672,11 @@
 }
 
 .tb-docs-vhdr-meta > code {
+  min-width: 0;
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tb-docs-vhdr-task {
@@ -691,19 +704,27 @@
 .tb-docs-viewer-notice,
 .tb-docs-viewer-loading {
   margin: auto;
-  max-width: 440px;
+  width: min(100%, 440px);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 20px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   justify-items: start;
   font-size: 13px;
   color: var(--muted-foreground);
 }
 
-.tb-docs-notice-path {
+.tb-docs-viewer-notice .tb-docs-notice-path {
   display: block;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
   overflow-wrap: anywhere;
+  word-break: break-word;
   white-space: normal;
   padding: 6px 8px;
   border-radius: 6px;
@@ -966,5 +987,39 @@
 
   .tb-docs-file-meta {
     display: none;
+  }
+}
+
+@container (max-width: 620px) {
+  .tb-docs-lhdr {
+    padding: 7px 9px;
+    gap: 5px;
+  }
+
+  .tb-docs-lhdr-top {
+    gap: 6px;
+  }
+
+  .tb-docs-scope-title {
+    font-size: var(--tb-fs-item, 13px);
+  }
+
+  .tb-docs-scope-summary {
+    font-size: var(--tb-fs-xs, 11px);
+  }
+
+  .tb-docs-filters {
+    gap: 5px;
+  }
+
+  .tb-docs-input {
+    height: 26px;
+    font-size: var(--tb-fs-control, 12.5px);
+  }
+
+  .tb-docs-chip {
+    height: 22px;
+    padding: 0 7px;
+    font-size: var(--tb-fs-sm, 11.5px);
   }
 }

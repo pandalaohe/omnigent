@@ -3309,6 +3309,54 @@ async def test_a_timer_firing_wakes_its_session(store, repeat, session) -> None:
     assert (saved.state, saved.last_run_at, saved.host_id) == ("active", None, _HOST_ID)
 
 
+@pytest.mark.parametrize(
+    "handover",
+    ["before_dispatch", "during_dispatch", "deleted_predecessor", "deleted_during_dispatch"],
+)
+async def test_claimed_timer_keeps_its_schedule_and_wakes_the_successor(
+    store, db_uri, handover
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    old = conversations.create_conversation(
+        conversation_id=_CONV_ID, host_id=_HOST_ID, workspace="/opt/work/test"
+    )
+    successor = conversations.create_conversation(host_id=_HOST_ID, workspace="/opt/work/test")
+    claimed = _claim_timer(store, repeat=True)
+    due = store.get(claimed.task.id).next_run_at
+    delivered = []
+
+    def hand_over() -> None:
+        conversations.reassign_live_children(
+            old.id, successor.id, uuid.uuid4().hex, allow_empty=True
+        )
+        conversations.update_conversation(old.id, archived=True)
+
+    async def dispatch(conv, task) -> None:
+        if conv.id == old.id:
+            hand_over()
+            if handover == "deleted_during_dispatch":
+                assert await conversations.delete_conversation(old.id)
+            fire_mod._check_continued_successor(deps, task, conv.id)
+        delivered.append((conv.id, task.id, task.prompt))
+
+    deps = _timer_deps(store, conversation_store=conversations)
+    if handover in {"before_dispatch", "deleted_predecessor"}:
+        hand_over()
+    if handover == "deleted_predecessor":
+        assert await conversations.delete_conversation(old.id)
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claimed.task, claimed.lease)
+
+    assert delivered == [(successor.id, claimed.task.id, claimed.task.prompt)]
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.conversation_id) == ("succeeded", successor.id)
+    saved = store.get(claimed.task.id)
+    assert (saved.session_id, saved.next_run_at, saved.rrule) == (
+        successor.id,
+        due,
+        claimed.task.rrule,
+    )
+
+
 async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store, caplog) -> None:
     caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
     claimed = _claim_timer(store, repeat=True)

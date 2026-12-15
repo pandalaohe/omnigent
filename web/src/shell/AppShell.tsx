@@ -52,7 +52,7 @@ import {
   useSearchParams,
 } from "@/lib/routing";
 import { useDesktopCommand } from "@/lib/desktopCommands";
-import { isTaskBoardSidebarEntry } from "@/pages/taskBoard/taskBoardLayers";
+import { isTaskBoardSidebarEntry, taskBoardSidebarState } from "@/pages/taskBoard/taskBoardLayers";
 import { CANVAS_CONVERSATION_MIN_WIDTH } from "@/canvas/CanvasWorkspace";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useCanvasSidebar } from "@/canvas/useCanvasSidebar";
@@ -2862,12 +2862,29 @@ function AppShellImpl() {
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
   }, [handleSidebarClose, taskBoardSidebar]);
+  const onTaskBoardRoute =
+    location.pathname === rebasePath("/task-board") ||
+    location.pathname === `${rebasePath("/task-board")}/`;
   const handleSidebarOpen = useCallback(
     (peek = false) => {
+      if (!peek && mobileViewport && onTaskBoardRoute && !taskBoardSidebar) {
+        navigateTo(
+          { pathname: location.pathname, search: location.search, hash: location.hash },
+          { state: taskBoardSidebarState(location) },
+        );
+        return;
+      }
       if (!peek) setSidebarOpenFromControl(true);
       setSidebarPeek(peek);
     },
-    [setSidebarOpenFromControl],
+    [
+      setSidebarOpenFromControl,
+      mobileViewport,
+      onTaskBoardRoute,
+      taskBoardSidebar,
+      navigateTo,
+      location,
+    ],
   );
   const handleOpenSearch = useCallback(() => {
     setSessionSearch(false);

@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
-from sqlalchemy import ColumnElement, Table, and_, delete, or_, select
+from sqlalchemy import ColumnElement, Table, and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 # Ensure every model module registers its tables on the declarative bases.
+from omnigent.db import discussion_models as _discussion_models  # noqa: F401
 from omnigent.db import subagent_retry as _subagent_retry  # noqa: F401
 from omnigent.db.db_models import (
     ConversationBase,
@@ -68,6 +70,7 @@ class RetentionDeleteGuard:
     packed_row_hashes: frozenset[str]
     deleted_blob_keys: set[str] = field(default_factory=set)
     io_lock_factory: Callable[[], AbstractContextManager[None]] | None = None
+    member_index_snapshot: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,7 @@ class TableRule:
     string_id: bool = False
     delete_via_file_store: bool = False
     delete_via_journal_store: bool = False
+    delete_via_discussion_store: bool = False
     skip_active_cancel: bool = False
 
 
@@ -207,6 +211,61 @@ SESSION_TABLES: dict[str, TableRule] = {
         disposition="owned",
         base="omnigent",
     ),
+    # ── OmnigentBase (discussions — starter-owned + focus/release stays) ─
+    "discussions": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_seats": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_wakes": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_contributions": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_evidence": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_asks": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_late_submissions": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_active_starters": TableRule(
+        selectors=("starting_session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
+    "discussion_active_seats": TableRule(
+        selectors=("session_id",),
+        disposition="owned",
+        base="omnigent",
+        delete_via_discussion_store=True,
+    ),
     # ── OmnigentBase (reference — may point at a cold session) ────────────
     "annotation_receivers": TableRule(
         selectors=("session_id",),
@@ -252,6 +311,7 @@ SESSION_TABLES: dict[str, TableRule] = {
     ),
     # ── OmnigentBase (stays — aggregates, task board, memories) ───────────
     "memories": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "session_search_index": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_sources": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_items": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_history": TableRule(selectors=(), disposition="stays", base="omnigent"),
@@ -295,6 +355,12 @@ SESSION_TABLES: dict[str, TableRule] = {
     "usage_pricing_defaults": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_pricing_cards": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_quota_closings": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    # Discussion release obligations and held inputs must remain intact across archive
+    # or deletion until focus_state reaches "open" and ordered replay finishes.
+    "discussion_held_inputs": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "discussion_release_obligations": TableRule(
+        selectors=(), disposition="stays", base="omnigent"
+    ),
 }
 
 NOT_SESSION_SCOPED: frozenset[str] = frozenset(
@@ -807,7 +873,11 @@ def delete_omnigent_base_rows(
             continue
         if rule.disposition not in ("owned", "shared"):
             continue
-        if rule.delete_via_file_store or rule.delete_via_journal_store:
+        if (
+            rule.delete_via_file_store
+            or rule.delete_via_journal_store
+            or rule.delete_via_discussion_store
+        ):
             continue
         table = table_for_name(name)
         if name == "omnigent_conversation_metadata":
@@ -856,3 +926,282 @@ def delete_omnigent_base_rows(
                 live_session_lookup,
                 allowed_row_hashes=allowed_row_hashes,
             )
+
+
+def preflight_discussion_delete_guards(
+    meta_sess: Session,
+    workspace_id: int,
+    batch_ids: Sequence[str],
+    *,
+    expected_owned_counts: Mapping[str, int] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Fence discussion writes and check seat/obligation/writer guards before deleting."""
+    norm_sids = [_normalize_id(sid) for sid in batch_ids]
+    if not norm_sids:
+        return [], []
+
+    from omnigent.db.discussion_models import (
+        SqlDiscussion,
+        SqlDiscussionActiveSeat,
+        SqlDiscussionContribution,
+        SqlDiscussionEvidence,
+        SqlDiscussionReleaseObligation,
+    )
+
+    now_ms = int(time.time() * 1000)
+    # Collect discussions owned by the deleted session subtree.
+    owned_disc_ids = list(
+        meta_sess.scalars(
+            select(SqlDiscussion.id).where(
+                SqlDiscussion.workspace_id == workspace_id,
+                SqlDiscussion.starting_session_id.in_(norm_sids),
+            )
+        ).all()
+    )
+
+    # A reused member seat belonging to an active discussion owned by another starter
+    # must NOT drop its SqlDiscussionActiveSeat guard or delete starter-owned rows.
+    foreign_stmt = select(SqlDiscussionActiveSeat.discussion_id).where(
+        SqlDiscussionActiveSeat.workspace_id == workspace_id,
+        SqlDiscussionActiveSeat.session_id.in_(norm_sids),
+    )
+    if owned_disc_ids:
+        foreign_stmt = foreign_stmt.where(
+            ~SqlDiscussionActiveSeat.discussion_id.in_(owned_disc_ids)
+        )
+    foreign_active = meta_sess.scalar(foreign_stmt.limit(1))
+    if foreign_active is not None:
+        raise RetentionGuardError(
+            "content_changed",
+            "Session is an active seat in another starter's discussion; adjourn before deleting",
+        )
+
+    # Refuse deletion if any obligation touching these sessions or owned discussions is < OPEN.
+    unresolved_session = meta_sess.scalar(
+        select(SqlDiscussionReleaseObligation.session_id)
+        .where(
+            SqlDiscussionReleaseObligation.workspace_id == workspace_id,
+            SqlDiscussionReleaseObligation.session_id.in_(norm_sids),
+            SqlDiscussionReleaseObligation.focus_state != 3,
+        )
+        .limit(1)
+    )
+    if unresolved_session is not None:
+        raise RetentionGuardError(
+            "content_changed",
+            "Session has unresolved discussion release obligations; drain before deleting",
+        )
+
+    if not owned_disc_ids:
+        if expected_owned_counts is not None:
+            for tbl in (
+                "discussions",
+                "discussion_seats",
+                "discussion_wakes",
+                "discussion_contributions",
+                "discussion_evidence",
+                "discussion_asks",
+                "discussion_late_submissions",
+                "discussion_active_starters",
+                "discussion_active_seats",
+            ):
+                if expected_owned_counts.get(tbl, 0) != 0:
+                    raise RetentionGuardError(
+                        "content_changed",
+                        f"Phantom write in {tbl} (0 != {expected_owned_counts.get(tbl, 0)})",
+                    )
+        return norm_sids, []
+
+    # 1. Fence new writes on owned discussions first.
+    meta_sess.execute(
+        update(SqlDiscussion)
+        .where(
+            SqlDiscussion.workspace_id == workspace_id,
+            SqlDiscussion.id.in_(owned_disc_ids),
+        )
+        .values(
+            delete_fenced_at=func.coalesce(SqlDiscussion.delete_fenced_at, now_ms),
+            updated_at=now_ms,
+        )
+    )
+
+    # 2. Refuse deletion while any owned discussion has unresolved obligations (< OPEN = 3).
+    unresolved = meta_sess.scalar(
+        select(SqlDiscussionReleaseObligation.session_id)
+        .where(
+            SqlDiscussionReleaseObligation.workspace_id == workspace_id,
+            SqlDiscussionReleaseObligation.discussion_id.in_(owned_disc_ids),
+            SqlDiscussionReleaseObligation.focus_state != 3,
+        )
+        .limit(1)
+    )
+    if unresolved is not None:
+        raise RetentionGuardError(
+            "content_changed",
+            "Discussion has unresolved release obligations; wait for release before deleting",
+        )
+
+    # 3. Wait for any in-flight WRITING evidence or contribution artifact writers to settle.
+    writing_ev = meta_sess.scalar(
+        select(SqlDiscussionEvidence.ev_num)
+        .where(
+            SqlDiscussionEvidence.workspace_id == workspace_id,
+            SqlDiscussionEvidence.discussion_id.in_(owned_disc_ids),
+            SqlDiscussionEvidence.artifact_state == 1,
+        )
+        .limit(1)
+    )
+    writing_contrib = meta_sess.scalar(
+        select(SqlDiscussionContribution.id)
+        .where(
+            SqlDiscussionContribution.workspace_id == workspace_id,
+            SqlDiscussionContribution.discussion_id.in_(owned_disc_ids),
+            SqlDiscussionContribution.artifact_state == 1,
+        )
+        .limit(1)
+    )
+    if writing_ev is not None or writing_contrib is not None:
+        raise RetentionGuardError(
+            "content_changed",
+            "Discussion artifact upload still in progress; retry deletion after settlement",
+        )
+    return norm_sids, owned_disc_ids
+
+
+def delete_discussion_base_rows(
+    meta_sess: Session,
+    workspace_id: int,
+    batch_ids: Sequence[str],
+    *,
+    deleted_blob_keys: set[str] | None = None,
+    expected_owned_counts: Mapping[str, int] | None = None,
+    batch_limit: int = 200,
+) -> None:
+    """Fence, verify release/writer settlement, collect blob keys, and delete discussion rows."""
+    if not batch_ids:
+        return
+
+    from omnigent.db.discussion_models import (
+        SqlDiscussion,
+        SqlDiscussionActiveSeat,
+        SqlDiscussionActiveStarter,
+        SqlDiscussionAsk,
+        SqlDiscussionContribution,
+        SqlDiscussionEvidence,
+        SqlDiscussionLateSubmission,
+        SqlDiscussionSeat,
+        SqlDiscussionWake,
+    )
+
+    _norm_sids, owned_disc_ids = preflight_discussion_delete_guards(
+        meta_sess,
+        workspace_id,
+        batch_ids,
+        expected_owned_counts=expected_owned_counts,
+    )
+    if not owned_disc_ids:
+        return
+
+    # 4. Mark evidence + contributions DELETING and collect blob keys in bounded batches.
+    actual_counts: dict[str, int] = {}
+    ev_deleted = 0
+    while True:
+        rows = meta_sess.execute(
+            select(
+                SqlDiscussionEvidence.discussion_id,
+                SqlDiscussionEvidence.ev_num,
+                SqlDiscussionEvidence.full_artifact_key,
+            )
+            .where(
+                SqlDiscussionEvidence.workspace_id == workspace_id,
+                SqlDiscussionEvidence.discussion_id.in_(owned_disc_ids),
+            )
+            .limit(batch_limit)
+        ).all()
+        if not rows:
+            break
+        for did, ev_num, key in rows:
+            if deleted_blob_keys is not None and key:
+                deleted_blob_keys.add(str(key))
+            res = cast(
+                Any,
+                meta_sess.execute(
+                    delete(SqlDiscussionEvidence).where(
+                        SqlDiscussionEvidence.workspace_id == workspace_id,
+                        SqlDiscussionEvidence.discussion_id == did,
+                        SqlDiscussionEvidence.ev_num == ev_num,
+                    )
+                ),
+            )
+            ev_deleted += res.rowcount or 0
+    actual_counts["discussion_evidence"] = ev_deleted
+
+    contrib_deleted = 0
+    while True:
+        crows = meta_sess.execute(
+            select(SqlDiscussionContribution.id, SqlDiscussionContribution.text_artifact_key)
+            .where(
+                SqlDiscussionContribution.workspace_id == workspace_id,
+                SqlDiscussionContribution.discussion_id.in_(owned_disc_ids),
+            )
+            .limit(batch_limit)
+        ).all()
+        if not crows:
+            break
+        cids = [str(r[0]) for r in crows]
+        for _, key in crows:
+            if deleted_blob_keys is not None and key:
+                deleted_blob_keys.add(str(key))
+        res = cast(
+            Any,
+            meta_sess.execute(
+                delete(SqlDiscussionContribution).where(
+                    SqlDiscussionContribution.workspace_id == workspace_id,
+                    SqlDiscussionContribution.id.in_(cids),
+                )
+            ),
+        )
+        contrib_deleted += res.rowcount or 0
+    actual_counts["discussion_contributions"] = contrib_deleted
+
+    # 5. Delete remaining discussion-owned tables in bounded batches, scoped by owned_disc_ids.
+    for tname, model, disc_col in (
+        ("discussion_wakes", SqlDiscussionWake, SqlDiscussionWake.discussion_id),
+        ("discussion_asks", SqlDiscussionAsk, SqlDiscussionAsk.discussion_id),
+        (
+            "discussion_late_submissions",
+            SqlDiscussionLateSubmission,
+            SqlDiscussionLateSubmission.discussion_id,
+        ),
+        ("discussion_seats", SqlDiscussionSeat, SqlDiscussionSeat.discussion_id),
+        (
+            "discussion_active_starters",
+            SqlDiscussionActiveStarter,
+            SqlDiscussionActiveStarter.discussion_id,
+        ),
+        (
+            "discussion_active_seats",
+            SqlDiscussionActiveSeat,
+            SqlDiscussionActiveSeat.discussion_id,
+        ),
+        ("discussions", SqlDiscussion, SqlDiscussion.id),
+    ):
+        res = cast(
+            Any,
+            meta_sess.execute(
+                delete(model).where(
+                    model.workspace_id == workspace_id,
+                    disc_col.in_(owned_disc_ids),
+                )
+            ),
+        )
+        actual_counts[tname] = res.rowcount or 0
+
+    if expected_owned_counts is not None:
+        for tname, actual in actual_counts.items():
+            expected = expected_owned_counts.get(tname, 0)
+            if actual != expected:
+                raise RetentionGuardError(
+                    "content_changed",
+                    f"Phantom write in {tname} ({actual} != {expected})",
+                )

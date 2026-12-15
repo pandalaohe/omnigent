@@ -1,4 +1,5 @@
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { formatPoolQuotaRecoveryText, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
 
 interface ChoiceRecord {
   agent: string;
@@ -14,10 +15,15 @@ interface ChoiceRecord {
   reason: string;
   flags?: string[];
   warnings?: string[];
+  clears_at?: number | null;
   skipped?: {
     link: { agent: string; model?: string };
     why: string;
     until?: number | null;
+    clears_at?: number | null;
+    pool?: string | null;
+    recoveryAccount?: string | null;
+    message?: string | null;
     running?: string[];
   }[];
 }
@@ -65,6 +71,10 @@ export function sessionChoiceRecord(
             typeof skipped.link?.agent !== "string" ||
             (skipped.link.model != null && typeof skipped.link.model !== "string") ||
             (skipped.until != null && !Number.isFinite(skipped.until)) ||
+            (skipped.clears_at != null && !Number.isFinite(skipped.clears_at)) ||
+            (skipped.pool != null && typeof skipped.pool !== "string") ||
+            (skipped.recoveryAccount != null && typeof skipped.recoveryAccount !== "string") ||
+            (skipped.message != null && typeof skipped.message !== "string") ||
             (skipped.running != null && !strings(skipped.running))
           );
         }))
@@ -148,28 +158,45 @@ export function SessionChoiceCard({
             </>
           )}
         </dl>
-        <p>{record.reason}</p>
+        <p>{sanitizeRouterRefusalMessage(record.reason) ?? record.reason}</p>
         {!!record.skipped?.length && (
           <div className="space-y-2 border-t border-border pt-2">
             <h4 className="text-xs font-medium">Skipped links</h4>
-            {record.skipped.map((item, index) => (
-              // eslint-disable-next-line react/no-array-index-key -- Read-only entries may repeat the same skipped link.
-              <div key={`skipped:${index}`} className="text-xs">
-                <p className="break-words">
-                  {item.link.model ?? item.link.agent} · {item.why.replaceAll("_", " ")}
-                </p>
-                {item.until != null && (
-                  <p className="text-muted-foreground">
-                    Until {new Date(item.until * 1000).toLocaleString()}
+            {record.skipped.map((item, index) => {
+              const isQuotaSkip =
+                item.why === "pool_unavailable" ||
+                item.clears_at != null ||
+                (item.message != null && (item.why === "exhausted" || item.why === "cooldown"));
+              const recoverySummary = isQuotaSkip
+                ? formatPoolQuotaRecoveryText({
+                    pool: item.pool,
+                    clearsAt: item.clears_at,
+                    recoveryAccount: item.recoveryAccount,
+                  })
+                : null;
+              return (
+                // eslint-disable-next-line react/no-array-index-key -- Read-only entries may repeat the same skipped link.
+                <div key={`skipped:${index}`} className="text-xs">
+                  <p className="break-words">
+                    {item.link.model ?? item.link.agent} · {item.why.replaceAll("_", " ")}
                   </p>
-                )}
-                {!!item.running?.length && (
-                  <p className="break-words text-muted-foreground">
-                    Running: {item.running.join(", ")}
-                  </p>
-                )}
-              </div>
-            ))}
+                  {recoverySummary ? (
+                    <p className="break-words text-muted-foreground">{recoverySummary}</p>
+                  ) : (
+                    item.until != null && (
+                      <p className="text-muted-foreground">
+                        Until {new Date(item.until * 1000).toLocaleString()}
+                      </p>
+                    )
+                  )}
+                  {!!item.running?.length && (
+                    <p className="break-words text-muted-foreground">
+                      Running: {item.running.join(", ")}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
         {record.flags?.map((flag) => (

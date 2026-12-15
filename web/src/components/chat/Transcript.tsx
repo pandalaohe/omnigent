@@ -76,6 +76,8 @@ import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
+import { usePublishTaskCount } from "@/hooks/useTaskCount";
+import { useTaskFrames } from "@/hooks/useTaskFrames";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM, MESSAGE_REQUEST_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -396,6 +398,8 @@ function TranscriptImpl({
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const conversationId = useChatStore((s) => s.conversationId);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
+  usePublishTaskCount(conversationId, tasks);
+  const onTaskJump = useTaskFrames(conversationId, tasks, scroller?.el);
   const hasNativeTodos = useChatStore((state) => state.todos.length > 0);
   const showNativePlan = !tasks.plan && hasNativeTodos;
   const hasTasks = showNativePlan || hasTaskPreview(tasks);
@@ -539,6 +543,15 @@ function TranscriptImpl({
   const [searchParams] = useSearchParams();
   const messageId = searchParams.get(MESSAGE_QUERY_PARAM);
   const elicitationId = searchParams.get(ELICITATION_QUERY_PARAM);
+  const messageReveal = useMemo(() => {
+    if (!messageId) return null;
+    const bubble = display.streamBubbles.find(
+      (b) =>
+        b.kind === "assistant" &&
+        b.items.some((item) => item.kind === "text" && item.itemId === messageId),
+    );
+    return bubble ? { bubbleKey: bubbleKey(bubble), itemId: messageId, query: "" } : null;
+  }, [display.streamBubbles, messageId]);
   const pendingElicitationReady =
     !!elicitationId &&
     display.pendingElicitations.some((item) => item.elicitationId === elicitationId);
@@ -641,6 +654,7 @@ function TranscriptImpl({
     ready: display.conversationId === conversationId && !!scroller?.el && !!scrollToItemRef.current,
     pendingElicitationReady,
     onElicitationLocated,
+    onTaskJump,
     rangeNonce: spacerMeasureNonce,
   });
 
@@ -772,7 +786,7 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <ChatFindRevealContext.Provider value={chatFind.reveal}>
+                <ChatFindRevealContext.Provider value={messageReveal ?? chatFind.reveal}>
                   <VirtualBubbleList
                     bubbles={combined}
                     dividers={history.dividers}
@@ -1140,7 +1154,9 @@ function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number 
   const index = bubbles.findIndex(
     (bubble) =>
       (bubble.kind === "user" && bubble.itemId === itemId) ||
-      (bubble.kind === "assistant" && bubble.responseId === itemId),
+      (bubble.kind === "assistant" &&
+        (bubble.responseId === itemId ||
+          bubble.items.some((item) => item.kind === "text" && item.itemId === itemId))),
   );
   return index < 0 ? bubbles.findLastIndex((bubble) => bubbleHasMarker(bubble, itemId)) : index;
 }
@@ -1772,7 +1788,9 @@ export function VirtualBubbleList({
         (b) =>
           (b.kind === "user" && b.itemId === itemId) ||
           (b.kind === "handover_note" && (b.itemId === itemId || b.responseId === itemId)) ||
-          (b.kind === "assistant" && b.responseId === itemId),
+          (b.kind === "assistant" &&
+            (b.responseId === itemId ||
+              b.items.some((item) => item.kind === "text" && item.itemId === itemId))),
       );
       // A task marker, alone or in the work beside it. One of the agent's own
       // tasks can mark the same start twice, so the newest wins.

@@ -13,6 +13,7 @@ import { parseTerminalAccess } from "./terminalAccess";
 // catch — please add an SSE-parser test when you touch this.
 
 import { assistantMessagePhase, terminalCommandSubmission } from "./conversationItems";
+import type { MessageContentBlock } from "./blocks";
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { codexPermissionObservationFromEvent } from "./codexApprovalMode";
@@ -434,6 +435,55 @@ export function parseBackgroundTasks(raw: unknown): BackgroundTaskInfo[] | undef
  * @returns A typed `StreamEvent`, or `null` for unknown types
  *   (forward-compatible — older clients ignore newer events).
  */
+function parsePendingPreviewContent(rawContent: unknown): MessageContentBlock[] | undefined {
+  if (!Array.isArray(rawContent) || rawContent.length === 0) return undefined;
+  const blocks: MessageContentBlock[] = [];
+  for (const raw of rawContent) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const b = raw as Record<string, unknown>;
+    if (b.type === "input_text" || b.type === "output_text") {
+      if (typeof b.text !== "string") return undefined;
+      blocks.push({ type: b.type, text: b.text });
+    } else if (b.type === "input_image") {
+      const imageUrl = typeof b.image_url === "string" ? b.image_url : undefined;
+      const fileId = typeof b.file_id === "string" ? b.file_id : undefined;
+      const filename = typeof b.filename === "string" ? b.filename : undefined;
+      if (
+        (b.image_url !== undefined && imageUrl === undefined) ||
+        (b.file_id !== undefined && fileId === undefined) ||
+        (b.filename !== undefined && filename === undefined) ||
+        (imageUrl === undefined && fileId === undefined)
+      ) {
+        return undefined;
+      }
+      blocks.push({
+        type: "input_image",
+        ...(imageUrl !== undefined ? { image_url: imageUrl } : {}),
+        ...(fileId !== undefined ? { file_id: fileId } : {}),
+        ...(filename !== undefined ? { filename } : {}),
+      });
+    } else if (b.type === "input_file") {
+      const fileId = typeof b.file_id === "string" ? b.file_id : undefined;
+      const filename = typeof b.filename === "string" ? b.filename : undefined;
+      if (
+        (b.file_id !== undefined && fileId === undefined) ||
+        (b.filename !== undefined && filename === undefined) ||
+        (fileId === undefined && filename === undefined)
+      ) {
+        return undefined;
+      }
+      blocks.push({
+        type: "input_file",
+        ...(fileId !== undefined ? { file_id: fileId } : {}),
+        ...(filename !== undefined ? { filename } : {}),
+      });
+    } else {
+      return undefined;
+    }
+  }
+  return blocks;
+}
+
 export function parseEvent(rawType: string, data: Record<string, unknown>): StreamEvent | null {
   const eventType = normalizeEventType(rawType);
 
@@ -991,6 +1041,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (typeof pendingId !== "string" || (typeof sinceMs !== "number" && sinceMs !== null)) {
       return null;
     }
+    const content = parsePendingPreviewContent(data.content);
     return {
       type: "session_input_sending",
       pendingId,
@@ -998,6 +1049,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(data.received === true ? { received: true } : {}),
       ...(data.can_dismiss === true ? { canDismiss: true } : {}),
       ...(typeof data.stable_id === "string" ? { stableId: data.stable_id } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(typeof data.created_by === "string" ? { createdBy: data.created_by } : {}),
+      ...(typeof data.origin === "string" ? { origin: data.origin } : {}),
     };
   }
   if (eventType === "session.input.dismissed") {
@@ -1395,6 +1449,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         !Array.isArray(askUserQuestionRaw)
           ? (askUserQuestionRaw as Record<string, unknown>)
           : null,
+      ...(typeof p.journal_entry_id === "string" && p.journal_entry_id
+        ? { journalEntryId: p.journal_entry_id }
+        : {}),
       ...(typeof p.journal_step === "string" && p.journal_step
         ? { journalStep: p.journal_step }
         : {}),

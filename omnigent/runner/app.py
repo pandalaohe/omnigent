@@ -107,6 +107,10 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.router_refusal import (
+    format_router_refusal_message,
+    sanitize_router_error_fields,
+)
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -1337,7 +1341,10 @@ def _response_failed_payload(
     input_identity: Mapping[str, object] | None = None,
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
-    failure_error = {**_normalize_turn_error(error), **error}
+    normalized = _normalize_turn_error(error)
+    failure_error: dict[str, object] = {**normalized, **error}
+    if (sanitized := sanitize_router_error_fields(failure_error)) is not None:
+        failure_error = sanitized
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,
@@ -2062,7 +2069,15 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
         if isinstance(raw_code, str) and raw_code:
             code = raw_code
             break
+    if (
+        sanitized := sanitize_router_error_fields({**error, "code": code, "message": message})
+    ) is not None:
+        return {"code": str(sanitized["code"]), "message": str(sanitized["message"])}
     return {"code": code, "message": message}
+
+
+def _sanitize_router_refusal_text(text: str) -> str:
+    return format_router_refusal_message(text) or text
 
 
 def _harness_error_response_error(response: object) -> dict[str, str]:
@@ -2648,8 +2663,11 @@ def create_runner_app(
     # warned about. Keyed by conversation so a session that switches harnesses
     # warns again for the new pair rather than inheriting the old one's silence.
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
-    # session_id → (spec_entry, routing_available, schemas)
-    _session_builtin_tool_schemas: dict[str, tuple[object | None, bool, list[_JsonObject]]] = {}
+    # session_id → (spec_entry, routing_available, discussion_cap_gen, schemas)
+    _session_builtin_tool_schemas: dict[
+        str, tuple[object | None, bool, int, list[_JsonObject]]
+    ] = {}
+    _session_discussion_capabilities: dict[str, dict[str, Any]] = {}
     # Monotonic per-session invalidation counter (never popped) so an in-flight
     # turn detects a mid-await init or cache reset and rebuilds its built-ins.
     _session_builtin_tool_schemas_epoch: dict[str, int] = {}
@@ -2955,6 +2973,10 @@ def create_runner_app(
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
     _ingest_cond: dict[str, asyncio.Condition] = {}
+    _external_status_settling_counts: dict[str, int] = {}
+    _native_recovery_drains: dict[str, asyncio.Task[None]] = {}
+    _session_delete_epochs: dict[str, int] = {}
+    _awaiting_native_turn_idle: set[str] = set()
     # Server pending IDs owned by each session's current turn, including injections.
     _turn_pending_ids: dict[str, set[str]] = {}
     _interrupted_sessions: set[str] = set()
@@ -4104,6 +4126,9 @@ def create_runner_app(
             # Only the server's copy is downgraded: the agent still works in
             # this pane, so the runner keeps counting the session as busy.
             _record_native_pane_status(session_id, status, blocked_on, inferred=inferred)
+        if status in ("idle", "failed"):
+            _awaiting_native_turn_idle.discard(session_id)
+            _maybe_drain_queued_native_turn(session_id)
 
     resource_registry.set_session_status_publisher(
         _publish_session_status,
@@ -6759,6 +6784,7 @@ def create_runner_app(
         # Clear all desync/turn state so a recreated same-id session starts clean.
         _turn_bind_epoch.pop(session_id, None)
         _turn_identities.pop(session_id, None)
+        _session_discussion_capabilities.pop(session_id, None)
         _recovery_turn_ids.pop(session_id, None)
         _replay_started_item_ids.pop(session_id, None)
         _recovery_blocked_sessions.discard(session_id)
@@ -6767,6 +6793,10 @@ def create_runner_app(
         _required_terminal_exit_errors.pop(session_id, None)
         _clean_terminal_exit_responses.pop(session_id, None)
         _forget_native_pane_status(session_id)
+        _session_delete_epochs[session_id] = _session_delete_epochs.get(session_id, 0) + 1
+        _external_status_settling_counts.pop(session_id, None)
+        _native_recovery_drains.pop(session_id, None)
+        _awaiting_native_turn_idle.discard(session_id)
         _pending_rotations.discard(session_id)
         _native_interrupt_runner.clear_pending_interrupt(session_id)
         _ingest_next_seq.pop(session_id, None)
@@ -8112,8 +8142,12 @@ def create_runner_app(
                 and turn_gen >= _known_cancel_generation.get(session_id, 0)
             )
 
-    def _retire_acp_auto_compact_ticket(
-        session_id: str, seq: int, cond: asyncio.Condition
+    def _retire_ingest_ticket(
+        session_id: str,
+        seq: int,
+        cond: asyncio.Condition,
+        *,
+        task_prefix: str = "retire-ingest",
     ) -> None:
         async def _retire() -> None:
             async with cond:
@@ -8121,11 +8155,14 @@ def create_runner_app(
                     if _ingest_cond.get(session_id) is not cond:
                         return
                     await cond.wait()
-                if _ingest_now_serving.get(session_id, 0) == seq:
+                if (
+                    _ingest_cond.get(session_id) is cond
+                    and _ingest_now_serving.get(session_id, 0) == seq
+                ):
                     _ingest_now_serving[session_id] = seq + 1
                     cond.notify_all()
 
-        task = asyncio.create_task(_retire(), name=f"retire-acp-compact-{session_id}")
+        task = asyncio.create_task(_retire(), name=f"{task_prefix}-{session_id}")
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
@@ -8170,7 +8207,7 @@ def create_runner_app(
                             return
                         await cond.wait()
             except asyncio.CancelledError:
-                _retire_acp_auto_compact_ticket(session_id, seq, cond)
+                _retire_ingest_ticket(session_id, seq, cond, task_prefix="retire-acp-compact")
                 raise
             try:
                 state = _acp_auto_compact_states.get(session_id)
@@ -8486,7 +8523,16 @@ def create_runner_app(
             identity["turn_id"] = f"runner_turn_{uuid.uuid4().hex}"
         if source.get("recovered") is True:
             identity["recovered"] = True
+        raw_disc_cap = source.get("discussion_capability")
+        if isinstance(raw_disc_cap, dict) and isinstance(raw_disc_cap.get("wake_id"), str):
+            if raw_disc_cap["wake_id"]:
+                identity["wake_id"] = raw_disc_cap["wake_id"]
+        _live_response_id.pop(conv_id, None)
         _turn_identities[conv_id] = identity
+        if isinstance(raw_disc_cap, dict) and int(raw_disc_cap.get("generation", 0)) > 0:
+            _session_discussion_capabilities[conv_id] = dict(raw_disc_cap)
+        else:
+            _session_discussion_capabilities.pop(conv_id, None)
         pending_id = body.get("pending_id") if body is not None else None
         if isinstance(pending_id, str):
             _turn_pending_ids[conv_id] = {pending_id}
@@ -8568,6 +8614,7 @@ def create_runner_app(
         """
         _live_response_id.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
+        _session_discussion_capabilities.pop(conv_id, None)
         _admission_history_entries.pop(conv_id, None)
         _agy_running_during_input.discard(conv_id)
         if process_manager is not None:
@@ -9110,12 +9157,18 @@ def create_runner_app(
                     output=None,
                 )
         elif error is not None:
+            sanitized_err = sanitize_router_error_fields(error)
+            wake_message = (
+                str(sanitized_err["message"])
+                if sanitized_err is not None
+                else _sanitize_router_refusal_text(str(error.get("message", "unknown")))
+            )
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 terminal_data=terminal_data,
                 error=error,
                 status="failed",
-                output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                output=f"Error: sub-agent turn failed: {wake_message}",
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
@@ -9163,12 +9216,17 @@ def create_runner_app(
                 and is_acp_harness(_session_harness_name(conv_id))
             ):
                 _schedule_acp_auto_compact(conv_id)
+        if error is not None or input_unrun or cancelled or was_interrupted:
+            _awaiting_native_turn_idle.discard(conv_id)
         if inbox_recovery_checked:
             return
         if sign_in_hold:
             # Give the prompt waiter ownership as soon as the hold is established.
             # A deferred drain could otherwise race the release and skip the waiter.
             _start_claude_prompt_waiter(conv_id)
+            return
+        if conv_id in _awaiting_native_turn_idle:
+            # A native inbox POST only hands off the prompt; wait for its turn idle/failed edge.
             return
         try:
             loop = asyncio.get_running_loop()
@@ -9269,7 +9327,12 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
 
-    async def _cancel_inprocess_turn(conv_id: str, *, settle_grace_s: float = 0.0) -> bool:
+    async def _cancel_inprocess_turn(
+        conv_id: str,
+        *,
+        settle_grace_s: float = 0.0,
+        expected_turn_epoch: int | None = None,
+    ) -> bool:
         """Request cancellation and report whether a live turn was found."""
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
         # the None sentinel — driven by the AP request's consumption of
@@ -9280,6 +9343,8 @@ def create_runner_app(
             return False
         target = _active_turns.get(conv_id)
         turn_epoch = _turn_bind_epoch.get(conv_id, 0)
+        if expected_turn_epoch is not None and turn_epoch != expected_turn_epoch:
+            return False
         if isinstance(target, asyncio.Task) and target.done():
             # A done Task is a corpse, not a live turn. Leaving it wedges every
             # ``conv in _active_turns`` liveness check (the buffer gate would strand
@@ -9303,10 +9368,47 @@ def create_runner_app(
         if isinstance(target, asyncio.Task):
             if settle_grace_s > 0:
                 await asyncio.wait({target}, timeout=settle_grace_s)
-            await _cancel_active_turn(conv_id, expected_task=target)
+            if expected_turn_epoch is None or _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
+                await _cancel_active_turn(conv_id, expected_task=target)
         return True
 
-    async def _interrupt_session_turn(session_id: str) -> Response:
+    async def _interrupt_session_turn(
+        session_id: str,
+        *,
+        expected_turn_id: str | None = None,
+        expected_input_id: str | None = None,
+        expected_response_id: str | None = None,
+        expected_wake_id: str | None = None,
+    ) -> Response:
+        # Compare-and-interrupt (#2): refuse to interrupt a subsequent turn.
+        has_expectation = (
+            expected_turn_id is not None
+            or expected_input_id is not None
+            or expected_response_id is not None
+            or expected_wake_id is not None
+        )
+
+        def _turn_identity_matches() -> bool:
+            active_identity = _turn_identities.get(session_id) or {}
+            active_response = _live_response_id.get(session_id)
+            if expected_turn_id is not None and active_identity.get("turn_id") != expected_turn_id:
+                return False
+            if (
+                expected_input_id is not None
+                and active_identity.get("input_id") != expected_input_id
+            ):
+                return False
+            if expected_wake_id is not None and active_identity.get("wake_id") != expected_wake_id:
+                return False
+            if expected_response_id is not None and active_response != expected_response_id:
+                return False
+            return True
+
+        if not _turn_identity_matches():
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
+        expected_epoch = _turn_bind_epoch.get(session_id) if has_expectation else None
         # A Claude pane parked on a question may otherwise appear idle.
         prompt_pending = session_id in _claude_prompt_waiters
         _recovery_blocked_sessions.add(session_id)
@@ -9319,8 +9421,14 @@ def create_runner_app(
         codex_startup_stopped = _native_interrupt_runner.take_codex_startup_stop(session_id)
         if response is not None:
             return response
+        if has_expectation and not _turn_identity_matches():
+            return JSONResponse(
+                status_code=200, content={"interrupted": False, "reason": "turn_mismatch"}
+            )
         if await _cancel_inprocess_turn(
-            session_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+            session_id,
+            settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S,
+            expected_turn_epoch=expected_epoch,
         ):
             await _settle_codex_native_stop(session_id)
             return Response(status_code=204)
@@ -9844,22 +9952,89 @@ def create_runner_app(
         )
         return False
 
-    async def _check_and_start_next_turn(session_id: str) -> None:
+    async def _check_and_start_next_turn(
+        session_id: str, *, require_idle_native_pane: bool = False
+    ) -> None:
         with scheduled_run_scope(None, session_id=session_id):
-            await _drain_next_turn(session_id)
+            await _drain_next_turn(session_id, require_idle_native_pane=require_idle_native_pane)
 
-    async def _drain_next_turn(session_id: str) -> None:
+    def _maybe_drain_queued_native_turn(session_id: str) -> None:
+        """Schedule a FIFO drain when a native session is idle with buffered input."""
+        if (
+            session_id not in _active_turns
+            and session_id not in _cancel_hold
+            and session_id not in _awaiting_native_turn_idle
+            and _external_status_settling_counts.get(session_id, 0) <= 0
+            and _is_native_harness(session_id)
+            and _native_pane_status.get(session_id) not in _IN_FLIGHT_SESSION_STATUSES
+            and _session_message_buffers.get(session_id)
+            and not _sign_in_hold_waiting(session_id)
+        ):
+            existing = _native_recovery_drains.get(session_id)
+            if existing is not None and not existing.done():
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            drain_task = loop.create_task(
+                _check_and_start_next_turn(session_id, require_idle_native_pane=True)
+            )
+            _native_recovery_drains[session_id] = drain_task
+
+            def _cleanup_drain(done_task: asyncio.Task[None]) -> None:
+                _background_tasks.discard(done_task)
+                if _native_recovery_drains.get(session_id) is done_task:
+                    _native_recovery_drains.pop(session_id, None)
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        _logger.warning(
+                            "Buffered native turn drain failed for %s: %s",
+                            session_id,
+                            exc,
+                            exc_info=exc,
+                            extra={"session_id": session_id},
+                        )
+
+            drain_task.add_done_callback(_cleanup_drain)
+            _background_tasks.add(drain_task)
+
+    async def _drain_next_turn(session_id: str, *, require_idle_native_pane: bool = False) -> None:
+        _entry_delete_epoch = _session_delete_epochs.get(session_id, 0)
         _seq = _ingest_next_seq.get(session_id, 0)
         _ingest_next_seq[session_id] = _seq + 1
         _cond = _ingest_cond.get(session_id)
         if _cond is None:
             _cond = asyncio.Condition()
             _ingest_cond[session_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(session_id, 0) != _seq:
-                await _cond.wait()
         try:
+            async with _cond:
+                while _ingest_now_serving.get(session_id, 0) != _seq:
+                    if (
+                        _ingest_cond.get(session_id) is not _cond
+                        or _session_delete_epochs.get(session_id, 0) != _entry_delete_epoch
+                    ):
+                        return
+                    await _cond.wait()
+        except asyncio.CancelledError:
+            _retire_ingest_ticket(session_id, _seq, _cond, task_prefix="retire-drain")
+            raise
+        try:
+            _cur_task = asyncio.current_task()
+            if _cur_task is not None and _native_recovery_drains.get(session_id) is _cur_task:
+                _native_recovery_drains.pop(session_id, None)
+            if (
+                _ingest_cond.get(session_id) is not _cond
+                or _session_delete_epochs.get(session_id, 0) != _entry_delete_epoch
+            ):
+                return
             if session_id in _active_turns or session_id in _cancel_hold:
+                return
+            if require_idle_native_pane and (
+                session_id in _awaiting_native_turn_idle
+                or _external_status_settling_counts.get(session_id, 0) > 0
+            ):
                 return
 
             buf = _session_message_buffers.get(session_id)
@@ -9870,9 +10045,9 @@ def create_runner_app(
             if (
                 _is_native_harness(session_id)
                 and _native_pane_status.get(session_id) in _IN_FLIGHT_SESSION_STATUSES
-                and buf[0].get("delivery_mode") == "queue"
+                and (require_idle_native_pane or buf[0].get("delivery_mode") == "queue")
             ):
-                # Explicit queue waits for the native turn's idle edge instead of steering it.
+                # Recovery drains and explicit queue waits hold for idle instead of steering.
                 return
 
             if _sign_in_hold_waiting(session_id):
@@ -9903,7 +10078,20 @@ def create_runner_app(
                 _start_claude_prompt_waiter(session_id)
                 return
             # Stop/delete/subtree_cancel can clear or hold the queue mid-check.
-            if session_id in _cancel_hold:
+            if (
+                session_id in _cancel_hold
+                or _ingest_cond.get(session_id) is not _cond
+                or _session_delete_epochs.get(session_id, 0) != _entry_delete_epoch
+            ):
+                return
+            if require_idle_native_pane and (
+                session_id in _awaiting_native_turn_idle
+                or _external_status_settling_counts.get(session_id, 0) > 0
+                or (
+                    _is_native_harness(session_id)
+                    and _native_pane_status.get(session_id) in _IN_FLIGHT_SESSION_STATUSES
+                )
+            ):
                 return
             buf = _session_message_buffers.get(session_id)
             if not buf:
@@ -10021,6 +10209,8 @@ def create_runner_app(
                     if isinstance(pending_id := body.get("pending_id"), str)
                 }
                 _publish_turn_status(session_id, "running")
+                if _session_harness_name(session_id) == "pi-native":
+                    _awaiting_native_turn_idle.add(session_id)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(
                         next_body, session_id, _cli_runtime_lifecycle.turn_token(session_id)
@@ -10034,8 +10224,9 @@ def create_runner_app(
                 _background_tasks.add(_turn_task)
         finally:
             async with _cond:
-                _ingest_now_serving[session_id] = _seq + 1
-                _cond.notify_all()
+                if _ingest_cond.get(session_id) is _cond:
+                    _ingest_now_serving[session_id] = _seq + 1
+                    _cond.notify_all()
 
     app.state.check_and_start_next_turn = _check_and_start_next_turn
 
@@ -11828,10 +12019,16 @@ def create_runner_app(
         # a plugin harness may accept efforts this registry has never heard of.
         _reasoning = _turn_reasoning(conv, msg_body)
         if _reasoning is not None:
-            from omnigent.util.reasoning_effort import efforts_for_harness, format_supported
+            from omnigent.util.reasoning_effort import (
+                CODEX_PERSISTENT_EFFORT,
+                efforts_for_harness,
+                format_supported,
+            )
 
             _effort = _reasoning["effort"]
             _supported = efforts_for_harness(harness_name)
+            if _supported is not None and harness_name == "codex-native":
+                _supported = _supported | {CODEX_PERSISTENT_EFFORT}
             if _supported is None or _effort in _supported:
                 harness_body["reasoning"] = _reasoning
             else:
@@ -11908,15 +12105,42 @@ def create_runner_app(
                 conv, spec_cache_generation
             )
 
+        _raw_disc_cap = msg_body.get("discussion_capability")
+        _turn_disc_cap = (
+            dict(_raw_disc_cap)
+            if isinstance(_raw_disc_cap, dict)
+            else _session_discussion_capabilities.get(conv)
+        )
+        _disc_cap_gen = (
+            int(_turn_disc_cap.get("generation", 0)) if isinstance(_turn_disc_cap, dict) else 0
+        )
+        _eph_block: str | None = None
+        if isinstance(_turn_disc_cap, dict):
+            _eph = _turn_disc_cap.get("ephemeral_evidence")
+            _eph_entries = (
+                list(_eph.values())
+                if isinstance(_eph, dict)
+                else _eph
+                if isinstance(_eph, list)
+                else []
+            )
+            _eph_lines = [
+                f"- {ev.get('id', '?')}: {ev.get('title', '')} — {ev.get('excerpt', '')}"
+                for ev in _eph_entries
+                if isinstance(ev, dict)
+            ]
+            if _eph_lines:
+                _eph_block = "## Ephemeral Discussion Evidence (turn-only context)\n" + "\n".join(
+                    _eph_lines
+                )
+
         async def _ensure_session_builtin_tool_schemas(
             *,
             check_routing: bool,
             fallback: list[_JsonObject] | None = None,
         ) -> tuple[list[_JsonObject], int | None]:
-            # Built-in schemas depend on the effective spec, init flags, and
-            # process routing answer. Fencing writes by epoch, spec identity,
-            # and spec_cache_generation keeps a concurrent init or reset from
-            # dropping built-ins or caching a superseded spec's surface.
+            # Built-in schemas depend on the effective spec, init flags,
+            # process routing answer, and active turn discussion capability generation.
             builtin_tools: list[_JsonObject] = list(fallback) if fallback is not None else []
             for _ in range(3):
                 epoch_before = _session_builtin_tool_schemas_epoch.get(conv, 0)
@@ -11926,14 +12150,16 @@ def create_runner_app(
                     cached_entry is not None
                     and cached_entry[0] is cached_spec_entry
                     and (not check_routing or cached_entry[1] == routing_now)
+                    and cached_entry[2] == _disc_cap_gen
                 ):
-                    return list(cached_entry[2]), epoch_before
+                    return list(cached_entry[3]), epoch_before
 
                 built: list[_JsonObject] = []
                 build_succeeded = True
                 if cached_spec is not None:
                     _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
                     try:
+                        from omnigent.runner.tool_dispatch import discussions_flag_enabled
                         from omnigent.tools.manager import (
                             ToolManager,
                         )
@@ -11950,6 +12176,9 @@ def create_runner_app(
                             os_env_schema_only=True,
                             skill_registry=_tmgr_registry,
                             terminal_access_requests_enabled=server_client is not None,
+                            discussions_enabled=bool(
+                                discussions_flag_enabled(resource_registry) and _disc_cap_gen > 0
+                            ),
                         )
                         built.extend(_tmgr.get_tool_schemas())
                     except (
@@ -11974,6 +12203,7 @@ def create_runner_app(
                         _session_builtin_tool_schemas[conv] = (
                             cached_spec_entry,
                             routing_now,
+                            _disc_cap_gen,
                             list(builtin_tools),
                         )
                     return builtin_tools, epoch_before
@@ -12035,6 +12265,8 @@ def create_runner_app(
             sync_terminal_access_state(conv, allow_terminals=_session_allow_terminals[conv])
 
         from omnigent.runner.tool_dispatch import (
+            discussions_flag_enabled,
+            filter_discussion_tool_schemas,
             filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
@@ -12047,6 +12279,11 @@ def create_runner_app(
         _spec_tools = filter_terminal_tool_schemas(
             _spec_tools,
             enabled=_turn_allow_terminals,
+        )
+        _spec_tools = filter_discussion_tool_schemas(
+            _spec_tools,
+            enabled=discussions_flag_enabled(resource_registry),
+            capability=_turn_disc_cap,
         )
         # Request-driven harnesses should not advertise browser tools when no
         # renderer is subscribed. Native harnesses ignore this per-turn list
@@ -12086,6 +12323,19 @@ def create_runner_app(
             else:
                 harness_body.pop("instructions", None)
                 harness_body.pop("instruction_parts", None)
+        if _eph_block:
+            _base_instr = str(harness_body.get("instructions") or "")
+            harness_body["instructions"] = (
+                f"{_base_instr}\n\n{_eph_block}" if _base_instr else _eph_block
+            )
+            if is_acp_harness(harness_name):
+                _parts = harness_body.get("instruction_parts")
+                if isinstance(_parts, list):
+                    _parts.append({"kind": "per_request", "text": _eph_block})
+                else:
+                    harness_body["instruction_parts"] = [
+                        {"kind": "per_request", "text": _eph_block}
+                    ]
         if merged_tools:
             harness_body["tools"] = merged_tools
         _spec_names = {
@@ -13622,6 +13872,19 @@ def create_runner_app(
                                                         else None
                                                     ),
                                                     permission_tiers=permission_tiers,
+                                                    discussion_capability=(
+                                                        cast(
+                                                            dict[str, Any],
+                                                            body.get("discussion_capability"),
+                                                        )
+                                                        if isinstance(
+                                                            body.get("discussion_capability"),
+                                                            dict,
+                                                        )
+                                                        else _session_discussion_capabilities.get(
+                                                            conv_id
+                                                        )
+                                                    ),
                                                 )
                                             )
                                         )
@@ -14891,16 +15154,30 @@ def create_runner_app(
             if _is_native_harness(conversation_id):
                 resource_registry.note_session_turn_started(conversation_id)
 
+            _post_delete_epoch = _session_delete_epochs.get(conversation_id, 0)
             _seq = _ingest_next_seq.get(conversation_id, 0)
             _ingest_next_seq[conversation_id] = _seq + 1
             _cond = _ingest_cond.get(conversation_id)
             if _cond is None:
                 _cond = asyncio.Condition()
                 _ingest_cond[conversation_id] = _cond
-            async with _cond:
-                while _ingest_now_serving.get(conversation_id, 0) != _seq:
-                    await _cond.wait()
             try:
+                async with _cond:
+                    while _ingest_now_serving.get(conversation_id, 0) != _seq:
+                        if (
+                            _ingest_cond.get(conversation_id) is not _cond
+                            or _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch
+                        ):
+                            return JSONResponse(
+                                status_code=404, content={"error": "session_deleted"}
+                            )
+                        await _cond.wait()
+            except asyncio.CancelledError:
+                _retire_ingest_ticket(conversation_id, _seq, _cond, task_prefix="retire-post")
+                raise
+            try:
+                if _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch:
+                    return JSONResponse(status_code=404, content={"error": "session_deleted"})
                 replay = _message_replay(conversation_id, message_body)
                 if replay == "input_identity_conflict":
                     return JSONResponse(status_code=409, content={"error": replay})
@@ -14933,6 +15210,8 @@ def create_runner_app(
                         and message_body.get("pending_input_claim_required") is True
                         else None,
                     )
+                if _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch:
+                    return JSONResponse(status_code=404, content={"error": "session_deleted"})
 
                 _peer_delivery: SDKPeerInput | None = None
                 if "peer_delivery" in message_body:
@@ -15551,7 +15830,11 @@ def create_runner_app(
                     _start_claude_prompt_waiter(conversation_id)
                     return JSONResponse(
                         status_code=202,
-                        content={"status": "buffered", "detail": "Antigravity is still working."},
+                        content={
+                            "status": "buffered",
+                            "delivery_outcome": "queued",
+                            "detail": "Antigravity is still working.",
+                        },
                     )
 
                 if _session_harness_name(conversation_id) == "claude-native":
@@ -15603,12 +15886,15 @@ def create_runner_app(
                         return _stale_cancel_response()
                     _record_input_stamp(conversation_id, message_body)
                     # This POST can hold the ingest slot while a finished turn's
-                    # drain waits for it. Leave the queue head to that drain.
+                    # drain waits for it. Leave the queue head to that drain, or
+                    # schedule recovery when the buffer is orphaned on an idle pane.
                     queued.append(message_body)
+                    _maybe_drain_queued_native_turn(conversation_id)
                     return JSONResponse(
                         status_code=202,
                         content={
                             "status": "buffered",
+                            "delivery_outcome": "queued",
                             "detail": "Message buffered behind queued input.",
                         },
                     )
@@ -15639,6 +15925,8 @@ def create_runner_app(
                         conversation_id,
                         drop_item_id=persisted_item_id,
                     )
+                    if _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch:
+                        return JSONResponse(status_code=404, content={"error": "session_deleted"})
                     # The history load can outlive a replay turn that records
                     # this item; re-check before installing history and starting.
                     _replayed_forward = (
@@ -15743,6 +16031,10 @@ def create_runner_app(
                         )
                     return response
 
+                if _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch:
+                    return JSONResponse(status_code=404, content={"error": "session_deleted"})
+                if _session_harness_name(conversation_id) == "pi-native":
+                    _awaiting_native_turn_idle.add(conversation_id)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(
                         message_body,
@@ -15767,11 +16059,34 @@ def create_runner_app(
                 )
             finally:
                 async with _cond:
-                    _ingest_now_serving[conversation_id] = _seq + 1
-                    _cond.notify_all()
+                    if _ingest_cond.get(conversation_id) is _cond:
+                        _ingest_now_serving[conversation_id] = _seq + 1
+                        _cond.notify_all()
 
         if body_type == "interrupt":
-            control_response = await _interrupt_session_turn(conversation_id)
+            control_response = await _interrupt_session_turn(
+                conversation_id,
+                expected_turn_id=(
+                    body.get("expected_turn_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_turn_id"), str)
+                    else None
+                ),
+                expected_input_id=(
+                    body.get("expected_input_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_input_id"), str)
+                    else None
+                ),
+                expected_response_id=(
+                    body.get("expected_response_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_response_id"), str)
+                    else None
+                ),
+                expected_wake_id=(
+                    body.get("expected_wake_id")
+                    if isinstance(body, dict) and isinstance(body.get("expected_wake_id"), str)
+                    else None
+                ),
+            )
             await _settle_control_input(body, control_response)
             return control_response
 
@@ -15820,393 +16135,435 @@ def create_runner_app(
                 data=data if isinstance(data, dict) else None,
             )
 
-            if status in ("idle", "failed"):
-                recovered_entry = get_subagent_work(conversation_id)
-                turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
-                if turn_outcome in ("completed", "cancelled", "failed"):
-                    terminal_status = turn_outcome
-                    if not peer_copy:
-                        recovered_entry = await _ensure_subagent_work_entry(
-                            conversation_id, terminal=external_terminal
-                        )
-                        if turn_outcome == "cancelled" and recovered_entry is not None:
-                            recovered_entry.cancellation_confirmed = True
-                elif (
-                    not peer_copy
-                    and status == "idle"
-                    and recovered_entry is not None
-                    and recovered_entry.status == "cancelled"
-                    and recovered_entry.cancellation_confirmed
-                ):
-                    # A bare idle retry cannot overwrite a confirmed abort
-                    # while its parent inbox is still unavailable.
-                    terminal_status = "cancelled"
-                    output = recovered_entry.output
-            if (
-                isinstance(data, dict)
-                and not superseded_response
-                and status
-                in (
-                    "running",
-                    "waiting",
-                    "idle",
-                    "completed",
-                    "failed",
-                    "stopped",
-                    "killed",
-                )
-            ):
-                raw_count = data.get("background_task_count")
-                bg_count = (
-                    raw_count
-                    if isinstance(raw_count, int)
-                    and not isinstance(raw_count, bool)
-                    and raw_count >= 0
-                    else None
-                )
-                raw_tasks = data.get("background_tasks")
-                bg_tasks: list[dict[str, object]] | None = (
-                    [
-                        {
-                            key: value
-                            for key, value in task.items()
-                            if key in {"id", "type", "status", "command", "description"}
-                            and isinstance(value, str)
-                        }
-                        for task in raw_tasks[:100]
-                        if isinstance(task, dict)
-                    ]
-                    if isinstance(raw_tasks, list)
-                    else None
-                )
-                resource_registry.note_external_session_status(
-                    conversation_id,
-                    status,
-                    background_task_count=bg_count,
-                    background_tasks=bg_tasks,
-                )
-            if not superseded_response and status in ("idle", "failed"):
-                pr_reports.notify(conversation_id)
+            def _maybe_drain_on_external_status() -> None:
+                if status in ("idle", "completed", "failed"):
+                    _maybe_drain_queued_native_turn(conversation_id)
 
-            def _maybe_drain_queued_native_turn() -> None:
-                if (
-                    status in ("idle", "completed", "failed")
-                    and _native_pane_status.get(conversation_id) not in _IN_FLIGHT_SESSION_STATUSES
-                    and any(
-                        m.get("delivery_mode") == "queue"
-                        for m in _session_message_buffers.get(conversation_id, ())
-                    )
-                ):
-                    _drain_task = asyncio.create_task(_check_and_start_next_turn(conversation_id))
-                    _drain_task.add_done_callback(_background_tasks.discard)
-                    _background_tasks.add(_drain_task)
-
-            if not superseded_response and status == "completed":
-                _record_native_pane_status(conversation_id, "idle")
-            if not superseded_response and status in ("running", "waiting", "idle", "failed"):
-                # Forwarders report these edges straight to the server, so record
-                # them here too: GET/rebind serve them without emitting a second
-                # completion edge, and the idle watchdog reads them for native turns.
-                _record_native_pane_status(conversation_id, status)
-                if status in ("running", "waiting"):
-                    if (
-                        conversation_id in _active_turns
-                        and _session_harness_name(conversation_id) == "antigravity-native"
-                    ):
-                        _agy_running_during_input.add(conversation_id)
-                    note_subagent_child_start_reported(
-                        conversation_id,
-                        response_id=data.get("response_id")
-                        if isinstance(data, dict) and isinstance(data.get("response_id"), str)
-                        else None,
-                    )
-                elif status in ("idle", "failed"):
-                    note_subagent_child_turn_settled(
-                        conversation_id,
-                        response_id=data.get("response_id")
-                        if isinstance(data, dict) and isinstance(data.get("response_id"), str)
-                        else None,
-                    )
-                child_status = (
-                    "idle" if terminal_status == "completed" else terminal_status or status
-                )
-                _fan_out_child_delta_to_parent(
-                    conversation_id,
-                    {"type": "session.status", "status": child_status},
-                    latest_assistant_text=output,
-                    allow_history_preview_fallback=False,
-                )
-                if status == "idle":
-                    # A native lead's turn end is the forwarder's idle edge, the
-                    # counterpart of _on_proxy_stream_end for non-native leads.
-                    _handle_member_turn_end(conversation_id)
-                    _schedule_pending_rotation(conversation_id)
-            if isinstance(data, dict) and data.get("cross_host") is True:
-                # A cross-host child's terminal edge is delivered through the
-                # PARENT's runner; this runner gets it as a mirror only, for
-                # the pane / exit bookkeeping above. Attempting local delivery
-                # would register work whose parent inbox never exists here.
-                _maybe_drain_queued_native_turn()
-                return Response(status_code=204)
-            if status in ("idle", "completed", "failed", "stopped", "killed"):
-                if await _is_mirrored_claude_agent_tool_child(conversation_id):
-                    # Claude Code hands a mirrored Agent-tool sub-agent's result
-                    # back to its parent itself (the forwarder derives this edge
-                    # from that hand-back), so an inbox entry and a wake notice
-                    # would deliver it twice.
-                    _maybe_drain_queued_native_turn()
-                    return Response(status_code=204)
-                if superseded_response:
-                    response_id = data.get("response_id") if isinstance(data, dict) else None
-                    if isinstance(response_id, str) and response_id:
-                        result_key = await _result_key(
-                            server_client, conversation_id, output=output, response_id=response_id
-                        )
-                else:
-                    result_key = await _result_key(server_client, conversation_id, output=output)
-                if peer_copy:
-                    # A peer turn is a silent copy on the parent's runner: no
-                    # inbox item, no wake, no work entry and no member settle.
-                    # The interrupt resolution below never runs for it: a pending
-                    # interrupt belongs to the parent's dispatch, not the peer
-                    # turn.
-                    if (
-                        status == "idle"
-                        and terminal_status is None
-                        and turn_completed is not True
-                        and _native_turn_outcome_is_forwarder_confirmed(conversation_id)
-                    ):
-                        # A bare idle the forwarder would later confirm proves
-                        # nothing; leave it for the confirmed completion edge.
-                        _maybe_drain_queued_native_turn()
-                        return Response(status_code=204)
-                    if isinstance(terminal_status, str):
-                        copy_status = terminal_status
-                    elif status == "idle":
-                        copy_status = "completed"
-                    else:
-                        copy_status = str(status)
-                    _record_peer_turn_copy(
-                        conversation_id,
-                        peer_turn,
-                        status=copy_status,
-                        result_key=result_key,
-                        output=output,
-                    )
-                    _maybe_drain_queued_native_turn()
-                    return Response(status_code=204)
-                current_entry = get_subagent_work(conversation_id)
-                undispatched = (
-                    current_entry is None or current_entry.status in _SUBAGENT_TERMINAL_STATUSES
-                )
-                if (
-                    result_key is not None
-                    and undispatched
-                    and not await _collab_enabled_live(server_client, conversation_id)
-                ):
-                    # The master switch is off: a result of a turn this
-                    # runner did not dispatch is acknowledged without
-                    # recovery or wake, the pre-existing duplicate handling.
-                    _maybe_drain_queued_native_turn()
-                    return Response(status_code=204)
-                recovered_entry = await _ensure_subagent_work_entry(
-                    conversation_id, result_key=result_key, terminal=external_terminal
-                )
-                if isinstance(data, dict) and data.get("parent_turn_consumed") is True:
-                    _consumed_entry = recovered_entry or get_subagent_work(conversation_id)
-                    if _consumed_entry is not None and _consumed_entry.registered_by is None:
-                        _consumed_entry.parent_turn_consumed = True
-                        _parent_id = _consumed_entry.parent_session_id
-                        _parent_inbox = _session_inboxes.get(_parent_id)
-                        if _parent_inbox is not None and not _parent_inbox.empty():
-                            _kept_items: list[_JsonObject] = []
-                            while not _parent_inbox.empty():
-                                _item = _parent_inbox.get_nowait()
-                                if _item.get("task_id") != conversation_id:
-                                    _kept_items.append(_item)
-                            for _item in _kept_items:
-                                _parent_inbox.put_nowait(_item)
-                        if (
-                            latest_wake_eligible_subagent_work(
-                                list_subagent_work(_parent_id), _session_harness_name(_parent_id)
-                            )
-                            is None
-                        ):
-                            _stranded_wake_parents.discard(_parent_id)
-            interrupt_pending = False
-            interrupt_work_id: str | None = None
-            if status == "idle" and terminal_status is None and turn_completed is not True:
-                # An unconfirmed idle following an interrupt settles the
-                # dispatch: the turn stopped early, so report ``cancelled``
-                # with whatever output the edge carried instead of guessing
-                # ``completed`` — or discarding a genuine result. Resolve the
-                # pending interrupt only when it belongs to the dispatch now
-                # registered: a stale record (its dispatch exited, or a new send
-                # reused this child) must not capture this idle — for a legacy
-                # harness that idle is the NEW dispatch's completion.
-                _current_entry = get_subagent_work(conversation_id)
-                interrupt_pending, interrupt_work_id = (
-                    _native_interrupt_runner.resolve_pending_interrupt(
-                        conversation_id,
-                        _current_entry.work_id if _current_entry is not None else None,
-                    )
-                )
-            ambiguous_idle = (
-                status == "idle"
-                and terminal_status is None
-                and turn_completed is not True
-                and not interrupt_pending
-                and _native_turn_outcome_is_forwarder_confirmed(conversation_id)
+            _entry_delete_epoch = _session_delete_epochs.get(conversation_id, 0)
+            _settling_external_status = status in (
+                "idle",
+                "completed",
+                "failed",
+                "stopped",
+                "killed",
             )
-            if terminal_status is not None:
-                if not superseded_response:
-                    _native_interrupt_runner.clear_pending_interrupt(conversation_id)
-                if terminal_status == "cancelled":
-                    output = output or "[System: sub-agent interrupted]"
-                elif terminal_status == "failed":
-                    output = output or "Error: native sub-agent turn failed"
-                delivery_ack = _mark_subagent_terminal_and_wake(
-                    conversation_id,
-                    status=terminal_status,
-                    output=output if output is not None else "",
-                    result_key=result_key,
-                    reported_by_server=True,
-                    terminal_data=data if isinstance(data, dict) else None,
-                    confirmed_completion=terminal_status == "completed",
-                    confirmed_cancellation=terminal_status == "cancelled",
+            _drain_after_settlement = False
+            if _settling_external_status:
+                _external_status_settling_counts[conversation_id] = (
+                    _external_status_settling_counts.get(conversation_id, 0) + 1
                 )
-            elif ambiguous_idle:
-                # This harness's forwarder marks genuine turn completions
-                # (``turn_completed``), so a bare quiescence idle proves
-                # nothing about the turn's outcome: record the pane status
-                # above but settle no outcome. Mapping it to ``completed``
-                # reported aborted turns as successes.
-                entry = get_subagent_work(conversation_id)
-                if entry is None or entry.status not in _SUBAGENT_TERMINAL_STATUSES:
-                    _maybe_drain_queued_native_turn()
-                    return Response(status_code=204)
-                # An already-settled outcome may still await parent delivery
-                # (the forwarder's 503-retry contract): retry the recorded
-                # result as-is. Re-reporting it as a fresh terminal edge would
-                # let a provisional launch-timeout ``failed`` pass for the
-                # child's own report and spend its flag.
-                delivery_ack = _deliver_subagent_completion(entry, result_key)
-                if delivery_ack.delivered_now:
-                    _wake_for_delivered_result(entry)
-                if delivery_ack.delivered:
-                    _settle_member_obligation_for_child(entry)
-            elif status in ("stopped", "killed"):
-                _native_interrupt_runner.clear_pending_interrupt(conversation_id)
-                delivery_ack = _mark_subagent_terminal_and_wake(
-                    conversation_id,
-                    status=status,
-                    output=output
-                    or f"Sub-agent {status} before producing a reliable final result.",
-                    result_key=result_key,
-                    reported_by_server=True,
-                    terminal_data=data if isinstance(data, dict) else None,
-                )
-            else:
+            try:
                 if status in ("idle", "failed"):
+                    recovered_entry = get_subagent_work(conversation_id)
+                    turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
+                    if turn_outcome in ("completed", "cancelled", "failed"):
+                        terminal_status = turn_outcome
+                        if not peer_copy:
+                            recovered_entry = await _ensure_subagent_work_entry(
+                                conversation_id, terminal=external_terminal
+                            )
+                            if (
+                                _session_delete_epochs.get(conversation_id, 0)
+                                != _entry_delete_epoch
+                            ):
+                                return Response(status_code=204)
+                            if turn_outcome == "cancelled" and recovered_entry is not None:
+                                recovered_entry.cancellation_confirmed = True
+                    elif (
+                        not peer_copy
+                        and status == "idle"
+                        and recovered_entry is not None
+                        and recovered_entry.status == "cancelled"
+                        and recovered_entry.cancellation_confirmed
+                    ):
+                        # A bare idle retry cannot overwrite a confirmed abort
+                        # while its parent inbox is still unavailable.
+                        terminal_status = "cancelled"
+                        output = recovered_entry.output
+                if (
+                    isinstance(data, dict)
+                    and not superseded_response
+                    and status
+                    in (
+                        "running",
+                        "waiting",
+                        "idle",
+                        "completed",
+                        "failed",
+                        "stopped",
+                        "killed",
+                    )
+                ):
+                    raw_count = data.get("background_task_count")
+                    bg_count = (
+                        raw_count
+                        if isinstance(raw_count, int)
+                        and not isinstance(raw_count, bool)
+                        and raw_count >= 0
+                        else None
+                    )
+                    raw_tasks = data.get("background_tasks")
+                    bg_tasks: list[dict[str, object]] | None = (
+                        [
+                            {
+                                key: value
+                                for key, value in task.items()
+                                if key in {"id", "type", "status", "command", "description"}
+                                and isinstance(value, str)
+                            }
+                            for task in raw_tasks[:100]
+                            if isinstance(task, dict)
+                        ]
+                        if isinstance(raw_tasks, list)
+                        else None
+                    )
+                    resource_registry.note_external_session_status(
+                        conversation_id,
+                        status,
+                        background_task_count=bg_count,
+                        background_tasks=bg_tasks,
+                    )
+                if not superseded_response and status in ("idle", "failed"):
+                    pr_reports.notify(conversation_id)
+
+                if not superseded_response and status == "completed":
+                    _record_native_pane_status(conversation_id, "idle")
+                if not superseded_response and status in ("running", "waiting", "idle", "failed"):
+                    # Forwarders report these edges straight to the server, so record
+                    # them here too: GET/rebind serve them without emitting a second
+                    # completion edge, and the idle watchdog reads them for native turns.
+                    _record_native_pane_status(conversation_id, status)
+                    if status in ("running", "waiting"):
+                        if (
+                            conversation_id in _active_turns
+                            and _session_harness_name(conversation_id) == "antigravity-native"
+                        ):
+                            _agy_running_during_input.add(conversation_id)
+                        note_subagent_child_start_reported(
+                            conversation_id,
+                            response_id=data.get("response_id")
+                            if isinstance(data, dict) and isinstance(data.get("response_id"), str)
+                            else None,
+                        )
+                    elif status in ("idle", "failed"):
+                        note_subagent_child_turn_settled(
+                            conversation_id,
+                            response_id=data.get("response_id")
+                            if isinstance(data, dict) and isinstance(data.get("response_id"), str)
+                            else None,
+                        )
+                    child_status = (
+                        "idle" if terminal_status == "completed" else terminal_status or status
+                    )
+                    _fan_out_child_delta_to_parent(
+                        conversation_id,
+                        {"type": "session.status", "status": child_status},
+                        latest_assistant_text=output,
+                        allow_history_preview_fallback=False,
+                    )
+                    if status == "idle":
+                        # A native lead's turn end is the forwarder's idle edge, the
+                        # counterpart of _on_proxy_stream_end for non-native leads.
+                        _handle_member_turn_end(conversation_id)
+                        _schedule_pending_rotation(conversation_id)
+                if isinstance(data, dict) and data.get("cross_host") is True:
+                    # A cross-host child's terminal edge is delivered through the
+                    # PARENT's runner; this runner gets it as a mirror only, for
+                    # the pane / exit bookkeeping above. Attempting local delivery
+                    # would register work whose parent inbox never exists here.
+                    _drain_after_settlement = True
+                    return Response(status_code=204)
+                if status in ("idle", "completed", "failed", "stopped", "killed"):
+                    if await _is_mirrored_claude_agent_tool_child(conversation_id):
+                        # Claude Code hands a mirrored Agent-tool sub-agent's result
+                        # back to its parent itself (the forwarder derives this edge
+                        # from that hand-back), so an inbox entry and a wake notice
+                        # would deliver it twice.
+                        _drain_after_settlement = True
+                        return Response(status_code=204)
+                    if superseded_response:
+                        response_id = data.get("response_id") if isinstance(data, dict) else None
+                        if isinstance(response_id, str) and response_id:
+                            result_key = await _result_key(
+                                server_client,
+                                conversation_id,
+                                output=output,
+                                response_id=response_id,
+                            )
+                    else:
+                        result_key = await _result_key(
+                            server_client, conversation_id, output=output
+                        )
+                    if peer_copy:
+                        # A peer turn is a silent copy on the parent's runner: no
+                        # inbox item, no wake, no work entry and no member settle.
+                        # The interrupt resolution below never runs for it: a pending
+                        # interrupt belongs to the parent's dispatch, not the peer
+                        # turn.
+                        if (
+                            status == "idle"
+                            and terminal_status is None
+                            and turn_completed is not True
+                            and _native_turn_outcome_is_forwarder_confirmed(conversation_id)
+                        ):
+                            # A bare idle the forwarder would later confirm proves
+                            # nothing; leave it for the confirmed completion edge.
+                            _drain_after_settlement = True
+                            return Response(status_code=204)
+                        if isinstance(terminal_status, str):
+                            copy_status = terminal_status
+                        elif status == "idle":
+                            copy_status = "completed"
+                        else:
+                            copy_status = str(status)
+                        _record_peer_turn_copy(
+                            conversation_id,
+                            peer_turn,
+                            status=copy_status,
+                            result_key=result_key,
+                            output=output,
+                        )
+                        _drain_after_settlement = True
+                        return Response(status_code=204)
+                    current_entry = get_subagent_work(conversation_id)
+                    undispatched = (
+                        current_entry is None
+                        or current_entry.status in _SUBAGENT_TERMINAL_STATUSES
+                    )
+                    if (
+                        result_key is not None
+                        and undispatched
+                        and not await _collab_enabled_live(server_client, conversation_id)
+                    ):
+                        # The master switch is off: a result of a turn this
+                        # runner did not dispatch is acknowledged without
+                        # recovery or wake, the pre-existing duplicate handling.
+                        _drain_after_settlement = True
+                        return Response(status_code=204)
                     recovered_entry = await _ensure_subagent_work_entry(
                         conversation_id, result_key=result_key, terminal=external_terminal
                     )
+                    if _session_delete_epochs.get(conversation_id, 0) != _entry_delete_epoch:
+                        return Response(status_code=204)
                     if isinstance(data, dict) and data.get("parent_turn_consumed") is True:
                         _consumed_entry = recovered_entry or get_subagent_work(conversation_id)
                         if _consumed_entry is not None and _consumed_entry.registered_by is None:
                             _consumed_entry.parent_turn_consumed = True
-                if status == "idle" and interrupt_pending:
-                    # Interrupt with no confirming edge, resolved to the CURRENT
-                    # dispatch (``resolve_pending_interrupt`` only reports pending
-                    # when the recorded ``work_id`` matches). Bound to that
-                    # dispatch so it cannot cancel a newer send.
-                    delivery_ack = _mark_subagent_terminal_and_wake(
-                        conversation_id,
-                        status="cancelled",
-                        output=output,
-                        result_key=result_key,
-                        reported_by_server=True,
-                        terminal_data=data if isinstance(data, dict) else None,
-                        only_if_work_id=interrupt_work_id,
+                            _parent_id = _consumed_entry.parent_session_id
+                            _parent_inbox = _session_inboxes.get(_parent_id)
+                            if _parent_inbox is not None and not _parent_inbox.empty():
+                                _kept_items: list[_JsonObject] = []
+                                while not _parent_inbox.empty():
+                                    _item = _parent_inbox.get_nowait()
+                                    if _item.get("task_id") != conversation_id:
+                                        _kept_items.append(_item)
+                                for _item in _kept_items:
+                                    _parent_inbox.put_nowait(_item)
+                            if (
+                                latest_wake_eligible_subagent_work(
+                                    list_subagent_work(_parent_id),
+                                    _session_harness_name(_parent_id),
+                                )
+                                is None
+                            ):
+                                _stranded_wake_parents.discard(_parent_id)
+                interrupt_pending = False
+                interrupt_work_id: str | None = None
+                if status == "idle" and terminal_status is None and turn_completed is not True:
+                    # An unconfirmed idle following an interrupt settles the
+                    # dispatch: the turn stopped early, so report ``cancelled``
+                    # with whatever output the edge carried instead of guessing
+                    # ``completed`` — or discarding a genuine result. Resolve the
+                    # pending interrupt only when it belongs to the dispatch now
+                    # registered: a stale record (its dispatch exited, or a new send
+                    # reused this child) must not capture this idle — for a legacy
+                    # harness that idle is the NEW dispatch's completion.
+                    _current_entry = get_subagent_work(conversation_id)
+                    interrupt_pending, interrupt_work_id = (
+                        _native_interrupt_runner.resolve_pending_interrupt(
+                            conversation_id,
+                            _current_entry.work_id if _current_entry is not None else None,
+                        )
                     )
-                elif status in ("idle", "completed"):
+                ambiguous_idle = (
+                    status == "idle"
+                    and terminal_status is None
+                    and turn_completed is not True
+                    and not interrupt_pending
+                    and _native_turn_outcome_is_forwarder_confirmed(conversation_id)
+                )
+                if terminal_status is not None:
                     if not superseded_response:
                         _native_interrupt_runner.clear_pending_interrupt(conversation_id)
-                    # Only a confirmed turn-end (``turn_completed``) may correct an
-                    # optimistic grace-timer cancellation; a legacy harness's bare
-                    # idle is unconfirmed and must not overturn it.
+                    if terminal_status == "cancelled":
+                        output = output or "[System: sub-agent interrupted]"
+                    elif terminal_status == "failed":
+                        output = (
+                            _sanitize_router_refusal_text(output)
+                            if isinstance(output, str) and output.strip()
+                            else "Error: native sub-agent turn failed"
+                        )
                     delivery_ack = _mark_subagent_terminal_and_wake(
                         conversation_id,
-                        status="completed",
+                        status=terminal_status,
                         output=output if output is not None else "",
                         result_key=result_key,
                         reported_by_server=True,
                         terminal_data=data if isinstance(data, dict) else None,
-                        confirmed_completion=turn_completed is True,
+                        confirmed_completion=terminal_status == "completed",
+                        confirmed_cancellation=terminal_status == "cancelled",
                     )
-                elif status == "failed":
+                elif ambiguous_idle:
+                    # This harness's forwarder marks genuine turn completions
+                    # (``turn_completed``), so a bare quiescence idle proves
+                    # nothing about the turn's outcome: record the pane status
+                    # above but settle no outcome. Mapping it to ``completed``
+                    # reported aborted turns as successes.
+                    entry = get_subagent_work(conversation_id)
+                    if entry is None or entry.status not in _SUBAGENT_TERMINAL_STATUSES:
+                        _drain_after_settlement = True
+                        return Response(status_code=204)
+                    # An already-settled outcome may still await parent delivery
+                    # (the forwarder's 503-retry contract): retry the recorded
+                    # result as-is. Re-reporting it as a fresh terminal edge would
+                    # let a provisional launch-timeout ``failed`` pass for the
+                    # child's own report and spend its flag.
+                    delivery_ack = _deliver_subagent_completion(entry, result_key)
+                    if delivery_ack.delivered_now:
+                        _wake_for_delivered_result(entry)
+                    if delivery_ack.delivered:
+                        _settle_member_obligation_for_child(entry)
+                elif status in ("stopped", "killed"):
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
                     delivery_ack = _mark_subagent_terminal_and_wake(
                         conversation_id,
-                        status="failed",
-                        output=output or "Error: native sub-agent turn failed",
+                        status=status,
+                        output=output
+                        or f"Sub-agent {status} before producing a reliable final result.",
                         result_key=result_key,
                         reported_by_server=True,
                         terminal_data=data if isinstance(data, dict) else None,
                     )
-            if delivery_ack is not None:
-                settled = delivery_ack.entry
-                if (
-                    delivery_ack.delivered
-                    and turn_completed is True
-                    and output == ""
-                    and settled is not None
-                    and settled.output == ""
-                    and settled.terminal is not None
-                    and settled.terminal.identity_key == external_terminal.identity_key
-                ):
-                    stamp = _stamp_subagent_result_item_soon(
-                        conversation_id, settled.work_id, "completed", None
-                    )
-                    if stamp is not None and not await asyncio.shield(stamp):
+                else:
+                    if status in ("idle", "failed"):
+                        recovered_entry = await _ensure_subagent_work_entry(
+                            conversation_id, result_key=result_key, terminal=external_terminal
+                        )
+                        if isinstance(data, dict) and data.get("parent_turn_consumed") is True:
+                            _consumed_entry = recovered_entry or get_subagent_work(conversation_id)
+                            if (
+                                _consumed_entry is not None
+                                and _consumed_entry.registered_by is None
+                            ):
+                                _consumed_entry.parent_turn_consumed = True
+                    if status == "idle" and interrupt_pending:
+                        # Interrupt with no confirming edge, resolved to the CURRENT
+                        # dispatch (``resolve_pending_interrupt`` only reports pending
+                        # when the recorded ``work_id`` matches). Bound to that
+                        # dispatch so it cannot cancel a newer send.
+                        delivery_ack = _mark_subagent_terminal_and_wake(
+                            conversation_id,
+                            status="cancelled",
+                            output=output,
+                            result_key=result_key,
+                            reported_by_server=True,
+                            terminal_data=data if isinstance(data, dict) else None,
+                            only_if_work_id=interrupt_work_id,
+                        )
+                    elif status in ("idle", "completed"):
+                        if not superseded_response:
+                            _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                        # Only a confirmed turn-end (``turn_completed``) may correct an
+                        # optimistic grace-timer cancellation; a legacy harness's bare
+                        # idle is unconfirmed and must not overturn it.
+                        delivery_ack = _mark_subagent_terminal_and_wake(
+                            conversation_id,
+                            status="completed",
+                            output=output if output is not None else "",
+                            result_key=result_key,
+                            reported_by_server=True,
+                            terminal_data=data if isinstance(data, dict) else None,
+                            confirmed_completion=turn_completed is True,
+                        )
+                    elif status == "failed":
+                        _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                        delivery_ack = _mark_subagent_terminal_and_wake(
+                            conversation_id,
+                            status="failed",
+                            output=(
+                                _sanitize_router_refusal_text(output)
+                                if isinstance(output, str) and output.strip()
+                                else "Error: native sub-agent turn failed"
+                            ),
+                            result_key=result_key,
+                            reported_by_server=True,
+                            terminal_data=data if isinstance(data, dict) else None,
+                        )
+                if delivery_ack is not None:
+                    settled = delivery_ack.entry
+                    if (
+                        delivery_ack.delivered
+                        and turn_completed is True
+                        and output == ""
+                        and settled is not None
+                        and settled.output == ""
+                        and settled.terminal is not None
+                        and settled.terminal.identity_key == external_terminal.identity_key
+                    ):
+                        stamp = _stamp_subagent_result_item_soon(
+                            conversation_id, settled.work_id, "completed", None
+                        )
+                        if stamp is not None and not await asyncio.shield(stamp):
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": "subagent_delivery_not_confirmed",
+                                    "reason": "result_not_persisted",
+                                },
+                            )
+                    if delivery_ack.reason == "held":
                         return JSONResponse(
-                            status_code=503,
+                            status_code=200,
                             content={
-                                "error": "subagent_delivery_not_confirmed",
-                                "reason": "result_not_persisted",
+                                "disposition": "held",
+                                "chain_id": delivery_ack.chain_id,
                             },
                         )
-                if delivery_ack.reason == "held":
-                    return JSONResponse(
-                        status_code=200,
-                        content={
-                            "disposition": "held",
-                            "chain_id": delivery_ack.chain_id,
-                        },
+                    if (
+                        delivery_ack.entry is not None
+                        and delivery_ack.reason == _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX
+                        and await _parent_is_nested_subagent(delivery_ack.entry)
+                    ):
+                        # Acknowledge instead of asking the forwarder to poll. The
+                        # entry stays terminal and undelivered; it is handed over
+                        # only if this runner ever creates the parent's inbox.
+                        _drain_after_settlement = True
+                        return Response(status_code=204)
+                    is_known = (
+                        conversation_id in _session_sub_agent_names or recovered_entry is not None
                     )
-                if (
-                    delivery_ack.entry is not None
-                    and delivery_ack.reason == _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX
-                    and await _parent_is_nested_subagent(delivery_ack.entry)
-                ):
-                    # Acknowledge instead of asking the forwarder to poll. The
-                    # entry stays terminal and undelivered; it is handed over
-                    # only if this runner ever creates the parent's inbox.
-                    _maybe_drain_queued_native_turn()
-                    return Response(status_code=204)
-                is_known = (
-                    conversation_id in _session_sub_agent_names or recovered_entry is not None
-                )
-                not_confirmed = _subagent_delivery_not_confirmed_response(
-                    delivery_ack,
-                    is_runner_known_subagent=is_known,
-                )
-                if not_confirmed is not None:
-                    return not_confirmed
-            # Drain any explicit delivery_mode="queue" messages buffered for a native
-            # pane AFTER the preceding turn's result settlement and parent wake finish.
-            _maybe_drain_queued_native_turn()
-            return Response(status_code=204)
+                    not_confirmed = _subagent_delivery_not_confirmed_response(
+                        delivery_ack,
+                        is_runner_known_subagent=is_known,
+                    )
+                    if not_confirmed is not None:
+                        return not_confirmed
+                _drain_after_settlement = True
+                return Response(status_code=204)
+            finally:
+                if _session_delete_epochs.get(conversation_id, 0) == _entry_delete_epoch:
+                    if _settling_external_status:
+                        _remaining = _external_status_settling_counts.get(conversation_id, 0) - 1
+                        if _remaining > 0:
+                            _external_status_settling_counts[conversation_id] = _remaining
+                        else:
+                            _external_status_settling_counts.pop(conversation_id, None)
+                    if _drain_after_settlement:
+                        if not superseded_response and status in ("idle", "completed", "failed"):
+                            _awaiting_native_turn_idle.discard(conversation_id)
+                        # Drain buffered messages only AFTER the preceding turn's
+                        # result settlement and parent wake complete.
+                        _maybe_drain_on_external_status()
 
         if body_type == "stop_session":
             _recovery_blocked_sessions.add(conversation_id)

@@ -29,6 +29,15 @@ export function isTaskBoardSidebarEntry(state: unknown): boolean {
   );
 }
 
+export function taskBoardSidebarState(location: ReturnType<typeof useLocation>) {
+  const existing: Layer[] = location.state?.taskBoardLayers ?? EMPTY_LAYERS;
+  return {
+    ...location.state,
+    taskBoardLayers: [...existing, { kind: "sidebar" as const, id: "app" }],
+    taskBoardTabKey: boardTabEntryKey(location),
+  };
+}
+
 export function useTaskBoardLayers(canonicalSearch?: string) {
   const location = useLocation();
   const navigate = useNavigate();

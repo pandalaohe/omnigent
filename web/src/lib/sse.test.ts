@@ -297,6 +297,41 @@ describe("parseEvent — session.input.sending", () => {
       pendingId: "pending_steer",
     });
   });
+
+  it("carries live pending preview fields when present on session.input.sending", () => {
+    const content = [{ type: "input_text", text: "from phone" }];
+    expect(
+      parseEvent("session.input.sending", {
+        pending_id: "pending_live",
+        since_ms: null,
+        stable_id: "b".repeat(32),
+        content,
+        created_by: "alice@example.com",
+        origin: "loop",
+      }),
+    ).toEqual({
+      type: "session_input_sending",
+      pendingId: "pending_live",
+      sinceMs: null,
+      stableId: "b".repeat(32),
+      content,
+      createdBy: "alice@example.com",
+      origin: "loop",
+    });
+
+    // Malformed preview block fields drop `content` without losing the lifecycle frame.
+    expect(
+      parseEvent("session.input.sending", {
+        pending_id: "pending_bad",
+        since_ms: null,
+        content: [{ type: "input_text", text: 123 }],
+      }),
+    ).toEqual({
+      type: "session_input_sending",
+      pendingId: "pending_bad",
+      sinceMs: null,
+    });
+  });
 });
 
 describe("parseEvent — response.output_text.delta", () => {

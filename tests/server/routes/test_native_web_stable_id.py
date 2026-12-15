@@ -1,5 +1,6 @@
 """A native mirror names the web send it delivered only when the pending-input link is exact."""
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -1837,3 +1838,296 @@ def test_scheduled_timer_wake_and_native_event_carry_runtime_notice_flag(db_uri:
         },
     )
     assert "runtime_notice" not in _build_native_terminal_message_event(conv, peer_event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native", "pi-native"])
+async def test_native_web_message_broadcasts_pending_input_before_echo(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    """Other open clients see an accepted native composer message before forwarding finishes."""
+    import asyncio
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _dispatch_session_event_to_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Native", harness_override=harness)
+    content = [{"type": "input_text", "text": "phone composer message"}]
+    events: list[dict[str, Any]] = []
+    forward_entered = asyncio.Event()
+    release_forward = asyncio.Event()
+
+    async def blocked_forward(*_args: Any, **_kwargs: Any) -> None:
+        forward_entered.set()
+        await release_forward.wait()
+
+    monkeypatch.setattr(session_stream, "publish", lambda _sid, ev: events.append(ev))
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        AsyncMock(return_value=Mock(error=None, policy_notice=None)),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._forward_native_terminal_message",
+        blocked_forward,
+    )
+
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": content, "stable_id": _WEB_ID},
+    )
+    dispatch_task = asyncio.create_task(
+        _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            body,
+            store,
+            cast(Any, Mock()),
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by="alice@example.com",
+            native_terminal_ready=True,
+        )
+    )
+    try:
+        await forward_entered.wait()
+        # Preview is already visible while forwarding is still blocked on runner/terminal work.
+        in_flight_sending = [ev for ev in events if ev.get("type") == "session.input.sending"]
+        assert len(in_flight_sending) == 1
+        parsed = SessionInputSendingEvent.model_validate(in_flight_sending[0])
+        assert parsed.stable_id == _WEB_ID
+        assert parsed.content == content
+        assert parsed.created_by == "alice@example.com"
+    finally:
+        release_forward.set()
+    result = await dispatch_task
+    assert result.pending_id is not None
+    assert parsed.pending_id == result.pending_id
+
+    # Mirroring from the transcript drains the same entry without emitting a second sending frame.
+    await _persist_external_conversation_item(
+        conv.id, conv, _mirror("phone composer message", source_id="mirror-1"), store
+    )
+    consumed_events = [ev for ev in events if ev.get("type") == "session.input.consumed"]
+    assert len(consumed_events) == 1
+    assert consumed_events[0]["data"]["cleared_pending_id"] == result.pending_id
+    assert [ev for ev in events if ev.get("type") == "session.input.sending"] == in_flight_sending
+
+
+@pytest.mark.asyncio
+async def test_native_web_message_rollback_and_runtime_notice_live_broadcast(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-forward failures dismiss live previews; runtime notices stay off chat."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _dispatch_session_event_to_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Native", harness_override="claude-native")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(session_stream, "publish", lambda _sid, ev: events.append(ev))
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        AsyncMock(return_value=Mock(error=None, policy_notice=None)),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_journal.require_current_workflow_run",
+        AsyncMock(side_effect=[None, RuntimeError("stale workflow run"), None, None]),
+    )
+
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "will fail"}],
+            "stable_id": _WEB_ID,
+        },
+    )
+    with pytest.raises(RuntimeError, match="stale workflow run"):
+        await _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            body,
+            store,
+            cast(Any, Mock()),
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by="alice@example.com",
+            native_terminal_ready=True,
+        )
+
+    sending = [ev for ev in events if ev.get("type") == "session.input.sending"]
+    dismissed = [ev for ev in events if ev.get("type") == "session.input.dismissed"]
+    assert len(sending) == 1
+    assert len(dismissed) == 1
+    parsed_dismissed = SessionInputDismissedEvent.model_validate(dismissed[0])
+    assert parsed_dismissed.pending_id == sending[0]["pending_id"]
+    assert pending_inputs.snapshot_for(conv.id) == []
+
+    # Runtime notices do not broadcast a live user-bubble preview.
+    events.clear()
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._forward_native_terminal_message",
+        AsyncMock(return_value=None),
+    )
+    notice_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "_runtime_notice": True,
+            "stable_id": _OTHER_WEB_ID,
+            "content": [{"type": "input_text", "text": "[System: notice]"}],
+        },
+    )
+    notice_result = await _dispatch_session_event_to_runner(
+        conv.id,
+        conv,
+        notice_body,
+        store,
+        cast(Any, Mock()),
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        native_terminal_ready=True,
+    )
+    assert notice_result.pending_id is not None
+    assert [ev for ev in events if ev.get("type") == "session.input.sending"] == []
+    pending_inputs.resolve(conv.id, notice_result.pending_id)
+
+
+@pytest.mark.asyncio
+async def test_native_web_message_eviction_dismisses_live_preview(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Queue eviction of an already-published preview emits session.input.dismissed."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _dispatch_session_event_to_runner
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Native", harness_override="claude-native")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(session_stream, "publish", lambda _sid, ev: events.append(ev))
+    monkeypatch.setattr(pending_inputs, "_MAX_ENTRIES_PER_CONVERSATION", 1)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        AsyncMock(return_value=Mock(error=None, policy_notice=None)),
+    )
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    forward_calls = 0
+
+    async def gated_forward(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal forward_calls
+        forward_calls += 1
+        if forward_calls == 1:
+            first_entered.set()
+            await release_first.wait()
+            raise RuntimeError("first forward failed after eviction")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._forward_native_terminal_message",
+        gated_forward,
+    )
+
+    first_task = asyncio.create_task(
+        _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "evicted on failure"}],
+                    "stable_id": _WEB_ID,
+                },
+            ),
+            store,
+            cast(Any, Mock()),
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            native_terminal_ready=True,
+        )
+    )
+    try:
+        await first_entered.wait()
+        first_sending = [ev for ev in events if ev.get("type") == "session.input.sending"]
+        assert len(first_sending) == 1
+        first_pid = first_sending[0]["pending_id"]
+
+        # Evict the first entry via an external queue write before its forward fails;
+        # rollback still dismisses the preview even though resolve() now returns None.
+        newest_pid = pending_inputs.record(
+            conv.id,
+            [{"type": "input_text", "text": "external eviction trigger"}],
+            stable_id=_OTHER_WEB_ID,
+        )
+        assert pending_inputs.snapshot_for(conv.id) != []
+        assert [ev for ev in events if ev.get("type") == "session.input.dismissed"] == []
+
+        release_first.set()
+        with pytest.raises(RuntimeError, match="first forward failed after eviction"):
+            await first_task
+
+        dismissed_first = [
+            ev
+            for ev in events
+            if ev.get("type") == "session.input.dismissed" and ev.get("pending_id") == first_pid
+        ]
+        assert len(dismissed_first) == 1
+
+        # A second dispatch that overflows the queue immediately dismisses the evicted preview.
+        await _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "displaces queue head"}],
+                    "stable_id": "c" * 32,
+                },
+            ),
+            store,
+            cast(Any, Mock()),
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            native_terminal_ready=True,
+        )
+        # Re-record through dispatch to confirm cap eviction from _dispatch emits dismissed too.
+        third_sending = [ev for ev in events if ev.get("type") == "session.input.sending"][-1]
+        await _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "newest displaces prior"}],
+                    "stable_id": "d" * 32,
+                },
+            ),
+            store,
+            cast(Any, Mock()),
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            native_terminal_ready=True,
+        )
+        dismissed_third = [
+            ev
+            for ev in events
+            if ev.get("type") == "session.input.dismissed"
+            and ev.get("pending_id") == third_sending["pending_id"]
+        ]
+        assert len(dismissed_third) == 1
+        assert newest_pid not in pending_inputs.pending_ids(conv.id)
+    finally:
+        release_first.set()
+        if not first_task.done():
+            first_task.cancel()
+        for pending in pending_inputs.snapshot_for(conv.id):
+            pending_inputs.resolve(conv.id, pending["pending_id"])

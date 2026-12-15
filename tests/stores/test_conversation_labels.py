@@ -750,3 +750,163 @@ def test_label_reads_use_exact_projection(
     finally:
         event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
     assert len(queries) == 1
+
+
+# ── Durable wait labels are session-scoped ─────────────
+
+
+def _wait_labels() -> dict[str, str]:
+    from omnigent.session_wait import WAIT_META_KEY, WAIT_SPEC_KEY, WAIT_STATE_KEY
+
+    return {
+        WAIT_SPEC_KEY: '{"kind":"file","path":"/tmp/ready"}',
+        f"{WAIT_SPEC_KEY}.0": "spec chunk",
+        WAIT_META_KEY: '{"label":"waiting for build"}',
+        WAIT_STATE_KEY: '{"status":"waiting"}',
+    }
+
+
+def test_fork_does_not_inherit_wait_labels(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork is a new session: a wait spec names the source's process/file,
+    so no wait label may be copied onto the clone while the source keeps its."""
+    from omnigent.session_wait import WAIT_LABEL_PREFIX
+
+    source = conversation_store.create_conversation()
+    wait_labels = _wait_labels()
+    conversation_store.set_labels(source.id, wait_labels | {"kept": "yes"})
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    forked = conversation_store.get_conversation(fork.id)
+    assert forked is not None
+    assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in forked.labels)
+    assert forked.labels == {"kept": "yes"}
+    original = conversation_store.get_conversation(source.id)
+    assert original is not None
+    assert {
+        key: value for key, value in original.labels.items() if key.startswith(WAIT_LABEL_PREFIX)
+    } == wait_labels
+
+
+@pytest.mark.parametrize("closer", ["set_labels", "label_updates", "archived_set_labels"])
+def test_closing_a_session_deletes_wait_labels(
+    conversation_store: SqlAlchemyConversationStore, closer: str
+) -> None:
+    """Every close path drops the waits in the same transaction as the close:
+    a closed session must not keep probing for a process or file."""
+    from omnigent.session_wait import WAIT_LABEL_PREFIX
+    from omnigent.stores.conversation_store import CLOSED_LABEL_KEY
+
+    conv = conversation_store.create_conversation()
+    conversation_store.set_labels(conv.id, _wait_labels() | {"kept": "yes"})
+
+    if closer == "set_labels":
+        conversation_store.set_labels(conv.id, {CLOSED_LABEL_KEY: "true"})
+    elif closer == "label_updates":
+        conversation_store.update_conversation_with_changes(
+            conv.id, label_updates={CLOSED_LABEL_KEY: "true"}
+        )
+    else:
+        conversation_store.update_conversation_with_changes(
+            conv.id, archived=True, set_labels={CLOSED_LABEL_KEY: "true"}
+        )
+
+    stored = conversation_store.get_conversation(conv.id)
+    assert stored is not None
+    assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in stored.labels)
+    # The close and the untouched labels land atomically with the deletes.
+    assert stored.labels[CLOSED_LABEL_KEY] == "true"
+    assert stored.labels["kept"] == "yes"
+
+
+def test_conversation_store_abc_wait_methods_require_override() -> None:
+    from omnigent.stores.conversation_store import ConversationStore
+
+    with pytest.raises(NotImplementedError):
+        ConversationStore.arm_wait_labels(
+            object(),  # type: ignore[arg-type]
+            "conv-1",
+            {},
+            expected_cancel_gen=0,
+            expected_archive_rev=0,
+        )
+    with pytest.raises(NotImplementedError):
+        ConversationStore.mutate_wait_state_fenced(
+            object(),  # type: ignore[arg-type]
+            "conv-1",
+            expected_spec_id="wait-1",
+            expected_cancel_gen=0,
+            expected_archive_rev=0,
+            expected_state_raw=None,
+            new_state_raw="{}",
+        )
+
+
+def test_wait_store_mutations_use_conv_engine_locking_flag(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Wait writes target the conv DB and must follow ``_supports_for_update``."""
+    from omnigent.session_wait import (
+        WAIT_META_KEY,
+        WAIT_SPEC_KEY,
+        WAIT_STATE_KEY,
+        ManualWaitSpec,
+        WaitState,
+        encode_wait_spec_labels,
+        encode_wait_state,
+    )
+
+    conv = conversation_store.create_conversation()
+    spec = ManualWaitSpec(
+        id="w-lock", session_id=conv.id, summary="lock flag check", deadline_at=100
+    )
+    upserts = encode_wait_spec_labels(spec) | {WAIT_META_KEY: '{"id":"w-lock"}'}
+    conv_flag = conversation_store._supports_for_update
+    assert conv_flag is (conversation_store._conv_engine.dialect.name != "sqlite")
+    orig_meta_flag = conversation_store._meta_supports_for_update
+    # Invert _meta_supports_for_update relative to _supports_for_update: wait writes
+    # target the conversation engine and must obey _supports_for_update, not meta.
+    conversation_store._meta_supports_for_update = not conv_flag
+    conv_selects: list[str] = []
+
+    def capture(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: object,
+    ) -> None:
+        normalized = statement.replace("`", "").replace('"', "").upper()
+        if "SELECT" in normalized and "FROM CONVERSATIONS " in normalized:
+            conv_selects.append(normalized)
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        armed = conversation_store.arm_wait_labels(
+            conv.id,
+            upserts,
+            expected_cancel_gen=conv.cancel_generation,
+            expected_archive_rev=conv.archive_revision,
+        )
+        assert armed is True
+        raw_state = encode_wait_state(WaitState(id="w-lock", status="waiting"))
+        res = conversation_store.mutate_wait_state_fenced(
+            conv.id,
+            expected_spec_id="w-lock",
+            expected_cancel_gen=conv.cancel_generation,
+            expected_archive_rev=conv.archive_revision,
+            expected_settled_pos=conv.next_position,
+            expected_state_raw=None,
+            new_state_raw=raw_state,
+        )
+        assert res == "ok"
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+        conversation_store._meta_supports_for_update = orig_meta_flag
+    assert len(conv_selects) == 2
+    assert all(("FOR UPDATE" in stmt) is conv_flag for stmt in conv_selects)
+    assert conversation_store.get_conversation(conv.id).labels.get(WAIT_SPEC_KEY) is not None
+    assert conversation_store.get_conversation(conv.id).labels.get(WAIT_STATE_KEY) == raw_state

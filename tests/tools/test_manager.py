@@ -122,12 +122,14 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # opt-in via tools.agents or the top-level ``spawn: true``.
         "sys_session_get_history",
         "sys_session_list",
+        "sys_session_search",
         "sys_session_get_info",
         # Owner/admin startup-observation readback: registered unconditionally
         # with the read-only session tools, so every test spec carries it.
         "sys_session_get_startup_observation_v1",
         "sys_session_rename",
         "sys_session_handover",
+        "sys_session_wait",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
@@ -271,6 +273,7 @@ def _non_lifecycle_schemas(
     "tool_name",
     [
         "sys_session_rename",
+        "sys_session_wait",
         "sys_session_message",
         "sys_timer_set",
         "sys_timer_cancel",
@@ -699,6 +702,7 @@ def test_session_reads_registered_but_writes_gated_without_opt_in() -> None:
     names = {s["function"]["name"] for s in mgr.get_tool_schemas()}
     assert "sys_session_get_history" in names
     assert "sys_session_list" in names
+    assert "sys_session_search" in names
     # get_info is a read like peek/list — always available so any agent
     # can inspect a session it can access. If absent, the registration
     # in _register_sub_agent_tools regressed and the orchestrator can't

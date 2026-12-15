@@ -11,7 +11,6 @@ export function quotaSourceRejectionLabel(account: UsageAccountView): string | n
   return [
     t("quotaSourceRejected"),
     time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading"),
-    rejection.reason,
   ]
     .filter(Boolean)
     .join(" · ");

@@ -39,7 +39,7 @@ def upgrade() -> None:
         op.create_index(_INDEX, _TABLE, ["attempt_after", "workspace_id", "run_id"])
 
 
-def downgrade() -> None:
+def _check_pending_notices() -> None:
     if op.get_context().as_sql:
         raise RuntimeError("Use an online downgrade to check for pending scheduled run notices.")
     connection = op.get_bind()
@@ -48,6 +48,32 @@ def downgrade() -> None:
     notices = sa.table(_TABLE, sa.column("run_id"))
     if connection.execute(sa.select(notices.c.run_id).limit(1)).first() is not None:
         raise RuntimeError("Scheduled run notices are pending; retain the queue until it drains.")
+
+
+def preflight_deeper_downgrade() -> None:
+    """Check this revision's and inherited refusals before any later revision drops schema."""
+    from omnigent.db.migrations.versions import a96c20261212_join_batch70_heads as previous_head
+
+    previous_head.downgrade()
+    context = op.get_context()
+    if context.script is None or not {"destination_rev", "starting_heads"} <= context.opts.keys():
+        return
+    steps = {
+        step.revision
+        for step in context.script.iterate_revisions(
+            context.opts["starting_heads"],
+            context.opts["destination_rev"],
+            select_for_downgrade=True,
+        )
+    }
+    if revision in steps:
+        _check_pending_notices()
+
+
+def downgrade() -> None:
+    _check_pending_notices()
+    if not sa.inspect(op.get_bind()).has_table(_TABLE):
+        return
 
     from omnigent.db.migrations.versions import a96c20261212_join_batch70_heads as previous_head
 

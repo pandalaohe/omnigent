@@ -147,6 +147,8 @@ export interface ScheduledTask {
    * one. Absent counts as shareable.
    */
   shareable?: boolean;
+  /** Advisory messages returned after saving an automation. */
+  warnings?: string[];
 }
 
 /** One run of a scheduled task, camelCased from `_run_to_response`. */
@@ -363,6 +365,7 @@ interface ScheduledTaskWire {
   owner_display_name?: string | null;
   // Absent on servers that predate it.
   shareable?: boolean;
+  warnings?: string[];
 }
 
 /** Wire shape of a run row (snake_case), matching `_run_to_response`. */
@@ -466,6 +469,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     viewerRole: wire.viewer_role ?? "owner",
     ownerDisplayName: wire.owner_display_name ?? null,
     shareable: wire.shareable ?? true,
+    ...(wire.warnings?.length ? { warnings: wire.warnings } : {}),
   };
 }
 

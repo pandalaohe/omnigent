@@ -8,6 +8,7 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -39,7 +40,7 @@ from omnigent.server.session_archive import (
     MARKER_FILENAME,
     ColdArchive,
     ColdArchiveVerificationError,
-    month_cutoff_epoch,
+    day_cutoff_epoch,
     normalize_root_id,
 )
 from omnigent.server.session_archive_tables import (
@@ -67,7 +68,7 @@ def env(
     archive_dir = tmp_path / "cold-archive"
     archive_dir.mkdir()
     config: dict[str, object] = {
-        "session_retention_months": 2,
+        "session_retention_days": 60,
         "session_archive_dir": str(archive_dir),
     }
     monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
@@ -144,6 +145,73 @@ def _make_tree(
     return root.id, child.id
 
 
+# ── Idle auto-archive provenance survives a restore as a fresh window ─────────
+
+
+async def test_restore_of_an_idle_archived_root_restarts_its_idle_clock(
+    env: SimpleNamespace,
+) -> None:
+    """A restore is an unarchive: no auto-archive provenance, fresh idle clock.
+
+    The packed rows carry the root's last activity, which for an idle-archived
+    tree is already past the idle window. Restoring it unchanged would hand the
+    next sweep a row it archives again immediately.
+    """
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Idle archived",
+        activity_ts=_utc(2026, 9, 20, 10, 0),
+        archived_ts=_utc(2026, 9, 21, 10, 0),
+    )
+    env.store.set_labels(
+        root,
+        {
+            "omnigent.archive_reason": "idle_auto_archive",
+            "omnigent.archived_by": "auto_archive",
+        },
+    )
+
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 0))
+    assert summary.trees_deleted == 1 and summary.errors == 0
+
+    restored = env.archive.restore_tree(0, root)
+
+    assert normalize_root_id(root) in restored.inserted
+    conversation = env.store.get_conversation(root)
+    assert conversation is not None
+    assert conversation.archived is False
+    assert "omnigent.archive_reason" not in conversation.labels
+    assert "omnigent.archived_by" not in conversation.labels
+    assert conversation.updated_at > _utc(2026, 9, 20, 10, 0)
+    # The child keeps its packed clock: only the restored root gets the window.
+    child_conversation = env.store.get_conversation(child)
+    assert child_conversation is not None
+    assert child_conversation.updated_at == _utc(2026, 9, 20, 10, 0)
+
+
+async def test_restore_of_a_manually_archived_root_also_restarts_its_clock(
+    env: SimpleNamespace,
+) -> None:
+    """Any restore is an unarchive: no packed timestamp can pre-age it."""
+    env.archive.initialize()
+    root, _child = _make_tree(
+        env,
+        title="Manually archived",
+        activity_ts=_utc(2026, 9, 20, 10, 0),
+        archived_ts=_utc(2026, 9, 21, 10, 0),
+    )
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 0))
+    assert summary.trees_deleted == 1 and summary.errors == 0
+
+    env.archive.restore_tree(0, root)
+
+    conversation = env.store.get_conversation(root)
+    assert conversation is not None
+    assert conversation.archived is False
+    assert conversation.updated_at > _utc(2026, 9, 20, 10, 0)
+
+
 # ── Scenario 17: Ownership registry all-tables guard ──────────────────────────
 
 
@@ -173,11 +241,11 @@ def test_registry_guard_catches_unregistered_table(monkeypatch: pytest.MonkeyPat
 # ── Scenarios 1, 2, 3: Cutoff arithmetic, boundary, late archive, pacing ───
 
 
-def test_month_cutoff_arithmetic() -> None:
-    assert month_cutoff_epoch(2, now=_utc(2026, 12, 7, 15, 30)) == _utc(2026, 10, 1)
-    assert month_cutoff_epoch(2, now=_utc(2026, 12, 1, 0, 0)) == _utc(2026, 10, 1)
-    assert month_cutoff_epoch(2, now=_utc(2027, 1, 15, 8, 0)) == _utc(2026, 11, 1)
-    assert month_cutoff_epoch(2, now=_utc(2027, 2, 1, 0, 0)) == _utc(2026, 12, 1)
+def test_day_cutoff_arithmetic() -> None:
+    assert day_cutoff_epoch(60, now=_utc(2026, 12, 7, 15, 30)) == _utc(2026, 10, 8, 15, 30)
+    assert day_cutoff_epoch(60, now=_utc(2026, 12, 1, 0, 0)) == _utc(2026, 10, 2, 0, 0)
+    assert day_cutoff_epoch(60, now=_utc(2027, 1, 15, 8, 0)) == _utc(2026, 11, 16, 8, 0)
+    assert day_cutoff_epoch(0, now=_utc(2027, 2, 1, 0, 0)) == _utc(2027, 2, 1, 0, 0)
 
 
 async def test_happy_path_order_and_single_pause_per_tree(
@@ -233,14 +301,14 @@ async def test_boundary_and_late_archive(env: SimpleNamespace) -> None:
     leaves, _ = _make_tree(
         env,
         title="Boundary leaves",
-        activity_ts=_utc(2026, 9, 30, 23, 59, 59),
-        archived_ts=_utc(2026, 9, 30, 23, 59, 59),
+        activity_ts=_utc(2026, 10, 1, 23, 59, 59),
+        archived_ts=_utc(2026, 10, 1, 23, 59, 59),
     )
     stays, _ = _make_tree(
         env,
         title="Boundary stays",
-        activity_ts=_utc(2026, 10, 1, 0, 0, 0),
-        archived_ts=_utc(2026, 9, 30, 23, 59, 59),
+        activity_ts=_utc(2026, 10, 2, 0, 0, 0),
+        archived_ts=_utc(2026, 10, 1, 23, 59, 59),
     )
     late, _ = _make_tree(
         env,
@@ -255,15 +323,15 @@ async def test_boundary_and_late_archive(env: SimpleNamespace) -> None:
     assert env.store.get_conversation(stays) is not None
     assert env.store.get_conversation(late) is not None
 
-    # On 2027-01-01, cutoff is 2026-11-01: late (archived Nov 20) still stays.
-    jan = await env.job.sweep_once(now=_utc(2027, 1, 1, 0, 0, 0))
+    # On 2026-12-03, cutoff is 2026-10-04: late (archived Nov 20) still stays.
+    dec3 = await env.job.sweep_once(now=_utc(2026, 12, 3, 0, 0, 0))
     assert env.store.get_conversation(stays) is None
     assert env.store.get_conversation(late) is not None
-    assert jan.trees_deleted == 1
+    assert dec3.trees_deleted == 1
 
-    # On 2027-02-01, cutoff is 2026-12-01: late finally leaves.
-    feb = await env.job.sweep_once(now=_utc(2027, 2, 1, 0, 0, 0))
-    assert feb.trees_deleted == 1
+    # On 2027-01-20, cutoff is 2026-11-21: late finally leaves.
+    jan20 = await env.job.sweep_once(now=_utc(2027, 1, 20, 0, 0, 0))
+    assert jan20.trees_deleted == 1
     assert env.store.get_conversation(late) is None
 
 
@@ -832,10 +900,10 @@ async def test_workspace_isolation_and_mounted_routes_drill(
     assert normalize_root_id(t1_root) in restore_resp.json()["inserted"]
     assert env.store.get_conversation(t1_root) is not None
 
-    # Update retention months via PUT /v1/session-archive (override 0 disables)
-    put_resp = await client.put("/v1/session-archive", json={"retention_months": 0})
+    # Update retention days via PUT /v1/session-archive (override 0 disables)
+    put_resp = await client.put("/v1/session-archive", json={"retention_days": 0})
     assert put_resp.status_code == 200
-    assert put_resp.json()["retention_months"] == 0
+    assert put_resp.json()["retention_days"] == 0
     assert put_resp.json()["state"] == "off"
 
 
@@ -1463,16 +1531,18 @@ async def test_restore_racing_blob_cleanup_preserves_restored_attachment(
     rows = env.archive.extract_tree_rows(0, root, [child, root])
     record = env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
     norm_child = normalize_root_id(child)
+    _, _, snapshots = env.archive.load_pack_digests_and_snapshots(record)
     guard = RetentionDeleteGuard(
         root_id=root,
         expected_subtree_ids=frozenset({norm_child}),
         remaining_member_ids=(child, root),
         expected_fences=dict(record.member_fences),
         expected_archived_at=_utc(2026, 9, 11),
-        cutoff=month_cutoff_epoch(2, now=_utc(2026, 12, 7)),
+        cutoff=day_cutoff_epoch(60, now=_utc(2026, 12, 7)),
         expected_owned_digest=record.member_owned_digests[norm_child],
         packed_row_hashes=record.packed_row_hashes,
         io_lock_factory=env.archive.io_lock,
+        member_index_snapshot=snapshots[norm_child],
     )
     # Guarded delete removes child AND its SqlFile row atomically inside one DB transaction.
     assert await env.store.delete_conversation(child, retention_guard=guard)
@@ -1695,3 +1765,309 @@ async def test_guarded_retention_preserves_scheduled_task_retained_sandbox_marke
         assert pref is not None and pref.value == task_id
         host_row = conn.execute(select(SqlHost).where(SqlHost.host_id == host_id)).first()
         assert host_row is not None
+
+
+async def test_cold_transition_and_restore_sync_search_index_atomically(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db.db_models import SqlSessionSearchIndex
+
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Quarterly budget audit",
+        activity_ts=_utc(2026, 9, 10, 12, 0),
+        archived_ts=_utc(2026, 9, 11, 12, 0),
+    )
+
+    # Simulate partial tree deletion stopped mid-tree after child succeeded.
+    orig_delete = env.app.state.delete_session_authorized
+    call_count = 0
+
+    async def fail_on_root(session_id: str, **kwargs: object) -> object:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("mid-tree interruption")
+        return await orig_delete(session_id, **kwargs)
+
+    env.job._delete_session = fail_on_root
+    first = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 0))
+    assert first.errors == 1
+    assert env.store.get_conversation(child) is None
+    assert env.store.get_conversation(root) is not None
+
+    norm_root = normalize_root_id(root)
+    norm_child = normalize_root_id(child)
+    with env.engine.connect() as conn:
+        child_idx = conn.execute(
+            select(SqlSessionSearchIndex).where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == child,
+            )
+        ).first()
+        root_idx = conn.execute(
+            select(SqlSessionSearchIndex).where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == root,
+            )
+        ).first()
+        assert child_idx is not None
+        assert child_idx.storage_tier == 2
+        assert child_idx.archive_month == "2026-09"
+        assert normalize_root_id(child_idx.root_id) == norm_root
+        assert normalize_root_id(child_idx.session_id) == norm_child
+        assert root_idx is not None and root_idx.storage_tier == 1
+
+    # Resume deletes the remaining root and flips its search index row to cold too.
+    env.job._delete_session = orig_delete
+    resumed = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 5))
+    assert resumed.errors == 0 and resumed.trees_deleted == 1
+    assert env.store.get_conversation(root) is None
+    with env.engine.connect() as conn:
+        root_idx = conn.execute(
+            select(SqlSessionSearchIndex).where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == root,
+            )
+        ).first()
+        assert root_idx is not None and root_idx.storage_tier == 2
+        assert normalize_root_id(root_idx.root_id) == norm_root
+
+    # Force partial restore (only child inserted), verifying archived_at restores.
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversation).values(
+                workspace_id=0,
+                id=root,
+                root_conversation_id=root,
+                title="Live root collision",
+                archived_at=None,
+                created_at=_utc(2026, 12, 7),
+                updated_at=_utc(2026, 12, 7),
+            )
+        )
+    restored = env.archive.restore_tree(0, root)
+    assert restored.inserted == [norm_child]
+    assert restored.skipped_live == [norm_root]
+    child_live = env.store.get_conversation(child)
+    assert child_live is not None
+    assert child_live.archived_at == _utc(2026, 9, 11, 12, 0)
+    with env.engine.connect() as conn:
+        child_idx = conn.execute(
+            select(SqlSessionSearchIndex).where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == child,
+            )
+        ).first()
+        root_idx = conn.execute(
+            select(SqlSessionSearchIndex).where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == root,
+            )
+        ).first()
+        assert child_idx is not None and child_idx.storage_tier == 1
+        assert child_idx.archive_month is None and child_idx.packed_at is None
+        assert child_idx.archived_at == _utc(2026, 9, 11, 12, 0)
+        # Pre-existing root was skipped on restore, so its cold index row remains.
+        assert root_idx is not None and root_idx.storage_tier == 2
+
+    # Manual delete without retention_guard removes live session's search index row.
+    assert await env.store.delete_conversation(child) is True
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.workspace_id == 0,
+                    SqlSessionSearchIndex.session_id == child,
+                )
+            ).first()
+            is None
+        )
+
+
+async def test_reconcile_index_endpoint_ready_vs_blocked(
+    env: SimpleNamespace, client: httpx.AsyncClient
+) -> None:
+    from omnigent.db.db_models import SqlSessionSearchIndex
+
+    # Blocked when folder marker is missing -> refuse 409 and remove zero cold rows.
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlSessionSearchIndex).values(
+                workspace_id=0,
+                session_id="a" * 32,
+                root_id="a" * 32,
+                title="Orphan cold session",
+                created_at=_utc(2026, 8, 1),
+                updated_at=_utc(2026, 8, 2),
+                archived_at=_utc(2026, 8, 3),
+                storage_tier=2,
+                archive_month="2026-08",
+                packed_at=_utc(2026, 11, 1),
+                digest_text="orphan digest",
+                title_tokens="orphan cold session",
+                meta_tokens="",
+                body_tokens="orphan digest",
+                digest_version=1,
+            )
+        )
+    blocked_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert blocked_resp.status_code == 409
+    assert blocked_resp.json()["status"] == "blocked"
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == "a" * 32)
+            ).first()
+            is not None
+        )
+
+    # When initialized (folder_ready=True), reconcile removes orphan cold rows.
+    env.archive.initialize()
+    ok_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["status"] == "ok"
+    assert ok_resp.json()["retired_count"] == 1
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == "a" * 32)
+            ).first()
+            is None
+        )
+
+
+async def test_manual_delete_atomic_single_snapshot_and_reconcile_generation(
+    env: SimpleNamespace, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED regressions for Findings 3, 6, 7."""
+    from omnigent.db.db_models import SqlSessionSearchIndex
+    from omnigent.server.session_archive_tables import RetentionDeleteGuard, RetentionGuardError
+
+    env.archive.initialize()
+
+    # Finding 6: Manual delete removes colocated search index row atomically inside delete_ap.
+    c_manual = env.store.create_conversation(title="Atomic manual delete")
+    env.store.search_index.upsert_metadata(0, c_manual.id)
+    from contextlib import suppress
+
+    with (
+        suppress(RuntimeError),
+        patch(
+            "omnigent.stores.conversation_store.sqlalchemy_store.SqlAlchemyConversationStore._delete_session_journals",
+            side_effect=RuntimeError("simulated post-ap step"),
+        ),
+    ):
+        await env.store.delete_conversation(c_manual.id)
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.session_id == c_manual.id
+                )
+            ).first()
+            is None
+        )
+
+    # Finding 3: Guarded deletion requiring snapshot fails closed when snapshot is omitted.
+    root, child = _make_tree(
+        env,
+        title="Guard snapshot req",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    rows = env.archive.extract_tree_rows(0, root, [child, root])
+    record = env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
+    norm_child = normalize_root_id(child)
+    bad_guard = RetentionDeleteGuard(
+        root_id=root,
+        expected_subtree_ids=frozenset({norm_child}),
+        remaining_member_ids=(child, root),
+        expected_fences=dict(record.member_fences),
+        expected_archived_at=_utc(2026, 9, 11),
+        cutoff=day_cutoff_epoch(60, now=_utc(2026, 12, 7)),
+        expected_owned_digest=record.member_owned_digests[norm_child],
+        packed_row_hashes=record.packed_row_hashes,
+        io_lock_factory=env.archive.io_lock,
+        member_index_snapshot=None,
+    )
+    with pytest.raises(RetentionGuardError):
+        await env.store.delete_conversation(child, retention_guard=bad_guard)
+
+    # Finding 7a: Per-member reconcile retires member missing its pack even if root stays.
+    norm_root = normalize_root_id(root)
+    with env.engine.begin() as conn:
+        conn.execute(
+            update(SqlSessionSearchIndex)
+            .where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == norm_root,
+            )
+            .values(
+                storage_tier=2,
+                archive_month="2026-09",
+                packed_at=_utc(2026, 12, 7),
+                digest_version=1,
+            )
+        )
+        conn.execute(
+            insert(SqlSessionSearchIndex).values(
+                workspace_id=0,
+                session_id="b" * 32,
+                root_id=norm_root,
+                title="Orphan member sharing root_id",
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 11),
+                archived_at=_utc(2026, 9, 11),
+                storage_tier=2,
+                archive_month="2026-09",
+                packed_at=_utc(2026, 12, 7),
+                digest_text="orphan member",
+                title_tokens="orphan member",
+                meta_tokens="",
+                body_tokens="orphan member",
+                digest_version=1,
+            )
+        )
+    ok_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["retired_count"] == 1
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == norm_root)
+            ).first()
+            is not None
+        )
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == "b" * 32)
+            ).first()
+            is None
+        )
+
+    # Finding 7b: Corrupt manifest line AND unreadable manifest fail closed & keep cold rows.
+    manifest_path = env.archive_dir / "w0" / "2026-09" / "manifest.jsonl"
+    assert manifest_path.exists()
+    orig_manifest = manifest_path.read_bytes()
+    manifest_path.write_bytes(b"{corrupt-manifest-line\n")
+    corrupt_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert corrupt_resp.status_code == 409
+    assert corrupt_resp.json()["reason"] == "manifest_read_error"
+    manifest_path.write_bytes(orig_manifest)
+
+    monkeypatch.setattr(
+        "omnigent.server.session_archive._open_nofollow",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EACCES, "unreadable manifest")),
+    )
+    fail_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert fail_resp.status_code == 409
+    assert fail_resp.json()["status"] == "blocked"
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == norm_root)
+            ).first()
+            is not None
+        )

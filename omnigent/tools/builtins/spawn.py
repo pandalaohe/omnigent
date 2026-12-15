@@ -469,12 +469,16 @@ def _build_sys_session_send_schema(
                                             "xhigh",
                                             "max",
                                             "ultra",
+                                            "persistent",
                                         ],
                                         "description": (
                                             "Optional reasoning level for the "
                                             "resolved sub-agent harness. Applies "
                                             "only when this send CREATES the "
-                                            "session; unsupported harness/value "
+                                            "session; 'persistent' is allowed "
+                                            "only for codex-native sessions on "
+                                            "models whose Codex catalog lists "
+                                            "it; unsupported harness/value "
                                             "combinations are rejected. Omitted = "
                                             "the harness or model default."
                                         ),
@@ -1373,10 +1377,13 @@ class SysSessionCreateTool(Tool):
                                 "xhigh",
                                 "max",
                                 "ultra",
+                                "persistent",
                             ],
                             "description": (
                                 "Optional reasoning level for the child "
-                                "session, e.g. 'high'. Not valid with "
+                                "session, e.g. 'high'. 'persistent' is allowed "
+                                "only for codex-native sessions on models "
+                                "whose Codex catalog lists it. Not valid with "
                                 "'config_path', and only for harnesses "
                                 "with effort plumbing; omit to use the "
                                 "agent's default."
@@ -2464,3 +2471,94 @@ def _parse_session_args(
                 {"error": f"{tool_name} missing required field: {field_name}"},
             )
     return args
+
+
+class SysSessionSearchTool(Tool):
+    """
+    Search sessions across active, archived, and cold-stored summaries.
+
+    Runner-dispatched over ``GET /v1/sessions/search``; skips runner-online
+    RPCs and caps formatted JSON output at 30,000 UTF-8 bytes.
+    """
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_session_search"``."""
+        return "sys_session_search"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return "Search hot/cold sessions (default scope='index', tier='all'); cite title and url."
+
+    def get_schema(self) -> dict[str, Any]:
+        """Return the OpenAI-format tool schema for ``sys_session_search``."""
+        return {
+            "type": "function",
+            "function": {
+                "name": SysSessionSearchTool.name(),
+                "description": SysSessionSearchTool.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500,
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["index", "title", "hot_content"],
+                        },
+                        "tier": {
+                            "type": "string",
+                            "enum": ["all", "hot", "cold"],
+                        },
+                        "include_archived": {
+                            "type": "boolean",
+                        },
+                        "visibility": {
+                            "type": "string",
+                            "enum": ["mine", "shared", "all"],
+                        },
+                        "project": {
+                            "type": "string",
+                        },
+                        "agent_name": {
+                            "type": "string",
+                        },
+                        "host_id": {
+                            "type": "string",
+                        },
+                        "after": {
+                            "type": "string",
+                        },
+                        "before": {
+                            "type": "string",
+                        },
+                        "sort": {
+                            "type": "string",
+                            "enum": ["relevance", "recent"],
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                        },
+                        "cursor": {
+                            "type": "string",
+                            "maxLength": 40000,
+                        },
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def invoke(self, arguments: str, ctx: ToolContext) -> str:
+        """Fail closed: cross-session search runs through the authenticated runner/REST path."""
+        del arguments, ctx
+        return json.dumps(
+            {"error": "sys_session_search requires an authenticated session/REST context"}
+        )

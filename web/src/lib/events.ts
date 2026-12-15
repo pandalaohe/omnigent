@@ -15,6 +15,7 @@ import type { JournalEntry } from "./sessionJournal";
 // Python class name lowercased (e.g. ResponseCreated → "response_created").
 
 import type { RoutingDecisionExtras } from "./routingDecision";
+import type { MessageContentBlock } from "./blocks";
 import type { CodexPermissionObservation } from "./codexApprovalMode";
 import type { ProviderUsageLimitsSnapshot } from "./providerUsageLimits";
 import type {
@@ -244,6 +245,7 @@ export interface ElicitationRequest {
   askUserQuestion?: Record<string, unknown> | null;
   /** Producer-supplied extra (workflow questions only): the ID of the plan step the question is about. */
   journalStep?: string;
+  journalEntryId?: string;
   /**
    * Producer-supplied extra (claude-native only): the FULL
    * ``ExitPlanMode`` tool_input, untruncated — present when the
@@ -1228,6 +1230,10 @@ export type StreamEvent =
       canDismiss?: boolean;
       /** The client's id for the input, for a sender whose POST has not returned yet. */
       stableId?: string;
+      /** Pending user message payload so other live clients can show it on server intake. */
+      content?: MessageContentBlock[];
+      createdBy?: string;
+      origin?: string;
     }
   | { type: "session_input_dismissed"; pendingId: string }
   | SessionInterruptedEvent

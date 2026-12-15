@@ -22,12 +22,14 @@ from typing import Any
 
 from omnigent.entities.session_journal import (
     JOURNAL_KINDS,
+    MESSAGE_ID_MAX_CHARS,
     NOTE_BODY_MAX_BYTES,
     PLAN_DESCRIPTION_MAX_CHARS,
     PLAN_MAX_STEPS,
     PLAN_NAME_MAX_CHARS,
     STEP_ID_MAX_CHARS,
     STEP_STATUSES,
+    USER_ACTIONS,
 )
 from omnigent.entities.workflow import WORKFLOW_DESCRIPTION_MAX_CHARS, WORKFLOW_NAME_MAX_CHARS
 from omnigent.entities.workflow_questions import OPTIONS_MAX, OPTIONS_MIN, QUESTIONS_MAX
@@ -141,7 +143,9 @@ class SysJournalWritePlanTool(Tool):
             "keeps its status, so finished work stays finished; give a step a new ID only "
             "when its work changes. When the plan starts a run of one of the user's saved "
             "workflows, pass its ID as workflow_id, so the workflow's page lists the run; "
-            "leave it out when you replan. Returns the plan's version."
+            "leave it out when you replan. Pass clear=true alone when all remaining items are "
+            "cancelled to clear the current plan while keeping earlier revisions in the journal. "
+            "Returns the plan's version."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -180,8 +184,15 @@ class SysJournalWritePlanTool(Tool):
                         "plan stores it."
                     ),
                 },
+                "clear": {
+                    "type": "boolean",
+                    "description": (
+                        "Set to true alone (without name, steps, workflow_id or description) "
+                        "when all remaining items are cancelled to clear the current plan."
+                    ),
+                },
             },
-            ["name", "steps"],
+            [],
         )
 
 
@@ -244,8 +255,16 @@ class SysJournalWriteStatusTool(Tool):
             "Cite approval requirements; reuse existing authorization and reversible defaults. "
             "Pending CI, jobs and workers stay started while you monitor "
             "or recover them; they do not need human input just because they are slow. To ask, "
-            "call sys_workflow_request_input instead, which writes it for you; 'failed' when its "
-            "own work failed. text says why in a few words, and is required except for "
+            "call sys_workflow_request_input instead, which writes it for you; when you write "
+            "needs_input yourself, set user_action: manual_receipt when the user must confirm "
+            "an external action is done, or reply_only when an ordinary chat reply completes "
+            "the wait. Put the whole instruction in text; set message_id to a persisted chat "
+            "instruction's ID when you know it. 'failed' when its "
+            "own work failed. 'queued' when its prerequisites are done but it waits its turn — "
+            "a free slot, a time window, another session, or the user later; text names what it "
+            "waits for. Re-check queued steps on each wake and write their next status. A gate "
+            "the user cannot act on yet is queued, not needs_input; an unattended run never "
+            "queues on the user. text says why in a few words, and is required except for "
             "started. Writing started on a done step reopens it. Every status needs "
             "every step this one depends on to be done first; otherwise the write fails "
             "with step_not_ready, naming them. A user stopping you isn't a failure: leave "
@@ -270,8 +289,40 @@ class SysJournalWriteStatusTool(Tool):
                 "text": {
                     "type": "string",
                     "description": (
-                        "Why, e.g. 'p95 430 ms', 'Waiting for CI to finish' or "
+                        "Why, e.g. 'p95 430 ms', 'Waiting for CI to finish', "
+                        "'Waiting for a child session slot' or "
                         "'AGENTS.md requires owner approval before deploy'."
+                    ),
+                },
+                "user_action": {
+                    "type": "string",
+                    "enum": list(USER_ACTIONS),
+                    "description": (
+                        "Only on needs_input: manual_receipt when the user must confirm an "
+                        "external action is done, reply_only when an ordinary chat reply "
+                        "completes the wait. Leave it out for a form asked with "
+                        "sys_workflow_request_input."
+                    ),
+                },
+                "message_id": {
+                    "type": "string",
+                    "maxLength": MESSAGE_ID_MAX_CHARS,
+                    "description": (
+                        "Only with user_action: the persisted chat instruction's ID, so the "
+                        "wait links to it. Omit it when you don't know the ID; text then "
+                        "carries the whole instruction."
+                    ),
+                },
+                "recheck_of": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": (
+                        "When recording a recheck of a wait the user reported: that wait's "
+                        "entry ID, the current needs_input status for this step. Run one "
+                        "scoped read-only check first and write its result as started, done, "
+                        "queued or failed. For insufficient evidence write a fresh needs_input "
+                        "with this same recheck_of. Only the current wait of this session, "
+                        "run and step can be rechecked."
                     ),
                 },
             },
@@ -341,8 +392,9 @@ class SysWorkflowRequestInputTool(Tool):
             "the ready tasks that don't depend on the answer. It marks the task needs_input "
             "with your first question, puts the questions in the user's Inbox with your "
             "options as buttons (they can also write their own answer), and returns the "
-            "answers. Then write the task's next status: started to resume it, done for an "
-            "approval given, failed for one refused. If they haven't answered within a few "
+            "answers and recheck_of. If that wait is still current, check once and write "
+            "the next status with that recheck_of before continuing. A dismissal grants "
+            "nothing. If they haven't answered within a few "
             "minutes it returns still_open: finish the work that doesn't depend on the answer, "
             "then end your turn; their answer arrives later as a message. Ask everything you "
             "need in one call. "

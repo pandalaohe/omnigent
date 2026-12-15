@@ -308,6 +308,7 @@ import {
   subscribeIdentity,
 } from "@/lib/identity";
 import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
+import { coldSessionRoute } from "@/lib/sessionArchiveApi";
 import { isAdminViewEnabled, setAdminViewEnabled } from "@/lib/adminView";
 import { UsageTelemetrySetting } from "./settings/UsageTelemetrySetting";
 import { archiveDateRangeBounds } from "@/lib/archiveDateRange";
@@ -4289,6 +4290,10 @@ function readArchivedViewPreferences(): ArchivedViewPreferences {
     return {
       ...DEFAULT_ARCHIVED_VIEW,
       ...stored,
+      searchQuery: typeof stored.searchQuery === "string" ? stored.searchQuery : "",
+      project: typeof stored.project === "string" ? stored.project : undefined,
+      hostId: typeof stored.hostId === "string" ? stored.hostId : undefined,
+      agentName: typeof stored.agentName === "string" ? stored.agentName : undefined,
       searchScope: stored.searchScope === "content" ? "content" : "title",
       dateField,
       dateRange,
@@ -4431,7 +4436,7 @@ function ArchivedProjectsPane() {
   };
   return (
     <div
-      className="h-full overflow-y-auto pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]"
+      className="h-full overflow-y-auto max-md:overflow-x-hidden max-md:overscroll-x-none pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]"
       data-testid="archived-projects-pane"
     >
       <ArchiveTabs active="projects" />
@@ -5433,6 +5438,16 @@ function ArchivedRow({
             <span className="truncate text-sm font-medium" title={label}>
               {label}
             </span>
+            {conversation.storage_tier === "cold" && (
+              <span className="shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                Cold
+              </span>
+            )}
+            {conversation.storage_tier === "cold" && conversation.archive_month && (
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                {conversation.archive_month}
+              </span>
+            )}
             {projectName && (
               <span className="max-w-28 shrink-0 truncate rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                 {projectName}
@@ -5472,119 +5487,137 @@ function ArchivedRow({
           </div>
         </div>
       </button>
-      {!selectionMode && (
-        <div className="flex shrink-0 items-center gap-1 max-md:mr-14 max-md:ml-auto">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="max-md:size-11"
-                aria-label={locked ? "Unlock session" : "Lock session"}
-                data-settings-row-action={locked ? "unlock" : "lock"}
-                data-testid="archive-lock-toggle"
-                disabled={busy}
-                onClick={() => archiveLock.mutate({ id: conversation.id, locked: !locked })}
-              >
-                {locked ? <LockIcon className="size-4" /> : <UnlockIcon className="size-4" />}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>
-              {locked ? "Locked · delete protected" : "Protect from delete"}
-            </TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="max-md:size-11"
-                  aria-label="Delete session"
-                  data-settings-row-action="delete"
-                  data-testid="delete-archived"
-                  disabled={busy || locked}
-                  onClick={() => setDeleteOpen(true)}
-                >
-                  <Trash2Icon className="size-4 text-destructive" />
-                </Button>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>
-              {locked ? "Unlock before deleting" : "Delete permanently"}
-            </TooltipContent>
-          </Tooltip>
-          {archivedProject ? (
-            <div className="flex flex-wrap items-center gap-1">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={restoreBusy}
-                onClick={() =>
-                  void restoreProjectWithNotice(
-                    archivedProject.id,
-                    archivedProject.name,
-                    queryClient,
-                  ).catch((cause) =>
-                    setRestoreError(cause instanceof Error ? cause.message : String(cause)),
-                  )
-                }
-              >
-                Restore project
-              </Button>
-              <PickerShell
-                title="Move and restore session"
-                open={moving}
-                onOpenChange={setMoving}
-                trigger={
-                  <Button type="button" size="sm" variant="outline" disabled={restoreBusy}>
-                    Move and restore…
-                  </Button>
-                }
-              >
-                <SelectionList
-                  mode="single"
-                  items={activeProjects.map((project) => ({ id: project.id, label: project.name }))}
-                  value={null}
-                  onChange={(id) => {
-                    if (id) void moveAndRestore(id);
-                  }}
-                  searchLabel="Search projects"
-                />
-              </PickerShell>
-            </div>
-          ) : (
+      {!selectionMode && conversation.storage_tier === "cold" ? (
+        <div className="flex shrink-0 items-center gap-1 pr-2">
+          <Button asChild type="button" variant="outline" size="sm">
+            <Link
+              to={coldSessionRoute(
+                conversation.archive_month,
+                conversation.root_id ?? conversation.id,
+              )}
+            >
+              Cold detail
+            </Link>
+          </Button>
+        </div>
+      ) : (
+        !selectionMode && (
+          <div className="flex shrink-0 items-center gap-1 max-md:mr-14 max-md:ml-auto">
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  className="dark:bg-secondary dark:hover:bg-secondary/80 max-md:size-11"
-                  aria-label="Unarchive session"
-                  data-settings-row-action="unarchive"
-                  data-testid="unarchive-conversation"
+                  className="max-md:size-11"
+                  aria-label={locked ? "Unlock session" : "Lock session"}
+                  data-settings-row-action={locked ? "unlock" : "lock"}
+                  data-testid="archive-lock-toggle"
                   disabled={busy}
-                  onClick={() => {
-                    const stillOnArchived = locationCheckpoint();
-                    void archive.mutateAsync({ id: conversation.id, archived: false }).then(
-                      () => {
-                        if (stillOnArchived()) navigate(`/c/${conversation.id}`);
-                      },
-                      () => undefined,
-                    );
-                  }}
+                  onClick={() => archiveLock.mutate({ id: conversation.id, locked: !locked })}
                 >
-                  <ArchiveRestoreIcon className="size-4" />
+                  {locked ? <LockIcon className="size-4" /> : <UnlockIcon className="size-4" />}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Unarchive</TooltipContent>
+              <TooltipContent>
+                {locked ? "Locked · delete protected" : "Protect from delete"}
+              </TooltipContent>
             </Tooltip>
-          )}
-        </div>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="max-md:size-11"
+                    aria-label="Delete session"
+                    data-settings-row-action="delete"
+                    data-testid="delete-archived"
+                    disabled={busy || locked}
+                    onClick={() => setDeleteOpen(true)}
+                  >
+                    <Trash2Icon className="size-4 text-destructive" />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>
+                {locked ? "Unlock before deleting" : "Delete permanently"}
+              </TooltipContent>
+            </Tooltip>
+            {archivedProject ? (
+              <div className="flex flex-wrap items-center gap-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={restoreBusy}
+                  onClick={() =>
+                    void restoreProjectWithNotice(
+                      archivedProject.id,
+                      archivedProject.name,
+                      queryClient,
+                    ).catch((cause) =>
+                      setRestoreError(cause instanceof Error ? cause.message : String(cause)),
+                    )
+                  }
+                >
+                  Restore project
+                </Button>
+                <PickerShell
+                  title="Move and restore session"
+                  open={moving}
+                  onOpenChange={setMoving}
+                  trigger={
+                    <Button type="button" size="sm" variant="outline" disabled={restoreBusy}>
+                      Move and restore…
+                    </Button>
+                  }
+                >
+                  <SelectionList
+                    mode="single"
+                    items={activeProjects.map((project) => ({
+                      id: project.id,
+                      label: project.name,
+                    }))}
+                    value={null}
+                    onChange={(id) => {
+                      if (id) void moveAndRestore(id);
+                    }}
+                    searchLabel="Search projects"
+                  />
+                </PickerShell>
+              </div>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="dark:bg-secondary dark:hover:bg-secondary/80 max-md:size-11"
+                    aria-label="Unarchive session"
+                    data-settings-row-action="unarchive"
+                    data-testid="unarchive-conversation"
+                    disabled={busy}
+                    onClick={() => {
+                      const stillOnArchived = locationCheckpoint();
+                      void archive.mutateAsync({ id: conversation.id, archived: false }).then(
+                        () => {
+                          if (stillOnArchived()) navigate(`/c/${conversation.id}`);
+                        },
+                        () => undefined,
+                      );
+                    }}
+                  >
+                    <ArchiveRestoreIcon className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Unarchive</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        )
       )}
       {restoreError && (
         <p role="alert" className="w-full px-2 text-xs text-destructive">

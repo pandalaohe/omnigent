@@ -1,3 +1,5 @@
+import { uiLanguage } from "@/lib/uiLanguage";
+import { statusDuration } from "@/lib/statusFormat";
 import type { BoardTask } from "./taskBoardData";
 import { formatDate, t } from "./taskBoardText";
 
@@ -82,6 +84,7 @@ export const activityHistoryValue = (value: string) =>
 
 /** Elapsed seconds as `Nm`, `Hh Mm` or `Dd Hh`, never below one minute. */
 export const boardDuration = (seconds: number) => {
+  if (uiLanguage === "zh-CN") return statusDuration(Math.max(60, Math.floor(seconds / 60) * 60));
   const hours = Math.floor(seconds / 3600),
     minutes = Math.max(1, Math.round(seconds / 60)),
     rest = Math.round((seconds % 3600) / 60);

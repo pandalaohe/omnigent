@@ -138,6 +138,16 @@ describe("buttonVariants icon geometry", () => {
       "text-muted-foreground",
     );
   });
+
+  it("keeps desktop md:size-8 when a caller overrides mobile size-11", () => {
+    render(
+      <Button size="icon" variant="outline" className="size-11" aria-label="Picker icon">
+        <svg aria-hidden />
+      </Button>,
+    );
+
+    expect(screen.getByRole("button", { name: "Picker icon" })).toHaveClass("size-11", "md:size-8");
+  });
 });
 
 describe("Button radius scale", () => {

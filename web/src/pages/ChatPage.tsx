@@ -176,6 +176,8 @@ import {
   registerStartWorkflow,
   registerStopWork,
   registerTaskAction,
+  registerTaskReceipt,
+  type SendTaskReceipt,
 } from "@/store/sessionTasksActions";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useTrueForAtMost } from "@/hooks/useTrueForAtMost";
@@ -4386,6 +4388,13 @@ function ComposerImpl(
       taskActionRef.current(action, taskName),
     );
   }, [isReadOnly, composerSessionId]);
+  const receiptRef = useRef<SendTaskReceipt>(async () => false);
+  useEffect(() => {
+    if (isReadOnly || composerSessionId === null) return;
+    return registerTaskReceipt(composerSessionId, (message, stableId) =>
+      receiptRef.current(message, stableId),
+    );
+  }, [isReadOnly, composerSessionId]);
   // The Tasks tab's play button asks the agent to pick a stopped plan back up.
   const continuePlanRef = useRef<(planName: string | null) => void>(() => undefined);
   useEffect(() => {
@@ -5884,9 +5893,24 @@ function ComposerImpl(
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
   taskActionRef.current = (action, taskName) => {
-    const reason = blockedReasonFor(`${action === "proceed" ? "continue" : action} the task`);
+    const reason = blockedReasonFor(
+      action === "recheck"
+        ? "recheck the task"
+        : `${action === "proceed" ? "continue" : action} the task`,
+    );
     if (reason) toast.error(reason);
     else sendWorkflowMessage(taskActionMessage(action, taskName));
+  };
+  receiptRef.current = async (message, stableId) => {
+    const reason = blockedReasonFor("continue the plan");
+    if (reason) toast.error(reason);
+    if (reason || !composerSessionId || !boundAgentId || isReadOnly) return false;
+    return useChatStore.getState().send(message, boundAgentId, undefined, {
+      pinnedConversationId: composerSessionId,
+      stableId,
+      external: true,
+      onError: (error) => toast.error(error),
+    });
   };
   continuePlanRef.current = (planName) => {
     const reason = blockedReasonFor("continue the plan");

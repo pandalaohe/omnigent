@@ -1,12 +1,15 @@
-import { useEffect, useReducer, useRef } from "react";
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useReducer } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { BoardLiveness, BoardSession } from "./taskBoardNative";
 import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { useRestartOnStaleCursor } from "@/lib/staleCursor";
 
-export const STOPPED_QUERY_KEY = ["taskBoard", "stoppedSessions"] as const;
+import { hasSeenSince, isConversationUnread } from "@/hooks/useUnseenConversations";
+import { nativeCodingAgentForSubagentWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
+import { isOwnerLevel } from "@/lib/permissionsApi";
+
 const IDLE_HOLD_MS = 120_000;
 const WAKE_WINDOW_SECONDS = 86_400;
 
@@ -68,38 +71,93 @@ export function useSessionHoldClock(rows: BoardSession[], enabled: boolean) {
   return now;
 }
 
-interface StoppedPage {
-  items: BoardSession[];
-  next_cursor?: string | null;
-}
-
-/** The list piggybacks on Overview's existing refresh and relevant session deltas. */
-export function useStoppedSessions(enabled: boolean, overviewReadAt: number) {
+// The owner-scoped list includes children with only a root grant and linked task context.
+export function useStoppedSessions(enabled: boolean) {
   const scope = useBoardReadScope();
-  const client = useQueryClient();
-  const query = useInfiniteQuery({
-    queryKey: [...STOPPED_QUERY_KEY, scope],
+  return useQuery({
+    queryKey: ["taskBoard", "stoppedSessions", scope],
     enabled,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     retry: false,
-    initialPageParam: undefined as string | undefined,
-    queryFn: ({ signal, pageParam }) => {
+    queryFn: async ({ signal }) => {
       const params = new URLSearchParams({ liveness: "stopped", limit: "50" });
-      if (pageParam) params.set("cursor", pageParam);
-      return readBoardJson<StoppedPage>(`/v1/me/sessions?${params}`, signal);
+      const cursors = new Set<string>();
+      const items: BoardSession[] = [];
+      for (;;) {
+        // eslint-disable-next-line no-await-in-loop
+        const page = await readBoardJson<{ items: BoardSession[]; next_cursor?: string | null }>(
+          `/v1/me/sessions?${params}`,
+          signal,
+        );
+        items.push(...page.items);
+        const cursor = page.next_cursor;
+        if (!cursor) return items;
+        if (cursors.has(cursor)) throw new Error("Repeated stopped session cursor");
+        cursors.add(cursor);
+        params.set("cursor", cursor);
+      }
     },
-    getNextPageParam: (page) => page.next_cursor ?? undefined,
   });
-  const latestRead = useRef(overviewReadAt);
-  useEffect(() => {
-    const previous = latestRead.current;
-    latestRead.current = overviewReadAt;
-    if (previous !== 0 && overviewReadAt !== previous) {
-      void client.invalidateQueries({ queryKey: [...STOPPED_QUERY_KEY, scope] });
-    }
-  }, [client, overviewReadAt, scope]);
-  return query;
+}
+
+export function visibleStoppedSession(row: BoardSession, now: number) {
+  return (
+    isStoppedState(sessionActivityState(row, now)) &&
+    !row.labels?.["omnigent.side_chat"] &&
+    !row.labels?.["omnigent.acp.subagent_id"] &&
+    !nativeCodingAgentForSubagentWrapper(row.labels?.[WRAPPER_LABEL_KEY])
+  );
+}
+
+export function splitStoppedSessions(
+  rows: BoardSession[],
+  now: number,
+  viewer = getCurrentUserId(),
+  updates: BoardSession[] = [],
+) {
+  const attention: BoardSession[] = [];
+  const history: BoardSession[] = [];
+  const unique = new Map(rows.map((row) => [row.id, row]));
+  for (const latest of updates) {
+    const previous = unique.get(latest.id);
+    if (previous && (latest.updated_at ?? 0) < (previous.updated_at ?? 0)) continue;
+    if (!previous && !visibleStoppedSession(latest, now)) continue;
+    unique.set(latest.id, {
+      ...previous,
+      ...latest,
+      liveness: sessionActivityState(latest, now) ?? previous?.liveness,
+      linked_task: previous?.linked_task ?? latest.linked_task,
+      last_message_preview: latest.last_message_preview ?? previous?.last_message_preview,
+    });
+  }
+  for (const row of unique.values()) {
+    if (
+      !isOwnerLevel(row.permission_level ?? null) ||
+      (row.owner != null && viewer != null && row.owner !== viewer) ||
+      !visibleStoppedSession(row, now)
+    )
+      continue;
+    const failed = row.liveness === "failed" || row.status === "failed";
+    const at = row.updated_at;
+    // Missing read state is not evidence that a failure was acknowledged.
+    const unhandled =
+      failed &&
+      (at == null ||
+        isConversationUnread(row.id, at, row.status, {
+          lastSeen: row.viewer_last_seen ?? null,
+          unread: row.viewer_unread ?? null,
+        }) ||
+        (!hasSeenSince(row.id, at) && (row.viewer_last_seen == null || row.viewer_last_seen < at)));
+    const reply =
+      row.reply_state === "needs_reply" &&
+      !row.parent_session_id &&
+      row.status === "idle" &&
+      !row.pending_elicitations_count &&
+      !row.pending_approval_ids?.length;
+    (unhandled || reply ? attention : history).push(row);
+  }
+  return { attention, history };
 }
 
 export function useArchivedBoardSessions(enabled: boolean, search: string, host: string) {

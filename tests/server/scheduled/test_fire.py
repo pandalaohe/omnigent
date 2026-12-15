@@ -466,6 +466,9 @@ class FakeConversationStore:
     def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
         return _FakeConversation(id=conversation_id, agent_id="ag_1")
 
+    def list_conversations(self, **_: Any) -> SimpleNamespace:
+        return SimpleNamespace(data=[], has_more=False, last_id=None)
+
 
 class FakePermissionStore:
     def __init__(
@@ -3529,7 +3532,12 @@ class _ExistingConversationStore(FakeConversationStore):
     def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
-    def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
+    def list_conversations(
+        self, *, root_conversation_id: str | None = None, **kwargs: Any
+    ) -> SimpleNamespace:
+        if root_conversation_id is None:
+            # These fixtures have no discoverable leads. Placement tests use the SQL store.
+            return super().list_conversations(**kwargs)
         tree = [
             c for c in self.existing.values() if c.root_conversation_id == root_conversation_id
         ]
@@ -3565,7 +3573,18 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["full_cap", "separate", "shared", "no_lead", "lead_archived"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "full_cap",
+        "separate",
+        "shared",
+        "no_lead",
+        "lead_archived",
+        "lead_rotated",
+        "lead_rotated_before_reload",
+    ],
+)
 async def test_scheduled_run_placement(case, db_uri, monkeypatch):
     projects = SqlAlchemyProjectStore(db_uri)
     project = projects.create(uuid.uuid4().hex, "Ops", None)
@@ -3599,6 +3618,35 @@ async def test_scheduled_run_placement(case, db_uri, monkeypatch):
     real_permissions.ensure_user(RESERVED_USER_LOCAL)
     real_permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
     permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
+    successor = None
+    if case in {"lead_rotated", "lead_rotated_before_reload"}:
+        successor = conversations.create_conversation(
+            project_id=project.id, host_id=host_id, workspace="/opt/work/omnigent/fork/test"
+        )
+        real_permissions.grant(RESERVED_USER_LOCAL, successor.id, LEVEL_OWNER)
+        permissions.grant(RESERVED_USER_LOCAL, successor.id, LEVEL_OWNER)
+
+    if case == "lead_rotated_before_reload":
+        from omnigent.server.scheduled import lead_session
+
+        resolve = lead_session.resolve_lead_session
+
+        def rotate_before_reload(*args, **kwargs):
+            selected = resolve(*args, **kwargs)
+            if selected is not None and selected.id == lead.id:
+                conversations.reassign_live_children(lead.id, successor.id, uuid.uuid4().hex)
+            return selected
+
+        monkeypatch.setattr(lead_session, "resolve_lead_session", rotate_before_reload)
+    elif case == "lead_rotated":
+        insert = conversations.create_conversation
+
+        def rotate_before_inserting(**kwargs):
+            if kwargs["parent_conversation_id"] == lead.id:
+                conversations.reassign_live_children(lead.id, successor.id, uuid.uuid4().hex)
+            return insert(**kwargs)
+
+        monkeypatch.setattr(conversations, "create_conversation", rotate_before_inserting)
     agent_id = generate_agent_id()
     tasks = FakeScheduledTaskStore(
         rows={
@@ -3607,7 +3655,7 @@ async def test_scheduled_run_placement(case, db_uri, monkeypatch):
                 project_id=project.id,
                 host_id=host_id,
                 model_override="saved-model",
-                run_placement="separate" if case == "separate" else "under_lead",
+                run_placement="separate" if case == "separate" else None,
             )
         }
     )
@@ -3630,6 +3678,8 @@ async def test_scheduled_run_placement(case, db_uri, monkeypatch):
         [second] = await _fire_once(deps)
         assert second.parent_conversation_id == lead.id and second.title != run.title
         assert conversations.count_counted_children(lead.id) == 2
+    elif successor is not None:
+        assert run.parent_conversation_id == successor.id and run.id not in top_level_ids
     else:
         assert run.parent_conversation_id is None and run.id in top_level_ids
         expected = {

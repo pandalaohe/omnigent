@@ -1047,6 +1047,7 @@ function RunSessionGroup({
 // Shown before a run's status text, since the words alone don't say how the work went.
 const STATUS_TEXT_LABELS: Record<StepStatus, string> = {
   started: "Started: ",
+  queued: "Queued: ",
   done: "Done: ",
   failed: "Failed: ",
   needs_input: `${WAITING_FOR_YOU}: `,

@@ -1032,3 +1032,755 @@ async def test_sys_session_send_peer_forwards_delivery_mode() -> None:
     assert "delivery" not in seen[0]
     assert seen[1]["delivery"] == "queue"
     assert seen[2]["delivery"] == "steer"
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_idle_child_honors_queued_and_missing_outcomes() -> None:
+    """Child sends honor queued/started outcomes and avoid launching text when unconfirmed."""
+    import asyncio as _asyncio
+
+    from omnigent.runner import subagent_work
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+    mode_response: dict[str, tuple[int, dict[str, Any]]] = {
+        "buffered_default": (
+            202,
+            {"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+        ),
+        "started_default": (
+            202,
+            {"queued": True, "forwarded": True, "delivery_outcome": "started"},
+        ),
+        "missing_outcome": (202, {"queued": True, "forwarded": True}),
+    }
+    current_case = "buffered_default"
+    target_status = "idle"
+    target_parent = _CALLER
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            return httpx.Response(
+                200,
+                json={
+                    **_snapshot(parent=target_parent),
+                    "status": target_status,
+                    "runner_online": True,
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "labels": {}})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{target_parent}":
+            return httpx.Response(
+                200,
+                json={**_snapshot(parent=_CALLER), "status": "running"},
+            )
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{_TARGET}/events":
+            code, payload = mode_response[current_case]
+            return httpx.Response(code, json=payload)
+        return httpx.Response(404)
+
+    spec = AgentSpec(spec_version=1)
+    try:
+        async with _client(handler) as client:
+            current_case = "buffered_default"
+            buffered_default = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "plain follow-up"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            current_case = "started_default"
+            started_default = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "started follow-up"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            current_case = "missing_outcome"
+            default_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "plain unconfirmed"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            queue_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "explicit queue", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            target_status = "running"
+            inflight_queue_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "inflight queue", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            target_parent = "conv_mid_child"
+            descendant_missing = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "descendant unconfirmed"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+    finally:
+        subagent_work.unregister_subagent_work(_TARGET)
+        subagent_work._session_inboxes_ref.pop(_CALLER, None)
+
+    assert buffered_default["status"] == "queued"
+    assert buffered_default["delivery_outcome"] == "queued"
+    assert "queued" in buffered_default["message"].lower()
+    assert "launching" not in buffered_default["message"].lower()
+
+    assert started_default["status"] == "launching"
+    assert started_default["delivery_outcome"] == "started"
+    assert "accepted" in started_default["message"].lower()
+    assert "start a turn" in started_default["message"].lower()
+
+    assert default_missing["delivery_outcome"] == "unconfirmed"
+    assert default_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in default_missing["message"].lower()
+    assert "launching" not in default_missing["message"].lower()
+
+    assert queue_missing["delivery"] == "queue"
+    assert queue_missing["delivery_outcome"] == "unconfirmed"
+    assert queue_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in queue_missing["message"].lower()
+    assert "launching" not in queue_missing["message"].lower()
+
+    assert inflight_queue_missing["delivery"] == "queue"
+    assert inflight_queue_missing["delivery_outcome"] == "unconfirmed"
+    assert inflight_queue_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in inflight_queue_missing["message"].lower()
+
+    assert descendant_missing["delivery_outcome"] == "unconfirmed"
+    assert descendant_missing["status"] == "unconfirmed"
+    assert "unconfirmed" in descendant_missing["message"].lower()
+
+
+@pytest.mark.parametrize("send_mode", ["by_id", "named"])
+@pytest.mark.asyncio
+async def test_send_clears_wedged_launch_when_server_idle_and_honors_live_bounds(
+    send_mode: str,
+) -> None:
+    """Aged-out launching/launch_unconfirmed clears on idle target; fresh/busy still blocks."""
+    import asyncio as _asyncio
+    import time as _time
+
+    from omnigent.runner import subagent_work
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+    subagent_work._session_inboxes_ref[_CALLER] = inbox
+    posted_events: list[dict[str, Any]] = []
+    patched_labels: list[dict[str, Any]] = []
+    server_status: str | None = "idle"
+    server_busy: bool | None = False
+    task_status: str | None = "completed"
+    outcome_payload: dict[str, Any] = {
+        "queued": True,
+        "forwarded": True,
+        "delivery_outcome": "queued",
+    }
+    patch_entered = _asyncio.Event()
+    release_patch = _asyncio.Event()
+    gate_patch = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "agent_id": "ag_caller", "labels": {}})
+        if (
+            request.method == "GET"
+            and request.url.path == f"/v1/sessions/{_CALLER}/child_sessions"
+        ):
+            child_row: dict[str, Any] = {
+                "id": _TARGET,
+                "title": "peer-agent:task",
+                "tool": "peer-agent",
+                "session_name": "task",
+                "labels": {},
+            }
+            if server_busy is not None:
+                child_row["busy"] = server_busy
+            if task_status is not None:
+                child_row["current_task_status"] = task_status
+            return httpx.Response(200, json={"data": [child_row]})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            payload: dict[str, Any] = {
+                **_snapshot(parent=_CALLER),
+                "title": "peer-agent:task",
+                "runner_online": True,
+            }
+            if server_status is not None:
+                payload["status"] = server_status
+            if server_busy is not None:
+                payload["busy"] = server_busy
+            return httpx.Response(200, json=payload)
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if request.method == "PATCH":
+            patched_labels.append(json.loads(request.content).get("labels", {}))
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{_TARGET}/events":
+            posted_events.append(json.loads(request.content))
+            return httpx.Response(202, json=outcome_payload)
+        return httpx.Response(404)
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gate_patch
+        if request.method == "PATCH" and gate_patch:
+            gate_patch = False
+            patched_labels.append(json.loads(request.content).get("labels", {}))
+            patch_entered.set()
+            await release_patch.wait()
+            return httpx.Response(200, json={"ok": True})
+        return handler(request)
+
+    def _tool_args(extra: dict[str, Any]) -> dict[str, Any]:
+        base = (
+            {"session_id": _TARGET}
+            if send_mode == "by_id"
+            else {"agent": "peer-agent", "title": "task"}
+        )
+        return {**base, **extra}
+
+    spec = AgentSpec(spec_version=1, sub_agents=[AgentSpec(spec_version=1, name="peer-agent")])
+    timeout_s = subagent_work.resolve_subagent_launch_timeout_s()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(async_handler), base_url="http://server"
+        ) as client:
+            # 1. Fresh launching within bound stays refused (both normal & steer).
+            fresh = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            fresh_default = await _execute_subagent_tool(
+                _tool_args({"args": "wait while starting"}),
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            fresh_steer = json.loads(
+                await _execute_subagent_tool(
+                    _tool_args({"args": "steer while starting", "delivery": "steer"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert "still starting its turn" in fresh_default
+            assert fresh_steer["error"] == "steer_refused"
+            assert fresh_steer["reason"] == "turn_starting"
+            assert posted_events == []
+
+            # 2a. launch_unconfirmed with Codex pending start receipt + running stays refused.
+            fresh.awaiting_child_start_since = fresh.created_at
+            reaped = subagent_work.reap_stalled_subagent_launches(
+                now=fresh.created_at + timeout_s + 5.0
+            )
+            assert [e.child_session_id for e in reaped] == [_TARGET]
+            assert inbox.get_nowait()["status"] == "launch_unconfirmed"
+            server_status = "running"
+            server_busy = True
+            task_status = "completed"
+            busy_default = await _execute_subagent_tool(
+                _tool_args({"args": "busy unconfirmed"}),
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            busy_steer = json.loads(
+                await _execute_subagent_tool(
+                    _tool_args({"args": "steer busy unconfirmed", "delivery": "steer"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert "still starting its turn" in busy_default
+            assert busy_steer["reason"] == "turn_starting"
+            assert posted_events == []
+
+            # 2b. Missing server status or launching child_task stays blocked conservatively.
+            fresh.awaiting_child_start_since = None
+            server_status = None
+            server_busy = None
+            task_status = None
+            unknown_default = await _execute_subagent_tool(
+                _tool_args({"args": "unknown status"}),
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            assert "still starting its turn" in unknown_default
+            if send_mode == "named":
+                server_busy = False
+                task_status = "launching"
+                launching_task_default = await _execute_subagent_tool(
+                    _tool_args({"args": "task launching"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+                assert "still starting its turn" in launching_task_default
+            assert posted_events == []
+
+            # 2c. Confirmed running aged entry without awaiting_child_start_since promotes.
+            server_status = "running"
+            server_busy = send_mode == "named"
+            task_status = "in_progress" if send_mode == "named" else "completed"
+            promoted_res = json.loads(
+                await _execute_subagent_tool(
+                    _tool_args({"args": "steer promoted running", "delivery": "queue"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert promoted_res["delivery_outcome"] == "queued"
+            promoted_entry = subagent_work.get_subagent_work(_TARGET)
+            assert promoted_entry is not None and promoted_entry.work_id == fresh.work_id
+            assert len(posted_events) == 1
+            posted_events.clear()
+            subagent_work.unregister_subagent_work(_TARGET)
+
+            # 3. Server idle + timed-out launch_unconfirmed clears, retires old ID, preserves
+            # other turn acceptance evidence, and steer -> no_active_turn.
+            wedged = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            wedged.created_at = _time.time() - timeout_s - 5.0
+            wedged_work_id = wedged.work_id
+            wedged.native_acceptance = subagent_work.NativeTurnAcceptance(
+                session_id=_TARGET, thread_id="th1", response_id="codex_old"
+            )
+            newer_acc = subagent_work._AcceptedChildTurn(
+                acceptance=subagent_work.NativeTurnAcceptance(
+                    session_id=_TARGET, thread_id="th1", response_id="codex_new"
+                ),
+                accepted_at=_time.time(),
+            )
+            subagent_work._children_accepted_turns[_TARGET] = newer_acc
+            subagent_work.reap_stalled_subagent_launches()
+            assert inbox.get_nowait()["status"] == "launch_unconfirmed"
+            server_status = "idle"
+            server_busy = False
+            task_status = "completed"
+            patched_labels.clear()
+            stale_steer = json.loads(
+                await _execute_subagent_tool(
+                    _tool_args({"args": "steer wedged idle", "delivery": "steer"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert stale_steer["error"] == "steer_refused"
+            assert stale_steer["reason"] == "no_active_turn"
+            assert subagent_work.get_subagent_work(_TARGET) is None
+            assert any(
+                lbl.get(subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY) == wedged_work_id
+                for lbl in patched_labels
+            )
+            assert subagent_work._children_accepted_turns.get(_TARGET) is newer_acc
+            subagent_work._children_accepted_turns.pop(_TARGET, None)
+
+            # 4. Aged launching + concurrent second send serialize: only one POST / stamp runs.
+            old_work = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            old_work.created_at = _time.time() - timeout_s - 5.0
+            old_work_id = old_work.work_id
+            gate_patch = True
+            first_task = _asyncio.create_task(
+                _execute_subagent_tool(
+                    _tool_args({"args": "recover queued", "delivery": "queue"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            await _asyncio.wait_for(patch_entered.wait(), timeout=2.0)
+            second_task = _asyncio.create_task(
+                _execute_subagent_tool(
+                    _tool_args({"args": "concurrent send", "delivery": "queue"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            await _asyncio.sleep(0)
+            release_patch.set()
+            queued_ok = json.loads(await first_task)
+            concurrent_res = await second_task
+            assert queued_ok["status"] == "queued"
+            assert queued_ok["delivery_outcome"] == "queued"
+            assert "still starting its turn" in concurrent_res
+            assert len(posted_events) == 1
+            assert inbox.empty(), "clearing wedged launch must not emit duplicate failure wakes"
+
+            new_entry = subagent_work.get_subagent_work(_TARGET)
+            assert new_entry is not None
+            assert new_entry.work_id != old_work_id
+
+            # Late edge for old work_id is ignored; new completion delivers once.
+            stale_ack = subagent_work.mark_subagent_work_terminal(
+                _TARGET,
+                status="failed",
+                output="late stale failure",
+                only_if_work_id=old_work_id,
+            )
+            assert stale_ack.delivered_now is False
+            fresh_ack = subagent_work.mark_subagent_work_terminal(
+                _TARGET,
+                status="completed",
+                output="resumed answer",
+                result_key="item_new_1",
+            )
+            assert fresh_ack.delivered_now is True
+            wake = inbox.get_nowait()
+            assert wake["work_id"] == new_entry.work_id
+            assert wake["output"] == "resumed answer"
+            assert inbox.empty()
+
+            # 5. launch_unconfirmed with unconfirmed vs forwarded=false server responses.
+            unconfirmed_work = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            unconfirmed_work.created_at = _time.time() - timeout_s - 5.0
+            subagent_work.reap_stalled_subagent_launches()
+            assert inbox.get_nowait()["status"] == "launch_unconfirmed"
+            outcome_payload = {"queued": True, "forwarded": False}
+            offline_err = await _execute_subagent_tool(
+                _tool_args({"args": "offline runner"}),
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            assert offline_err.startswith("Error: failed to send message to child:")
+            assert subagent_work.get_subagent_work(_TARGET) is None
+
+            outcome_payload = {"queued": True, "forwarded": True}
+            unconfirmed_ok = json.loads(
+                await _execute_subagent_tool(
+                    _tool_args({"args": "recover unconfirmed"}),
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert unconfirmed_ok["status"] == "unconfirmed"
+            assert unconfirmed_ok["delivery_outcome"] == "unconfirmed"
+            # by_id retries once via _post_child_message_recovering when forwarded=False.
+            assert len(posted_events) == (4 if send_mode == "by_id" else 3)
+    finally:
+        release_patch.set()
+        subagent_work._children_accepted_turns.pop(_TARGET, None)
+        subagent_work.unregister_subagent_work(_TARGET)
+        subagent_work._session_inboxes_ref.pop(_CALLER, None)
+
+
+@pytest.mark.asyncio
+async def test_wedged_launch_retirement_recovery_and_post_teardown_safety() -> None:
+    """Keep expired work invisible to recovery until durable update, protect active POST, and
+    classify server pending-start/killed states uniformly."""
+    import asyncio as _asyncio
+    import time as _time
+
+    from omnigent.runner import subagent_work
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+    subagent_work._session_inboxes_ref[_CALLER] = inbox
+    timeout_s = subagent_work.resolve_subagent_launch_timeout_s()
+    spec = AgentSpec(spec_version=1, sub_agents=[AgentSpec(spec_version=1, name="peer-agent")])
+
+    persisted_labels: dict[str, str] = {}
+    target_status: str | None = "idle"
+    patch_mode = "ok"
+    patch_paused = _asyncio.Event()
+    release_patch = _asyncio.Event()
+    post_paused = _asyncio.Event()
+    release_post = _asyncio.Event()
+    gate_post_pause = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal patch_mode, gate_post_pause
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "agent_id": "ag_caller", "labels": {}})
+        if (
+            request.method == "GET"
+            and request.url.path == f"/v1/sessions/{_CALLER}/child_sessions"
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": _TARGET,
+                            "current_task_status": "completed",
+                            "labels": dict(persisted_labels),
+                            "tool": "peer-agent",
+                            "session_name": "task",
+                        }
+                    ],
+                    "has_more": False,
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            payload: dict[str, Any] = {
+                **_snapshot(parent=_CALLER),
+                "title": "peer-agent:task",
+                "labels": dict(persisted_labels),
+                "runner_online": True,
+            }
+            if target_status is not None:
+                payload["status"] = target_status
+            return httpx.Response(200, json=payload)
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}/items":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "item_prev", "role": "assistant", "text": "prev"}]},
+            )
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{_TARGET}":
+            labels = json.loads(request.content).get("labels", {})
+            if patch_mode == "pause_once":
+                patch_mode = "ok"
+                patch_paused.set()
+                await release_patch.wait()
+            elif patch_mode == "commit_then_fail":
+                patch_mode = "ok"
+                for k, v in labels.items():
+                    if v is not None:
+                        persisted_labels[k] = v
+                return httpx.Response(500, json={"error": "committed_before_500"})
+            for k, v in labels.items():
+                if v is None:
+                    persisted_labels.pop(k, None)
+                else:
+                    persisted_labels[k] = v
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{_TARGET}/events":
+            if gate_post_pause:
+                gate_post_pause = False
+                post_paused.set()
+                await release_post.wait()
+                return httpx.Response(500, json={"error": "delayed_post_failure"})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+            )
+        return httpx.Response(404)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://server"
+        ) as client:
+            # 1. Server queued/launching with no local record keeps steer refused & queues.
+            target_status = "queued"
+            queued_send = await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "wait pending server"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            queued_steer = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "steer pending server", "delivery": "steer"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert "still starting its turn" in queued_send
+            assert queued_steer["reason"] == "turn_starting"
+
+            # 2. Terminal 'killed' without 'busy' affirmatively clears expired launch.
+            killed_entry = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            killed_entry.created_at = _time.time() - timeout_s - 5.0
+            target_status = "killed"
+            killed_res = json.loads(
+                await _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "after killed", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            assert killed_res["delivery_outcome"] == "queued"
+            subagent_work.unregister_subagent_work(_TARGET)
+            persisted_labels.clear()
+            target_status = "idle"
+
+            # 3. While PATCH commits/pauses, recovery must not rebuild expired work_id.
+            old_entry = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            old_entry.created_at = _time.time() - timeout_s - 5.0
+            persisted_labels[subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY] = old_entry.work_id
+            patch_mode = "pause_once"
+            send_task = _asyncio.create_task(
+                _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "replace old", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            await _asyncio.wait_for(patch_paused.wait(), timeout=2.0)
+            recovered_wakes: list[Any] = []
+            await subagent_work._recover_subagent_results_from_server(
+                server_client=client,
+                parent_id=_CALLER,
+                schedule_wake=recovered_wakes.append,
+            )
+            assert recovered_wakes == []
+            assert inbox.empty()
+            release_patch.set()
+            assert json.loads(await send_task)["delivery_outcome"] == "queued"
+            subagent_work.unregister_subagent_work(_TARGET)
+            persisted_labels.clear()
+
+            # 4. Ambiguous PATCH failure that committed new work_id retires THAT committed work_id.
+            amb_entry = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            amb_entry.created_at = _time.time() - timeout_s - 5.0
+            amb_old_id = amb_entry.work_id
+            persisted_labels[subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY] = amb_old_id
+            patch_mode = "commit_then_fail"
+            prep_err = await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "ambiguous patch", "delivery": "queue"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            assert "failed to record sub-agent dispatch" in prep_err
+            committed_id = persisted_labels.get(subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY)
+            assert committed_id is not None and committed_id != amb_old_id
+            assert persisted_labels.get(subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY) == (
+                committed_id
+            )
+            subagent_work.unregister_subagent_work(_TARGET)
+            persisted_labels.clear()
+
+            # 5. Outstanding POST protects entry from expiry; old failed teardown never tears down
+            # a newer replacement entry.
+            gate_post_pause = True
+            slow_task = _asyncio.create_task(
+                _execute_subagent_tool(
+                    {"session_id": _TARGET, "args": "slow post", "delivery": "queue"},
+                    server_client=client,
+                    conversation_id=_CALLER,
+                    agent_spec=spec,
+                    session_inbox=inbox,
+                )
+            )
+            await _asyncio.wait_for(post_paused.wait(), timeout=2.0)
+            live_entry = subagent_work.get_subagent_work(_TARGET)
+            assert live_entry is not None
+            live_entry.created_at = _time.time() - timeout_s - 10.0
+            blocked_retry = await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "retry while post active", "delivery": "queue"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+            assert "still starting its turn" in blocked_retry
+
+            # Even if replaced artificially, teardown for old work_id leaves replacement intact.
+            replacement = subagent_work.register_subagent_work(
+                parent_session_id=_CALLER,
+                child_session_id=_TARGET,
+                agent="peer-agent",
+                title="task",
+            )
+            release_post.set()
+            slow_err = await slow_task
+            assert "failed to send message to child" in slow_err
+            cur_after = subagent_work.get_subagent_work(_TARGET)
+            assert cur_after is not None and cur_after.work_id == replacement.work_id
+            assert persisted_labels.get(subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY) != (
+                replacement.work_id
+            )
+    finally:
+        release_patch.set()
+        release_post.set()
+        subagent_work._children_accepted_turns.pop(_TARGET, None)
+        subagent_work.unregister_subagent_work(_TARGET)
+        subagent_work._session_inboxes_ref.pop(_CALLER, None)

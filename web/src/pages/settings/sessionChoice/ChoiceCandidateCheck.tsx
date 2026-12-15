@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { CatalogModelField } from "@/components/CatalogModelField";
 import type { Host } from "@/hooks/useHosts";
+import { formatPoolQuotaRecoveryText } from "@/lib/poolRecoveryText";
 import { CHOICE_SELECT } from "./ChoiceLinkEditor";
 import {
   choiceRequest,
@@ -210,14 +211,26 @@ export function ChoiceCandidateCheck({
           <div className="space-y-2 text-sm">
             <p role="status" className="break-words">
               {data.candidate.model} ·{" "}
-              {data.check.state === "passes_checks"
-                ? "Passes current checks"
-                : data.check.state === "blocked"
-                  ? "Blocked"
-                  : "Unknown"}
-              {data.check.reason
-                ? ` · ${data.check.reason === "paused" ? "Paused (maxRunning is 0)" : data.check.reason}`
-                : ""}
+              {data.check.state === "blocked" &&
+              (data.check.reason === "pool_unavailable" ||
+                data.check.clearsAt != null ||
+                data.check.message != null)
+                ? formatPoolQuotaRecoveryText({
+                    pool: data.check.pool,
+                    clearsAt: data.check.clearsAt,
+                    recoveryAccount: data.check.recoveryAccount,
+                  })
+                : `${
+                    data.check.state === "passes_checks"
+                      ? "Passes current checks"
+                      : data.check.state === "blocked"
+                        ? "Blocked"
+                        : "Unknown"
+                  }${
+                    data.check.reason
+                      ? ` · ${data.check.reason === "paused" ? "Paused (maxRunning is 0)" : data.check.reason}`
+                      : ""
+                  }`}
             </p>
             <p className="text-muted-foreground">
               {data.policyActive

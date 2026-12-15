@@ -426,6 +426,17 @@ def test_child_cap_changes_use_operational_tiers(cap: object) -> None:
     assert decision("full", "sys_child_cap", args).action == Verdict.ALLOW
 
 
+def _wait(**overrides: object) -> dict[str, object]:
+    args: dict[str, object] = {
+        "action": "set",
+        "kind": "manual",
+        "deadline_minutes": 30,
+        "summary": "Wait for the review",
+    }
+    args.update(overrides)
+    return args
+
+
 def test_checkin_read_and_writes_use_distinct_tiers() -> None:
     assert plan_visible_tool_names(("sys_child_checkin",)) == ("sys_child_checkin",)
     for tier in PERMISSION_TIERS:
@@ -441,6 +452,99 @@ def test_checkin_read_and_writes_use_distinct_tiers() -> None:
         assert decision("accept-edits", "sys_child_checkin", args).action == Verdict.ASK
         assert decision("auto", "sys_child_checkin", args).action == Verdict.ALLOW
         assert decision("full", "sys_child_checkin", args).action == Verdict.ALLOW
+
+
+def test_wait_actions_use_standard_tiers() -> None:
+    assert decision("plan", "sys_session_wait", {"action": "read"}).action == Verdict.ALLOW
+    for tier in PERMISSION_TIERS:
+        assert decision(tier, "sys_session_wait", {"action": "read"}).action == Verdict.ALLOW
+    for args in ({"action": "clear"}, _wait()):
+        assert decision("plan", "sys_session_wait", args).action == Verdict.DENY
+        assert decision("ask", "sys_session_wait", args).action == Verdict.ASK
+        assert decision("accept-edits", "sys_session_wait", args).action == Verdict.ASK
+        assert decision("auto", "sys_session_wait", args).action == Verdict.ALLOW
+        assert decision("full", "sys_session_wait", args).action == Verdict.ALLOW
+
+
+def test_wait_process_and_file_bind_targets_and_ask_on_key_material() -> None:
+    benign = _wait(
+        kind="process",
+        pid=4321,
+        exit_file="/tmp/demo/build.exit",
+    )
+    intent = adapt_tool_call("sys_session_wait", benign, posix_host())
+    assert intent.kind == ToolKind.OTHER
+    assert intent.read_check_paths == (ResolvedPath("/tmp/demo/build.exit", "new-file"),)
+    assert decision("auto", "sys_session_wait", benign).action == Verdict.ALLOW
+    assert decision("plan", "sys_session_wait", benign).action == Verdict.DENY
+    assert decision("auto", "sys_session_wait", _wait(kind="process", pid=1)).action == (
+        Verdict.ALLOW
+    )
+    for severe in ("/opt/home/.ssh/id_rsa", "/opt/work/project/.env"):
+        assert (
+            decision(
+                "auto", "sys_session_wait", _wait(kind="process", pid=777, exit_file=severe)
+            ).action
+            == Verdict.ASK
+        ), severe
+
+    normal = _wait(kind="file", path="reports/final.md")
+    assert decision("auto", "sys_session_wait", normal).action == Verdict.ALLOW
+    for severe in (
+        "/opt/home/.ssh/id_rsa",
+        "/opt/work/project/.env",
+        "/opt/work/project/auth.json",
+    ):
+        assert decision("auto", "sys_session_wait", _wait(kind="file", path=severe)).action == (
+            Verdict.ASK
+        ), severe
+
+
+def test_wait_commands_use_existing_exec_classification() -> None:
+    for argv in (["ps", "-p", "123"], ["git", "status"]):
+        assert decision("auto", "sys_session_wait", _wait(kind="command", argv=argv)).action == (
+            Verdict.ALLOW
+        )
+    assert (
+        decision(
+            "auto",
+            "sys_session_wait",
+            _wait(kind="command", argv=["custom-status-cli", "check", "42"]),
+        ).action
+        == Verdict.ALLOW
+    )
+    # Auto's fixed relaxed rule set leaves ordinary deletes and force pushes alone.
+    for argv in (["rm", "-rf", "/tmp/demo/dir"], ["git", "push", "--force"]):
+        assert decision("auto", "sys_session_wait", _wait(kind="command", argv=argv)).action == (
+            Verdict.ALLOW
+        ), argv
+    for argv in (["rm", "-rf", "/"], ["mkfs.ext4", "/dev/sdb1"]):
+        assert decision("auto", "sys_session_wait", _wait(kind="command", argv=argv)).action == (
+            Verdict.ASK
+        ), argv
+    assert (
+        decision(
+            "plan", "sys_session_wait", _wait(kind="command", argv=["ps", "-p", "123"])
+        ).action
+        == Verdict.DENY
+    )
+
+    bound = adapt_tool_call(
+        "sys_session_wait",
+        _wait(kind="command", argv=["git", "status"], cwd="/opt/work/project"),
+        posix_host(),
+    )
+    assert bound.kind == ToolKind.EXEC
+    assert bound.command == "git status"
+    assert bound.target == ResolvedPath("/opt/work/project", "directory")
+    assert (
+        decision(
+            "auto",
+            "sys_session_wait",
+            _wait(kind="command", argv=["git", "status"], cwd="/not/a/dir"),
+        ).action
+        == Verdict.ALLOW
+    )
 
 
 def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:

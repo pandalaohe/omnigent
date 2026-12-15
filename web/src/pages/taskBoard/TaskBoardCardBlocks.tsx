@@ -164,9 +164,7 @@ export function TaskStateBlock({
     <TaskCardBlock title={t("card.stateTitle")} className="tb-card-state">
       <dl>
         <dt>{t("card.lifecycle")}</dt>
-        <dd>
-          {t(`card.lifecycle.${lifecycle}`)} <small>{t("card.lifecycleRule")}</small>
-        </dd>
+        <dd>{t(`card.lifecycle.${lifecycle}`)}</dd>
         <dt>{t("card.activity")}</dt>
         <dd>
           {live > 0

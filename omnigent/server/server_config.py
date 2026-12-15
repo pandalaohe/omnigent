@@ -909,55 +909,57 @@ def attachment_upload_request_limit() -> int | None:
 ATTACHMENT_ARCHIVE_CLEANUP_MIN_BYTES_DEFAULT = 10 * 1024**2
 
 
-# Hard upper bound for admin-configured session retention months (10 years).
-MAX_SESSION_RETENTION_MONTHS = 120
+# Hard upper bound for admin-configured session retention days (10 years).
+MAX_SESSION_RETENTION_DAYS = 3650
 
 
-def session_retention_months_config_default() -> int:
-    """Whole UTC months kept in the live DB from ``config.yaml``; zero disables it.
+def session_retention_days_config_default() -> int:
+    """Rolling days kept in the live DB from ``config.yaml``; zero disables it.
 
-    Logs a warning when the retired ``session_retention_days`` key is present
-    and treats that key as off.
+    When ``session_retention_days`` is absent and legacy ``session_retention_months``
+    is present, logs a warning and treats retention as off (0) rather than silently
+    altering a live site's cutoff semantics.
     """
     config = load_server_config()
-    if "session_retention_days" in config:
-        logger.warning(
-            "server config key session_retention_days has been removed and is treated as off; "
-            "use session_retention_months with session_archive_dir instead"
-        )
-    if "session_retention_months" not in config:
+    if "session_retention_days" not in config:
+        if "session_retention_months" in config:
+            logger.warning(
+                "server config key session_retention_months has been replaced by "
+                "session_retention_days and is treated as off (0); configure "
+                "session_retention_days with session_archive_dir instead"
+            )
         return 0
-    raw = config["session_retention_months"]
+    raw = config["session_retention_days"]
     if raw is None:
         return 0
     if isinstance(raw, bool) or not isinstance(raw, int):
         logger.warning(
-            "server config session_retention_months=%r is not an integer — treating as off (0)",
+            "server config session_retention_days=%r is not an integer — treating as off (0)",
             raw,
         )
         return 0
     if raw < 0:
         logger.warning(
-            "server config session_retention_months=%d is negative — treating as off (0)",
+            "server config session_retention_days=%d is negative — treating as off (0)",
             raw,
         )
         return 0
     return raw
 
 
-def session_retention_months() -> int:
-    """Effective whole UTC months kept in the live DB besides the current month.
+def session_retention_days() -> int:
+    """Effective rolling days kept in the live DB before cold archival.
 
-    Checks the persistent admin override (``<data_dir>/session_retention_months``)
-    first, falling back to ``session_retention_months`` in ``config.yaml``.
+    Checks the persistent admin override (``<data_dir>/session_retention_days``)
+    first, falling back to ``session_retention_days`` in ``config.yaml``.
     Zero disables the sweep.
     """
-    from omnigent.server.sharing_settings import read_session_retention_months_override
+    from omnigent.server.sharing_settings import read_session_retention_days_override
 
-    override = read_session_retention_months_override()
+    override = read_session_retention_days_override()
     if override is not None:
         return override
-    return session_retention_months_config_default()
+    return session_retention_days_config_default()
 
 
 def session_archive_dir() -> Path | None:
@@ -987,6 +989,82 @@ def session_retention_dry_run() -> bool:
         return False
     raw = config["session_retention_dry_run"]
     return raw if isinstance(raw, bool) else True
+
+
+# Hard upper bound for an admin-configured idle auto-archive window (10 years).
+MAX_SESSION_AUTO_ARCHIVE_DAYS = 3650
+
+
+def _auto_archive_days_key(key: str) -> int:
+    """Read one idle auto-archive window from ``config.yaml``; ``0`` disables it.
+
+    A malformed or negative value reads as off so a typo can never start
+    archiving sessions with an unexpected window.
+    """
+    config = load_server_config()
+    raw = config.get(key)
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        logger.warning("server config %s=%r is not an integer — treating as off (0)", key, raw)
+        return 0
+    if raw < 0:
+        logger.warning("server config %s=%d is negative — treating as off (0)", key, raw)
+        return 0
+    return min(raw, MAX_SESSION_AUTO_ARCHIVE_DAYS)
+
+
+def session_auto_archive_days_config_default() -> int:
+    """Top-level idle days from ``config.yaml`` before auto-archive; ``0`` disables it."""
+    return _auto_archive_days_key("session_auto_archive_days")
+
+
+def session_auto_archive_child_days_config_default() -> int:
+    """Child-session idle days from ``config.yaml``; ``0`` disables that tier."""
+    return _auto_archive_days_key("session_auto_archive_child_days")
+
+
+def session_auto_archive_days() -> int:
+    """Effective top-level idle days before auto-archive (admin override, then config).
+
+    Re-read on every sweep, so the Admin page's override or a config edit lands
+    without a server restart. ``0`` disables the top-level tier.
+    """
+    from omnigent.server.sharing_settings import read_session_auto_archive_days_override
+
+    override = read_session_auto_archive_days_override()
+    if override is not None:
+        return override
+    return session_auto_archive_days_config_default()
+
+
+def session_auto_archive_child_days() -> int:
+    """Effective child idle days before auto-archive (admin override, then config)."""
+    from omnigent.server.sharing_settings import read_session_auto_archive_child_days_override
+
+    override = read_session_auto_archive_child_days_override()
+    if override is not None:
+        return override
+    return session_auto_archive_child_days_config_default()
+
+
+def session_auto_archive_dry_run() -> bool:
+    """Whether the idle auto-archive sweep only reports what it would archive.
+
+    Config only (``session_auto_archive_dry_run``), never web-editable: a
+    malformed value reads as ``True`` so a typo can never start archiving.
+    """
+    config = load_server_config()
+    if "session_auto_archive_dry_run" not in config:
+        return False
+    raw = config["session_auto_archive_dry_run"]
+    if not isinstance(raw, bool):
+        logger.warning(
+            "server config session_auto_archive_dry_run=%r is not a boolean — treating as on",
+            raw,
+        )
+        return True
+    return raw
 
 
 def attachment_archive_cleanup_days() -> int:

@@ -134,9 +134,8 @@ class ScheduledTask:
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
         timer is scheduled and fired differently.
-    :param run_placement: ``"separate"`` (default) opens each run as its own
-        session; ``"under_lead"`` opens each run under the project's lead
-        session when eligible.
+    :param run_placement: ``"separate"`` opens independent sessions.
+        ``"under_lead"`` and ``None`` (the default) use the project's lead when eligible.
     """
 
     id: str
@@ -161,7 +160,7 @@ class ScheduledTask:
     overlap_mode: str = "allow"
     session_mode: str = "new"
     kind: str = "automation"
-    run_placement: str = "separate"
+    run_placement: str | None = None
     session_id: str | None = None
     source_session_id: str | None = None
     workflow_id: str | None = None
@@ -182,6 +181,22 @@ class ScheduledTask:
     def continues_session(self) -> bool:
         """Whether the next firing sends its prompt into an existing session."""
         return self.session_mode == "continue" and self.session_id is not None
+
+    @property
+    def prefers_project_lead(self) -> bool:
+        """Whether the task's current settings allow using the project's lead."""
+        return self.run_placement in (None, "under_lead") and self.lead_placement_conflict is None
+
+    @property
+    def lead_placement_conflict(self) -> str | None:
+        return run_placement_ineligible_field(
+            project_id=self.project_id,
+            session_mode=self.session_mode,
+            execution_target=self.execution_target,
+            kind=self.kind,
+            source_session_id=self.source_session_id,
+            agent_id=self.agent_id,
+        )
 
 
 def run_placement_ineligible_field(

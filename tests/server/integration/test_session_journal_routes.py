@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlSessionJournalEntry
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.workflow_questions import workflow_answer_input_id, workflow_elicitation_id
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -760,6 +761,10 @@ async def test_the_agents_tools_write_and_read_through_the_runner(
     assert early["error"].startswith("step_not_ready: ship waits on nightly, not done yet")
     await run(
         "sys_journal_write_status",
+        {"status": "queued", "step": "nightly", "text": "Waiting for child slot"},
+    )
+    await run(
+        "sys_journal_write_status",
         {"status": "needs_input", "step": "nightly", "text": "CI is down: retry later?"},
     )
 
@@ -770,14 +775,15 @@ async def test_the_agents_tools_write_and_read_through_the_runner(
         "status [nightly] ▶ started",
         "note [nightly]: Retry the flaky e2e first\n    then bump the image",
         'plan v2 "Green nightly, then ship" (agent): added ship',
+        "status [nightly] ⏳ queued: Waiting for child slot",
         "status [nightly] ✋ needs_input: CI is down: retry later?",
     ]
     assert lines[0].startswith("#0 ") and read["page"] == {"has_more": False, "next_cursor": None}
 
     newest = await run("sys_journal_read", {"limit": 2})
-    assert [line.split(" ", 1)[0] for line in newest["entries"]] == ["#3", "#4"]
+    assert [line.split(" ", 1)[0] for line in newest["entries"]] == ["#4", "#5"]
     older = await run("sys_journal_read", {"limit": 2, "cursor": newest["page"]["next_cursor"]})
-    assert [line.split(" ", 1)[0] for line in older["entries"]] == ["#1", "#2"]
+    assert [line.split(" ", 1)[0] for line in older["entries"]] == ["#2", "#3"]
     mismatched = await run(
         "sys_journal_read", {"kind": "note", "cursor": newest["page"]["next_cursor"]}
     )
@@ -1042,6 +1048,7 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     # The task waits for the user, its status the question.
     entry = published[-1]["entry"]
     assert entry["step"] == "deploy"
+    assert params["journal_entry_id"] == entry["id"]
     plan = session_journal_store.SessionJournalStore(db_uri).current_plan(session_id)
     assert plan is not None
     assert entry["content"] == {
@@ -1056,6 +1063,7 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
         await asyncio.sleep(0.01)
     assert await asking == {
         "answered": True,
+        "recheck_of": entry["id"],
         "answers": [{"question": "Approve the deploy to prod?", "answer": "Approve"}],
     }
 
@@ -1105,6 +1113,17 @@ async def test_a_human_turn_after_a_continued_automation_restores_interactive_at
         f"{journal}/input-requests", json=question, headers=_runner(session_id)
     )
     assert refused.status_code == 409 and "unattended_input_not_allowed" in refused.text
+    # Queued is allowed in unattended automation runs (for a slot, time or session hold).
+    queued_ok = await client.post(
+        journal,
+        json=_write(
+            "status", {"status": "queued", "text": "Waiting for worker slot"}, "queued-ok"
+        ),
+        headers=_runner(session_id),
+    )
+    assert queued_ok.status_code == 200, queued_ok.text
+    assert queued_ok.json()["content"]["status"] == "queued"
+    assert queued_ok.json()["content"]["text"] == "Waiting for worker slot"
 
     workers = []
     for ancestry in (
@@ -1273,6 +1292,91 @@ async def test_a_retried_workflow_question_reuses_its_status_and_question(
     assert refused.status_code == 403, refused.text
 
 
+async def test_a_manual_wait_and_its_recheck_round_trip(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id = _session(db_uri)
+    url = f"/v1/sessions/{session_id}/journal"
+    plan = await client.post(
+        url, json=_write("plan", _ONE_TASK_PLAN, "plan"), headers=_runner(session_id)
+    )
+    assert plan.status_code == 200, plan.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+    instruction = NewConversationItem(
+        type="message",
+        response_id="preview-response",
+        data=MessageData(
+            role="assistant",
+            agent="agent",
+            content=[{"type": "text", "text": "Check the preview"}],
+        ),
+    )
+    [foreign] = conversations.append(_session(db_uri), [instruction])
+    invalid = await client.post(
+        url,
+        json=_write(
+            "status",
+            {
+                "status": "needs_input",
+                "text": "Check the preview",
+                "user_action": "manual_receipt",
+                "message_id": foreign.id,
+            },
+            "other",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert invalid.status_code == 400 and "visible message" in invalid.text
+    [message] = conversations.append(session_id, [instruction])
+    wait = await client.post(
+        url,
+        json=_write(
+            "status",
+            {
+                "status": "needs_input",
+                "text": "Release the deploy in VPS",
+                "user_action": "manual_receipt",
+                "message_id": message.id,
+            },
+            "wait",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert wait.status_code == 200, wait.text
+    wait_entry = wait.json()
+    assert wait_entry["content"]["user_action"] == "manual_receipt"
+    assert wait_entry["content"]["message_id"] == message.id
+
+    # A recheck records the result on the current wait and is retry-safe.
+    recheck = _write(
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait_entry["id"]},
+        "recheck",
+        step="deploy",
+    )
+    result = await client.post(url, json=recheck, headers=_runner(session_id))
+    assert result.status_code == 200, result.text
+    assert result.json()["content"]["recheck_of"] == wait_entry["id"]
+    retry = await client.post(url, json=recheck, headers=_runner(session_id))
+    assert retry.status_code == 200 and retry.json() == result.json()
+
+    # A settled wait cannot take a different result.
+    stale = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "started", "recheck_of": wait_entry["id"]},
+            "recheck-again",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert stale.status_code == 400, stale.text
+    assert "no longer current" in stale.text
+
+
 async def test_the_workflow_tools_save_and_load_through_the_real_routes(
     client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -1385,7 +1489,14 @@ async def test_saving_a_workflow_names_the_sessions_plan_after_it(
     )
     runs_url = f"/v1/workflows/{saved['id']}/runs"
     progress = (await client.get(runs_url)).json()["data"][0]["progress"]
-    assert progress == {"total": 2, "started": 1, "done": 1, "needs_input": 0, "failed": 0}
+    assert progress == {
+        "total": 2,
+        "started": 1,
+        "queued": 0,
+        "done": 1,
+        "needs_input": 0,
+        "failed": 0,
+    }
 
     url = f"/v1/sessions/{session_id}/journal"
     plans = (await client.get(url, params={"kind": "plan"})).json()["data"]
@@ -1476,6 +1587,7 @@ async def test_a_workflows_runs_list_the_sessions_that_ran_it(
     assert by_session[first]["progress"] == {
         "total": 2,
         "started": 0,
+        "queued": 0,
         "done": 1,
         "needs_input": 0,
         "failed": 0,
@@ -1591,6 +1703,7 @@ async def test_a_workflows_runs_list_the_sessions_that_ran_it(
     assert original["progress"] == {
         "total": 3,
         "started": 1,
+        "queued": 0,
         "done": 2,
         "needs_input": 0,
         "failed": 0,
@@ -1820,3 +1933,334 @@ async def test_an_automations_runs_list_the_steps_of_their_latest_plans(
     assert runs[1]["plan_id"] == plan_id
     assert runs[1]["steps"] == shown["steps"]
     assert runs[1]["statuses"] == shown["statuses"]
+
+
+async def test_explicit_plan_clear_route_and_markers(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _session(db_uri)
+    url = f"/v1/sessions/{session_id}/journal"
+    plan_body = _write(
+        "plan",
+        {
+            "name": "Nightly batch",
+            "steps": [
+                {"id": "a", "name": "Step A", "depends_on": []},
+                {"id": "b", "name": "Step B", "depends_on": ["a"]},
+            ],
+        },
+        "tool:p1",
+    )
+    assert (await client.post(url, json=plan_body, headers=_runner(session_id))).status_code == 200
+    assert (
+        await client.post(
+            url,
+            json=_write("status", {"status": "done", "text": "ok"}, "tool:s1", step="a"),
+            headers=_runner(session_id),
+        )
+    ).status_code == 200
+
+    # Ordinary empty plan is still rejected.
+    bad_empty = _write("plan", {"name": "Empty", "steps": []}, "tool:empty")
+    assert (await client.post(url, json=bad_empty, headers=_runner(session_id))).status_code == 400
+    bad_mixed = _write("plan", {"clear": True, "name": "Nope"}, "tool:mixed")
+    assert (await client.post(url, json=bad_mixed, headers=_runner(session_id))).status_code == 400
+
+    # Seed pre-clear native todos to prove clear wipes stale ones and allows fresh post-clear ones.
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_session_todos(
+        session_id,
+        [{"content": "Old native todo", "status": "in_progress", "activeForm": "Working"}],
+    )
+
+    cleared = await client.post(
+        url, json=_write("plan", {"clear": True}, "tool:clear"), headers=_runner(session_id)
+    )
+    assert cleared.status_code == 200, cleared.text
+    cleared_json = cleared.json()
+    assert cleared_json["content"]["cleared"] is True
+    assert cleared_json["content"]["steps"] == []
+    assert conversations.get_conversation(session_id).session_todos == []
+
+    # Fresh native todos written after clear persist and survive an idempotent clear retry.
+    conversations.set_session_todos(
+        session_id,
+        [{"content": "Fresh native todo", "status": "pending", "activeForm": "Starting"}],
+    )
+    clear_retry = await client.post(
+        url, json=_write("plan", {"clear": True}, "tool:clear"), headers=_runner(session_id)
+    )
+    assert clear_retry.status_code == 200
+    assert [t["content"] for t in conversations.get_conversation(session_id).session_todos] == [
+        "Fresh native todo"
+    ]
+
+    # Input request against a cleared plan reports no active plan.
+    ask = await client.post(
+        f"{url}/input-requests",
+        json={
+            "step": "a",
+            "idempotency_key": "tool:ask",
+            "questions": [
+                {
+                    "question": "Proceed?",
+                    "header": "Proceed",
+                    "options": [{"label": "Yes"}, {"label": "No"}],
+                }
+            ],
+        },
+        headers=_runner(session_id),
+    )
+    assert ask.status_code == 400 and "the session has no plan" in ask.text
+
+    # Chat transcript recorded a "cleared" plan marker.
+    items = conversations.list_items(session_id, limit=20).data
+    plan_markers = [
+        item.data.resource
+        for item in items
+        if item.type == "resource_event" and item.data.event_type == "session.journal.plan"
+    ]
+    assert plan_markers[-1]["change"] == "cleared"
+    assert plan_markers[-1]["removed"] == ["Step A", "Step B"]
+
+    # Reusing step ID "a" in a later plan does not inherit pre-clear done state.
+    replan = await client.post(
+        url,
+        json=_write(
+            "plan",
+            {
+                "name": "Next round",
+                "steps": [
+                    {"id": "a", "name": "New A", "depends_on": []},
+                    {"id": "b", "name": "New B", "depends_on": ["a"]},
+                ],
+            },
+            "tool:p2",
+        ),
+        headers=_runner(session_id),
+    )
+    assert replan.status_code == 200
+    blocked = await client.post(
+        url,
+        json=_write("status", {"status": "started"}, "tool:s2", step="b"),
+        headers=_runner(session_id),
+    )
+    assert blocked.status_code == 409 and "step_not_ready" in blocked.text
+
+    # Clearing an active plan while an input request is in flight blocks the stale wait atomically.
+    from omnigent.stores.session_journal_store import SessionJournalStore
+
+    orig_append = SessionJournalStore.append
+    raced = False
+
+    def racing_append(self, *args, **kwargs):
+        nonlocal raced
+        if not raced and kwargs.get("require_plan_id"):
+            raced = True
+            orig_append(
+                self, session_id, "plan", {"clear": True}, idempotency_key="tool:race-clear"
+            )
+        return orig_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(SessionJournalStore, "append", racing_append)
+    raced_ask = await client.post(
+        f"{url}/input-requests",
+        json={
+            "step": "a",
+            "idempotency_key": "tool:race-ask",
+            "questions": [
+                {
+                    "question": "Still valid?",
+                    "header": "Valid",
+                    "options": [{"label": "Yes"}, {"label": "No"}],
+                }
+            ],
+        },
+        headers=_runner(session_id),
+    )
+    assert raced is True
+    assert raced_ask.status_code == 400 and "the session has no plan" in raced_ask.text
+
+    # Reverse race: a clear right after status append blocks publishing a stale prompt.
+    replan2 = await client.post(
+        url,
+        json=_write(
+            "plan",
+            {"name": "Third round", "steps": [{"id": "a", "name": "Round 3 A", "depends_on": []}]},
+            "tool:p3",
+        ),
+        headers=_runner(session_id),
+    )
+    assert replan2.status_code == 200
+    post_append_cleared = False
+    published_events: list[dict] = []
+
+    def clear_after_append(self, *args, **kwargs):
+        nonlocal post_append_cleared
+        result = orig_append(self, *args, **kwargs)
+        if not post_append_cleared and kwargs.get("require_plan_id"):
+            post_append_cleared = True
+            orig_append(
+                self, session_id, "plan", {"clear": True}, idempotency_key="tool:post-append-clear"
+            )
+        return result
+
+    from omnigent.runtime import session_stream as runtime_session_stream
+
+    orig_publish = runtime_session_stream.publish
+    monkeypatch.setattr(SessionJournalStore, "append", clear_after_append)
+    monkeypatch.setattr(
+        runtime_session_stream,
+        "publish",
+        lambda sid, ev: (published_events.append(ev), orig_publish(sid, ev))[1],
+    )
+    post_ask = await client.post(
+        f"{url}/input-requests",
+        json={
+            "step": "a",
+            "idempotency_key": "tool:post-race-ask",
+            "questions": [
+                {
+                    "question": "Orphaned?",
+                    "header": "Orphaned",
+                    "options": [{"label": "Yes"}, {"label": "No"}],
+                }
+            ],
+        },
+        headers=_runner(session_id),
+    )
+    assert post_append_cleared is True
+    assert post_ask.status_code == 400 and "the session has no plan" in post_ask.text
+    assert not any(ev.get("type") == "response.elicitation_request" for ev in published_events)
+
+
+async def test_queued_status_contract_and_workflow_run_counts(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    steps = [
+        {"id": "explore", "name": "Explore", "depends_on": []},
+        {"id": "deploy", "name": "Deploy", "depends_on": ["explore"]},
+    ]
+    saved = await client.post(
+        "/v1/workflows",
+        json={"name": "Queued workflow", "description": "Tests queued count.", "steps": steps},
+        headers=_headers(ALICE),
+    )
+    workflow_id = saved.json()["id"]
+    session_id = _session(db_uri, title="Queued run")
+    url = f"/v1/sessions/{session_id}/journal"
+    assert (
+        await client.post(
+            url,
+            json=_write(
+                "plan", {"name": "Queued plan", "steps": steps}, "plan-1", workflow_id=workflow_id
+            ),
+            headers=_runner(session_id),
+        )
+    ).status_code == 200
+
+    # Refused without text.
+    missing_text = await client.post(
+        url,
+        json=_write("status", {"status": "queued"}, "q-no-text", step="explore"),
+        headers=_runner(session_id),
+    )
+    assert missing_text.status_code == 400
+    assert "text is required for a queued status" in missing_text.text
+
+    # Refused with unfinished prerequisite.
+    not_ready = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "queued", "text": "Waiting for slot"},
+            "q-not-ready",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert not_ready.status_code == 409
+    assert "step_not_ready" in not_ready.text and "explore" in not_ready.text
+
+    # Accepted with text once prerequisites are done, writes marker, and counts in workflow runs.
+    queued = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "queued", "text": "Waiting for deploy window"},
+            "q-ok",
+            step="explore",
+        ),
+        headers=_runner(session_id),
+    )
+    assert queued.status_code == 200, queued.text
+    assert queued.json()["content"]["status"] == "queued"
+    assert queued.json()["content"]["text"] == "Waiting for deploy window"
+
+    runs = (await client.get(f"/v1/workflows/{workflow_id}/runs", headers=_headers(ALICE))).json()[
+        "data"
+    ]
+    assert runs[0]["progress"] == {
+        "total": 2,
+        "started": 0,
+        "queued": 1,
+        "done": 0,
+        "needs_input": 0,
+        "failed": 0,
+    }
+
+    items = SqlAlchemyConversationStore(db_uri).list_items(session_id, limit=50).data
+    task_markers = [
+        item.data.resource
+        for item in items
+        if item.type == "resource_event" and item.data.event_type == "session.journal.task"
+    ]
+    assert [(m.get("status"), m.get("text")) for m in task_markers] == [
+        ("queued", "Waiting for deploy window")
+    ]
+
+    # Dependent step stays blocked while its prerequisite is queued, then unlocks on done.
+    still_blocked = await client.post(
+        url,
+        json=_write("status", {"status": "started"}, "s-still-blocked", step="deploy"),
+        headers=_runner(session_id),
+    )
+    assert still_blocked.status_code == 409
+    assert "step_not_ready" in still_blocked.text and "explore" in still_blocked.text
+
+    finished = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "done", "text": "Explore complete"},
+            "done-explore",
+            step="explore",
+        ),
+        headers=_runner(session_id),
+    )
+    assert finished.status_code == 200
+
+    unlocked = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "queued", "text": "Waiting for deploy approval"},
+            "q-deploy",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert unlocked.status_code == 200, unlocked.text
+    assert unlocked.json()["content"]["status"] == "queued"
+
+    runs_after = (
+        await client.get(f"/v1/workflows/{workflow_id}/runs", headers=_headers(ALICE))
+    ).json()["data"]
+    assert runs_after[0]["progress"] == {
+        "total": 2,
+        "started": 0,
+        "queued": 1,
+        "done": 1,
+        "needs_input": 0,
+        "failed": 0,
+    }

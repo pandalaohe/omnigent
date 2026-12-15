@@ -16,14 +16,14 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from omnigent.entities import NewConversationItem, ResourceEventData
-from omnigent.entities.session_journal import JournalEntry
+from omnigent.entities.session_journal import JournalEntry, is_cleared_plan
 from omnigent.runtime import session_stream
 from omnigent.server.schemas import OutputItemDoneEvent
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
-#: ``event_type`` of a task's marker: it started, finished, failed or waits for the user.
+#: ``event_type`` of a task's marker: it started, queued, finished, failed or waits for the user.
 TASK_EVENT_TYPE = "session.journal.task"
 #: ``event_type`` of a plan-change line.
 PLAN_EVENT_TYPE = "session.journal.plan"
@@ -47,7 +47,17 @@ def plan_change(
     steps = list(plan.get("steps") or [])
     name = plan.get("name")
     change: dict[str, Any] = {"name": name, "tasks": len(steps), "added": [], "removed": []}
-    if previous is None:
+    if is_cleared_plan(plan):
+        if previous is None or is_cleared_plan(previous):
+            return None
+        return {
+            "change": "cleared",
+            "name": previous.get("name") or "",
+            "tasks": 0,
+            "added": [],
+            "removed": [step["name"] for step in previous.get("steps") or []],
+        }
+    if previous is None or is_cleared_plan(previous):
         return {**change, "change": "made"}
     before = {step["id"]: step for step in previous.get("steps") or []}
     after = {step["id"]: step for step in steps}
@@ -97,7 +107,7 @@ def todo_transitions(
 async def record_status_marker(
     store: ConversationStore, session_id: str, entry: JournalEntry, plan: JournalEntry | None
 ) -> None:
-    """Mark where a plan task started, finished, failed or began waiting for the user.
+    """Mark where a plan task started, queued, finished, failed or began waiting for the user.
 
     :param entry: The status entry the journal accepted.
     :param plan: The plan it was written against, which names the task.

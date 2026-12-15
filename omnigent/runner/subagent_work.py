@@ -256,6 +256,7 @@ class _SubagentWorkEntry:
     native_acceptance: NativeTurnAcceptance | None = None
     dispatch_generation: int = 0
     disposed_reason: str | None = None
+    post_in_flight: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2124,6 +2125,83 @@ def reap_stalled_subagent_launches(
             mark_terminal(entry.child_session_id, status="launch_unconfirmed", output=None)
         reaped.append(entry)
     return reaped
+
+
+def _clear_matching_accepted_turn(entry: _SubagentWorkEntry) -> None:
+    """Drop retained native acceptance only when it matches *entry*'s own turn identity."""
+    child_id = entry.child_session_id
+    accepted = _children_accepted_turns.get(child_id)
+    if accepted is None:
+        return
+    if (
+        entry.native_acceptance is not None and accepted.acceptance == entry.native_acceptance
+    ) or (
+        entry.native_acceptance is None
+        and entry.awaiting_child_start_since is not None
+        and accepted.accepted_at == entry.awaiting_child_start_since
+    ):
+        _children_accepted_turns.pop(child_id, None)
+
+
+def set_subagent_post_in_flight(child_session_id: str, work_id: str, in_flight: bool) -> None:
+    """Mark whether *work_id*'s initial message POST is currently awaiting a response."""
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is not None and entry.work_id == work_id:
+        entry.post_in_flight = in_flight
+
+
+def retire_expired_unconfirmed_launch(child_session_id: str, *, work_id: str) -> None:
+    """Remove an expired launch entry after server retirement has completed."""
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None or entry.work_id != work_id:
+        return
+    _clear_matching_accepted_turn(entry)
+    unregister_subagent_work(child_session_id, work_id=work_id)
+
+
+def resolve_pending_launch_before_send(
+    child_session_id: str,
+    *,
+    server_in_flight: bool,
+    server_not_in_flight: bool,
+    now: float | None = None,
+) -> tuple[_SubagentWorkEntry | None, str | None]:
+    """Reconcile a pending ``launching``/``launch_unconfirmed`` record before sending.
+
+    Returns ``(blocking_entry, expired_work_id)``. While an expired entry's
+    initial message POST is still active, or server status is missing/pending,
+    it stays blocking. Once the server confirms the child is no longer in flight
+    after :func:`resolve_subagent_launch_timeout_s` (or ``launch_timed_out`` is
+    set), returns ``(None, entry.work_id)`` while keeping the local entry in
+    place until server retirement or replacement completes, preventing concurrent
+    recovery from rebuilding the stale dispatch ID.
+    """
+    entry = get_subagent_work(child_session_id)
+    if entry is None or entry.status not in {"launching", "launch_unconfirmed"}:
+        return entry, None
+    if entry.post_in_flight:
+        return entry, None
+    budget = resolve_subagent_launch_timeout_s()
+    current = time.time() if now is None else now
+    age = _pending_launch_age(entry, current)
+    expired = entry.launch_timed_out or (budget > 0 and age is not None and age >= budget)
+    if server_in_flight:
+        if expired and entry.awaiting_child_start_since is None:
+            started = mark_subagent_work_started(child_session_id)
+            return started or entry, None
+        return entry, None
+    if not server_not_in_flight or not expired:
+        return entry, None
+    _logger.warning(
+        "Expiring wedged %s launch record for child=%s work_id=%s (age=%s, budget=%.0fs)",
+        entry.status,
+        child_session_id,
+        entry.work_id,
+        f"{age:.0f}s" if age is not None else "unknown",
+        budget,
+        extra={"session_id": child_session_id},
+    )
+    return None, entry.work_id
 
 
 async def run_subagent_launch_reaper(

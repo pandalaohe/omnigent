@@ -1,6 +1,7 @@
 // The Tasks tab: where the session's tasks stand, one row each. Tasks are a
 // plan's steps, or the agent's own task list when the session has no plan.
 
+import { createPortal } from "react-dom";
 import {
   Fragment,
   lazy,
@@ -13,8 +14,14 @@ import {
   type ReactNode,
 } from "react";
 import {
+  BanIcon,
   CheckIcon,
   ChevronRightIcon,
+  CircleHelpIcon,
+  CirclePauseIcon,
+  CirclePlayIcon,
+  ClockIcon,
+  CornerDownRightIcon,
   EllipsisIcon,
   ListChecksIcon,
   Loader2Icon,
@@ -37,13 +44,18 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { StepDescription } from "@/components/workflows/StepDescription";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
+import { useHoverPinFloat } from "@/hooks/useHoverPinFloat";
 import { useNow } from "@/hooks/useNow";
 import { useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import { usePlanStopping } from "@/hooks/usePlanStopping";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
+import { TASK_COUNT_COLOR, unfinishedLabel } from "@/hooks/useTaskCount";
+import { useTaskWaits, type TaskWait } from "@/hooks/useTaskWaits";
+import { useMobilePanelHeaderTarget } from "./MobilePanelDrawer";
 import { pendingWorkflowQuestions } from "@/lib/blocks";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { markdownPreviewText } from "@/lib/markdownPreviewText";
@@ -55,8 +67,8 @@ import {
   relativeTime,
 } from "@/lib/relativeTime";
 import {
+  currentRunEntries,
   failedUpstream,
-  finishedTaskCount,
   isPlanComplete,
   isRestart,
   planGraphRevision,
@@ -97,21 +109,90 @@ const WorkflowGraphOverlay = lazy(() =>
 export const STATE_LABELS: Record<StepState, string> = {
   waiting: "Not started",
   ready: "Ready",
-  running: "Running",
-  stopped: "Stopped",
+  running: "In progress",
+  stopped: "Paused",
+  queued: "Queued",
   needs_input: WAITING_FOR_YOU,
-  done: "Done",
+  done: "Completed",
   failed: "Failed",
 };
 
 /** What a task that hasn't started says when a task it waits on failed. */
-const CANT_START = "Can't start";
+export const CANT_START = "Can't start";
+
+export interface StateLegendItem {
+  key: string;
+  state: StepState;
+  blocked?: boolean;
+  label: string;
+  description: string;
+}
+
+/** Shared icon + positive one-line meaning for every state in the Tasks tab and graph legend. */
+export const STATE_LEGEND_ITEMS: readonly StateLegendItem[] = [
+  {
+    key: "running",
+    state: "running",
+    label: STATE_LABELS.running,
+    description: "Active in this session or a delegated sub-agent",
+  },
+  {
+    key: "needs_input",
+    state: "needs_input",
+    label: STATE_LABELS.needs_input,
+    description: "Needs your answer or action now",
+  },
+  {
+    key: "queued",
+    state: "queued",
+    label: STATE_LABELS.queued,
+    description: "Prerequisites are done; held until its turn or condition clears",
+  },
+  {
+    key: "ready",
+    state: "ready",
+    label: STATE_LABELS.ready,
+    description: "Prerequisites are completed; ready to start",
+  },
+  {
+    key: "waiting",
+    state: "waiting",
+    label: STATE_LABELS.waiting,
+    description: "Starts once earlier steps finish",
+  },
+  {
+    key: "stopped",
+    state: "stopped",
+    label: STATE_LABELS.stopped,
+    description: "Started earlier, idle now, ready to resume",
+  },
+  {
+    key: "done",
+    state: "done",
+    label: STATE_LABELS.done,
+    description: "Work is completed",
+  },
+  {
+    key: "failed",
+    state: "failed",
+    label: STATE_LABELS.failed,
+    description: "Hit an error; ready to retry",
+  },
+  {
+    key: "cant_start",
+    state: "waiting",
+    blocked: true,
+    label: CANT_START,
+    description: "An earlier step it depends on failed",
+  },
+];
 
 export const SEGMENT_COLORS: Record<StepState, string> = {
   waiting: "bg-foreground/10",
   ready: "bg-session-active/25",
   running: "bg-session-active animate-pulse motion-reduce:animate-none",
   stopped: "bg-status-gray",
+  queued: "bg-amber-500",
   needs_input: "bg-brand-accent",
   done: "bg-success",
   failed: "bg-destructive",
@@ -143,14 +224,35 @@ function Elapsed({ since }: { since: number }) {
   return <>{formatDuration(now / 1000 - since)}</>;
 }
 
-/** A step's state as a small circle: numbered while it waits, filled once it ends. */
-export function StepGlyph({ state, number }: { state: StepState; number?: number }) {
+/** A step's state as a semantic icon with colour and tooltip (never a numbered circle). */
+export function StepGlyph({
+  state,
+  blocked = false,
+  decorative = false,
+}: {
+  state: StepState;
+  /** True when a waiting step cannot start because an upstream step failed. */
+  blocked?: boolean;
+  /** True when surrounding text already names the state, e.g. in a legend or button label. */
+  decorative?: boolean;
+}) {
   const shape = "flex size-[18px] shrink-0 items-center justify-center rounded-full";
-  const label = STATE_LABELS[state];
+  const isBlocked = state === "waiting" && blocked;
+  const label = isBlocked ? CANT_START : STATE_LABELS[state];
+  const a11y = decorative
+    ? { "aria-hidden": true as const }
+    : { role: "img" as const, "aria-label": label, title: label };
+  if (isBlocked) {
+    return (
+      <span {...a11y} className={cn(shape, "text-destructive/75")}>
+        <BanIcon className="size-4" strokeWidth={2.25} />
+      </span>
+    );
+  }
   switch (state) {
     case "running":
       return (
-        <span role="img" aria-label={label} className={cn(shape, "text-session-active")}>
+        <span {...a11y} className={cn(shape, "text-session-active")}>
           <Loader2Icon
             className="size-[18px] animate-spin motion-reduce:animate-none"
             strokeWidth={2.25}
@@ -159,50 +261,44 @@ export function StepGlyph({ state, number }: { state: StepState; number?: number
       );
     case "needs_input":
       return (
-        <span role="img" aria-label={label} className={cn(shape, "text-brand-accent")}>
+        <span {...a11y} className={cn(shape, "text-brand-accent")}>
           <MessageCircleQuestionMarkIcon className="size-[18px]" strokeWidth={2.25} />
+        </span>
+      );
+    case "ready":
+      return (
+        <span {...a11y} className={cn(shape, "text-session-active")}>
+          <CirclePlayIcon className="size-[17px]" strokeWidth={2.25} />
         </span>
       );
     case "done":
       return (
-        <span role="img" aria-label={label} className={cn(shape, "bg-success/15 text-success")}>
+        <span {...a11y} className={cn(shape, "bg-success/15 text-success")}>
           <CheckIcon className="size-3" strokeWidth={3} />
         </span>
       );
     case "failed":
       return (
-        <span
-          role="img"
-          aria-label={label}
-          className={cn(shape, "bg-destructive/15 text-destructive")}
-        >
+        <span {...a11y} className={cn(shape, "bg-destructive/15 text-destructive")}>
           <XIcon className="size-3" strokeWidth={3} />
         </span>
       );
     case "stopped":
       return (
-        <span
-          role="img"
-          aria-label={label}
-          className={cn(shape, "border border-dashed border-status-gray")}
-        >
-          <span className="size-1.5 rounded-full bg-status-gray" />
+        <span {...a11y} className={cn(shape, "text-status-gray")}>
+          <CirclePauseIcon className="size-[17px]" strokeWidth={2.25} />
         </span>
       );
-    default:
+    case "queued":
       return (
-        <span
-          role="img"
-          aria-label={label}
-          className={cn(
-            shape,
-            "border text-[10px] font-medium tabular-nums",
-            state === "ready"
-              ? "border-session-active/60 bg-session-active/[0.08] text-session-active"
-              : "border-border-strong text-muted-foreground",
-          )}
-        >
-          {number}
+        <span {...a11y} className={cn(shape, "text-amber-600 dark:text-amber-400")}>
+          <ClockIcon className="size-[17px]" strokeWidth={2.25} />
+        </span>
+      );
+    case "waiting":
+      return (
+        <span {...a11y} className={cn(shape, "text-muted-foreground")}>
+          <CornerDownRightIcon className="size-4" strokeWidth={2.25} />
         </span>
       );
   }
@@ -223,36 +319,61 @@ function goalPreview(step: JournalPlanStep): string | null {
   return step.goal && markdownPreviewText(step.goal);
 }
 
-/** @param failedNames - The failed tasks it waits on, by name, when that's why it can't start. */
-function stepDetail(item: StepProgress, failedNames: readonly string[] = []): ReactNode {
+/**
+ * One-line reason on a task row: why it waits, can start, paused, failed, or what it's doing.
+ *
+ * @param pending - Unfinished prerequisites by name.
+ * @param failedNames - Failed upstream tasks by name when that's why it can't start.
+ */
+function stepDetail(
+  item: StepProgress,
+  pending: readonly string[] = [],
+  failedNames: readonly string[] = [],
+): ReactNode {
   const text = item.status ? textOf(item.status) : null;
   switch (item.state) {
     case "waiting":
-      if (failedNames.length === 0) return goalPreview(item.step);
-      return <CantStart failedNames={failedNames} />;
-    case "ready": {
-      const goal = goalPreview(item.step);
-      return (
-        <>
-          <span className="font-medium text-session-active">Ready</span>
-          {goal && ` · ${goal}`}
-        </>
-      );
-    }
-    case "needs_input":
-      // A running task becomes this while a prompt waits; its start has no text.
+      if (failedNames.length > 0) return <CantStart failedNames={failedNames} />;
+      if (pending.length > 0) return `Waiting for ${listNames(pending)} to finish`;
+      return STATE_LABELS.waiting;
+    case "ready":
+      return <span className="font-medium text-session-active">Ready to start</span>;
+    case "running":
+      if (text) return text;
+      if (item.activeForm) return item.activeForm;
+      if (item.startedAt !== null) {
+        return (
+          <>
+            In progress for{" "}
+            <span title={`Started ${absoluteTime(item.startedAt * 1000)}`}>
+              <Elapsed since={item.startedAt} />
+            </span>
+          </>
+        );
+      }
+      return STATE_LABELS.running;
+    case "needs_input": {
+      // A running task becomes this while a live prompt waits; keep its work text
+      // out of the waiting reason so the user sees how to unblock it.
+      const reason = item.status && statusOf(item.status) === "needs_input" ? text : null;
       return (
         <>
           <span className="font-medium text-brand-accent">{WAITING_FOR_YOU}</span>
-          {` · ${text ?? "Respond in the chat"}`}
+          {` · ${reason ?? "Respond in the chat"}`}
         </>
       );
-    case "stopped":
-      if (!item.status) return item.activeForm;
-      return [stepStatusLabel("started", item.startedAt ?? item.status.created_at, false), text]
-        .filter(Boolean)
-        .join(" · ");
-    default:
+    }
+    case "stopped": {
+      if (!item.status) return item.activeForm ?? STATE_LABELS.stopped;
+      const started = stepStatusLabel("started", item.startedAt ?? item.status.created_at, false);
+      if (text) return `${started} · ${text}`;
+      return `${started}, nobody working`;
+    }
+    case "queued":
+      return text ?? STATE_LABELS.queued;
+    case "failed":
+      return text ?? item.activeForm ?? STATE_LABELS.failed;
+    case "done":
       return text ?? item.activeForm;
   }
 }
@@ -280,6 +401,8 @@ function StepMeta({ item }: { item: StepProgress }) {
     startedAt !== null &&
     (item.state === "running" || (item.state === "needs_input" && statusOf(status) === "started"))
   ) {
+    // A running step with no status text already renders elapsed time in its row reason.
+    if (item.state === "running" && !textOf(status) && !item.activeForm) return null;
     return (
       <span
         className={item.state === "running" ? "text-session-active" : undefined}
@@ -294,13 +417,15 @@ function StepMeta({ item }: { item: StepProgress }) {
 
 const ENTRY_LABELS: Record<StepStatus, string> = {
   started: "Started",
-  done: "Done",
+  queued: "Queued",
+  done: "Completed",
   needs_input: WAITING_FOR_YOU,
   failed: "Failed",
 };
 
 const ENTRY_DOT_COLORS: Record<StepStatus, string> = {
   started: "bg-session-active",
+  queued: "bg-amber-500",
   done: "bg-success",
   needs_input: "bg-brand-accent",
   failed: "bg-destructive",
@@ -327,7 +452,7 @@ function StepHistory({
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
 }) {
-  const history = entries.flatMap((entry) => {
+  const history = currentRunEntries(entries).flatMap((entry) => {
     const status = entry.step === step.id && entry.kind === "status" ? statusOf(entry) : null;
     return status ? [{ entry, status }] : [];
   });
@@ -398,12 +523,14 @@ const MENU_ACTION_LABELS: Record<MenuAction, string> = {
   continue: "Continue",
   proceed: "Continue",
   retry: "Retry",
+  recheck: "Start now",
   stop: "Stop",
 };
 
 const TASK_ACTION_FOR_STATE: Partial<Record<StepState, TaskAction>> = {
   ready: "run",
   stopped: "continue",
+  queued: "recheck",
   needs_input: "proceed",
   failed: "retry",
 };
@@ -497,18 +624,19 @@ const ROW_ICON_BUTTON =
 
 function StepRow({
   item,
-  number,
+  wait,
   last,
   entries,
   names,
   flash,
   onShowInChat,
   menuAction,
+  pending,
   failedNames,
   nativeMarkerIds,
 }: {
   item: StepProgress;
-  number: number;
+  wait?: TaskWait;
   last: boolean;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
@@ -518,27 +646,33 @@ function StepRow({
   onShowInChat: (markerId: string) => void;
   /** What its ⋯ menu offers: Run, Continue, Retry or Stop; absent for none. */
   menuAction?: TaskMenuAction;
+  /** Unfinished prerequisites by name. */
+  pending?: readonly string[];
   /** The failed tasks it waits on, by name, when that's why it can't start. */
   failedNames?: readonly string[];
   nativeMarkerIds: ReadonlySet<string>;
 }) {
   const [open, setOpen] = useState(false);
-  const detail = stepDetail(item, failedNames);
+  const blocked = (failedNames?.length ?? 0) > 0;
+  const reviewing = wait?.receipt === "accepted";
+  const detail = reviewing ? "Awaiting verification" : stepDetail(item, pending, failedNames);
   const waiting = item.state === "waiting";
   const emphasized =
     item.state === "running" || item.state === "needs_input" || item.state === "failed";
   // A click goes to the task's marker in the chat; one that hasn't started has none.
-  const target = taskMarkerTarget(item);
+  const target = wait?.target ?? taskMarkerTarget(item);
   const markerId = item.native && target && !nativeMarkerIds.has(target) ? null : target;
   // The agent's own tasks have no history to open.
   const hasHistory = !item.native;
   const tint = flash
     ? "bg-session-active/12"
-    : item.state === "running"
-      ? "bg-session-active/[0.06]"
-      : item.state === "needs_input"
-        ? "bg-brand-accent/[0.06]"
-        : undefined;
+    : reviewing
+      ? undefined
+      : item.state === "running"
+        ? "bg-session-active/[0.06]"
+        : item.state === "needs_input"
+          ? "bg-brand-accent/[0.06]"
+          : undefined;
   const rowClassName = cn(
     "grid min-w-0 flex-1 grid-cols-[18px_minmax(0,1fr)_auto] items-start gap-x-3 rounded-lg px-2 py-1.5 text-left",
     markerId &&
@@ -547,7 +681,11 @@ function StepRow({
   const content = (
     <>
       <span className="pt-[3px]">
-        <StepGlyph state={item.state} number={number} />
+        {reviewing ? (
+          <ClockIcon aria-hidden className="size-4 text-muted-foreground" />
+        ) : (
+          <StepGlyph state={item.state} blocked={blocked} />
+        )}
       </span>
       <span className="min-w-0">
         <span
@@ -560,7 +698,10 @@ function StepRow({
           {item.step.name}
         </span>
         {detail && (
-          <span className="mt-px line-clamp-3 block break-words text-pretty text-sm text-muted-foreground">
+          <span
+            className="mt-px line-clamp-1 break-words text-sm text-muted-foreground"
+            title={typeof detail === "string" ? detail : undefined}
+          >
             {detail}
           </span>
         )}
@@ -588,7 +729,10 @@ function StepRow({
         {markerId ? (
           <button
             type="button"
-            onClick={() => onShowInChat(markerId)}
+            onClick={() => {
+              wait?.open();
+              onShowInChat(markerId);
+            }}
             className={rowClassName}
             title="Show in the chat"
             data-testid="tasks-row-show-in-chat"
@@ -622,6 +766,36 @@ function StepRow({
           </button>
         )}
       </div>
+      {wait && !reviewing && (
+        <div className="flex flex-wrap items-center gap-2 pl-[38px] text-sm">
+          {wait.report && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={wait.receipt === "sending"}
+              onClick={() => void wait.report?.()}
+            >
+              {wait.receipt === "sending" ? "Sending…" : "I've handled this"}
+            </Button>
+          )}
+          {wait.receipt === "failed" && (
+            <span role="alert" className="text-destructive">
+              Send failed. Try again.
+            </span>
+          )}
+          {wait.missing && (
+            <span role="status">
+              {wait.form ? (
+                <Link to="/inbox" className="text-link underline">
+                  Original message unavailable. Open Inbox
+                </Link>
+              ) : (
+                "Original message unavailable. Reply in chat."
+              )}
+            </span>
+          )}
+        </div>
+      )}
       {open && (
         <div className="pr-2 pl-[38px]">
           <StepHistory step={item.step} entries={entries} names={names} />
@@ -634,6 +808,7 @@ function StepRow({
 const STATUS_LINE_COLORS: Partial<Record<StepState, string>> = {
   ready: "text-session-active",
   running: "text-session-active",
+  queued: "text-amber-600 dark:text-amber-400",
   failed: "text-destructive",
 };
 
@@ -651,23 +826,25 @@ function statusLine(
   switch (item.state) {
     case "waiting":
       if (failedNames.length > 0) return `${CANT_START} · ${listNames(failedNames)} failed`;
-      return pending.length > 0 ? `Waiting on ${listNames(pending)}` : "Not started";
+      return pending.length > 0 ? `Waiting for ${listNames(pending)} to finish` : "Not started";
     case "ready":
       return "Ready to start";
     case "running":
       return startedAt === null ? (
-        "Running"
+        "In progress"
       ) : (
         <>
-          Running · <Elapsed since={startedAt} />
+          In progress · <Elapsed since={startedAt} />
         </>
       );
     case "stopped":
       return status
-        ? `Stopped · ${stepStatusLabel("started", startedAt ?? status.created_at, false).toLowerCase()}`
-        : "Stopped";
+        ? `Paused · ${stepStatusLabel("started", startedAt ?? status.created_at, false).toLowerCase()}`
+        : "Paused";
+    case "queued":
+      return ended ? `Queued · ${ended}` : "Queued";
     case "done":
-      return ended ? `Done · ${ended}` : "Done";
+      return ended ? `Completed · ${ended}` : "Completed";
     case "failed":
       return ended ? `Failed · ${ended}` : "Failed";
     case "needs_input":
@@ -719,7 +896,7 @@ export function TaskCardDetails({
       </span>
       <span className="font-medium">{item.step.name}</span>
       <span className="flex items-center gap-1.5">
-        <StepGlyph state={item.state} number={number} />
+        <StepGlyph state={item.state} blocked={failedNames.length > 0} />
         <span className={STATUS_LINE_COLORS[item.state]}>
           {statusLine(item, pending, failedNames)}
         </span>
@@ -761,6 +938,7 @@ export function ProgressStrip({
   fromPlan,
   onSelect,
   menuActionFor,
+  cardsAbove = false,
 }: {
   progress: readonly StepProgress[];
   /** Whether the tasks are a plan's steps, the only tasks that say what they wait on. */
@@ -768,6 +946,8 @@ export function ProgressStrip({
   onSelect: (stepId: string) => void;
   /** What a task's card offers in its ⋯ menu, as its row's menu does; none when absent. */
   menuActionFor?: (item: StepProgress) => TaskMenuAction | undefined;
+  /** Keep the path from the sticky header to the task rows clear. */
+  cardsAbove?: boolean;
 }) {
   const names = new Map(progress.map((item) => [item.step.id, item.step.name]));
   const done = new Set(
@@ -800,8 +980,11 @@ export function ProgressStrip({
   // is open, which keeps that card up while the pointer is in the menu.
   const [cardStep, setCardStep] = useState<string | null>(null);
   const [menuStep, setMenuStep] = useState<string | null>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const [cardMaxHeight, setCardMaxHeight] = useState<number>();
   return (
     <div
+      ref={strip}
       className={cn(
         "relative flex h-4 items-center",
         // A plan's strip keeps room above it for the hover arcs.
@@ -851,9 +1034,14 @@ export function ProgressStrip({
           <HoverCard
             key={stepId}
             open={cardStep === stepId || menuStep === stepId}
-            onOpenChange={(open) =>
-              setCardStep((current) => (open ? stepId : current === stepId ? null : current))
-            }
+            onOpenChange={(open) => {
+              // Fit even long details above the strip so Radix won't flip onto the first row.
+              if (open && cardsAbove && strip.current) {
+                // Reserve the 8px side offset and 4px of space at the viewport edge.
+                setCardMaxHeight(Math.max(0, strip.current.getBoundingClientRect().top - 12));
+              }
+              setCardStep((current) => (open ? stepId : current === stepId ? null : current));
+            }}
             // Once one card shows, moving along the strip shows the next at once.
             openDelay={cardStep === null ? 100 : 0}
             closeDelay={100}
@@ -873,17 +1061,21 @@ export function ProgressStrip({
                 <span
                   className={cn(
                     "h-1.5 w-full rounded-full transition-[height,opacity] duration-150 group-hover:h-2 group-focus-visible:h-2 group-focus-visible:ring-2 group-focus-visible:ring-ring/50",
-                    SEGMENT_COLORS[item.state],
+                    failedNames.length > 0 ? "bg-destructive/35" : SEGMENT_COLORS[item.state],
                     !lit(index) && "animate-none opacity-30",
                   )}
                 />
               </button>
             </HoverCardTrigger>
             <HoverCardContent
-              side="bottom"
+              side={cardsAbove ? "top" : "bottom"}
               sideOffset={8}
+              style={{ maxHeight: cardMaxHeight }}
               // break-words would let a long path or command set the text's width past the card.
-              className="flex w-fit max-w-72 flex-col items-start gap-1 wrap-anywhere px-3 py-2 text-sm"
+              className={cn(
+                "flex w-fit max-w-72 flex-col items-start gap-1 wrap-anywhere px-3 py-2 text-sm",
+                cardsAbove && "overflow-y-auto [&>*]:shrink-0",
+              )}
               data-testid="tasks-progress-card"
             >
               <TaskCardDetails
@@ -966,10 +1158,79 @@ function WorkflowChip({ workflowId }: { workflowId: string }) {
 }
 
 /**
+ * "?" button beside the summary line: hover shows the state legend, click pins
+ * it open, and clicking outside or pressing Escape closes it.
+ */
+export function TasksLegend() {
+  const { open, setOpen, triggerHandlers, contentHandlers } = useHoverPinFloat();
+  const [pinned, setPinned] = useState(false);
+
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      setPinned(next);
+      setOpen(next);
+    },
+    [setOpen],
+  );
+
+  return (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label="State legend"
+          aria-expanded={open}
+          data-pinned={pinned ? "true" : undefined}
+          data-testid="tasks-legend-trigger"
+          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          {...triggerHandlers}
+          onClick={(event) => {
+            event.preventDefault();
+            const next = !pinned;
+            setPinned(next);
+            setOpen(next);
+          }}
+        >
+          <CircleHelpIcon aria-hidden className="size-3.5" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="bottom"
+        align="start"
+        collisionPadding={12}
+        className="w-[min(20rem,calc(100vw-24px))] gap-2 p-3 text-xs"
+        data-testid="tasks-legend-popover"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onCloseAutoFocus={(event) => event.preventDefault()}
+        {...contentHandlers}
+      >
+        <p className="font-semibold text-foreground">What each icon means</p>
+        <ul className="flex flex-col gap-1.5" aria-label="State legend">
+          {STATE_LEGEND_ITEMS.map((entry) => (
+            <li
+              key={entry.key}
+              className="grid grid-cols-[18px_auto_minmax(0,1fr)] items-start gap-x-2"
+            >
+              <span className="pt-px">
+                <StepGlyph state={entry.state} blocked={entry.blocked} decorative />
+              </span>
+              <span className="font-medium whitespace-nowrap text-foreground">{entry.label}</span>
+              <span className="text-muted-foreground">{entry.description}</span>
+            </li>
+          ))}
+        </ul>
+        <p className="text-[11px] text-muted-foreground">Click ? to pin; click outside to close</p>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/**
  * The tasks' summary and progress strip. It stays at the top of the panel while
  * the rest scrolls, with a hairline under it once something scrolls beneath.
  */
 function TasksHeader({
+  reviewing,
   plan,
   workflowId,
   progress,
@@ -983,6 +1244,7 @@ function TasksHeader({
   stopping = false,
   onOpenGraph,
 }: {
+  reviewing: number;
   plan: JournalEntry | null;
   /** The saved workflow the plan came from, or null. */
   workflowId: string | null;
@@ -1004,16 +1266,35 @@ function TasksHeader({
   onOpenGraph?: () => void;
 }) {
   const tally = planTally(progress);
+  tally.needs_input -= reviewing;
+  const short = unfinishedLabel({ plan, progress });
+  const mobileTitle = useMobilePanelHeaderTarget()?.title;
   const updatedAt = Math.max(
     plan?.created_at ?? 0,
     ...progress.map((item) => item.status?.created_at ?? 0),
   );
-  const extras: { state: StepState; className: string }[] = [
-    { state: "needs_input" as const, className: "text-brand-accent" },
-    { state: "running" as const, className: "text-session-active" },
-    { state: "failed" as const, className: "text-destructive" },
+  const extras: { state: StepState; className: string; text: (count: number) => string }[] = [
+    {
+      state: "needs_input" as const,
+      className: "text-brand-accent",
+      text: (count: number) => `${count} waiting for you`,
+    },
+    {
+      state: "running" as const,
+      className: "text-session-active",
+      text: (count: number) => `${count} in progress`,
+    },
+    {
+      state: "queued" as const,
+      className: "text-amber-600 dark:text-amber-400",
+      text: (count: number) => `${count} queued`,
+    },
+    {
+      state: "failed" as const,
+      className: "text-destructive",
+      text: (count: number) => `${count} failed`,
+    },
   ].filter((extra) => tally[extra.state] > 0);
-  const finished = finishedTaskCount(progress);
   const allDone = tally.done === progress.length;
   const name = planName(plan);
   // Save opens the composer's dialog once this menu has closed, so the dialog keeps focus.
@@ -1124,30 +1405,46 @@ function TasksHeader({
           </div>
         )}
         {!name && <h3 className="sr-only">Tasks</h3>}
-        <p className="flex flex-wrap items-baseline gap-x-1.5 text-ui leading-6">
-          <span className="font-medium" data-testid="tasks-summary">
-            {allDone
-              ? `All ${progress.length} tasks done`
-              : finished === progress.length
-                ? `All ${progress.length} tasks finished`
-                : `${finished} of ${progress.length} finished`}
-          </span>
-          {extras.map((extra) => (
-            <span key={extra.state} className="text-sm text-muted-foreground">
-              ·{" "}
-              <span className={cn("font-medium", extra.className)}>
-                {tally[extra.state]} {STATE_LABELS[extra.state].toLowerCase()}
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-ui leading-6">
+          {short &&
+            mobileTitle &&
+            createPortal(
+              <span data-mobile-panel-title className={cn("font-medium text-ui", TASK_COUNT_COLOR)}>
+                {short}
+              </span>,
+              mobileTitle,
+            )}
+          {short ? (
+            <span className={cn("font-medium", TASK_COUNT_COLOR)} data-testid="tasks-summary">
+              {short}
+            </span>
+          ) : (
+            <>
+              <span className="font-medium" data-testid="tasks-summary">
+                {allDone
+                  ? `All ${progress.length} tasks completed`
+                  : `${tally.done} / ${progress.length} completed`}
               </span>
-            </span>
-          ))}
-          {paused && (
-            <span className="text-sm text-muted-foreground" data-testid="tasks-paused">
-              · <span className="font-medium text-foreground">{paused}</span>
-            </span>
+              {extras.map((extra) => (
+                <span key={extra.state} className="text-sm text-muted-foreground">
+                  ·{" "}
+                  <span className={cn("font-medium", extra.className)}>
+                    {extra.text(tally[extra.state])}
+                  </span>
+                </span>
+              ))}
+              {paused && (
+                <span className="text-sm text-muted-foreground" data-testid="tasks-paused">
+                  · <span className="font-medium text-foreground">{paused}</span>
+                </span>
+              )}
+            </>
           )}
-        </p>
+          <TasksLegend />
+        </div>
       </div>
       <ProgressStrip
+        cardsAbove
         progress={progress}
         fromPlan={plan !== null}
         onSelect={onSelect}
@@ -1159,6 +1456,10 @@ function TasksHeader({
 
 function TaskList({
   progress,
+  waits,
+  fold,
+  expanded,
+  onToggle,
   entries,
   names,
   flashStep,
@@ -1167,6 +1468,10 @@ function TaskList({
   nativeMarkerIds,
 }: {
   progress: readonly StepProgress[];
+  waits: Map<string, TaskWait>;
+  fold: "none" | "inline" | "end";
+  expanded: boolean;
+  onToggle: () => void;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
   flashStep: string | null;
@@ -1176,25 +1481,56 @@ function TaskList({
   nativeMarkerIds: ReadonlySet<string>;
 }) {
   const blocked = failedUpstream(progress);
+  const done = new Set(
+    progress.filter((item) => item.state === "done").map((item) => item.step.id),
+  );
+  const pinned = progress.filter((item) => waits.has(item.step.id));
+  const others = progress.filter(
+    (item) =>
+      !waits.has(item.step.id) &&
+      (item.state !== "done" || fold === "none" || (expanded && fold === "inline")),
+  );
+  const visible = [...pinned, ...others];
+  const rows = (items: readonly StepProgress[]) =>
+    items.map((item, index) => (
+      <StepRow
+        key={item.step.id}
+        item={item}
+        wait={waits.get(item.step.id)}
+        last={index === items.length - 1}
+        entries={entries}
+        names={names}
+        flash={flashStep === item.step.id}
+        onShowInChat={onShowInChat}
+        menuAction={menuActionFor(item)}
+        nativeMarkerIds={nativeMarkerIds}
+        pending={item.step.depends_on
+          .filter((id) => !done.has(id))
+          .map((id) => names.get(id) ?? id)}
+        failedNames={blocked.get(item.step.id)?.map((id) => names.get(id) ?? id)}
+      />
+    ));
   return (
     <section aria-label="Tasks">
-      <ol className="flex flex-col">
-        {progress.map((item, index) => (
-          <StepRow
-            key={item.step.id}
-            item={item}
-            number={index + 1}
-            last={index === progress.length - 1}
-            entries={entries}
-            names={names}
-            flash={flashStep === item.step.id}
-            onShowInChat={onShowInChat}
-            menuAction={menuActionFor(item)}
-            nativeMarkerIds={nativeMarkerIds}
-            failedNames={blocked.get(item.step.id)?.map((id) => names.get(id) ?? id)}
-          />
-        ))}
-      </ol>
+      <ol className="flex flex-col">{rows(visible)}</ol>
+      {fold !== "none" && done.size > 0 && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={onToggle}
+          className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted"
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-4", expanded && "rotate-90")} />
+          {fold === "end"
+            ? `Completed (${done.size})`
+            : expanded
+              ? `Hide completed (${done.size})`
+              : `Show completed (${done.size})`}
+        </button>
+      )}
+      {expanded && fold === "end" && (
+        <ol className="flex flex-col">{rows(progress.filter((item) => item.state === "done"))}</ol>
+      )}
     </section>
   );
 }
@@ -1227,6 +1563,22 @@ export function TasksPanel({
 }) {
   const tasks = useSessionTasks(conversationId, active);
   const { journal, plan, progress } = tasks;
+  const sendReceipt = useSessionTasksActions((state) => state.sendReceipt[conversationId]);
+  const { waits } = useTaskWaits(conversationId, tasks, sendReceipt);
+  const fold = !plan || progress.length <= 8 ? "none" : progress.length > 50 ? "end" : "inline";
+  const boundary = journal.entries.findLast(
+    (entry) => entry.kind === "plan_status" || entry.content.cleared === true,
+  );
+  const group = JSON.stringify([
+    conversationId,
+    boundary?.id,
+    plan?.scheduled_task_run_id,
+    fold,
+    active,
+  ]);
+  const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
+  if (expandedGroup !== null && expandedGroup !== group) setExpandedGroup(null);
+  const expanded = expandedGroup === group;
   const startWorkflow = useSessionTasksActions((state) => state.startWorkflow[conversationId]);
   const saveWorkflow = useSessionTasksActions((state) => state.saveWorkflow[conversationId]);
   const taskAction = useSessionTasksActions((state) => state.taskAction[conversationId]);
@@ -1264,6 +1616,14 @@ export function TasksPanel({
   const taskToShow = useSessionTasksActions((state) => state.taskToShow);
   useEffect(() => {
     if (!active || !showPlan || taskToShow?.conversationId !== conversationId) return;
+    if (
+      fold !== "none" &&
+      !expanded &&
+      progress.some((item) => item.step.id === taskToShow.stepId && item.state === "done")
+    ) {
+      setExpandedGroup(group);
+      return;
+    }
     let frame = 0;
     let attempts = 0;
     const attempt = () => {
@@ -1277,7 +1637,7 @@ export function TasksPanel({
     };
     frame = requestAnimationFrame(attempt);
     return () => cancelAnimationFrame(frame);
-  }, [active, showPlan, taskToShow, conversationId, jumpToStep]);
+  }, [active, showPlan, taskToShow, conversationId, jumpToStep, expanded, group, fold, progress]);
   const [graphOpen, setGraphOpen] = useState(false);
   // The panel stays mounted across sessions, so a switch closes the graph rather than hiding it.
   const [graphConversationId, setGraphConversationId] = useState(conversationId);
@@ -1322,6 +1682,12 @@ export function TasksPanel({
   // The agent can't read a message while it waits on a task's question, so that
   // task's Continue shows the question instead.
   const menuActionFor = (item: StepProgress) => {
+    const wait = waits.get(item.step.id);
+    if (wait) {
+      if (wait.receipt === "accepted" && !tasks.sessionWorking && continuePlan)
+        return { action: "continue" as const, onSelect: () => continuePlan(planName(plan)) };
+      return undefined;
+    }
     const menuAction = taskMenuAction(item, taskAction, stopActiveWork);
     const questionId = item.state === "needs_input" ? questions.get(item.step.id) : undefined;
     return menuAction && questionId
@@ -1389,12 +1755,16 @@ export function TasksPanel({
         ) : (
           <>
             <TasksHeader
+              reviewing={[...waits.values()].filter((wait) => wait.receipt === "accepted").length}
               plan={plan}
               workflowId={workflowId}
               progress={progress}
               paused={tasks.paused}
               stuck={stuck}
-              onSelect={jumpToStep}
+              onSelect={(stepId) => {
+                if (!jumpToStep(stepId))
+                  useSessionTasksActions.setState({ taskToShow: { conversationId, stepId } });
+              }}
               onSaveWorkflow={
                 saveWorkflow && plan ? () => saveWorkflow(planName(plan) ?? "") : undefined
               }
@@ -1406,6 +1776,10 @@ export function TasksPanel({
             />
             <TaskList
               progress={progress}
+              waits={waits}
+              fold={fold}
+              expanded={expanded}
+              onToggle={() => setExpandedGroup(expanded ? null : group)}
               entries={entries}
               names={names}
               flashStep={flashStep}

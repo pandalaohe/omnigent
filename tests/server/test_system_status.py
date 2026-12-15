@@ -2158,6 +2158,11 @@ def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_en
                 "label": "queue",
                 "value": "3/4 run",
                 "reason": "memory headroom",
+                "presentation": {
+                    "state": "ok",
+                    "label": "Queue",
+                    "metrics": [{"label": "Running", "value": 3, "unit": "count"}],
+                },
                 "since": datetime.fromtimestamp(now - 60, UTC).isoformat(),
                 "expires_at": datetime.fromtimestamp(now + 90, UTC).isoformat(),
             }
@@ -2198,6 +2203,7 @@ def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_en
         assert server["machine"]["load_per_core"] == pytest.approx(0.5)
         assert [item["writer"] for item in server["status_entries"]] == ["door"]
         assert server["status_entries"][0]["value"] == "3/4 run"
+        assert server["status_entries"][0]["presentation"]["metrics"][0]["value"] == 3
 
         history = hub.history(
             "server", user_id="alice", is_admin=True, own_host_ids=set(), workspace_id=0

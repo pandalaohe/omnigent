@@ -28,8 +28,7 @@ import {
 } from "@/lib/workflowGraphLayout";
 import {
   CantStart,
-  SEGMENT_COLORS,
-  STATE_LABELS,
+  STATE_LEGEND_ITEMS,
   StepGlyph,
   TaskCardDetails,
   TaskMenu,
@@ -51,13 +50,11 @@ const NODE_TINT: Record<StepState, string> = {
   ready: "border-session-active/50",
   running: "border-session-active bg-session-active/[0.06] ring-4 ring-session-active/10",
   stopped: "border-dashed border-status-gray",
+  queued: "border-amber-500/60 bg-amber-500/[0.06]",
   needs_input: "border-brand-accent bg-brand-accent/[0.06] ring-4 ring-brand-accent/10",
   done: "border-success/60 bg-success/[0.06]",
   failed: "border-destructive/60 bg-destructive/[0.06]",
 };
-
-// The states a run's legend explains, in the order work moves through them.
-const LEGEND: readonly StepState[] = ["waiting", "running", "needs_input", "done", "failed"];
 
 /** How long a step's hover card waits before it opens. */
 export const HOVER_CARD_OPEN_DELAY_MS = 300;
@@ -106,13 +103,21 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
           <div
             className={cn(
               "flex items-start gap-2 rounded-lg border bg-card px-3 py-2 shadow-sm transition-colors",
-              NODE_TINT[data.state ?? "waiting"],
+              data.state === "waiting" && data.failedNames?.length
+                ? "border-destructive/40"
+                : NODE_TINT[data.state ?? "waiting"],
             )}
             style={{ width: STEP_NODE_WIDTH, pointerEvents: "auto" }}
             data-testid="workflow-step-node"
             data-state={data.state}
           >
-            <StepGlyph state={data.state ?? "waiting"} number={data.number} />
+            {data.state ? (
+              <StepGlyph state={data.state} blocked={Boolean(data.failedNames?.length)} />
+            ) : (
+              <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full border border-border-strong text-[10px] font-medium tabular-nums text-muted-foreground">
+                {data.number}
+              </span>
+            )}
             <div className="min-w-0 flex-1 wrap-anywhere">
               <p className="line-clamp-2 text-sm font-medium leading-[18px]">{data.name}</p>
               {/* A step that can't start says why in place of its goal, which its card shows. */}
@@ -331,10 +336,10 @@ export function WorkflowGraphOverlay({
         <StepsFlow steps={steps} progress={progress} menuActionFor={menuActionFor} full />
         {progress && (
           <div className="absolute bottom-3 left-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border bg-card/90 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur">
-            {LEGEND.map((state) => (
-              <span key={state} className="flex items-center gap-1.5">
-                <span className={cn("h-1.5 w-3 rounded-full", SEGMENT_COLORS[state])} />
-                {STATE_LABELS[state]}
+            {STATE_LEGEND_ITEMS.map((entry) => (
+              <span key={entry.key} className="flex items-center gap-1.5">
+                <StepGlyph state={entry.state} blocked={entry.blocked} decorative />
+                {entry.label}
               </span>
             ))}
           </div>

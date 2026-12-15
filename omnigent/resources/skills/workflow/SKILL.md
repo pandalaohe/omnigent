@@ -90,7 +90,8 @@ so nothing in the run may wait for a person:
   does not grant missing approvals or override decisions reserved for the user.
 - Choose reversible defaults within that authorization, and record what you
   chose and why in the step's status. Don't use `sys_workflow_request_input`,
-  and write no `needs_input`.
+  write no `needs_input`, and never queue on the user (queued steps may wait on
+  a slot, time window or another session).
 - Apply "Before asking or declaring a blocker" before writing `failed` for
   missing input or approval. Being unattended, uncertainty or a worker's
   question is not itself a failure. Resolve decisions within the authorized
@@ -227,6 +228,38 @@ When the user asks to review the plan before the work starts:
 - If they ask for changes, write `started` on the review first, investigate
   what the revision requires, update the affected steps and ask again.
 
+## Waiting for the user
+
+`sys_workflow_request_input` writes the wait for you and binds its form to the
+status entry. When you write `needs_input` yourself with
+`sys_journal_write_status`, also set `user_action`:
+
+- `manual_receipt` when the user must act outside the chat and then confirm it,
+  such as checking the title in a preview. A receipt never grants permission.
+  Put the whole instruction in `text`, including where to act and what evidence
+  to check. If the instruction is a persisted chat item whose ID you know, pass
+  it as `message_id`; never guess one. Without an ID the Tasks tab opens the
+  status marker, so `text` must be self-contained.
+- `reply_only` when an ordinary chat reply completes the wait. Put the exact
+  question in `text`. Keep approvals and other authority inputs in their designated
+  channel. Never replace them with a manual receipt.
+
+Leave `user_action` out for a form asked with `sys_workflow_request_input`. Only
+an explicitly tagged, current `manual_receipt` wait offers **I've handled this**, and
+a generic prompt still uses the ordinary chat or Inbox path.
+
+On an accepted form answer, manual receipt, ordinary reply or reliable new evidence,
+check the latest wait first and skip older or settled requests. Resume an interrupted
+check from its accepted receipt if no result was recorded. Run one scoped
+read-only check of the named evidence before doing anything else. Then write the
+result with `recheck_of` set to that wait's entry ID (its `needs_input` status):
+`done` for a completed result, `started` to resume follow-on work, `queued` for
+a new hold, or `failed` for a non-user blocker. Record the result before any
+follow-on operation. Only the latest wait for the same session, run and step can
+be rechecked, and only once; an older or already settled wait is refused. If the
+evidence is insufficient, write a fresh `needs_input` with the same `recheck_of`
+and the remaining exact actions. A dismissed form is not a completion signal.
+
 ## Work through it
 
 - Track the work in the plan only. Don't also keep your own task list (such as
@@ -253,7 +286,8 @@ When the user asks to review the plan before the work starts:
 - Keep going while any step is ready or started. Don't end your turn until
   everything left is done, failed, waiting for the user, running in another
   session, or waits on one of those, unless the user or your instructions say
-  to stop sooner.
+  to stop sooner. A queued step counts as waiting; keep the progress timer
+  while one waits on a slot, a time or another session.
 - When a step meets "Before asking or declaring a blocker", first finish the
   ready steps that don't depend on the answer, since asking pauses your turn.
   Then ask with `sys_workflow_request_input`: the step, and everything you need
@@ -264,9 +298,9 @@ When the user asks to review the plan before the work starts:
   it, not your own question tool (such as AskUserQuestion or
   request_user_input).
 - When the user answers a step that waits for them, in the Inbox, in the chat
-  or with **Continue** in the Tasks tab, write `started` on it before you work
-  on it again, or `done` if its work is already done, for example by another
-  step. Don't leave a step you acted on waiting for the user.
+  or with **Continue** in the Tasks tab, follow "Waiting for the user".
+  Use the answer's `recheck_of`, or read the current wait ID from the journal
+  for a plain reply. Never apply an earlier answer to a later wait.
 - If the user asks you to stop, follow "Stop and resume" below. Do not ask
   for confirmation or create a workflow question just to pause.
 - When a step stalls, inspect the failure, fix problems within scope and use
@@ -284,9 +318,10 @@ When the user asks to review the plan before the work starts:
 - Write `failed` when a step's own work failed. State the cause and what would
   allow a future retry. Don't mark blocked dependents done or remove required
   dependencies to pretend the workflow completed; report what remains blocked.
-- When you resume, check your `needs_input` steps, the steps running in other
-  sessions and the steps waiting for something on its way first, and write a
-  new status for any that can go ahead.
+- When you resume, check your `needs_input` and `queued` steps, the steps
+  running in other sessions and the steps waiting for something on its way
+  first, and write a new status for any that can go ahead (or keep a `queued`
+  step queued with a fresh reason).
 - Replan with `sys_journal_write_plan` whenever the goal grows or changes. Keep
   step IDs stable across replans, so finished steps keep their status; give a
   step a new ID only when its work changes. Keep the plan's name while the
@@ -320,9 +355,11 @@ restarting.
   Read the journal, check the work you wait on, such as CI, jobs and nested
   agents, and go on with any step that can proceed. If nothing changed, end
   your turn without a reply. A firing during your turn needs nothing.
-- Cancel it with `sys_timer_cancel` when every step left is done, failed or
-  waiting for the user, and when the run is stopped. The user's answer or
-  Continue starts your next turn, and you set it again then.
+- Cancel it with `sys_timer_cancel` when every step left is done, failed,
+  waiting for the user (or queued only on the user), and when the run is
+  stopped; keep it while any queued step waits on a slot, a time or another
+  session. The user's answer or Continue starts your next turn, and you set it
+  again then.
 - `durable: false` in its result means the timer is kept only in this runner's
   memory, for example in a sub-agent or side chat, and is lost if the runner
   restarts. Keep it anyway: it still brings you back while the runner runs.

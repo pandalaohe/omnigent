@@ -151,6 +151,7 @@ from omnigent.server.scheduled.rrule import is_one_time_rule
 from omnigent.server.scheduled.run_sharing import (
     delete_task_grants,
     is_managed_run_session,
+    run_would_be_shared,
     share_new_run_session,
     sync_continued_session,
 )
@@ -1383,6 +1384,19 @@ def _check_continued_successor(deps: FireDeps, task: ScheduledTask, session_id: 
     conv = deps.conversation_store.get_conversation(session_id)
     if conv is not None and (successor_id := _continued_successor(deps, task, conv)) is not None:
         raise SessionSupersededError(successor_id)
+    if conv is None and task.kind == "timer":
+        _check_timer_binding(task, deps.scheduled_task_store.get(task.id))
+
+
+def _check_timer_binding(task: ScheduledTask, current: ScheduledTask | None) -> None:
+    """Follow a durable move even if the predecessor's lineage was deleted."""
+    if (
+        current is not None
+        and current.session_id is not None
+        and current.session_id != task.session_id
+        and timer_origin(task.name) != "loop"
+    ):
+        raise SessionSupersededError(current.session_id)
 
 
 async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool:
@@ -2829,25 +2843,33 @@ def _insert_run_session(
             kind="sub_agent" if parent_id is not None else "default",
         )
 
-    if task.run_placement == "under_lead" and task.execution_target == "connected_host":
+    if task.prefers_project_lead:
         reason = "no_project"
         if project_id is not None:
             reason = "shared"
-            if not _run_would_be_shared(deps, task):
+            if not run_would_be_shared(
+                task, deps.permission_store, deps.app_state, deps.host_registry
+            ):
                 reason = "no_lead"
                 owner = task.user_id or RESERVED_USER_LOCAL
                 permission_store = deps.permission_store
-                candidate = resolve_lead_session(
-                    store,
-                    permission_store,
-                    owner=owner,
-                    project_id=project_id,
-                    prefer_host=task.host_id,
-                )
-                lead = store.get_conversation(candidate.id) if candidate is not None else None
-                if lead is not None and lead_is_eligible(
-                    lead, permission_store, owner=owner, project_id=project_id
-                ):
+                # A succession may commit after resolution. Re-run placement once
+                # against the current project state if the lead disappears or closes.
+                for _ in range(2):
+                    candidate = resolve_lead_session(
+                        store,
+                        permission_store,
+                        owner=owner,
+                        project_id=project_id,
+                        prefer_host=task.host_id,
+                    )
+                    if candidate is None:
+                        break
+                    lead = store.get_conversation(candidate.id)
+                    if lead is None or not lead_is_eligible(
+                        lead, permission_store, owner=owner, project_id=project_id
+                    ):
+                        continue
                     run_id = labels[SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]
                     try:
                         return create(
@@ -2859,28 +2881,11 @@ def _insert_run_session(
                         ConversationArchiveClosingError,
                         ConversationNotFoundError,
                         ConversationSubtreeCancelError,
+                        SessionSupersededError,
                     ):
-                        pass  # The lead changed while the child insert acquired its locks.
+                        continue
         labels = {**labels, SCHEDULED_TASK_PLACEMENT_LABEL_KEY: f"separate:{reason}"}
     return create(title, labels)
-
-
-def _run_would_be_shared(deps: FireDeps, task: ScheduledTask) -> bool:
-    from omnigent.server.sharing_settings import new_session_starts_public
-
-    permissions = deps.permission_store
-    if permissions is None:
-        return False
-    if deps.app_state is not None and new_session_starts_public(
-        deps.app_state,
-        managed=is_managed_run_session(task, task.host_id, deps.host_registry),
-        workspace=task.workspace,
-    ):
-        return True
-    if not permissions.supports_scheduled_task_grants:
-        return False
-    grants, _ = permissions.list_for_scheduled_task(task.id, limit=1)
-    return bool(grants)
 
 
 async def _copy_source_session_for_run(
@@ -4166,6 +4171,23 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
 async def _fire_timer(
     deps: FireDeps, task: ScheduledTask, recorder: _ClaimedRunRecorder, dispatch: LaunchDispatch
 ) -> None:
+    """Follow handover if the timer was claimed before its binding moved."""
+    from omnigent.server.routes.sessions.routes_peer import _SUCCESSOR_MAX_HOPS
+
+    for _ in range(_SUCCESSOR_MAX_HOPS):
+        try:
+            await _deliver_timer(deps, task, recorder, dispatch)
+            return
+        except SessionSupersededError as exc:
+            task = replace(task, session_id=exc.successor_id)
+    await recorder.finish(
+        "failed", error="the session kept changing during handover", error_code="launch_failed"
+    )
+
+
+async def _deliver_timer(
+    deps: FireDeps, task: ScheduledTask, recorder: _ClaimedRunRecorder, dispatch: LaunchDispatch
+) -> None:
     """Wake a timer's session with its hidden firing message, or a loop's with its prompt.
 
     A session that was deleted, archived or closed, or that the timer's owner can no
@@ -4181,14 +4203,25 @@ async def _fire_timer(
     assert session_id is not None  # a timer always names its session
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+    is_loop = timer_origin(task.name) == "loop"
+    if conv is not None and not is_loop:
+        successor = await asyncio.to_thread(_continued_successor, deps, task, conv)
+        if successor is not None:
+            raise SessionSupersededError(successor)
     problem = await _timer_session_problem(deps, task, conv)
     if problem is not None:
+        # A claimed snapshot may still name a predecessor that has been deleted.
+        # Retire only the binding we checked, before finishing a one-shot timer.
+        await asyncio.to_thread(
+            deps.scheduled_task_store.delete,
+            task.id,
+            guard=lambda current: _check_timer_binding(task, current),
+        )
         _logger.info("scheduled fire: timer %s stopped: %s", task.id, problem)
         await recorder.finish("skipped", error=problem, error_code="timer_session_unavailable")
-        await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
         return
     assert conv is not None
-    if timer_origin(task.name) == "loop" and (
+    if is_loop and (
         LOOP_TIMER_SUPERSEDED_LABEL_KEY in conv.labels
         or conv.labels.get(LOOP_TIMER_LABEL_KEY) != task.id
     ):
@@ -4208,6 +4241,14 @@ async def _fire_timer(
         return
     try:
         await dispatch(conv, task)
+    except SessionSupersededError:
+        if not is_loop:
+            raise
+        await recorder.finish(
+            "skipped", error="the session no longer runs this loop", error_code="loop_superseded"
+        )
+        await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
+        return
     except TimerWakeRefused as refused:
         _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
         await recorder.finish(

@@ -26,6 +26,12 @@ from omnigent.llms.errors import (
     detect_request_size_overflow,
     is_request_size_rejection,
 )
+from omnigent.router_refusal import (
+    ROUTER_QUOTA_EXHAUSTED_CODE,
+    format_pool_recovery_message,
+    format_router_refusal_message,
+    parse_router_refusal,
+)
 
 __all__ = [
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
@@ -40,6 +46,7 @@ __all__ = [
     "diagnose_codex_provider_auth_failure",
     "diagnose_content_policy_refusal",
     "diagnose_model_unavailable",
+    "diagnose_router_quota_refusal",
     "is_codex_provider_auth_failure",
 ]
 
@@ -376,8 +383,10 @@ _CAPACITY_ERROR_FRAGMENTS = (
 _CAPACITY_ERROR_STATUSES = frozenset({"429", "529"})
 
 
-def capacity_refusal(message: str) -> bool:
+def capacity_refusal(message: str, *, _check_router: bool = True) -> bool:
     """Return whether a provider answer reports its pool is out of capacity now."""
+    if _check_router and parse_router_refusal(message) is not None:
+        return True
     lowered = message.lower()
     if any(fragment in lowered for fragment in _CAPACITY_ERROR_FRAGMENTS):
         return True
@@ -486,6 +495,18 @@ def classify_native_turn_error(code: str, message: str) -> str:
         fragment in lowered for fragment in _BUDGET_EXHAUSTED_FRAGMENTS
     ) or _CLAUDE_BUDGET_REJECTION.search(message):
         return "budget_exhausted"
+    if (
+        code
+        in {
+            "native_turn_error",
+            "codex_turn_error",
+            "executor_error",
+            "runner_error",
+            "codex_reauth_required",
+        }
+        and parse_router_refusal(message) is not None
+    ):
+        return ROUTER_QUOTA_EXHAUSTED_CODE
     if code not in {"native_turn_error", "codex_turn_error"}:
         return code
     if is_model_endpoint_disabled_error(message):
@@ -533,7 +554,34 @@ def turn_error_display_message(code: str, message: str) -> str:
         return REQUEST_SIZE_OVERFLOW_GUIDANCE
     if code == "model_endpoint_disabled":
         return "The selected model endpoint is disabled because its configured rate limit is 0."
+    if code == ROUTER_QUOTA_EXHAUSTED_CODE:
+        return format_router_refusal_message(message) or format_pool_recovery_message()
+    if (
+        code in {"native_turn_error", "codex_turn_error", "executor_error", "runner_error"}
+        and (formatted := format_router_refusal_message(message)) is not None
+    ):
+        return formatted
     return message
+
+
+def diagnose_router_quota_refusal(message: str) -> FailureDiagnosis | None:
+    """Explain a router quota refusal using its pool, account, and recovery time."""
+    info = parse_router_refusal(message)
+    if info is None:
+        return None
+    title = f"Pool {info.pool} quota is used up" if info.pool else "Pool quota is used up"
+    cause = format_pool_recovery_message(
+        pool=info.pool,
+        clears_at=info.clears_at,
+        earliest_candidate=info.earliest_candidate,
+        quota_windows=info.quota_windows,
+    )
+    return FailureDiagnosis(
+        title=title,
+        cause=cause,
+        remediation="Wait for quota recovery, or choose another pool or model.",
+        category=ErrorCategory.UPSTREAM,
+    )
 
 
 def diagnose_client_update_required(message: str) -> FailureDiagnosis | None:
@@ -845,6 +893,9 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "budget_exhausted": (
         "The AI gateway refused this turn because a spending budget or usage limit is "
         "exhausted. Contact an admin to raise it, or use a different budget."
+    ),
+    ROUTER_QUOTA_EXHAUSTED_CODE: (
+        "This pool's quota is used up. Wait for recovery or choose another pool or model."
     ),
     "client_update_required": (
         "The agent CLI on the host is too old for the selected model. Update it on the "

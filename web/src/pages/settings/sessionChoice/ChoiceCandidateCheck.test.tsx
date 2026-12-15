@@ -1,6 +1,9 @@
+import type { ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Host } from "@/hooks/useHosts";
+import type * as UseHostsModule from "@/hooks/useHosts";
 import { ChoiceCandidateCheck } from "./ChoiceCandidateCheck";
 import { EMPTY_CHOICE, type ChoiceCandidatePreview } from "./sessionChoiceData";
 import type * as ChoiceData from "./sessionChoiceData";
@@ -10,6 +13,22 @@ vi.mock("./sessionChoiceData", async (original) => ({
   ...(await original<typeof ChoiceData>()),
   choiceRequest: request,
 }));
+vi.mock("@/hooks/useHosts", async (original) => ({
+  ...(await original<typeof UseHostsModule>()),
+  useHostModelOptions: () => ({ data: [] }),
+  refreshHostModelOptions: async () => [],
+}));
+function mount(ui: ReactNode) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const view = render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
+  return {
+    ...view,
+    rerender: (next: ReactNode) =>
+      view.rerender(<QueryClientProvider client={client}>{next}</QueryClientProvider>),
+  };
+}
 afterEach(() => {
   cleanup();
   request.mockReset();
@@ -64,7 +83,7 @@ function open() {
 
 it("checks the exact draft outside tiers and distinguishes unknown counts, legacy and inactive policy", async () => {
   request.mockResolvedValue(response());
-  render(<ChoiceCandidateCheck {...props} />);
+  mount(<ChoiceCandidateCheck {...props} />);
   open();
   fireEvent.click(screen.getByRole("button", { name: "Check draft" }));
   await screen.findByText(/count_unavailable/);
@@ -102,7 +121,7 @@ it("uses typeahead when the agent and host catalogs exceed five options", async 
     name: `Host ${index}`,
     status: "online" as const,
   })) as Host[];
-  render(<ChoiceCandidateCheck {...props} host="host-0" hosts={hosts} agents={agents} />);
+  mount(<ChoiceCandidateCheck {...props} host="host-0" hosts={hosts} agents={agents} />);
   fireEvent.click(screen.getByText("Check a combination"));
   const agent = screen.getByRole("combobox", { name: "Preview agent" });
   fireEvent.change(agent, { target: { value: "Agent 5" } });
@@ -120,7 +139,7 @@ it("discards an in-flight explanation after the draft changes", async () => {
         resolve = done;
       }),
   );
-  const view = render(<ChoiceCandidateCheck {...props} />);
+  const view = mount(<ChoiceCandidateCheck {...props} />);
   open();
   fireEvent.click(screen.getByRole("button", { name: "Check draft" }));
   await waitFor(() => expect(request).toHaveBeenCalledOnce());
@@ -134,7 +153,7 @@ it("discards an in-flight explanation after the draft changes", async () => {
 
 it("shows unresolved candidate errors without presenting a successful explanation", async () => {
   request.mockRejectedValue(new Error("candidate_unresolved"));
-  render(<ChoiceCandidateCheck {...props} />);
+  mount(<ChoiceCandidateCheck {...props} />);
   open();
   fireEvent.click(screen.getByRole("button", { name: "Check draft" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("candidate_unresolved");
@@ -180,7 +199,7 @@ it("renders multi-member scopes and every binding cap rule with its running coun
     ],
   };
   request.mockResolvedValue(multi);
-  render(
+  mount(
     <ChoiceCandidateCheck
       {...props}
       document={{
@@ -233,7 +252,7 @@ it("displays paused state when maxRunning is 0", async () => {
     ],
   };
   request.mockResolvedValue(paused);
-  render(
+  mount(
     <ChoiceCandidateCheck
       {...props}
       document={{

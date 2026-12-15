@@ -139,6 +139,8 @@ async def test_create_sends_workflow_id_only_to_a_server_that_starts_the_run(
     workflow_id = uuid4().hex
 
     def respond(request):
+        if request.method == "GET" and request.url.path == "/v1/sessions/manager":
+            return httpx.Response(200, json={"parent_session_id": None})
         requests.append(request)
         if request.url.path == "/v1/info":
             info = {"features": {"workflows": workflows}}
@@ -881,6 +883,8 @@ async def test_long_first_task_needs_a_server_that_delivers_it(server_info, serv
     posts = []
 
     def respond(request):
+        if request.method == "GET" and request.url.path == "/v1/sessions/manager":
+            return httpx.Response(200, json={"parent_session_id": None})
         if request.url.path == "/v1/info":
             return httpx.Response(200, json=server_info)
         posts.append(request)

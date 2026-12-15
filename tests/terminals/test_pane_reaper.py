@@ -986,7 +986,7 @@ async def test_claude_watcher_reconnect_idle_replay_preserves_idle_clock(
     instance = make_test_terminal_instance("claude", "main", tmp_path)
     terminals._by_conversation[conv] = {("claude", "main"): instance}
     monkeypatch.setattr(instance, "pane_pid_sync", lambda: 123)
-    monkeypatch.setattr(instance, "_pane_probe_can_wait", lambda *_args: False)
+    monkeypatch.setattr(instance, "_pane_probe_can_wait", lambda *_args: False, raising=False)
     monkeypatch.setattr(instance, "_capture_pane_for_idle_or_none", lambda: "ready")
     monkeypatch.setattr(instance, "_pane_is_dead", lambda: False)
     resources = SessionResourceRegistry(terminal_registry=terminals)

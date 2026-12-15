@@ -1,0 +1,458 @@
+"""FastAPI routes for bounded multi-session discussions (S1 backend surface)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Literal
+
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, Field
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
+from omnigent.server.discussions.coordinator import DiscussionCoordinator
+from omnigent.server.discussions.evidence import can_read_evidence
+from omnigent.server.discussions.packets import render_discussion_record_for_viewer
+from omnigent.server.discussions.store import SqlAlchemyDiscussionStore
+from omnigent.server.discussions.types import DiscussionSettings, DiscussionStatus
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
+from omnigent.server.routes._auth_helpers import check_session_access, require_user
+from omnigent.server.routes.sessions.routes_peer import effective_owner_id
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.permission_store import PermissionStore
+
+
+class _SeatSpecInput(BaseModel):
+    letter: str = Field(..., min_length=1, max_length=8)
+    session_id: str = Field(..., min_length=1, max_length=128)
+    role: Literal["moderator", "member"] = "member"
+
+
+class _SettingsInput(BaseModel):
+    seat_sourcing: Literal["reuse", "starter", "fresh_others", "fresh_all"] = "starter"
+    max_seats: int = Field(default=6, ge=3, le=8)
+    max_rounds: int = Field(default=5, ge=2, le=8)
+    max_minutes: int = Field(default=10, ge=5, le=30)
+    at_limit: Literal["ask", "cut"] = "ask"
+    early_stop_resolved: bool = True
+    early_stop_no_change: bool = True
+    summary_to_seats: bool = False
+    extend_rounds_step: int = Field(default=1, ge=1)
+    extend_minutes_step: int = Field(default=5, ge=1)
+    turn_timeout_s: int = Field(default=300, ge=1)
+    seat_ready_timeout_s: int = Field(default=600, ge=1)
+
+
+class CreateDiscussionRequest(BaseModel):
+    starting_session_id: str = Field(..., min_length=1, max_length=128)
+    question: str = Field(..., min_length=1, max_length=8192)
+    seats: list[_SeatSpecInput] = Field(..., min_length=3, max_length=8)
+    settings: _SettingsInput = Field(default_factory=_SettingsInput)
+
+
+class DiscussionActionRequest(BaseModel):
+    action: Literal["pause", "resume", "end", "interject", "answer_ask"]
+    target: str | None = None
+    text: str | None = None
+    ask_id: str | None = None
+    choice: (
+        Literal["extend_rounds", "extend_minutes", "extend_both", "custom", "wrap_up"] | None
+    ) = None
+    rounds: int | None = None
+    minutes: int | None = None
+
+
+class ContributeToolRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=128)
+    turn_token: str = Field(..., min_length=1, max_length=128)
+    wake_id: str = Field(..., min_length=1, max_length=128)
+    stance: Literal["propose", "agree", "object", "clarify", "interject_reply"]
+    text: str = Field(..., min_length=1)
+    cites: list[str] = Field(default_factory=list)
+    ops: list[dict[str, Any]] = Field(default_factory=list)
+    evidence: list[dict[str, str]] = Field(default_factory=list)
+
+
+class ModerateToolRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=128)
+    turn_token: str = Field(..., min_length=1, max_length=128)
+    wake_id: str = Field(..., min_length=1, max_length=128)
+    phase: Literal["synthesis", "closing"]
+    ops: list[dict[str, Any]] = Field(default_factory=list)
+    owes: dict[str, str] | None = None
+    closing_summary: dict[str, Any] | None = None
+
+
+def _require_feature_enabled(request: Request) -> None:
+    flags = getattr(request.app.state, "feature_flags", None)
+    if flags is not None:
+        if not flags.enabled(Feature.DISCUSSIONS):
+            raise OmnigentError("Discussions feature is disabled", code=ErrorCode.NOT_FOUND)
+    elif not resolve_feature_flags().enabled(Feature.DISCUSSIONS):
+        raise OmnigentError("Discussions feature is disabled", code=ErrorCode.NOT_FOUND)
+
+
+def _require_session_perm(
+    user_id: str | None,
+    session_id: str,
+    level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+) -> None:
+    if permission_store is None:
+        return
+    if user_id is None:
+        raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
+    if not check_session_access(user_id, session_id, level, permission_store, conversation_store):
+        raise OmnigentError(
+            f"Insufficient permission on session {session_id!r}",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def _require_bound_runner_for_session(request: Request, conv: Any) -> str:
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if not token:
+        raise OmnigentError("Bound runner token required", code=ErrorCode.FORBIDDEN)
+    runner_id = getattr(conv, "runner_id", None)
+    if not isinstance(runner_id, str) or token_bound_runner_id(token) != runner_id:
+        raise OmnigentError("Runner is not bound to this seat session", code=ErrorCode.FORBIDDEN)
+    return runner_id
+
+
+def create_discussions_router(
+    *,
+    store: SqlAlchemyDiscussionStore,
+    coordinator: DiscussionCoordinator,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None = None,
+    auth_provider: AuthProvider | None = None,
+) -> APIRouter:
+    """Create the REST & bound-runner router for bounded multi-session discussions."""
+    router = APIRouter()
+
+    @router.post("/discussions")
+    async def create_discussion_route(
+        request: Request, body: CreateDiscussionRequest
+    ) -> dict[str, Any]:
+        _require_feature_enabled(request)
+        user_id = require_user(request, auth_provider)
+        await asyncio.to_thread(
+            _require_session_perm,
+            user_id,
+            body.starting_session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+        )
+        starter_conv = await asyncio.to_thread(
+            conversation_store.get_conversation, body.starting_session_id
+        )
+        if starter_conv is None or starter_conv.archived:
+            raise OmnigentError("Starting session not found", code=ErrorCode.NOT_FOUND)
+
+        starter_owner = (
+            await asyncio.to_thread(
+                effective_owner_id, starter_conv, conversation_store, permission_store
+            )
+            if permission_store is not None
+            else user_id
+        )
+
+        # S1 accepts existing sessions only and requires same owner + LEVEL_EDIT on each seat.
+        seat_specs: list[dict[str, Any]] = []
+        for s in body.seats:
+            await asyncio.to_thread(
+                _require_session_perm,
+                user_id,
+                s.session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+            )
+            seat_conv = await asyncio.to_thread(conversation_store.get_conversation, s.session_id)
+            if seat_conv is None or seat_conv.archived:
+                raise OmnigentError(
+                    f"Seat session {s.session_id!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            if permission_store is not None:
+                seat_owner = await asyncio.to_thread(
+                    effective_owner_id, seat_conv, conversation_store, permission_store
+                )
+                if starter_owner is None or seat_owner is None or seat_owner != starter_owner:
+                    raise OmnigentError(
+                        "All reused seats must share the starting session owner",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+            seat_specs.append(
+                {
+                    "letter": s.letter,
+                    "session_id": s.session_id,
+                    "role": s.role,
+                    "origin": "reused",
+                    "state": "ready",
+                    "owes_round": False,
+                    "focus_required": True,
+                }
+            )
+
+        settings = DiscussionSettings(**body.settings.model_dump())
+        disc, seats = await asyncio.to_thread(
+            coordinator.start_discussion,
+            starting_session_id=body.starting_session_id,
+            owner_id=starter_owner or user_id,
+            question=body.question,
+            settings=settings,
+            seat_specs=seat_specs,
+        )
+        coordinator.notify()
+        return await asyncio.to_thread(
+            render_discussion_record_for_viewer,
+            discussion=disc,
+            seats=seats,
+            contributions=(),
+            evidence=(),
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+
+    @router.get("/discussions/{discussion_id}")
+    async def get_discussion_route(
+        request: Request,
+        discussion_id: str,
+        limit: int = Query(default=50, ge=1, le=200),
+        after: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        user_id = require_user(request, auth_provider)
+        disc = await asyncio.to_thread(store.get_discussion, discussion_id)
+        if disc is None or disc.delete_fenced_at is not None:
+            raise OmnigentError("Discussion not found", code=ErrorCode.NOT_FOUND)
+        await asyncio.to_thread(
+            _require_session_perm,
+            user_id,
+            disc.starting_session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+        )
+        seats = await asyncio.to_thread(store.list_seats, discussion_id)
+        contribs = await asyncio.to_thread(
+            store.list_contributions, discussion_id, limit=limit, after=after
+        )
+        evs = await asyncio.to_thread(store.list_evidence, discussion_id, limit=200)
+        payload = await asyncio.to_thread(
+            render_discussion_record_for_viewer,
+            discussion=disc,
+            seats=seats,
+            contributions=contribs.items,
+            evidence=evs.items,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+        payload["contributions_next_cursor"] = contribs.next_cursor
+        payload["contributions_has_more"] = contribs.has_more
+        return payload
+
+    @router.get("/discussions/{discussion_id}/evidence/{ev_num}/full")
+    async def get_evidence_full_route(
+        request: Request, discussion_id: str, ev_num: int
+    ) -> dict[str, Any]:
+        user_id = require_user(request, auth_provider)
+        disc = await asyncio.to_thread(store.get_discussion, discussion_id)
+        if disc is None or disc.delete_fenced_at is not None:
+            raise OmnigentError("Discussion not found", code=ErrorCode.NOT_FOUND)
+        await asyncio.to_thread(
+            _require_session_perm,
+            user_id,
+            disc.starting_session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+        )
+        ev = await asyncio.to_thread(store.get_evidence, discussion_id, ev_num)
+        if ev is None:
+            raise OmnigentError("Evidence not found", code=ErrorCode.NOT_FOUND)
+        allowed = await asyncio.to_thread(
+            can_read_evidence,
+            user_id,
+            source_session_id=ev.source_session_id,
+            discussion_owner_id=disc.owner_id,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        )
+        if not allowed:
+            raise OmnigentError(
+                "You do not have read access to the source session for this evidence",
+                code=ErrorCode.FORBIDDEN,
+            )
+        full_bytes = await asyncio.to_thread(store.read_evidence_full_for_record, ev)
+        return {
+            "id": ev.evidence_id,
+            "full_text": full_bytes.decode("utf-8", errors="replace"),
+            "redacted": ev.redacted,
+            "full_byte_len": ev.full_byte_len,
+            "source": ev.source,
+            "host": ev.host,
+        }
+
+    @router.get("/sessions/{session_id}/discussions")
+    async def list_session_discussions_route(
+        request: Request,
+        session_id: str,
+        limit: int = Query(default=50, ge=1, le=200),
+        after: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        user_id = require_user(request, auth_provider)
+        await asyncio.to_thread(
+            _require_session_perm,
+            user_id,
+            session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+        )
+        page = await asyncio.to_thread(
+            store.list_discussions_for_starter, session_id, limit=limit, after=after
+        )
+        return {
+            "items": [
+                {
+                    "id": d.id,
+                    "starting_session_id": d.starting_session_id,
+                    "question": d.question,
+                    "status": d.status.wire,
+                    "round": d.round,
+                    "max_rounds": d.max_rounds,
+                    "stop_reason": d.stop_reason,
+                    "read_only": d.status == DiscussionStatus.ADJOURNED,
+                    "created_at": d.created_at,
+                    "adjourned_at": d.adjourned_at,
+                }
+                for d in page.items
+            ],
+            "next_cursor": page.next_cursor,
+            "has_more": page.has_more,
+        }
+
+    @router.post("/discussions/{discussion_id}/actions")
+    async def discussion_action_route(
+        request: Request, discussion_id: str, body: DiscussionActionRequest
+    ) -> dict[str, Any]:
+        if body.action != "end":
+            _require_feature_enabled(request)
+        user_id = require_user(request, auth_provider)
+        disc = await asyncio.to_thread(store.get_discussion, discussion_id)
+        if disc is None or disc.delete_fenced_at is not None:
+            raise OmnigentError("Discussion not found", code=ErrorCode.NOT_FOUND)
+        await asyncio.to_thread(
+            _require_session_perm,
+            user_id,
+            disc.starting_session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+        )
+        if body.action == "pause":
+            updated = await coordinator.pause(discussion_id)
+            coordinator.notify()
+            return {"status": updated.status.wire}
+        if body.action == "resume":
+            updated = await coordinator.resume(discussion_id)
+            coordinator.notify()
+            return {"status": updated.status.wire}
+        if body.action == "end":
+            updated = await coordinator.end(discussion_id)
+            coordinator.notify()
+            return {"status": updated.status.wire}
+        if body.action == "interject":
+            if not body.target or not body.text:
+                raise OmnigentError(
+                    "interject requires target and text", code=ErrorCode.INVALID_INPUT
+                )
+            interj_res = await coordinator.interject(
+                discussion_id, target=body.target, text=body.text
+            )
+            coordinator.notify()
+            return interj_res
+        if not body.ask_id or not body.choice:
+            raise OmnigentError(
+                "answer_ask requires ask_id and choice", code=ErrorCode.INVALID_INPUT
+            )
+        ans_ask, upd_disc = await coordinator.answer_ask(
+            discussion_id,
+            ask_id=body.ask_id,
+            choice=body.choice,
+            rounds=body.rounds,
+            minutes=body.minutes,
+            user_id=user_id,
+        )
+        coordinator.notify()
+        return {
+            "ask_id": ans_ask.ask_id,
+            "ask_status": ans_ask.status.wire,
+            "status": upd_disc.status.wire,
+            "hit_limits": list(upd_disc.hit_limits),
+        }
+
+    @router.post("/discussions/{discussion_id}/contribute")
+    async def contribute_tool_route(
+        request: Request, discussion_id: str, body: ContributeToolRequest
+    ) -> dict[str, Any]:
+        _require_feature_enabled(request)
+        seat_conv = await asyncio.to_thread(conversation_store.get_conversation, body.session_id)
+        if seat_conv is None:
+            raise OmnigentError("Seat session not found", code=ErrorCode.NOT_FOUND)
+        caller_runner_id = _require_bound_runner_for_session(request, seat_conv)
+        contrib = await coordinator.handle_contribute(
+            discussion_id=discussion_id,
+            session_id=body.session_id,
+            turn_token=body.turn_token,
+            stance=body.stance,
+            text=body.text,
+            cites=body.cites,
+            ops=body.ops,
+            evidence_refs=body.evidence,
+            wake_id=body.wake_id,
+            caller_runner_id=caller_runner_id,
+        )
+        coordinator.notify()
+        return {
+            "accepted": True,
+            "contribution_id": contrib.id,
+            "round": contrib.round,
+            "cites": list(contrib.cites),
+        }
+
+    @router.post("/discussions/{discussion_id}/moderate")
+    async def moderate_tool_route(
+        request: Request, discussion_id: str, body: ModerateToolRequest
+    ) -> dict[str, Any]:
+        _require_feature_enabled(request)
+        seat_conv = await asyncio.to_thread(conversation_store.get_conversation, body.session_id)
+        if seat_conv is None:
+            raise OmnigentError("Moderator session not found", code=ErrorCode.NOT_FOUND)
+        caller_runner_id = _require_bound_runner_for_session(request, seat_conv)
+        updated = await coordinator.handle_moderate(
+            discussion_id=discussion_id,
+            session_id=body.session_id,
+            turn_token=body.turn_token,
+            phase=body.phase,
+            ops=body.ops,
+            owes=body.owes,
+            closing_summary=body.closing_summary,
+            wake_id=body.wake_id,
+            caller_runner_id=caller_runner_id,
+        )
+        coordinator.notify()
+        return {
+            "accepted": True,
+            "status": updated.status.wire,
+            "round": updated.round,
+            "decision_version": updated.decision_version,
+            "hit_limits": list(updated.hit_limits),
+        }
+
+    return router

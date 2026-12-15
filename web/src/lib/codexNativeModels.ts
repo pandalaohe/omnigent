@@ -83,9 +83,14 @@ export function isCodexNativeModel(
  * @param currentModel - Active override or bound model id.
  * @returns Model-specific effort values from Codex ``model/list``.
  */
+export interface CodexEffortOptions {
+  allowPersistent?: boolean;
+}
+
 export function codexEffortLevelsForModel(
   options: readonly NativeModelOption[],
   currentModel: string | null | undefined,
+  { allowPersistent = false }: CodexEffortOptions = {},
 ): readonly string[] {
   const selected = findNativeModelOption(options, currentModel);
   if (selected === null) return [];
@@ -94,7 +99,12 @@ export function codexEffortLevelsForModel(
     new Set(
       efforts
         .map((option) => option.reasoningEffort)
-        .filter((effort): effort is string => typeof effort === "string" && effort.length > 0),
+        .filter(
+          (effort): effort is string =>
+            typeof effort === "string" &&
+            effort.length > 0 &&
+            (allowPersistent || effort !== "persistent"),
+        ),
     ),
   );
 }

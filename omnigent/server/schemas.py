@@ -4243,6 +4243,7 @@ class WorkflowRunProgress(BaseModel):
 
     :param total: Steps in that plan, e.g. ``5``.
     :param started: Steps in progress.
+    :param queued: Steps queued for their turn.
     :param done: Steps done.
     :param needs_input: Steps waiting for the user.
     :param failed: Steps that failed.
@@ -4250,6 +4251,7 @@ class WorkflowRunProgress(BaseModel):
 
     total: int
     started: int = 0
+    queued: int = 0
     done: int = 0
     needs_input: int = 0
     failed: int = 0
@@ -4843,6 +4845,9 @@ class SessionMessageItem(_SessionItemCommon):
         for a recurring prompt; omitted when unset.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
+    :param workflow_run_id: Plan entry this message belongs to, when scoped.
+    :param workflow_receipt: Server-recorded journal entry and elicitation IDs
+        for an accepted workflow answer.
     :param interrupted: ``True`` for a partial assistant response from an
         interrupted turn; omitted when ``False``.
     :param stream_message_id: Native live-preview stream finalized by this
@@ -4864,10 +4869,12 @@ class SessionMessageItem(_SessionItemCommon):
     origin: str | None = None
     subagent_return_id: str | None = None
     peer_message_id: str | None = None
+    workflow_run_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
     phase: str | None = None
     web_stable_id: str | None = None
+    workflow_receipt: dict[str, str] | None = None
     startup_options: StartupInputOptions | None = None
 
 
@@ -5767,6 +5774,9 @@ class SessionInputSendingEvent(_SSEEventBase):
     ``received`` is true once the native agent accepted the input; a running
     turn may still hold it queued until its next step. ``stable_id`` is the
     client's id for that input, for a sender that has no pending id yet.
+    ``content``, ``created_by``, and ``origin`` ride along on initial intake so
+    other connected clients can show the pending user message before the harness
+    transcript echoes it back.
     """
 
     type: Literal["session.input.sending"]
@@ -5775,6 +5785,11 @@ class SessionInputSendingEvent(_SSEEventBase):
     received: bool = False
     stable_id: str | None = None
     can_dismiss: bool = Field(default=False, exclude_if=lambda value: not value)
+    content: list[dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    created_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SessionInputDismissedEvent(_SSEEventBase):

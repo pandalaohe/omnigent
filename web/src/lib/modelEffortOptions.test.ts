@@ -228,3 +228,65 @@ it("filters Antigravity efforts per model and clears an unsupported pick", () =>
     reconcileEffortOnModelChange("antigravity-native", models, "Gemini 4 Hydrogen (High)", "xhigh"),
   ).toBe("xhigh");
 });
+
+describe("persistent effort gating", () => {
+  const codexCatalog: NativeModelOption[] = [
+    {
+      id: "gpt-6.3-astra",
+      isDefault: true,
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low" },
+        { reasoningEffort: "high" },
+        { reasoningEffort: "ultra" },
+        { reasoningEffort: "persistent" },
+      ],
+    },
+    {
+      id: "gpt-6.2-astra",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low" },
+        { reasoningEffort: "high" },
+        { reasoningEffort: "xhigh" },
+      ],
+    },
+  ];
+
+  it("exposes persistent only on codex-native with explicit allowPersistent opt-in", () => {
+    // Hidden by default for presets/defaults/non-session pickers and non-codex-native harnesses.
+    expect(effortLevelsFor("codex-native", codexCatalog, "gpt-6.3-astra")).toEqual([
+      "low",
+      "high",
+      "ultra",
+    ]);
+    expect(
+      effortLevelsFor("codex", codexCatalog, "gpt-6.3-astra", { allowPersistent: true }),
+    ).toEqual(["low", "high", "ultra"]);
+    expect(
+      effortLevelsFor("acp:cursor", [{ id: "m", efforts: ["high", "persistent"] }], "m", {
+        allowPersistent: true,
+      }),
+    ).toEqual(["high"]);
+
+    // Allowed on codex-native for catalog-supported models when allowPersistent=true.
+    expect(
+      effortLevelsFor("codex-native", codexCatalog, "gpt-6.3-astra", { allowPersistent: true }),
+    ).toEqual(["low", "high", "ultra", "persistent"]);
+    expect(
+      effortLevelsFor("codex-native", codexCatalog, "gpt-6.2-astra", { allowPersistent: true }),
+    ).toEqual(["low", "high", "xhigh"]);
+    expect(
+      startEffortLevelsFor("codex-native", codexCatalog, "gpt-6.3-astra", {
+        allowPersistent: true,
+      }),
+    ).toContain("persistent");
+    expect(
+      reconcileStartEffortOnModelChange(
+        "codex-native",
+        codexCatalog,
+        "gpt-6.2-astra",
+        "persistent",
+        { allowPersistent: true },
+      ),
+    ).toBeNull();
+  });
+});

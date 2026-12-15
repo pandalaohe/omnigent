@@ -1817,7 +1817,7 @@ describe("SettingsPage", () => {
     }));
     renderPage("/settings/appearance");
     const input = screen.getByTestId("ui-font-size-input");
-    expect(input).toHaveValue(15);
+    expect(input).toHaveValue(14);
     act(() => {
       narrow = false;
       widthChanges.forEach((callback) => callback());
@@ -1831,14 +1831,14 @@ describe("SettingsPage", () => {
       narrow = true;
       widthChanges.forEach((callback) => callback());
     });
-    expect(input).toHaveValue(15);
+    expect(input).toHaveValue(14);
     fireEvent.click(screen.getByTestId("ui-font-size-inc"));
-    expect(input).toHaveValue(16);
+    expect(input).toHaveValue(15);
     act(() => {
       narrow = false;
       widthChanges.forEach((callback) => callback());
     });
-    expect(input).toHaveValue(16);
+    expect(input).toHaveValue(15);
   });
 
   it("retains the applied font size when saving a font choice fails", () => {
@@ -3649,6 +3649,33 @@ describe("SettingsPage", () => {
     renderPage("/settings/archived");
 
     expect(mocks.archivedFilters).toMatchObject({ agePreset: "lt30d", dateRange: "" });
+  });
+
+  it.each(["project", "hostId", "agentName"] as const)(
+    "discards an old object-shaped %s filter instead of breaking the archived page",
+    (field) => {
+      localStorage.setItem(
+        "omnigent:archived-sessions-view-v1",
+        JSON.stringify({ [field]: { value: "legacy", label: "Legacy" } }),
+      );
+
+      renderPage("/settings/archived");
+
+      expect(screen.getByRole("heading", { name: "Archived sessions" })).toBeInTheDocument();
+      expect(mocks.archivedFilters?.[field]).toBeUndefined();
+    },
+  );
+
+  it("discards an old object-shaped search query instead of using it as a filter", () => {
+    localStorage.setItem(
+      "omnigent:archived-sessions-view-v1",
+      JSON.stringify({ searchQuery: { text: "legacy" } }),
+    );
+
+    renderPage("/settings/archived");
+
+    expect(screen.getByRole("heading", { name: "Archived sessions" })).toBeInTheDocument();
+    expect(mocks.archivedFilters?.searchQuery).toBe("");
   });
 
   it("preserves an explicitly cleared rolling date preset on reload", () => {

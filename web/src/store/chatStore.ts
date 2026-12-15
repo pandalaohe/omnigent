@@ -1,3 +1,5 @@
+import { retainWaitFacts } from "@/lib/taskWaitFacts";
+
 // Module-scope Zustand store for the active chat session.
 //
 // The streaming state lives outside the React tree so it survives
@@ -1140,6 +1142,7 @@ export interface ConversationState {
    * scroll-up `loadMoreHistory` pages older until this goes false.
    */
   hasMoreHistory: boolean;
+  olderHistoryFailed?: boolean;
   /** True while a `loadMoreHistory` fetch is in flight. */
   loadingMoreHistory: boolean;
   /**
@@ -4960,6 +4963,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       (originalBlock.status !== "pending" || originalBlock.nativeDelivery.state === "sending")
     )
       return false;
+    if (
+      originalBlock?.journalEntryId &&
+      (originalBlock.status !== "pending" || elicitationVerdictsInFlight.has(elicitationId))
+    )
+      return false;
     const targetSessionId = elicitationTargetSession(elicitationId, conversationId) ?? sessionId;
     // Optimistically flip the matching elicitation block to
     // "responded" so the buttons disappear immediately. No server
@@ -4997,7 +5005,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : b,
         ),
       }));
-    } else if (!asyncQuestion) markResponded();
+    } else if (!asyncQuestion && !originalBlock?.journalEntryId) markResponded();
     // Sidebar counts drop now, before the server confirms the verdict.
     const holdToken = beginLocalElicitationResolution(
       elicitationId,
@@ -5031,7 +5039,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         cancelLocalElicitationResolution(elicitationId, holdToken);
         return true;
       }
-      if (asyncQuestion) markResponded();
+      // A duplicate submission may have lost to a different verdict. Only the
+      // canonical resolution and its persisted receipt can settle a workflow wait.
+      if (asyncQuestion && !originalBlock?.journalEntryId) markResponded();
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
@@ -5571,7 +5581,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // strand `loadingMoreHistory: true` on it — and since a live entry is never
     // re-bound on return, that guard would then no-op every future scroll-up.
     const pageSet = setterFor(conversationId);
-    pageSet({ loadingMoreHistory: true });
+    pageSet({ loadingMoreHistory: true, olderHistoryFailed: false });
     // Drop the result if the window was reset while this page was in flight
     // (navigate away-and-back, rebind hydration, reconnect re-hydrate): the
     // page is cursor-relative to the OLD window, and prepending it into the
@@ -5626,7 +5636,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // for any page failure; a reconnect or revisit rebuilds the window.
       // Disable further fetches on error — a persistent server failure
       // would otherwise re-trigger the scroll listener on every scroll event.
-      pageSet({ loadingMoreHistory: false, hasMoreHistory: false });
+      pageSet({ loadingMoreHistory: false, hasMoreHistory: false, olderHistoryFailed: true });
     }
   },
 }));
@@ -7286,24 +7296,39 @@ async function bindStream(
       // ``pending_inputs`` twin: the server entry carries the durable
       // pending id, so the eventual consumed event clears it precisely —
       // keeping both would double-render and strand one of them.
-      const toPending = (p: PendingInput): PendingUserMessage => ({
-        tempId: p.pendingId,
-        content: p.content,
-        ...(p.stableId === undefined ? {} : { stableId: p.stableId }),
-        ...(p.sendingSinceMs === undefined ? {} : { sendingSinceMs: p.sendingSinceMs }),
-        ...(p.received ? { received: true } : {}),
-        ...(p.canDismiss ? { canDismiss: true } : {}),
-        replayed: true,
-        ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
-        ...(p.origin !== undefined ? { origin: p.origin } : {}),
-      });
+      const existingPendingIds = new Map(
+        state.pendingUserMessages
+          .filter((m) => m.pendingId !== undefined)
+          .map((m) => [m.pendingId!, m.pendingId!]),
+      );
+      const toPending = (p: PendingInput): PendingUserMessage => {
+        const preservedPendingId = existingPendingIds.get(p.pendingId);
+        return {
+          tempId: p.pendingId,
+          ...(preservedPendingId === undefined ? {} : { pendingId: preservedPendingId }),
+          content: p.content,
+          ...(p.stableId === undefined ? {} : { stableId: p.stableId }),
+          ...(p.sendingSinceMs === undefined ? {} : { sendingSinceMs: p.sendingSinceMs }),
+          ...(p.received ? { received: true } : {}),
+          ...(p.canDismiss ? { canDismiss: true } : {}),
+          replayed: true,
+          ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+          ...(p.origin !== undefined ? { origin: p.origin } : {}),
+        };
+      };
       const serverPending = pendingInputsById(session.pendingInputs);
       let snapshotPending: PendingUserMessage[];
       if (!hydratePending) {
         snapshotPending = syncPendingSendTimes(id, state.pendingUserMessages, serverPending);
       } else {
         const stableIds = new Set(Array.from(serverPending.values(), (p) => p.stableId));
-        const committedIds = new Set(allBlocks.map((b) => b.ctx.itemId));
+        const committedIds = new Set<string>();
+        for (const b of allBlocks) {
+          if (b.ctx.itemId !== null) committedIds.add(b.ctx.itemId);
+          if (b.type === "user_message" && b.ctx.webStableId) {
+            committedIds.add(b.ctx.webStableId);
+          }
+        }
         const committedUserTexts = committedUserTextsOf(allBlocks);
         const unknownToServer = state.pendingUserMessages.filter(
           (p) =>
@@ -7382,6 +7407,7 @@ async function bindStream(
           : {}),
         loadingConversation: false,
         hasMoreHistory: page.hasMore,
+        olderHistoryFailed: false,
         oldestItemId,
         // The window cursor was reset: void any in-flight loadMoreHistory.
         historyGeneration: state.historyGeneration + 1,
@@ -8518,6 +8544,7 @@ async function rehydrateWindowOnReconnect(
       ),
       loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
+      olderHistoryFailed: false,
       oldestItemId: fresh.items[0]?.id ?? null,
       loadingMoreHistory: false,
       // The window cursor was reset: void any in-flight loadMoreHistory.
@@ -9538,6 +9565,7 @@ function applyLiveDeltas(set: Setter, messageId: string, chunks: LiveDeltaChunk[
       s.blocks,
     );
     if (blocks === s.blocks) return {};
+    retainWaitFacts(s.blocks, blocks);
     const startupPatch = chunks.some((chunk) => chunk.delta.length > 0)
       ? {
           mcpStartup: null,
@@ -11727,13 +11755,14 @@ function pendingMatchesConsumedEvent(
   pending: PendingUserMessage,
 ): boolean {
   if (pending.received) return false;
-  // An unnamed terminal echo cannot acknowledge a native send already known
-  // to the server through its POST id or a runner sending timestamp.
+  // Replayed previews and native sends must settle by their own id/alias — never
+  // by FIFO fallback. An unlinked terminal echo also cannot claim a bubble with
+  // a server pendingId, while non-native posted bubbles keep legacy id fallback.
   if (
-    event.clearedPendingId == null &&
-    (pending.pendingId ||
-      pending.sendingSinceMs !== undefined ||
-      pending.nativeSendStartedAtMs !== undefined)
+    pending.replayed ||
+    pending.sendingSinceMs !== undefined ||
+    pending.nativeSendStartedAtMs !== undefined ||
+    (event.clearedPendingId == null && Boolean(pending.pendingId))
   ) {
     return false;
   }
@@ -13155,29 +13184,67 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     }
     case "session_input_sending": {
       if (sourceConversationId === null) break;
-      setterFor(sourceConversationId)((s) => ({
-        pendingUserMessages: s.pendingUserMessages.map((p) => {
-          const matches =
+      setterFor(sourceConversationId)((s) => {
+        const matchIdx = s.pendingUserMessages.findIndex(
+          (p) =>
+            (p.pendingId ?? p.tempId) === event.pendingId ||
+            (event.stableId !== undefined && p.stableId === event.stableId),
+        );
+        if (matchIdx >= 0) {
+          const p = s.pendingUserMessages[matchIdx]!;
+          const canApplyUpdate =
             (p.pendingId ?? p.tempId) === event.pendingId ||
             ((event.canDismiss || (event.received && p.nativeSendStartedAtMs !== undefined)) &&
-              !p.pendingId &&
-              event.stableId &&
-              p.stableId === event.stableId);
-          if (!matches) return p;
+              !p.pendingId);
+          if (!canApplyUpdate) return {};
           if (event.received && p.stableId && p.nativeSendStartedAtMs !== undefined)
             recordInFlightNativeDelivery(sourceConversationId, p.stableId);
-          return p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
+          const changed =
+            p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
             (event.received === true && !p.received) ||
-            (event.canDismiss === true && !p.canDismiss)
-            ? {
-                ...p,
-                sendingSinceMs: event.sinceMs ?? undefined,
-                ...(event.received === true ? { received: true, pendingId: event.pendingId } : {}),
-                ...(event.canDismiss ? { canDismiss: true, pendingId: event.pendingId } : {}),
-              }
-            : p;
-        }),
-      }));
+            (event.canDismiss === true && !p.canDismiss);
+          if (!changed) return {};
+          const updated: PendingUserMessage = {
+            ...p,
+            sendingSinceMs: event.sinceMs ?? undefined,
+            ...(event.received === true ? { received: true, pendingId: event.pendingId } : {}),
+            ...(event.canDismiss ? { canDismiss: true, pendingId: event.pendingId } : {}),
+          };
+          return {
+            pendingUserMessages: [
+              ...s.pendingUserMessages.slice(0, matchIdx),
+              updated,
+              ...s.pendingUserMessages.slice(matchIdx + 1),
+            ],
+          };
+        }
+        if (event.content === undefined || event.content.length === 0) return {};
+        const alreadyCommitted = s.blocks.some(
+          (block) =>
+            block.type === "user_message" &&
+            ((event.stableId !== undefined &&
+              (block.ctx.itemId === event.stableId || block.ctx.webStableId === event.stableId)) ||
+              block.ctx.itemId === event.pendingId),
+        );
+        if (alreadyCommitted) return {};
+        return {
+          pendingUserMessages: [
+            ...s.pendingUserMessages,
+            {
+              tempId: event.pendingId,
+              pendingId: event.pendingId,
+              content: event.content,
+              ...(event.stableId === undefined ? {} : { stableId: event.stableId }),
+              ...(event.sinceMs === null ? {} : { sendingSinceMs: event.sinceMs }),
+              ...(event.received ? { received: true } : {}),
+              ...(event.canDismiss ? { canDismiss: true } : {}),
+              replayed: true,
+              ...(event.createdBy !== undefined ? { author: event.createdBy } : {}),
+              ...(event.origin !== undefined ? { origin: event.origin } : {}),
+            },
+          ],
+        };
+      });
       break;
     }
     case "session_input_dismissed": {

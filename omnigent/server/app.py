@@ -17,6 +17,7 @@ from functools import partial
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
@@ -27,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -247,6 +248,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_auto_archive import SessionAutoArchive
 from omnigent.server.session_collab import session_peer_enabled
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.session_retention import SessionRetention
@@ -280,6 +282,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     runner_seen_is_fresh,
 )
+from omnigent.stores.conversation_store.search_index import SessionSearchRefresher
 from omnigent.stores.global_instructions_store import GlobalInstructionsStore
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
@@ -3010,10 +3013,6 @@ def create_app(
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
-        liveness = getattr(app_inst.state, "session_liveness_store", None)
-        if liveness is not None:
-            await asyncio.to_thread(liveness.seed_existing_sessions)
-
         # Apply OMNIGENT_LOG_LEVEL to the omnigent namespace after
         # uvicorn's dictConfig runs (dictConfig resets existing handlers,
         # making a pre-run basicConfig call ineffective).
@@ -3037,6 +3036,7 @@ def create_app(
             scheduled_task_store=getattr(app_inst.state, "scheduled_task_store", None),
             startup_inputs=getattr(app_inst.state, "startup_inputs", None),
             host_load_inputs=getattr(app_inst.state, "host_load_inputs", None),
+            host_load_queue=getattr(app_inst.state, "host_load_queue", None),
             host_session_recoverer=getattr(app_inst.state, "host_session_recoverer", None),
         )
         await subtree_cancel_coordinator.start()
@@ -3474,6 +3474,13 @@ def create_app(
         if session_retention is not None:
             await session_retention.start()
 
+        session_search_refresher = getattr(app_inst.state, "session_search_refresher", None)
+        if session_search_refresher is not None:
+            await session_search_refresher.start()
+        session_auto_archive = getattr(app_inst.state, "session_auto_archive", None)
+        if session_auto_archive is not None:
+            await session_auto_archive.start()
+
         peer_sweeper = getattr(app_inst.state, "peer_sweeper", None)
         if peer_sweeper is not None:
             await peer_sweeper.start(app_inst)
@@ -3527,6 +3534,45 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        discussion_coordinator = getattr(app_inst.state, "discussion_coordinator", None)
+        unregister_discussion_hooks = None
+        discussion_worker = None
+        if discussion_coordinator is not None:
+            from omnigent.server.discussions.coordinator import DiscussionSessionHooks
+            from omnigent.server.feature_flags import Feature as _DiscFeature
+            from omnigent.server.session_hooks import register_session_hooks
+
+            unregister_discussion_hooks = register_session_hooks(
+                DiscussionSessionHooks(
+                    coordinator=discussion_coordinator,
+                    loop=asyncio.get_running_loop(),
+                )
+            )
+
+            async def _run_discussion_worker() -> None:
+                while True:
+                    try:
+                        if app_inst.state.feature_flags.enabled(_DiscFeature.DISCUSSIONS):
+                            await discussion_coordinator.run_once()
+                            await discussion_coordinator.wait_for_tick(1.0)
+                        else:
+                            (
+                                _adj,
+                                remaining,
+                            ) = await discussion_coordinator.adjourn_on_feature_disabled_pass()
+                            if remaining <= 0:
+                                return
+                            await asyncio.sleep(2.0)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.exception("Discussion coordinator worker pass failed")
+                        await asyncio.sleep(2.0)
+
+            discussion_worker = asyncio.create_task(
+                _run_discussion_worker(),
+                name="discussion-coordinator-worker",
+            )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
@@ -3558,9 +3604,43 @@ def create_app(
                 except Exception:
                     _logger.exception("Could not expire stale runner work reports")
 
+        liveness = getattr(app_inst.state, "session_liveness_store", None)
+        liveness_seed_stop = Event()
+
+        async def seed_session_liveness(seed: Callable[[], None]) -> None:
+            await asyncio.sleep(0)
+            try:
+                for attempt in range(3):
+                    try:
+                        await asyncio.to_thread(seed)
+                        return
+                    except DBAPIError:
+                        if attempt == 2:
+                            raise
+                        _logger.warning(
+                            "Retrying session liveness seed after database error", exc_info=True
+                        )
+                        # Rows committed in a previous attempt are already marked seeded.
+                        if await asyncio.to_thread(liveness_seed_stop.wait, 2**attempt):
+                            return
+            except Exception:
+                _logger.exception("Could not seed existing session liveness")
+
         runner_work_expiry = (
             asyncio.create_task(
                 expire_runner_reports(liveness.expire_runner_reports), name="runner-work-expiry"
+            )
+            if liveness is not None
+            else None
+        )
+        # Let ASGI report readiness before the upgrade backfill runs. Status
+        # edges can seed individual sessions while the background pass runs.
+        liveness_seed = (
+            asyncio.create_task(
+                seed_session_liveness(
+                    partial(liveness.seed_existing_sessions, stop=liveness_seed_stop)
+                ),
+                name="session-liveness-seed",
             )
             if liveness is not None
             else None
@@ -3569,12 +3649,21 @@ def create_app(
             with monitor_event_loop(on_delay=server_metrics.record_loop_delay):
                 yield
         finally:
+            if liveness_seed is not None:
+                liveness_seed_stop.set()
+                await liveness_seed
             if runner_work_expiry is not None:
                 runner_work_expiry.cancel()
                 with suppress(asyncio.CancelledError):
                     await runner_work_expiry
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            if discussion_worker is not None:
+                discussion_worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await discussion_worker
+            if unregister_discussion_hooks is not None:
+                unregister_discussion_hooks()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             if unregister_factory_tools is not None:
@@ -3634,6 +3723,11 @@ def create_app(
             await attachment_archive_cleanup.shutdown()
             if session_retention is not None:
                 await session_retention.shutdown()
+            session_search_refresher = getattr(app_inst.state, "session_search_refresher", None)
+            if session_search_refresher is not None:
+                await session_search_refresher.shutdown()
+            if session_auto_archive is not None:
+                await session_auto_archive.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
@@ -3799,6 +3893,7 @@ def create_app(
 
     app.state.host_load_inputs = ManagedStartupInputs(conversation_store, host_registry)
     app.state.host_load_queue = HostLoadQueue(conversation_store)
+    subtree_cancel_coordinator.bind_runtime(host_load_queue=app.state.host_load_queue)
     from omnigent.server.child_cap import ChildCapLocks
 
     app.state.child_cap_locks = ChildCapLocks()
@@ -6889,14 +6984,53 @@ def create_app(
             artifact_store=artifact_store,
         )
         app.state.session_retention = session_retention
+        app.state.session_search_refresher = SessionSearchRefresher(conversation_store)
+        # Idle auto-archive shares the cold-archive admin surface: it is the
+        # backstop that moves sessions nobody archived into the archivable set.
+        session_auto_archive = SessionAutoArchive(conversation_store, data_dir=resolve_data_dir)
+        app.state.session_auto_archive = session_auto_archive
         app.include_router(
             create_session_archive_router(
                 session_retention,
+                auto_archive=session_auto_archive,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),
             prefix="/v1",
             tags=["session_archive"],
+        )
+        from omnigent.server.discussions.coordinator import DiscussionCoordinator as _DiscCoord
+        from omnigent.server.discussions.routes import create_discussions_router as _disc_router
+        from omnigent.server.discussions.store import SqlAlchemyDiscussionStore as _DiscStore
+        from omnigent.server.discussions.wakes import DiscussionWakeDispatcher as _DiscDispatcher
+
+        _disc_store = _DiscStore(
+            conversation_store.storage_location, artifact_store=artifact_store
+        )
+        _disc_dispatcher = _DiscDispatcher(
+            discussion_store=_disc_store,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            app=app,
+        )
+        _disc_coordinator = _DiscCoord(
+            store=_disc_store,
+            conversation_store=conversation_store,
+            dispatcher=_disc_dispatcher,
+            permission_store=permission_store,
+        )
+        app.state.discussion_store = _disc_store
+        app.state.discussion_coordinator = _disc_coordinator
+        app.include_router(
+            _disc_router(
+                store=_disc_store,
+                coordinator=_disc_coordinator,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["discussions"],
         )
     if shared_folders_service.is_configured:
         from omnigent.server.routes.server_folders import create_server_folders_router
@@ -7847,6 +7981,10 @@ def create_app(
         convs.sort(key=lambda conv: not is_independent(conv))
         _logger.info("_on_runner_connect: runner=%s, %d bound session(s)", runner_id, len(convs))
         roots: list[tuple[Conversation, httpx.AsyncClient]] = []
+        # Sessions whose turn a host restart interrupted; resumed once below.
+        from omnigent.server.restart_resume import restart_resume_pending
+
+        resumables: list[tuple[Conversation, httpx.AsyncClient, str]] = []
         store_slots = asyncio.Semaphore(RECOVERY_STORE_CONCURRENCY)
         for _, candidates in groupby(convs, key=is_independent):
             # Awaited reads let attachment yield between batches, even for native mirrors.
@@ -7910,6 +8048,13 @@ def create_app(
                             roots.append((conv, routed.client))
                         else:
                             prefetch_session_routing_catalogs(conv.id, conv, routed.client)
+                        pending_resume = restart_resume_pending(
+                            conv, host_id=_tree_host_id(conv.id)
+                        )
+                        # A parent-owned mirror rides its parent's runtime and is
+                        # restarted with the parent's tree, never alone.
+                        if pending_resume is not None and not is_parent_owned_subagent(conv):
+                            resumables.append((conv, routed.client, pending_resume.host_id))
                         # A crash can leave a persisted count absent from the live index.
                         session_live_state.reconcile_pending_count(
                             conv.id, conv.pending_elicitation_count, runner_id=runner_id
@@ -8137,9 +8282,98 @@ def create_app(
                     else:
                         _logger.exception("Failed to re-assign session %s on reconnect", conv.id)
 
-        # A hung initialization delays only its own tree. Root and child tasks
-        # share the store budget and are cancelled with this connection.
+        async def resume_restart(
+            conv: Conversation, client: httpx.AsyncClient, host_id: str
+        ) -> None:
+            """Continue one turn a host restart interrupted, once per episode."""
+            from omnigent.server.restart_resume import (
+                RESTART_RESUME_PROMPT,
+                clear_restart_resume,
+                note_restart_resume_failure,
+                restart_resume_pending,
+            )
+
+            resume = None
+            with runner_log_scope(conv.id, runner_id):
+                try:
+                    if tunnel_registry.get(runner_id) is not connection:
+                        return
+                    fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+                    resume = (
+                        restart_resume_pending(fresh, host_id=host_id)
+                        if fresh is not None
+                        else None
+                    )
+                    if fresh is None or resume is None or not _restorable(fresh):
+                        return
+                    if fresh.pending_elicitation_count:
+                        return
+                    if _session_status_cache.get(fresh.id, fresh.live_status) in (
+                        "running",
+                        "waiting",
+                    ):
+                        # A newer turn already owns the session; the episode is stale.
+                        await asyncio.to_thread(
+                            clear_restart_resume, conversation_store, fresh.id, expected=resume
+                        )
+                        return
+                    # A queued user input is the newer intent and resumes the turn itself.
+                    queued = await asyncio.to_thread(
+                        conversation_store.list_pending_inputs, fresh.id
+                    )
+                    if any(item.status != "failed" for item in queued):
+                        await asyncio.to_thread(
+                            clear_restart_resume, conversation_store, fresh.id, expected=resume
+                        )
+                        return
+                    response = await runner_session_initializer.initialize(
+                        fresh,
+                        client,
+                        timeout=60.0,
+                        generation=connection.generation,
+                        store_slots=store_slots,
+                        resume_interrupted_turn=True,
+                        recovery_id=resume.recovery_id,
+                        recovery_prompt=RESTART_RESUME_PROMPT,
+                        trigger="host_restart_resume",
+                    )
+                    response.raise_for_status()
+                    recovery_turn = response.json().get("recovery_turn")
+                    started = recovery_turn in {"recovery_prompt", "history_resume"}
+                    if started:
+                        # Consume only a continuation that actually started: a
+                        # deferral keeps the episode for the next connect.
+                        await asyncio.to_thread(
+                            clear_restart_resume, conversation_store, fresh.id, expected=resume
+                        )
+                    _logger.info(
+                        "Resume after host restart for session %s: recovery=%s",
+                        fresh.id,
+                        recovery_turn,
+                    )
+                except Exception:  # one session cannot abort the reconnect
+                    _logger.warning(
+                        "Could not resume session %s after its host restarted",
+                        conv.id,
+                        exc_info=True,
+                    )
+                    if resume is None:
+                        return
+                    try:
+                        await asyncio.to_thread(
+                            note_restart_resume_failure, conversation_store, conv.id, resume
+                        )
+                    except Exception:  # noqa: BLE001 - retry bookkeeping is best-effort
+                        _logger.warning("Could not update resume marker for %s", conv.id)
+
+        # A hung initialization delays only its own tree. Root, child and
+        # restart-resume tasks share the store budget and are cancelled with
+        # this connection.
         async with asyncio.TaskGroup() as recoveries:
+            for conv, client, host_id in resumables:
+                recoveries.create_task(
+                    resume_restart(conv, client, host_id), name=f"resume-restart-{conv.id}"
+                )
             root_tasks = [
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
                 for conv, client in roots
@@ -8385,6 +8619,10 @@ def create_app(
             connection = host_registry.get(host_id)
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
+            if connection is not None:
+                await app.state.host_load_queue.tick_host(
+                    system_status, app, connection.workspace_id, connection.host_id
+                )
 
         model_refresh_limit = asyncio.Semaphore(4)
 

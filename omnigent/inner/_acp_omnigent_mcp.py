@@ -82,6 +82,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         (
             "sys_session_send",
             "sys_session_list",
+            "sys_session_search",
             "sys_session_get_info",
             "sys_session_get_history",
             "sys_session_create",
@@ -129,6 +130,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_advise_models",
             "sys_child_cap",
             "sys_child_checkin",
+            "sys_session_wait",
         ),
         core=True,
     ),
@@ -167,8 +169,6 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_quota_floor",
             "sys_host_restart",
             "sys_instruction_layer*",
-            "sys_project_settings_*",
-            "sys_session_choice_*",
             "sys_session_get_startup_observation_v1",
         )
     ),
@@ -192,6 +192,8 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     # survivor rather than out of an optional tool.
     _CatalogTier(
         (
+            "sys_project_settings_*",
+            "sys_session_choice_*",
             "sys_keep_warm_*",
             "sys_mcp_service_*",
             "sys_calling_defaults_*",

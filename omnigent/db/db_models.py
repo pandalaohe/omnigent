@@ -26,6 +26,7 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    event,
     false,
     func,
     text,
@@ -3010,7 +3011,7 @@ class SqlScheduledTask(OmnigentBase):
         run is still going: start anyway (1, the default), be skipped (2) or
         wait in a queue (3).
     :param run_placement: Where each new run starts — ``separate`` (1) or
-        ``under_lead`` (2). ``None`` reads as ``separate``.
+        ``under_lead`` (2). ``None`` uses the default placement for the task's configuration.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -5127,3 +5128,109 @@ class SqlScheduledTaskShare(OmnigentBase):
             "scheduled_task_id",
         ),
     )
+
+
+class SqlSessionSearchIndex(OmnigentBase):
+    """
+    SQLAlchemy model for the ``session_search_index`` table.
+
+    One compact, incrementally maintained search row per session that survives
+    cold-archive pack-and-delete. Pre-tokenized ASCII words and CJK bigrams
+    back native full-text search on PostgreSQL, CockroachDB, SQLite FTS5, and
+    MySQL ngram with identical indexed surfaces.
+    """
+
+    __tablename__ = "session_search_index"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True, nullable=False)
+    root_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1, server_default="1")
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    title: Mapped[str] = mapped_column(String(768), nullable=False, default="", server_default="")
+    project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    project_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    host_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    agent_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    workspace_path: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    labels_text: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default=""
+    )
+    meta_text: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
+
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    archived_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 1 = hot (live in conversations/conversation_items), 2 = cold (packed on disk).
+    storage_tier: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=1, server_default="1"
+    )
+    archive_month: Mapped[str | None] = mapped_column(String(7), nullable=True)
+    packed_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    latest_visible_position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=-1, server_default="-1"
+    )
+    indexed_position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=-1, server_default="-1"
+    )
+    digest_version: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default="0"
+    )
+    digest_dirty: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+
+    # MySQL rejects DEFAULT '' on TEXT columns, so omit server_default.
+    digest_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    title_tokens: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    meta_tokens: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    body_tokens: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    __table_args__ = (
+        CheckConstraint("kind IN (1, 2)", name="ck_session_search_index_kind"),
+        CheckConstraint("storage_tier IN (1, 2)", name="ck_session_search_index_storage_tier"),
+        Index(
+            "ix_session_search_owner_updated",
+            "workspace_id",
+            "owner_id",
+            "storage_tier",
+            "updated_at",
+            "session_id",
+        ),
+        Index(
+            "ix_session_search_dirty",
+            "digest_dirty",
+            "storage_tier",
+            "updated_at",
+            "workspace_id",
+            postgresql_where=text("digest_dirty = true"),
+            sqlite_where=text("digest_dirty = 1"),
+        ),
+        Index(
+            "ix_session_search_tier_month",
+            "workspace_id",
+            "storage_tier",
+            "archive_month",
+            "session_id",
+        ),
+    )
+
+
+@event.listens_for(SqlSessionSearchIndex.__table__, "after_create")
+def _create_session_search_index_fts(target: Table, connection: Connection, **_: Any) -> None:
+    del target
+    from omnigent.db.session_search_ddl import ensure_session_search_fts
+
+    ensure_session_search_fts(connection)

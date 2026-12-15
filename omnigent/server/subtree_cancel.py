@@ -30,11 +30,13 @@ from omnigent.server.child_checkin import (
 )
 from omnigent.server.child_idle import CHILD_IDLE_LABEL, CHILD_RESUME_LABEL, _IdleState
 from omnigent.server.child_session_recovery import is_parent_owned_subagent
+from omnigent.session_wait import WAIT_LABEL_PREFIX
 from omnigent.stores.conversation_store import (
     RUNNER_LIVENESS_TTL_S,
     SUBTREE_CANCEL_CLAIM_STALE_AFTER_S,
     SUBTREE_CANCEL_TERMINAL_STATES,
     ConversationStore,
+    LabelGroupChange,
     SubtreeCancelOp,
     SubtreeCancelTarget,
     runner_seen_is_fresh,
@@ -189,6 +191,7 @@ class SubtreeCancelCoordinator:
         scheduled_task_store: Any = None,
         startup_inputs: Any = None,
         host_load_inputs: Any = None,
+        host_load_queue: Any = None,
         host_session_recoverer: Any = None,
         tunnel_registry: Any = None,
         scan_interval_seconds: float = 30.0,
@@ -203,6 +206,7 @@ class SubtreeCancelCoordinator:
         self._scheduled_task_store = scheduled_task_store
         self._startup_inputs = startup_inputs
         self._host_load_inputs = host_load_inputs
+        self._host_load_queue = host_load_queue
         self._host_session_recoverer = host_session_recoverer
         self._tunnel_registry = tunnel_registry
         self._scan_interval_seconds = scan_interval_seconds
@@ -219,6 +223,7 @@ class SubtreeCancelCoordinator:
         scheduled_task_store: Any = None,
         startup_inputs: Any = None,
         host_load_inputs: Any = None,
+        host_load_queue: Any = None,
         host_session_recoverer: Any = None,
     ) -> None:
         """Attach runtime collaborators created after the coordinator is instantiated."""
@@ -228,6 +233,8 @@ class SubtreeCancelCoordinator:
             self._startup_inputs = startup_inputs
         if host_load_inputs is not None:
             self._host_load_inputs = host_load_inputs
+        if host_load_queue is not None:
+            self._host_load_queue = host_load_queue
         if host_session_recoverer is not None:
             self._host_session_recoverer = host_session_recoverer
 
@@ -588,6 +595,8 @@ class SubtreeCancelCoordinator:
                 await self._startup_inputs.cancel(tid)
             if self._host_load_inputs is not None:
                 await self._host_load_inputs.cancel(tid)
+            if self._host_load_queue is not None:
+                self._host_load_queue.cancel_session(tid)
             if self._peer_message_store is not None:
                 await self._cancel_peer_messages(tid, member_ids)
             if self._scheduled_task_store is not None:
@@ -638,6 +647,29 @@ class SubtreeCancelCoordinator:
                     followup_labels,
                     "accepted",
                 )
+            await self._delete_wait_labels(tid, conv.labels)
+
+    async def _delete_wait_labels(self, target_id: str, snapshot: Mapping[str, str]) -> None:
+        """Step 3: drop every wait spec so a cancelled target cannot keep probing."""
+
+        def change(current: dict[str, str]) -> LabelGroupChange:
+            waits = {key for key in current if key.startswith(WAIT_LABEL_PREFIX)}
+            return LabelGroupChange({}, waits)
+
+        mutate = getattr(self._conversation_store, "mutate_label_group", None)
+        try:
+            if callable(mutate):
+                # Re-read under the conversation lock so a wait written after the
+                # snapshot above cannot survive the cancel.
+                await asyncio.to_thread(mutate, target_id, CHECKIN_LABEL_PREFIX, change)
+                return
+            for key in snapshot:
+                if key.startswith(WAIT_LABEL_PREFIX):
+                    await asyncio.to_thread(self._conversation_store.delete_label, target_id, key)
+        except Exception:
+            # Cleanup is best-effort and idempotent; a vanished target is settled
+            # by the target-state reconciliation that follows this step.
+            _logger.debug("wait-label cleanup failed for %s", target_id, exc_info=True)
 
     async def _cancel_peer_messages(self, target_id: str, member_ids: set[str]) -> None:
         seen_ids: set[str] = set()

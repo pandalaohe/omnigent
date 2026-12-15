@@ -19,13 +19,13 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import now_epoch
 from omnigent.server.server_config import (
     session_archive_dir,
+    session_retention_days,
     session_retention_dry_run,
-    session_retention_months,
 )
 from omnigent.server.session_archive import (
     ColdArchive,
     PackRecord,
-    month_cutoff_epoch,
+    day_cutoff_epoch,
     normalize_root_id,
 )
 from omnigent.server.session_archive_tables import RetentionDeleteGuard, RetentionGuardError
@@ -69,7 +69,7 @@ class PreviewSummary:
     """Dry-run eligibility preview for one workspace."""
 
     workspace_id: int
-    months: int
+    days: int
     cutoff: int | None
     cutoff_iso: str | None
     tree_count: int
@@ -144,23 +144,23 @@ class SessionRetention:
         self,
         workspace_id: int,
         *,
-        months: int | None = None,
+        days: int | None = None,
         now: int | None = None,
         max_samples: int = 50,
     ) -> PreviewSummary:
         """Run the live eligibility query dry for *workspace_id* without writing anything."""
-        effective_months = session_retention_months() if months is None else months
-        if effective_months <= 0:
+        effective_days = session_retention_days() if days is None else days
+        if effective_days <= 0:
             return PreviewSummary(
                 workspace_id=workspace_id,
-                months=0,
+                days=0,
                 cutoff=None,
                 cutoff_iso=None,
                 tree_count=0,
                 session_count=0,
                 trees=[],
             )
-        cutoff = month_cutoff_epoch(effective_months, now=now)
+        cutoff = day_cutoff_epoch(effective_days, now=now)
         cutoff_iso = datetime.fromtimestamp(cutoff, tz=UTC).isoformat().replace("+00:00", "Z")
         tree_count = 0
         session_count = 0
@@ -207,7 +207,7 @@ class SessionRetention:
         tree_count, session_count, samples = await asyncio.to_thread(_scan)
         return PreviewSummary(
             workspace_id=workspace_id,
-            months=effective_months,
+            days=effective_days,
             cutoff=cutoff,
             cutoff_iso=cutoff_iso,
             tree_count=tree_count,
@@ -240,10 +240,10 @@ class SessionRetention:
         ignore_dry_run: bool,
         workspace_ids: list[int] | None,
     ) -> RetentionSummary:
-        months = session_retention_months()
+        days = session_retention_days()
         dry_run = False if ignore_dry_run else session_retention_dry_run()
         ran_at = now_epoch() if now is None else now
-        if months <= 0:
+        if days <= 0:
             summary = RetentionSummary(mode="off", ran_at=ran_at)
             await asyncio.to_thread(self._write_summary, summary)
             _logger.info("Session archive retention: %s", asdict(summary))
@@ -251,7 +251,7 @@ class SessionRetention:
 
         archive = self.build_archive()
         state = await asyncio.to_thread(archive.state)
-        cutoff = month_cutoff_epoch(months, now=ran_at)
+        cutoff = day_cutoff_epoch(days, now=ran_at)
         if state.status == "blocked":
             summary = RetentionSummary(
                 mode="blocked",
@@ -493,11 +493,14 @@ class SessionRetention:
                 return None, [], [], False
             already_deleted = [m for m in open_gen.member_ids if m not in live_norm_set]
             await asyncio.to_thread(archive.ensure_pack_durable, open_gen)
-            digests, row_hashes = await asyncio.to_thread(archive.load_pack_digests, open_gen)
+            digests, row_hashes, snapshots = await asyncio.to_thread(
+                archive.load_pack_digests_and_snapshots, open_gen
+            )
             hydrated = replace(
                 open_gen,
                 member_owned_digests=digests,
                 packed_row_hashes=row_hashes,
+                member_index_snapshots=snapshots,
             )
             return hydrated, live_member_ids, already_deleted, False
 
@@ -541,6 +544,13 @@ class SessionRetention:
                 return deleted_ids, "fence_mismatch"
             # Deletion leases follow task completion, even on failure.
             norm_sid = normalize_root_id(session_id)
+            search_index = getattr(self._store, "search_index", None)
+            index_enabled = bool(
+                search_index is not None and getattr(search_index, "enabled", False)
+            )
+            member_snapshot = record.member_index_snapshots.get(norm_sid)
+            if index_enabled and member_snapshot is None:
+                return deleted_ids, "missing_index_snapshot"
             guard = RetentionDeleteGuard(
                 root_id=root_id,
                 expected_subtree_ids=frozenset({norm_sid}),
@@ -551,6 +561,7 @@ class SessionRetention:
                 expected_owned_digest=record.member_owned_digests.get(norm_sid, ""),
                 packed_row_hashes=record.packed_row_hashes,
                 io_lock_factory=archive.io_lock,
+                member_index_snapshot=member_snapshot,
             )
             try:
                 delete_fn: Any = self._delete_session

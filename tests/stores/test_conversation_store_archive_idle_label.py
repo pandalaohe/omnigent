@@ -272,3 +272,55 @@ def test_later_owner_delete_request_supersedes_previous_keep_for_same_revision(
     assert delete.labels[ARCHIVE_WORKTREE_MODE_LABEL_KEY] == (
         f"{delete.archive_revision}:green_only"
     )
+
+
+def test_archive_drops_wait_labels_on_the_root_and_cascade_targets(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A cascade archive drops every wait label on the root and its descendants
+    in the same transaction, and unarchiving never revives them.
+
+    A wait spec names a process/file the archived tree no longer runs, so a
+    surviving spec would keep probing a dead session.
+    """
+    from omnigent.child_checkin import CHECKIN_LABEL_PREFIX
+    from omnigent.session_wait import (
+        WAIT_LABEL_PREFIX,
+        WAIT_META_KEY,
+        WAIT_SPEC_KEY,
+        WAIT_STATE_KEY,
+    )
+
+    def waits() -> dict[str, str]:
+        return {
+            WAIT_SPEC_KEY: '{"kind":"process","pid":1}',
+            f"{WAIT_SPEC_KEY}.0": "spec chunk",
+            WAIT_META_KEY: '{"label":"waiting"}',
+            WAIT_STATE_KEY: '{"status":"waiting"}',
+            f"{CHECKIN_LABEL_PREFIX}followup.aaaaaaaa": "check me",
+        }
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(parent_conversation_id=root.id, title="child")
+    conversation_store.set_labels(root.id, waits() | {"kept": "root"})
+    conversation_store.set_labels(child.id, waits() | {"kept": "child"})
+
+    archived = conversation_store.update_conversation(root.id, archived=True)
+
+    assert archived is not None
+    assert archived.archived is True
+    for session_id, kept in ((root.id, "root"), (child.id, "child")):
+        stored = conversation_store.get_conversation(session_id)
+        assert stored is not None
+        assert stored.archived is True
+        assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in stored.labels)
+        # Only the wait family is dropped; the rest of the check-in state stays.
+        assert stored.labels["kept"] == kept
+        assert stored.labels[f"{CHECKIN_LABEL_PREFIX}followup.aaaaaaaa"] == "check me"
+
+    conversation_store.update_conversation(root.id, archived=False)
+
+    for session_id in (root.id, child.id):
+        restored = conversation_store.get_conversation(session_id)
+        assert restored is not None
+        assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in restored.labels)
