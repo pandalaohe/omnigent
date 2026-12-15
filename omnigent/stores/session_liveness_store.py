@@ -570,6 +570,101 @@ class SessionLivenessStore:
                 )
         return sorted(rows, key=lambda row: (row[1], row[0]))[:limit]
 
+    @staticmethod
+    def _normalize_session_ids(ids: Collection[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in ids:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip().removeprefix("session:").removeprefix("conv_")
+            if not cleaned:
+                continue
+            try:
+                norm = UUID(cleaned).hex
+            except ValueError:
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                normalized.append(norm)
+        return normalized
+
+    def blocked_on_for_sessions(self, owner: str, ids: Collection[str]) -> dict[str, str]:
+        """Return non-empty ``blocked_on`` strings keyed by normalized session id."""
+        normalized = self._normalize_session_ids(ids)
+        if not normalized:
+            return {}
+        blocked: dict[str, str] = {}
+        with self._conversations._session("read_sessions_blocked_on") as session:
+            for chunk in batched(normalized, 250):
+                rows = session.execute(
+                    select(SessionRow.id, SessionRow.blocked_on).where(
+                        *self._owner_scope(owner),
+                        SessionRow.liveness_archived.is_(False),
+                        SessionRow.id.in_(chunk),
+                        SessionRow.blocked_on.is_not(None),
+                        SessionRow.blocked_on != "",
+                    )
+                ).all()
+                for sid, reason in rows:
+                    if isinstance(reason, str) and reason.strip():
+                        blocked[str(sid)] = reason.strip()
+        return blocked
+
+    def children_liveness_for_parents(
+        self,
+        owner: str,
+        parent_ids: Collection[str],
+        online_hosts: Collection[str],
+        *,
+        now: float,
+    ) -> dict[str, dict[str, SessionLiveness]]:
+        """Return derived liveness for active non-archived children of *parent_ids*."""
+        normalized = self._normalize_session_ids(parent_ids)
+        if not normalized:
+            return {}
+        workspace = current_workspace_id()
+        conv = SqlConversation
+        child_to_parent: dict[str, str] = {}
+        with self._conversations._conv_session("read_child_sessions_for_parents") as ap_session:
+            for chunk in batched(normalized, 250):
+                rows = ap_session.execute(
+                    select(conv.id, conv.parent_conversation_id).where(
+                        conv.workspace_id == workspace,
+                        conv.parent_conversation_id.in_(chunk),
+                        conv.archived.is_(False),
+                        conv.agent_id.is_not(None),
+                    )
+                ).all()
+                for child_id, parent_id in rows:
+                    if child_id and parent_id:
+                        child_to_parent[str(child_id)] = str(parent_id)
+        if not child_to_parent:
+            return {}
+        states = self.get_many(owner, child_to_parent.keys(), online_hosts, now=now)
+        by_parent: dict[str, dict[str, SessionLiveness]] = defaultdict(dict)
+        for child_id, liveness in states.items():
+            parent_id = child_to_parent.get(child_id)
+            if parent_id is not None:
+                by_parent[parent_id][child_id] = liveness
+        return dict(by_parent)
+
+    def active_children_for_parents(
+        self,
+        owner: str,
+        parent_ids: Collection[str],
+        online_hosts: Collection[str],
+        *,
+        now: float,
+    ) -> set[str]:
+        """Return normalized parent session ids that currently have a moving child session."""
+        by_parent = self.children_liveness_for_parents(owner, parent_ids, online_hosts, now=now)
+        return {
+            parent_id
+            for parent_id, children in by_parent.items()
+            if any(state in {"running", "background"} for state in children.values())
+        }
+
     def overview(self, owner: str, online_hosts: Collection[str], *, now: float) -> dict:
         state = SessionRow.liveness_state
         bucket = case(

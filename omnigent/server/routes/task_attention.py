@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import normalize_uuid
+from omnigent.db.db_models import current_workspace_id, normalize_uuid
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -22,12 +23,28 @@ from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import is_session_owner, require_user
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.task_board.models import NATIVE_SOURCE, SOURCE_ID_RE, ReportError
+from omnigent.server.task_board.organizer import (
+    list_organizer_agent_options,
+    resolve_organizer_target,
+    run_organizer_batch,
+)
 from omnigent.server.task_board.references import BareUid, ItemRef, parse_ref
 from omnigent.server.task_board.settings import (
+    DEFAULT_ORGANIZER_INJECTIONS,
+    DEFAULT_ORGANIZER_PROMPT,
+    OrganizerCadence,
+    OrganizerProjectCadence,
     ProjectAttentionSettings,
     StoredPersonalAttentionSettings,
+    effective_organizer_cadence_seconds,
+    merge_and_validate_organizer_settings,
+    parse_organizer_settings,
     parse_stored_attention,
     read_user_organizer_settings,
+)
+from omnigent.server.user_preferences_store import (
+    TASK_BOARD_ORGANIZER_NAMESPACE,
+    UserPreferencesValidationError,
 )
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.task_board_attention_store import AttentionStore
@@ -125,6 +142,41 @@ class OfferCreateBody(_Body):
     delivery_summary: str | None = Field(default=None, max_length=500)
     delivery_ref: str | None = Field(default=None, max_length=255)
     offer_id: str | None = Field(default=None, max_length=128)
+
+
+class OfferRespondBody(_Body):
+    decision: Literal["accept", "reject"]
+    feedback: str | None = Field(default=None, max_length=1000)
+    source: str | None = Field(default=None, max_length=64)
+    expected_rev: int | None = Field(default=None, ge=0)
+    tz_offset_minutes: int = Field(default=0, ge=-1439, le=1439)
+
+
+class OfferUndoBody(_Body):
+    source: str | None = Field(default=None, max_length=64)
+    expected_rev: int = Field(ge=0)
+
+
+class OrganizerSettingsPatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["builtin", "custom"] | None = None
+    agent_id: str | None = Field(default=None, max_length=128)
+    connection: str | None = Field(default=None, max_length=48)
+    model_row: str | None = Field(default=None, max_length=200)
+    model: str | None = Field(default=None, max_length=200)
+    cadence: OrganizerCadence | None = None
+    project_cadences: dict[str, OrganizerProjectCadence] | None = None
+    auto_accept_days: Literal[0, 3, 7] | None = None
+    backfill_days: Literal[0, 7, 30] | None = None
+    prompt: str | None = Field(default=None, max_length=4000)
+    injections: str | None = Field(default=None, max_length=4000)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=300)
+
+
+class OrganizerRunBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str = Field(default="", max_length=72)
+    settings: OrganizerSettingsPatchBody | None = None
 
 
 class AttentionPatch(_Body):
@@ -1103,3 +1155,194 @@ def add_task_digest_routes(
         )
         response.headers["Cache-Control"] = "no-store"
         return {"offer": offer}
+
+    @router.post("/offers/{offer_id}/respond")
+    async def respond_offer(
+        request: Request, offer_id: str, body: OfferRespondBody
+    ) -> JSONResponse:
+        owner, actor = await mutation(request)
+        if body.source is not None and SOURCE_ID_RE.fullmatch(body.source) is None:
+            raise ReportError("bad_value", "source", "Invalid source id")
+        result = await asyncio.to_thread(
+            store.respond_acceptance_offer,
+            owner,
+            offer_id,
+            decision=body.decision,
+            feedback=body.feedback,
+            source_id=body.source,
+            expected_rev=body.expected_rev,
+            tz_offset_minutes=body.tz_offset_minutes,
+            actor=actor.id,
+        )
+        return JSONResponse(
+            result,
+            status_code=409 if result.get("conflict") else 200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.post("/offers/{offer_id}/undo")
+    async def undo_offer(request: Request, offer_id: str, body: OfferUndoBody) -> JSONResponse:
+        owner, actor = await mutation(request)
+        if body.source is not None and SOURCE_ID_RE.fullmatch(body.source) is None:
+            raise ReportError("bad_value", "source", "Invalid source id")
+        result = await asyncio.to_thread(
+            store.undo_acceptance_offer,
+            owner,
+            offer_id,
+            source_id=body.source,
+            expected_rev=body.expected_rev,
+            actor=actor.id,
+        )
+        return JSONResponse(
+            result,
+            status_code=409 if result.get("conflict") else 200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/organizer/settings")
+    async def get_organizer_settings(request: Request, response: Response) -> dict[str, Any]:
+        owner = owner_of(request)
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        custom_agents_store = getattr(request.app.state, "custom_agents_store", None)
+
+        def read() -> dict[str, Any]:
+            settings = read_user_organizer_settings(prefs_store, owner)
+            agent_options = list_organizer_agent_options(custom_agents_store, owner)
+            queues = store.read_organizer_queue_statuses(owner)
+            return {
+                "settings": settings.model_dump(),
+                "defaults": {
+                    "prompt": DEFAULT_ORGANIZER_PROMPT,
+                    "injections": DEFAULT_ORGANIZER_INJECTIONS,
+                },
+                "agent_options": agent_options,
+                "queues": queues,
+            }
+
+        payload = await asyncio.to_thread(read)
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.patch("/organizer/settings")
+    async def patch_organizer_settings(
+        request: Request, response: Response, body: OrganizerSettingsPatchBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        if prefs_store is None:
+            raise ReportError(
+                "unavailable", "preferences", "User preferences store unavailable", status=503
+            )
+        patch = body.model_dump(exclude_unset=True)
+        existing_envelope = await asyncio.to_thread(prefs_store.get, owner)
+        existing_raw = (
+            (existing_envelope or {}).get("settings", {}).get(TASK_BOARD_ORGANIZER_NAMESPACE, {})
+        )
+        try:
+            merged = merge_and_validate_organizer_settings(existing_raw, patch)
+            candidate = parse_organizer_settings(merged)
+        except (ValueError, ValidationError) as exc:
+            raise ReportError("bad_value", "organizer", str(exc)) from None
+
+        model_keys = {"mode", "agent_id", "connection", "model_row", "model"}
+        if candidate.cadence != "off" and (
+            candidate.mode == "custom" or model_keys.intersection(patch)
+        ):
+            await resolve_organizer_target(
+                candidate,
+                owner=owner,
+                custom_agents_store=getattr(request.app.state, "custom_agents_store", None),
+                artifact_store=getattr(request.app.state, "artifact_store", None),
+                preferences_store=prefs_store,
+                catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            )
+
+        try:
+            await asyncio.to_thread(
+                prefs_store.patch_namespace,
+                owner,
+                TASK_BOARD_ORGANIZER_NAMESPACE,
+                merged,
+            )
+        except UserPreferencesValidationError as exc:
+            raise ReportError("bad_value", "organizer", str(exc)) from None
+
+        cadence_map = {
+            pk: effective_organizer_cadence_seconds(candidate, pk)
+            for pk in candidate.project_cadences
+        }
+        default_s = effective_organizer_cadence_seconds(candidate, "")
+        await asyncio.to_thread(
+            store.sync_organizer_schedule,
+            owner,
+            cadence_seconds_by_project=cadence_map,
+            default_cadence_seconds=default_s,
+            actor=actor.id,
+        )
+        agent_options = await asyncio.to_thread(
+            list_organizer_agent_options,
+            getattr(request.app.state, "custom_agents_store", None),
+            owner,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "settings": candidate.model_dump(),
+            "defaults": {
+                "prompt": DEFAULT_ORGANIZER_PROMPT,
+                "injections": DEFAULT_ORGANIZER_INJECTIONS,
+            },
+            "agent_options": agent_options,
+        }
+
+    async def _run_organizer(
+        request: Request,
+        body: OrganizerRunBody,
+        *,
+        dry_run: bool,
+    ) -> dict[str, Any]:
+        owner, _actor = await mutation(request)
+        project_key = await asyncio.to_thread(
+            _resolve_project_key, request, owner, body.project, auth_provider
+        )
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        base = await asyncio.to_thread(read_user_organizer_settings, prefs_store, owner)
+        if body.settings is not None:
+            patch = body.settings.model_dump(exclude_unset=True)
+            try:
+                merged = merge_and_validate_organizer_settings(base.model_dump(), patch)
+                effective = parse_organizer_settings(merged)
+            except (ValueError, ValidationError) as exc:
+                raise ReportError("bad_value", "settings", str(exc)) from None
+        else:
+            effective = base
+
+        return await run_organizer_batch(
+            store=store,
+            workspace_id=current_workspace_id(),
+            owner=owner,
+            project=project_key,
+            settings=effective,
+            dry_run=dry_run,
+            force=True,
+            custom_agents_store=getattr(request.app.state, "custom_agents_store", None),
+            artifact_store=getattr(request.app.state, "artifact_store", None),
+            preferences_store=prefs_store,
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            llm_client=getattr(request.app.state, "organizer_llm_client", None),
+        )
+
+    @router.post("/organizer/preview")
+    async def preview_organizer(
+        request: Request, response: Response, body: OrganizerRunBody
+    ) -> dict[str, Any]:
+        payload = await _run_organizer(request, body, dry_run=True)
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/organizer/run")
+    async def trigger_organizer(
+        request: Request, response: Response, body: OrganizerRunBody
+    ) -> dict[str, Any]:
+        payload = await _run_organizer(request, body, dry_run=False)
+        response.headers["Cache-Control"] = "no-store"
+        return payload

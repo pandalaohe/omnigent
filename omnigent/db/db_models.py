@@ -4300,6 +4300,10 @@ class SqlTaskBoardAcceptanceOffer(OmnigentBase):
     followup_ask_id: Mapped[str | None] = mapped_column(_task_board_key(128))
     undo_until: Mapped[float | None] = mapped_column(Double)
     daily_notice_date: Mapped[str | None] = mapped_column(String(10))
+    ask_closed_by_offer: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    ask_prior_shelved_at: Mapped[float | None] = mapped_column(Double)
     responded_rev: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default="0"
     )
@@ -4360,6 +4364,7 @@ class SqlTaskBoardOrganizerQueue(OmnigentBase):
     last_error: Mapped[str | None] = mapped_column(String(255))
     last_summary: Mapped[str | None] = mapped_column(String(500))
     last_summary_rev: Mapped[int | None] = mapped_column(BigInteger)
+    item_cursor: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[float] = mapped_column(Double, nullable=False)
     __table_args__ = (
         Index(

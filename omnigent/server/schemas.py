@@ -160,6 +160,7 @@ UserPreferenceNamespace = Literal[
     "model_provider_aliases",
     "mobile_menu_pins",
     "agent_controls",
+    "task_board_organizer",
 ]
 
 

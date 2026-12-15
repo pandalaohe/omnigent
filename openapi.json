@@ -11172,6 +11172,97 @@
         "title": "OfferCreateBody",
         "type": "object"
       },
+      "OfferRespondBody": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "accept",
+              "reject"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "expected_rev": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Rev"
+          },
+          "feedback": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "tz_offset_minutes": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 1439.0,
+            "minimum": -1439.0,
+            "title": "Tz Offset Minutes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "OfferRespondBody",
+        "type": "object"
+      },
+      "OfferUndoBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_rev": {
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Expected Rev",
+            "type": "integer"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "expected_rev"
+        ],
+        "title": "OfferUndoBody",
+        "type": "object"
+      },
       "OpenFileRequest": {
         "additionalProperties": false,
         "description": "A workspace-relative file to show, without reading or modifying it.",
@@ -11203,6 +11294,211 @@
           "subscribers"
         ],
         "title": "OpenFileResponse",
+        "type": "object"
+      },
+      "OrganizerRunBody": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "default": "",
+            "maxLength": 72,
+            "title": "Project",
+            "type": "string"
+          },
+          "settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrganizerSettingsPatchBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "OrganizerRunBody",
+        "type": "object"
+      },
+      "OrganizerSettingsPatchBody": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "auto_accept_days": {
+            "anyOf": [
+              {
+                "enum": [
+                  0,
+                  3,
+                  7
+                ],
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Accept Days"
+          },
+          "backfill_days": {
+            "anyOf": [
+              {
+                "enum": [
+                  0,
+                  7,
+                  30
+                ],
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backfill Days"
+          },
+          "cadence": {
+            "anyOf": [
+              {
+                "enum": [
+                  "daily",
+                  "6h",
+                  "2h",
+                  "manual",
+                  "off"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cadence"
+          },
+          "connection": {
+            "anyOf": [
+              {
+                "maxLength": 48,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection"
+          },
+          "injections": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Injections"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "builtin",
+                  "custom"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "model_row": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Row"
+          },
+          "project_cadences": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "enum": [
+                    "inherit",
+                    "daily",
+                    "6h",
+                    "2h",
+                    "manual",
+                    "off"
+                  ],
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Cadences"
+          },
+          "prompt": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 300.0,
+                "minimum": 10.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          }
+        },
+        "title": "OrganizerSettingsPatchBody",
         "type": "object"
       },
       "OutputFileDoneEvent": {
@@ -16609,6 +16905,12 @@
             "default": false,
             "title": "Spaces",
             "type": "boolean"
+          },
+          "task_board_digest_contract": {
+            "default": 0,
+            "format": "int64",
+            "title": "Task Board Digest Contract",
+            "type": "integer"
           },
           "task_board_enabled": {
             "default": false,
@@ -30385,7 +30687,8 @@
                 "voice_input",
                 "model_provider_aliases",
                 "mobile_menu_pins",
-                "agent_controls"
+                "agent_controls",
+                "task_board_organizer"
               ]
             },
             "title": "Settings",
@@ -37679,6 +37982,7 @@
                         "sidebar_layout",
                         "sound_alerts",
                         "task_board",
+                        "task_board_organizer",
                         "usage_context",
                         "voice_input",
                         "worktree_archive",
@@ -37860,7 +38164,8 @@
                 "voice_input",
                 "model_provider_aliases",
                 "mobile_menu_pins",
-                "agent_controls"
+                "agent_controls",
+                "task_board_organizer"
               ],
               "title": "Namespace",
               "type": "string"
@@ -41320,6 +41625,238 @@
         "summary": "Create Offer"
       }
     },
+    "/v1/me/tasks/offers/{offer_id}/respond": {
+      "post": {
+        "operationId": "respond_offer_v1_me_tasks_offers__offer_id__respond_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "offer_id",
+            "required": true,
+            "schema": {
+              "title": "Offer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfferRespondBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Respond Offer"
+      }
+    },
+    "/v1/me/tasks/offers/{offer_id}/undo": {
+      "post": {
+        "operationId": "undo_offer_v1_me_tasks_offers__offer_id__undo_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "offer_id",
+            "required": true,
+            "schema": {
+              "title": "Offer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfferUndoBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Undo Offer"
+      }
+    },
+    "/v1/me/tasks/organizer/preview": {
+      "post": {
+        "operationId": "preview_organizer_v1_me_tasks_organizer_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizerRunBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Organizer V1 Me Tasks Organizer Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Organizer"
+      }
+    },
+    "/v1/me/tasks/organizer/run": {
+      "post": {
+        "operationId": "trigger_organizer_v1_me_tasks_organizer_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizerRunBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Trigger Organizer V1 Me Tasks Organizer Run Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Trigger Organizer"
+      }
+    },
+    "/v1/me/tasks/organizer/settings": {
+      "get": {
+        "operationId": "get_organizer_settings_v1_me_tasks_organizer_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Organizer Settings V1 Me Tasks Organizer Settings Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Organizer Settings"
+      },
+      "patch": {
+        "operationId": "patch_organizer_settings_v1_me_tasks_organizer_settings_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizerSettingsPatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Patch Organizer Settings V1 Me Tasks Organizer Settings Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Organizer Settings"
+      }
+    },
     "/v1/me/tasks/overview": {
       "get": {
         "operationId": "read_overview_v1_me_tasks_overview_get",
@@ -41408,6 +41945,295 @@
           }
         },
         "summary": "Read Overview"
+      }
+    },
+    "/v1/me/tasks/progress/overview": {
+      "get": {
+        "operationId": "get_progress_overview_v1_me_tasks_progress_overview_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "need",
+                "stopped",
+                "running"
+              ],
+              "title": "Filter",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 4,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "backfill_days",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 30,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Backfill Days"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tz_offset_minutes",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 1439,
+              "minimum": -1439,
+              "title": "Tz Offset Minutes",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Progress Overview"
+      }
+    },
+    "/v1/me/tasks/progress/project": {
+      "get": {
+        "operationId": "get_progress_project_v1_me_tasks_progress_project_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "maxLength": 72,
+              "title": "Project",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "day",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 16,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Day"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tz_offset_minutes",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 1439,
+              "minimum": -1439,
+              "title": "Tz Offset Minutes",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "wait_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "day_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Day Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Open Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "done_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Done Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "shelved_open",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Shelved Open",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "in_progress_limit",
+            "required": false,
+            "schema": {
+              "default": 5,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "In Progress Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 14,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Progress Project"
       }
     },
     "/v1/me/tasks/project-usage": {

@@ -128,8 +128,9 @@ async def digest_client(
         yield client, app, project.id, f"{root_conv.id}:{child_conv.id}:{archived_conv.id}"
 
 
-async def test_s1_capability_withheld_until_s2() -> None:
-    assert "task_board_digest_contract" not in ServerInfoResponse.model_fields
+async def test_s2_capability_exposed_in_server_info_model() -> None:
+    assert "task_board_digest_contract" in ServerInfoResponse.model_fields
+    assert ServerInfoResponse.model_fields["task_board_digest_contract"].default == 0
 
 
 async def test_asks_and_offers_http_roundtrip_and_runner_origin_guard(

@@ -9,7 +9,7 @@ import math
 import re
 import secrets
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -47,6 +47,7 @@ from omnigent.db.db_models import (
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
     SqlTaskBoardItemWorkLabel,
+    SqlTaskBoardOrganizerQueue,
     SqlTaskBoardProjectCount,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSessionTask,
@@ -96,20 +97,29 @@ from omnigent.stores.task_board_digest_ops import (
     bind_confirmed_link_in_tx,
     bump_item_asks_in_tx,
     bump_items_asks_in_tx,
+    claim_organizer_lease_in_tx,
     cleanup_deleted_source_digest_in_tx,
+    commit_organizer_result_in_tx,
     compute_item_digest_sha,
     confirm_ask_group_in_tx,
     create_acceptance_offer_in_tx,
     create_ask_in_tx,
+    disable_organizer_queue_in_tx,
     get_ask_in_tx,
     mark_project_dirty_in_tx,
     native_close_offer_id,
     now_ts,
+    read_organizer_inputs_in_tx,
+    release_organizer_lease_in_tx,
     reopen_ask_in_tx,
     resolve_session_active_ask_in_tx,
+    respond_acceptance_offer_in_tx,
     serialize_offer,
+    settle_expired_offers_in_tx,
     shelve_ask_in_tx,
     sync_item_ask_and_offer_from_body_in_tx,
+    sync_organizer_schedule_in_tx,
+    undo_acceptance_offer_in_tx,
     update_ask_link_in_tx,
     withdraw_for_gone_items_in_tx,
 )
@@ -1426,7 +1436,7 @@ class TaskBoardStore:
         )
         if visible:
             mark_project_dirty_in_tx(session, ws, owner, old_key, now)
-            mark_project_dirty_in_tx(session, ws, owner, new_key, now)
+            mark_project_dirty_in_tx(session, ws, owner, new_key, now, reset_item_cursor=True)
 
     def _adjust_source_visibility_counters(
         self,
@@ -1788,7 +1798,14 @@ class TaskBoardStore:
                         session, ws, owner, source_id, sorted(dirty_uids), timestamp
                     )
                 for dirty_project in sorted(dirty_projects):
-                    mark_project_dirty_in_tx(session, ws, owner, dirty_project, timestamp)
+                    mark_project_dirty_in_tx(
+                        session,
+                        ws,
+                        owner,
+                        dirty_project,
+                        timestamp,
+                        reset_item_cursor=(not was_visible and now_visible),
+                    )
             return outcome
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -5408,3 +5425,421 @@ class TaskBoardStore:
             )
 
         return self._read("resolve_session_active_ask", read)
+
+    def settle_expired_offers(
+        self,
+        owner: str,
+        *,
+        actor: str = "",
+        tz_offset_minutes: int = 0,
+        now: datetime | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Transition expired pending acceptance offers for *owner* to ``auto_accepted``."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> list[dict[str, Any]]:
+            self._lock_owner(session, owner)
+            return settle_expired_offers_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                now=ts,
+                limit=limit,
+                tz_offset_minutes=tz_offset_minutes,
+            )
+
+        return self._run_fenced_write("settle_expired_offers", actor, write)
+
+    def list_expired_offer_owners(
+        self, *, now: datetime | None = None, limit: int = 100
+    ) -> list[str]:
+        """List distinct owners in the active workspace holding expired pending offers."""
+        ts = now_ts(now)
+        ws = current_workspace_id()
+
+        def read(session: Session) -> list[str]:
+            rows = session.scalars(
+                select(SqlTaskBoardAcceptanceOffer.owner_id)
+                .where(
+                    SqlTaskBoardAcceptanceOffer.state == "pending",
+                    SqlTaskBoardAcceptanceOffer.expires_at.is_not(None),
+                    SqlTaskBoardAcceptanceOffer.expires_at <= ts,
+                    SqlTaskBoardAcceptanceOffer.workspace_id == ws,
+                )
+                .distinct()
+                .limit(limit)
+            )
+            return [str(owner_id) for owner_id in rows]
+
+        return self._read("list_expired_offer_owners", read)
+
+    def settle_expired_offers_for_workspace(
+        self,
+        *,
+        now: datetime | None = None,
+        limit_owners: int = 100,
+        limit_per_owner: int = 200,
+        tz_offset_minutes: int = 0,
+    ) -> int:
+        """Sweep expired pending offers across owners in the active workspace."""
+        ts = now_ts(now)
+        dt = datetime.fromtimestamp(ts, tz=UTC)
+        owners = self.list_expired_offer_owners(now=dt, limit=limit_owners)
+        total = 0
+        for owner in owners:
+            total += len(
+                self.settle_expired_offers(
+                    owner,
+                    now=dt,
+                    limit=limit_per_owner,
+                    tz_offset_minutes=tz_offset_minutes,
+                )
+            )
+        return total
+
+    def respond_acceptance_offer(
+        self,
+        owner: str,
+        offer_id: str,
+        *,
+        decision: Literal["accept", "reject"],
+        feedback: str | None = None,
+        source_id: str | None = None,
+        expected_rev: int | None = None,
+        tz_offset_minutes: int = 0,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically accept or reject a pending acceptance offer under owner CAS."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return respond_acceptance_offer_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                offer_id,
+                decision=decision,
+                feedback=feedback,
+                source_id=source_id,
+                expected_rev=expected_rev,
+                tz_offset_minutes=tz_offset_minutes,
+                now=ts,
+            )
+
+        return self._run_fenced_write("respond_acceptance_offer", actor, write)
+
+    def undo_acceptance_offer(
+        self,
+        owner: str,
+        offer_id: str,
+        *,
+        source_id: str | None = None,
+        expected_rev: int | None = None,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Revert an offer's recent accept/reject decision within the 30-second undo window."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return undo_acceptance_offer_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                offer_id,
+                source_id=source_id,
+                expected_rev=expected_rev,
+                now=ts,
+            )
+
+        return self._run_fenced_write("undo_acceptance_offer", actor, write)
+
+    def list_organizer_workspaces(self) -> list[int]:
+        """Return workspace ids that currently hold organizer queue or pending offer rows."""
+
+        def read(session: Session) -> list[int]:
+            queue_ws = {
+                int(ws)
+                for ws in session.scalars(
+                    select(SqlTaskBoardOrganizerQueue.workspace_id).distinct()
+                )
+            }
+            offer_ws = {
+                int(ws)
+                for ws in session.scalars(
+                    select(SqlTaskBoardAcceptanceOffer.workspace_id)
+                    .where(SqlTaskBoardAcceptanceOffer.state == "pending")
+                    .distinct()
+                )
+            }
+            return sorted(queue_ws | offer_ws)
+
+        return self._read("list_organizer_workspaces", read)
+
+    def list_due_organizer_queues(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 50,
+        exclude: Collection[tuple[str, str]] = (),
+    ) -> list[tuple[str, str]]:
+        """List ``(owner_id, project_key)`` pairs due for organizer processing."""
+        ts = now_ts(now)
+        ws = current_workspace_id()
+
+        def read(session: Session) -> list[tuple[str, str]]:
+            stmt = select(
+                SqlTaskBoardOrganizerQueue.owner_id,
+                SqlTaskBoardOrganizerQueue.project_key,
+            ).where(
+                SqlTaskBoardOrganizerQueue.workspace_id == ws,
+                or_(
+                    SqlTaskBoardOrganizerQueue.dirty_rev
+                    > SqlTaskBoardOrganizerQueue.processed_rev,
+                    SqlTaskBoardOrganizerQueue.remaining_backlog > 0,
+                ),
+                SqlTaskBoardOrganizerQueue.next_due_at.is_not(None),
+                SqlTaskBoardOrganizerQueue.next_due_at <= ts,
+                or_(
+                    SqlTaskBoardOrganizerQueue.lease_until.is_(None),
+                    SqlTaskBoardOrganizerQueue.lease_until <= ts,
+                ),
+            )
+            if exclude:
+                stmt = stmt.where(
+                    ~or_(
+                        *(
+                            and_(
+                                SqlTaskBoardOrganizerQueue.owner_id == own,
+                                SqlTaskBoardOrganizerQueue.project_key == pk,
+                            )
+                            for own, pk in exclude
+                        )
+                    )
+                )
+            rows = session.execute(
+                stmt.order_by(
+                    SqlTaskBoardOrganizerQueue.next_due_at.asc(),
+                    SqlTaskBoardOrganizerQueue.updated_at.asc(),
+                    SqlTaskBoardOrganizerQueue.owner_id.asc(),
+                    SqlTaskBoardOrganizerQueue.project_key.asc(),
+                ).limit(limit)
+            ).all()
+            return [(str(owner_id), str(proj_key)) for owner_id, proj_key in rows]
+
+        return self._read("list_due_organizer_queues", read)
+
+    def claim_organizer_lease(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        lease_seconds: float = 120.0,
+        force: bool = False,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Acquire a lease on *(owner, project_key)* before running the organizer model."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any] | None:
+            self._lock_owner(session, owner)
+            return claim_organizer_lease_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                lease_seconds=lease_seconds,
+                force=force,
+                now=ts,
+            )
+
+        return self._run_fenced_write("claim_organizer_lease", actor, write)
+
+    def read_organizer_inputs(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        project_owner: str | None = None,
+        include_unowned_projects: bool = False,
+        max_items: int = 30,
+        max_asks: int = 20,
+        backfill_days: int = 7,
+        ignore_item_cursor: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Read bounded Ask, unlinked item, and rejection-history inputs for a project."""
+        ts = now_ts(now)
+
+        def read(session: Session) -> dict[str, Any]:
+            return read_organizer_inputs_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                project_owner=project_owner,
+                include_unowned_projects=include_unowned_projects,
+                max_items=max_items,
+                max_asks=max_asks,
+                backfill_days=backfill_days,
+                ignore_item_cursor=ignore_item_cursor,
+                now=ts,
+            )
+
+        return self._read("read_organizer_inputs", read)
+
+    def release_organizer_lease(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        lease_id: str,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> bool:
+        """Release an organizer lease on abort without advancing ``processed_rev``."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> bool:
+            self._lock_owner(session, owner)
+            return release_organizer_lease_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                lease_id=lease_id,
+                now=ts,
+            )
+
+        return self._run_fenced_write("release_organizer_lease", actor, write)
+
+    def commit_organizer_result(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        lease_id: str,
+        base_dirty_rev: int,
+        next_due_at: float | None,
+        summary_updates: Sequence[Mapping[str, Any]] = (),
+        candidate_links: Sequence[Mapping[str, Any]] = (),
+        candidate_groups: Sequence[Mapping[str, Any]] = (),
+        project_summary: str | None = None,
+        remaining_backlog: int = 0,
+        item_cursor: str | None = None,
+        error: str | None = None,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Commit organizer summaries and candidate suggestions under lease fencing."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return commit_organizer_result_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                lease_id=lease_id,
+                base_dirty_rev=base_dirty_rev,
+                next_due_at=next_due_at,
+                summary_updates=summary_updates,
+                candidate_links=candidate_links,
+                candidate_groups=candidate_groups,
+                project_summary=project_summary,
+                remaining_backlog=remaining_backlog,
+                item_cursor=item_cursor,
+                error=error,
+                now=ts,
+            )
+
+        return self._run_fenced_write("commit_organizer_result", actor, write)
+
+    def disable_organizer_queue(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> bool:
+        """Disable ``next_due_at`` on a single queue row without shifting sibling schedules."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> bool:
+            self._lock_owner(session, owner)
+            return disable_organizer_queue_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                now=ts,
+            )
+
+        return self._run_fenced_write("disable_organizer_queue", actor, write)
+
+    def sync_organizer_schedule(
+        self,
+        owner: str,
+        *,
+        cadence_seconds_by_project: Mapping[str, int | None],
+        default_cadence_seconds: int | None,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> int:
+        """Recompute organizer ``next_due_at`` across *owner*'s queued projects."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> int:
+            self._lock_owner(session, owner)
+            return sync_organizer_schedule_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                cadence_seconds_by_project=cadence_seconds_by_project,
+                default_cadence_seconds=default_cadence_seconds,
+                now=ts,
+            )
+
+        return self._run_fenced_write("sync_organizer_schedule", actor, write)
+
+    def read_organizer_queue_statuses(self, owner: str) -> list[dict[str, Any]]:
+        """Read per-project organizer queue status rows for settings inspection."""
+        ws = current_workspace_id()
+
+        def read(session: Session) -> list[dict[str, Any]]:
+            rows = list(
+                session.scalars(
+                    select(SqlTaskBoardOrganizerQueue)
+                    .where(
+                        SqlTaskBoardOrganizerQueue.workspace_id == ws,
+                        SqlTaskBoardOrganizerQueue.owner_id == owner,
+                    )
+                    .order_by(SqlTaskBoardOrganizerQueue.project_key.asc())
+                )
+            )
+            return [
+                {
+                    "project_key": row.project_key,
+                    "dirty_rev": int(row.dirty_rev),
+                    "processed_rev": int(row.processed_rev),
+                    "remaining_backlog": int(row.remaining_backlog),
+                    "last_run_at": utc_text(row.last_run_at)
+                    if row.last_run_at is not None
+                    else None,
+                    "next_due_at": utc_text(row.next_due_at)
+                    if row.next_due_at is not None
+                    else None,
+                    "last_error": row.last_error,
+                    "last_summary": row.last_summary,
+                }
+                for row in rows
+            ]
+
+        return self._read("read_organizer_queue_statuses", read)

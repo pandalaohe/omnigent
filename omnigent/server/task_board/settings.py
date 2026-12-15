@@ -669,6 +669,12 @@ DEFAULT_ORGANIZER_INJECTIONS = (
 OrganizerCadence = Literal["daily", "6h", "2h", "manual", "off"]
 OrganizerProjectCadence = Literal["inherit", "daily", "6h", "2h", "manual", "off"]
 
+ORGANIZER_CADENCE_SECONDS: dict[str, int] = {
+    "daily": 24 * 3600,
+    "6h": 6 * 3600,
+    "2h": 2 * 3600,
+}
+
 
 class TaskBoardOrganizerSettings(BaseModel):
     """Per-user Organizer schedule, auto-accept window, and model/prompt preferences."""
@@ -716,3 +722,58 @@ def read_user_organizer_settings(
     envelope = user_preferences_store.get(owner) if user_preferences_store is not None else None
     raw = (envelope or {}).get("settings", {}).get("task_board_organizer", {})
     return parse_organizer_settings(raw)
+
+
+def effective_organizer_cadence(
+    settings: TaskBoardOrganizerSettings, project_key: str
+) -> OrganizerCadence:
+    """Resolve the active cadence for *project_key* after applying per-project overrides."""
+    override = settings.project_cadences.get(project_key)
+    if override is None or override == "inherit":
+        return settings.cadence
+    return override
+
+
+def effective_organizer_cadence_seconds(
+    settings: TaskBoardOrganizerSettings, project_key: str
+) -> int | None:
+    """Return the automatic organizer interval in seconds, or ``None`` for manual/off."""
+    return ORGANIZER_CADENCE_SECONDS.get(effective_organizer_cadence(settings, project_key))
+
+
+def effective_organizer_prompt(settings: TaskBoardOrganizerSettings) -> str:
+    """Return the user's non-empty custom prompt or the built-in default."""
+    return settings.prompt.strip() or DEFAULT_ORGANIZER_PROMPT
+
+
+def effective_organizer_injections(settings: TaskBoardOrganizerSettings) -> str:
+    """Return the user's non-empty custom injections or the built-in default."""
+    return settings.injections.strip() or DEFAULT_ORGANIZER_INJECTIONS
+
+
+def merge_and_validate_organizer_settings(existing: Any, patch: Any) -> dict[str, Any]:
+    """Validate an organizer namespace patch and merge it cleanly with *existing*."""
+    if not isinstance(patch, dict):
+        raise ValueError("Invalid task_board_organizer settings")
+    allowed = frozenset(TaskBoardOrganizerSettings.model_fields)
+    unknown = sorted(key for key in patch if key not in allowed)
+    if unknown:
+        raise ValueError(f"Unknown organizer setting fields: {', '.join(unknown)}")
+    base = dict(existing) if isinstance(existing, dict) else {}
+    merged = {**base, **{k: v for k, v in patch.items() if k != "project_cadences"}}
+    if "project_cadences" in patch:
+        raw_pc = patch["project_cadences"]
+        if not isinstance(raw_pc, dict):
+            raise ValueError("project_cadences must be an object")
+        existing_pc = base.get("project_cadences")
+        merged_pc = dict(existing_pc) if isinstance(existing_pc, dict) else {}
+        for key, cadence in raw_pc.items():
+            merged_pc[key] = cadence
+        if len(merged_pc) > 200:
+            merged_pc = {k: v for k, v in merged_pc.items() if v != "inherit"}
+        merged["project_cadences"] = merged_pc
+    validated = TaskBoardOrganizerSettings.model_validate(merged)
+    # Persist canonicalized validated fields while preserving unknown keys from newer builds.
+    result = dict(base)
+    result.update(validated.model_dump())
+    return result

@@ -28,7 +28,8 @@ from omnigent.server.session_archive_tables import (
 )
 
 _PREVIOUS = "a99c20261214"
-_REVISION = "a9ac20261215"
+_S1_REVISION = "a9ac20261215"
+_REVISION = "a9bc20261215"
 _DEEPER_PARENT = "a98c20261213"
 
 _TABLES = {
@@ -61,14 +62,17 @@ def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str)
 
 
 def test_task_board_digest_is_single_head() -> None:
-    """One Alembic head exists and chains a9ac20261215 directly onto a99c20261214."""
+    """One Alembic head exists and chains a9bc20261215 -> a9ac20261215 -> a99c20261214."""
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     heads = script.get_heads()
     assert len(heads) == 1, f"expected a single head, got {heads!r}"
     assert heads[0] == _REVISION
     rev = script.get_revision(_REVISION)
     assert rev is not None
-    assert rev.down_revision == _PREVIOUS
+    assert rev.down_revision == _S1_REVISION
+    s1_rev = script.get_revision(_S1_REVISION)
+    assert s1_rev is not None
+    assert s1_rev.down_revision == _PREVIOUS
 
 
 def test_task_board_digest_archive_classification() -> None:
@@ -133,7 +137,30 @@ def test_task_board_digest_deep_downgrade_preflight_sqlite(tmp_path: Path) -> No
                 cfg.attributes["connection"] = conn
                 command.downgrade(cfg, _DEEPER_PARENT)
 
-        assert set(_TABLES) <= set(sa.inspect(engine).get_table_names())
+        insp = sa.inspect(engine)
+        assert set(_TABLES) <= set(insp.get_table_names())
+        assert "ask_closed_by_offer" in {
+            c["name"] for c in insp.get_columns("task_board_acceptance_offers")
+        }
+        assert "ask_prior_shelved_at" in {
+            c["name"] for c in insp.get_columns("task_board_acceptance_offers")
+        }
+        assert "item_cursor" in {c["name"] for c in insp.get_columns("task_board_organizer_queue")}
+
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.downgrade(cfg, _S1_REVISION)
+        insp_s1 = sa.inspect(engine)
+        assert set(_TABLES) <= set(insp_s1.get_table_names())
+        assert "ask_closed_by_offer" not in {
+            c["name"] for c in insp_s1.get_columns("task_board_acceptance_offers")
+        }
+        assert "ask_prior_shelved_at" not in {
+            c["name"] for c in insp_s1.get_columns("task_board_acceptance_offers")
+        }
+        assert "item_cursor" not in {
+            c["name"] for c in insp_s1.get_columns("task_board_organizer_queue")
+        }
 
         with engine.begin() as conn:
             conn.execute(sa.delete(SqlDiscussion))
@@ -300,3 +327,10 @@ def test_task_board_digest_constraints_and_round_trip(db_uri: str) -> None:
         _alembic_command(db_uri, engine, "upgrade", "head")
     insp_up = sa.inspect(engine)
     assert set(_TABLES) <= set(insp_up.get_table_names())
+    assert "ask_closed_by_offer" in {
+        c["name"] for c in insp_up.get_columns("task_board_acceptance_offers")
+    }
+    assert "ask_prior_shelved_at" in {
+        c["name"] for c in insp_up.get_columns("task_board_acceptance_offers")
+    }
+    assert "item_cursor" in {c["name"] for c in insp_up.get_columns("task_board_organizer_queue")}

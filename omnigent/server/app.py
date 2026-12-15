@@ -435,6 +435,7 @@ class ServerInfoResponse(BaseModel):
     usage_board_enabled: bool = False
     task_board_enabled: bool = False
     task_board_native_attention_enabled: bool = False
+    task_board_digest_contract: int = 0
     attention_hub_enabled: bool = False
     worktree_status: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
@@ -3532,6 +3533,10 @@ def create_app(
             app_inst.state.attention_dispatcher = attention_dispatcher
             await attention_dispatcher.start(app_inst)
 
+        task_board_digest_worker = getattr(app_inst.state, "task_board_digest_worker", None)
+        if task_board_digest_worker is not None:
+            await task_board_digest_worker.start(app_inst)
+
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
         discussion_coordinator = getattr(app_inst.state, "discussion_coordinator", None)
@@ -3675,6 +3680,8 @@ def create_app(
                 await quota_line_task
             if attention_dispatcher is not None:
                 await attention_dispatcher.shutdown()
+            if task_board_digest_worker is not None:
+                await task_board_digest_worker.shutdown()
             report_evaluator = getattr(app_inst.state, "task_board_report_evaluator", None)
             if report_evaluator is not None:
                 await asyncio.to_thread(report_evaluator.shutdown)
@@ -4072,8 +4079,11 @@ def create_app(
             ),
             prefix="/v1",
         )
+        from omnigent.server.task_board.organizer import TaskBoardDigestWorker
+
+        app.state.task_board_store = task_board_store
+        app.state.task_board_digest_worker = TaskBoardDigestWorker(task_board_store)
         if native_enabled:
-            app.state.task_board_store = task_board_store
             attention_router = APIRouter(route_class=_TaskBoardRoute)
             add_attention_settings_routes(attention_router, auth_provider)
             attention_hub = None
@@ -5963,6 +5973,9 @@ def create_app(
                 "task_board_native_attention_enabled": task_board_native_attention_enabled(
                     resolved_server_config
                 ),
+                "task_board_digest_contract": 1
+                if task_board_enabled(resolved_server_config)
+                else 0,
                 "attention_hub_enabled": attention_hub_enabled(resolved_server_config),
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
