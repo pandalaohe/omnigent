@@ -1,5 +1,7 @@
 import {
   ArrowDownUpIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   EyeIcon,
   EyeOffIcon,
   FileSearchIcon,
@@ -10,7 +12,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { CHANGED_SORT_OPTIONS } from "./fileTree/changedSortOptions";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useParams } from "@/lib/routing";
 import { useSession } from "@/hooks/useSession";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
@@ -33,6 +35,7 @@ import {
   type WorkspaceAllFilesResult,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { cn } from "@/lib/utils";
+import { statusText } from "@/lib/statusFormat";
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { BrowseLocationBar } from "./BrowseLocationBar";
 import { CopyPathButton } from "./CopyPathButton";
@@ -51,7 +54,10 @@ import { type ChangedSort, FlatFileList } from "./FlatFileList";
 import { activeFileTreePath } from "@/shell/fileTree/activeFileTreePath";
 import { FolderTree } from "./FolderTree";
 import { RunnerAsleepHint } from "./RunnerAsleepHint";
+import { SessionDocuments } from "./SessionDocuments";
 import { useScrollRestore } from "./useScrollRestore";
+
+type FilesTreeLayout = "split" | "directory" | "documents";
 
 interface FilesPanelProps {
   conversationId?: string;
@@ -62,6 +68,8 @@ interface FilesPanelProps {
    * rail tab / mobile drawer) rather than switched inside the panel.
    */
   flatView: boolean;
+  /** False when the workspace rail keeps the tree mounted behind another pane. */
+  visible?: boolean;
   /**
    * Whether hidden files (dot-prefixed paths) are visible. Lifted to
    * the parent so the state survives inline→drawer transitions.
@@ -284,6 +292,7 @@ export const FilesPanel = memo(function FilesPanel({
   conversationId: sessionId,
   onFileSelect,
   flatView,
+  visible = true,
   showHidden,
   onShowHiddenChange,
   sort: changedSort,
@@ -330,6 +339,10 @@ export const FilesPanel = memo(function FilesPanel({
   const [showSearchFilters, setShowSearchFilters] = useState(false);
   const [directoryRefreshToken, setDirectoryRefreshToken] = useState(0);
   const [refreshingFiles, setRefreshingFiles] = useState(false);
+  const [treeLayout, setTreeLayout] = useState<FilesTreeLayout>("split");
+  const directoryBodyId = useId();
+  const directoryExpanded = treeLayout !== "documents";
+  const documentsExpanded = treeLayout !== "directory";
   // The drawer (onClose) adds an X close button to the header. Both the drawer
   // and the inline rail (frameless) fill their parent's height and drop the
   // rounded card chrome; only the standalone card caps content at max-h.
@@ -383,9 +396,18 @@ export const FilesPanel = memo(function FilesPanel({
         else browseLocationCache.set(conversationId, next);
       }
       setBrowseLocation(next);
+      setTreeLayout((current) => (current === "documents" ? "directory" : current));
     },
     [workspaceRoot, conversationId],
   );
+
+  const toggleDirectoryLayer = useCallback(() => {
+    setTreeLayout((current) => (current === "directory" ? "split" : "directory"));
+  }, []);
+
+  const toggleDocumentsLayer = useCallback(() => {
+    setTreeLayout((current) => (current === "documents" ? "split" : "documents"));
+  }, []);
 
   const navigateToChild = useCallback(
     (relativePath: string) => {
@@ -715,76 +737,24 @@ export const FilesPanel = memo(function FilesPanel({
               changed list, glob filters for the tree). Lives outside the
               scroll container so negative margins aren't clipped. */}
       {flatView && (
-        <div
-          className="shrink-0 flex items-center gap-2 px-2 py-2 @max-[400px]/filespanel:flex-col @max-[400px]/filespanel:items-stretch"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-[2px]">
-            <div className="flex min-w-0 flex-1 items-center gap-[6px] rounded-lg border border-border px-[10px] py-[4px] transition-colors focus-within:border-border-strong">
-              <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
-              <input
-                aria-label="Search changed files"
-                className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-                onChange={(event) => setChangedSearch(event.target.value)}
-                placeholder="Find changed files by name"
-                type="search"
-                value={changedSearch}
-              />
-            </div>
-            <SortSelector sort={changedSort} onChange={onSortChange} />
-            <HiddenFilesToggle
-              showHidden={showHidden}
-              onToggle={() => onShowHiddenChange(!showHidden)}
-              hiddenCount={hiddenFilesCount}
-            />
-          </div>
-        </div>
-      )}
-      {!flatView && (
-        <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
-          <div className="flex items-center gap-2 px-2 py-2 @max-[400px]/filespanel:flex-col @max-[400px]/filespanel:items-stretch">
+        <>
+          <div
+            className="shrink-0 flex items-center gap-2 px-2 py-2 @max-[400px]/filespanel:flex-col @max-[400px]/filespanel:items-stretch"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex min-w-0 flex-1 items-center gap-[2px]">
               <div className="flex min-w-0 flex-1 items-center gap-[6px] rounded-lg border border-border px-[10px] py-[4px] transition-colors focus-within:border-border-strong">
                 <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
                 <input
-                  aria-label="Search all files"
+                  aria-label="Search changed files"
                   className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-                  onChange={(event) => setTreeSearch(event.target.value)}
-                  placeholder="Find files by name"
+                  onChange={(event) => setChangedSearch(event.target.value)}
+                  placeholder="Find changed files by name"
                   type="search"
-                  value={treeSearch}
+                  value={changedSearch}
                 />
               </div>
               <SortSelector sort={changedSort} onChange={onSortChange} />
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={showSearchFilters ? "Hide search filters" : "Show search filters"}
-                      aria-expanded={showSearchFilters}
-                      className={cn(
-                        "shrink-0",
-                        showSearchFilters || treeFiltersActive
-                          ? "text-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => setShowSearchFilters((v) => !v)}
-                    >
-                      <FilterIcon />
-                      {treeFiltersActive && !showSearchFilters && (
-                        <span
-                          className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-primary"
-                          aria-hidden
-                        />
-                      )}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">Files to include / exclude</TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
               <HiddenFilesToggle
                 showHidden={showHidden}
                 onToggle={() => onShowHiddenChange(!showHidden)}
@@ -792,82 +762,185 @@ export const FilesPanel = memo(function FilesPanel({
               />
             </div>
           </div>
-          {showSearchFilters && (
-            <div className="flex flex-col gap-1.5 border-border border-t px-3 py-2">
-              <SearchFilterInput
-                label="files to include"
-                placeholder="e.g. *.ts, src/**"
-                value={treeInclude}
-                onChange={setTreeInclude}
+          <section
+            ref={scrollRef}
+            className={cn(
+              "overflow-y-auto px-2 pb-2 pt-1",
+              fillHeight ? "min-h-0 flex-1" : "max-h-72",
+            )}
+            onScroll={handleScroll}
+          >
+            {showSandboxHint && <RunnerAsleepHint sandboxOffline waking={sandboxStarting} />}
+            {!showSandboxHint && (
+              <FlatFileList
+                files={changedQuery.data?.data}
+                {...fileListStatus(changedQuery, envQuery)}
+                onFileSelect={onFileSelect}
+                showHidden={showHidden}
+                onShowHidden={() => onShowHiddenChange(true)}
+                searchQuery={changedSearch}
+                sort={changedSort}
+                conversationId={conversationId}
+                runnerWentOffline={runnerWentOffline}
+                scrollParentRef={scrollRef}
               />
-              <SearchFilterInput
-                label="files to exclude"
-                placeholder="e.g. **/node_modules, *.test.ts"
-                value={treeExclude}
-                onChange={setTreeExclude}
-              />
+            )}
+          </section>
+        </>
+      )}
+      {!flatView && (
+        <div className={cn("flex min-h-0 flex-col", fillHeight ? "flex-1" : "h-72")}>
+          <div className={cn("flex min-h-0 flex-col", directoryExpanded ? "flex-1" : "shrink-0")}>
+            <button
+              type="button"
+              className="flex h-7 w-full shrink-0 cursor-pointer items-center gap-1.5 border-b border-border px-2 text-left font-medium text-ui hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-expanded={directoryExpanded}
+              aria-controls={directoryBodyId}
+              onClick={toggleDirectoryLayer}
+            >
+              {directoryExpanded ? (
+                <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+              ) : (
+                <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+              )}
+              <span className="min-w-0 truncate">{statusText("Directory", "目录")}</span>
+            </button>
+            <div
+              id={directoryBodyId}
+              hidden={!directoryExpanded}
+              className={cn("min-h-0 flex-col", directoryExpanded ? "flex flex-1" : "hidden")}
+            >
+              <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center gap-2 px-2 py-2 @max-[400px]/filespanel:flex-col @max-[400px]/filespanel:items-stretch">
+                  <div className="flex min-w-0 flex-1 items-center gap-[2px]">
+                    <div className="flex min-w-0 flex-1 items-center gap-[6px] rounded-lg border border-border px-[10px] py-[4px] transition-colors focus-within:border-border-strong">
+                      <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
+                      <input
+                        aria-label="Search all files"
+                        className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+                        onChange={(event) => setTreeSearch(event.target.value)}
+                        placeholder="Find files by name"
+                        type="search"
+                        value={treeSearch}
+                      />
+                    </div>
+                    <SortSelector sort={changedSort} onChange={onSortChange} />
+                    <TooltipProvider>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={
+                              showSearchFilters ? "Hide search filters" : "Show search filters"
+                            }
+                            aria-expanded={showSearchFilters}
+                            className={cn(
+                              "shrink-0",
+                              showSearchFilters || treeFiltersActive
+                                ? "text-foreground"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                            onClick={() => setShowSearchFilters((v) => !v)}
+                          >
+                            <FilterIcon />
+                            {treeFiltersActive && !showSearchFilters && (
+                              <span
+                                className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-primary"
+                                aria-hidden
+                              />
+                            )}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">Files to include / exclude</TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                    <HiddenFilesToggle
+                      showHidden={showHidden}
+                      onToggle={() => onShowHiddenChange(!showHidden)}
+                      hiddenCount={hiddenFilesCount}
+                    />
+                  </div>
+                </div>
+                {showSearchFilters && (
+                  <div className="flex flex-col gap-1.5 border-border border-t px-3 py-2">
+                    <SearchFilterInput
+                      label="files to include"
+                      placeholder="e.g. *.ts, src/**"
+                      value={treeInclude}
+                      onChange={setTreeInclude}
+                    />
+                    <SearchFilterInput
+                      label="files to exclude"
+                      placeholder="e.g. **/node_modules, *.test.ts"
+                      value={treeExclude}
+                      onChange={setTreeExclude}
+                    />
+                  </div>
+                )}
+              </div>
+              <section
+                ref={scrollRef}
+                className={cn(
+                  "min-h-0 flex-1 overflow-y-auto px-2 pb-2 pt-0",
+                  !fillHeight && "max-h-72",
+                )}
+                onScroll={handleScroll}
+              >
+                {showSandboxHint && <RunnerAsleepHint sandboxOffline waking={sandboxStarting} />}
+                {!showSandboxHint && (
+                  <FolderTree
+                    files={allFilesQuery.data?.data}
+                    {...fileListStatus(allFilesQuery, envQuery)}
+                    onFileSelect={openTreeFile}
+                    conversationId={conversationId}
+                    showHidden={showHidden}
+                    onShowHidden={() => onShowHiddenChange(true)}
+                    changedFiles={changedQuery.data?.data}
+                    sort={changedSort}
+                    runnerWentOffline={runnerWentOffline}
+                    searchQuery={debouncedTreeSearch}
+                    // Suppress keep-previous placeholder data: while a new query is in
+                    // flight React Query returns the PRIOR term's results (isPlaceholderData),
+                    // which would otherwise render as if they matched the new term. Drop
+                    // them so the tree shows "Searching…" until the real results land.
+                    searchResults={
+                      treeSearchQuery.isPlaceholderData ? undefined : treeSearchQuery.data?.files
+                    }
+                    searchTruncated={
+                      !treeSearchQuery.isPlaceholderData &&
+                      (treeSearchQuery.data?.truncated ?? false)
+                    }
+                    isSearching={treeSearchQuery.isFetching}
+                    isSearchError={treeSearchQuery.isError}
+                    searchError={
+                      treeSearchQuery.error instanceof Error ? treeSearchQuery.error : null
+                    }
+                    browseLocation={locationParam}
+                    onNavigateDir={navigateToChild}
+                    onExitSearch={exitTreeSearch}
+                    scrollParentRef={scrollRef}
+                    refreshToken={directoryRefreshToken}
+                    activePath={activeTreePath}
+                  />
+                )}
+              </section>
             </div>
-          )}
+          </div>
+          <SessionDocuments
+            conversationId={conversationId}
+            currentSessionId={conversationId}
+            currentSessionTitle={session?.title ?? null}
+            visible={visible}
+            expanded={documentsExpanded}
+            onToggleExpanded={toggleDocumentsLayer}
+            refreshToken={directoryRefreshToken}
+            onFileSelect={onFileSelect}
+            className={cn(directoryExpanded && "border-t border-border")}
+          />
         </div>
       )}
-      <section
-        ref={scrollRef}
-        className={cn(
-          "overflow-y-auto px-2 pb-2",
-          flatView ? "pt-1" : "pt-0",
-          fillHeight ? "min-h-0 flex-1" : "max-h-72",
-        )}
-        onScroll={handleScroll}
-      >
-        {showSandboxHint && <RunnerAsleepHint sandboxOffline waking={sandboxStarting} />}
-        {!showSandboxHint && flatView && (
-          <FlatFileList
-            files={changedQuery.data?.data}
-            {...fileListStatus(changedQuery, envQuery)}
-            onFileSelect={onFileSelect}
-            showHidden={showHidden}
-            onShowHidden={() => onShowHiddenChange(true)}
-            searchQuery={changedSearch}
-            sort={changedSort}
-            conversationId={conversationId}
-            runnerWentOffline={runnerWentOffline}
-            scrollParentRef={scrollRef}
-          />
-        )}
-        {!showSandboxHint && !flatView && (
-          <FolderTree
-            files={allFilesQuery.data?.data}
-            {...fileListStatus(allFilesQuery, envQuery)}
-            onFileSelect={openTreeFile}
-            conversationId={conversationId}
-            showHidden={showHidden}
-            onShowHidden={() => onShowHiddenChange(true)}
-            changedFiles={changedQuery.data?.data}
-            sort={changedSort}
-            runnerWentOffline={runnerWentOffline}
-            searchQuery={debouncedTreeSearch}
-            // Suppress keep-previous placeholder data: while a new query is in
-            // flight React Query returns the PRIOR term's results (isPlaceholderData),
-            // which would otherwise render as if they matched the new term. Drop
-            // them so the tree shows "Searching…" until the real results land.
-            searchResults={
-              treeSearchQuery.isPlaceholderData ? undefined : treeSearchQuery.data?.files
-            }
-            searchTruncated={
-              !treeSearchQuery.isPlaceholderData && (treeSearchQuery.data?.truncated ?? false)
-            }
-            isSearching={treeSearchQuery.isFetching}
-            isSearchError={treeSearchQuery.isError}
-            searchError={treeSearchQuery.error instanceof Error ? treeSearchQuery.error : null}
-            browseLocation={locationParam}
-            onNavigateDir={navigateToChild}
-            onExitSearch={exitTreeSearch}
-            scrollParentRef={scrollRef}
-            refreshToken={directoryRefreshToken}
-            activePath={activeTreePath}
-          />
-        )}
-      </section>
     </div>
   );
 });

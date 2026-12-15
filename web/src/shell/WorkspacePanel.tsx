@@ -3136,6 +3136,7 @@ function WorkspacePanelImpl({
                       frameless
                       onFileSelect={openFileViewer}
                       flatView={false}
+                      visible={fullTreeVisible}
                       showHidden={filesPanelShowHidden}
                       onShowHiddenChange={onShowHiddenChange}
                       sort={filesPanelSort}

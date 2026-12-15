@@ -26,6 +26,7 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { panelOpenItemPath } from "@/lib/panelOpenItem";
 import { buildBubbles, type Bubble } from "@/lib/renderItems";
 import {
   fetchSessionItemsPage,
@@ -36,6 +37,7 @@ import {
 import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { getSessionDeepLink, type SessionLinkTarget } from "@/lib/sessionLinks";
 import { useNavigate, useRebasePath } from "@/lib/routing";
+import { statusText } from "@/lib/statusFormat";
 import { cn } from "@/lib/utils";
 import { BubbleView, collectBubbleMarkdown } from "@/pages/ChatPage";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
@@ -224,7 +226,33 @@ export function ArchiveTranscriptViewer({
       .flatMap((page) => page.items)
       .filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true)));
   }, [focusItemId, focusedQuery.data, historyQuery.data]);
-  const bubbles = useMemo(() => buildBubbles(itemsToBlocks(items), null), [items]);
+  const focusItem =
+    focusItemId === null ? undefined : items.find((item) => item.id === focusItemId);
+  const focusedOpenPath = focusItem ? panelOpenItemPath(focusItem) : null;
+  // Give the explicitly requested receipt a position in the transcript. Its
+  // path is rendered below as text without passing it through message markup.
+  const bubbles = useMemo(
+    () =>
+      buildBubbles(
+        itemsToBlocks(
+          focusedOpenPath === null
+            ? items
+            : items.map((item) =>
+                item.id === focusItemId
+                  ? {
+                      ...item,
+                      type: "message",
+                      role: "user",
+                      runtime_notice: true,
+                      content: [],
+                    }
+                  : item,
+              ),
+        ),
+        null,
+      ),
+    [focusItemId, focusedOpenPath, items],
+  );
   const turnBubbleIndexes = useMemo(() => {
     const userIndexes = bubbles.flatMap((bubble, index) => (bubble.kind === "user" ? [index] : []));
     return userIndexes.length > 0 ? userIndexes : bubbles.map((_, index) => index);
@@ -790,10 +818,11 @@ export function ArchiveTranscriptViewer({
               )}
               {bubbles.map((bubble, bubbleIndex) => {
                 const ids = bubbleItemIds(bubble);
-                const text = bubbleText(bubble);
                 const target = bubbleTarget(bubble);
                 const link = getSessionDeepLink(conversation.id, rebasePath, target);
                 const active = focusItemId !== null && ids.includes(focusItemId);
+                const openPath = active ? focusedOpenPath : null;
+                const text = openPath === null ? bubbleText(bubble) : "";
                 const turnIndex = turnIndexByBubble.get(bubbleIndex);
                 return (
                   <article
@@ -812,12 +841,18 @@ export function ArchiveTranscriptViewer({
                       active && "bg-primary/10 ring-2 ring-primary/50",
                     )}
                   >
-                    <BubbleView
-                      bubble={bubble}
-                      readOnly
-                      sessionId={conversation.id}
-                      isLastAssistant={false}
-                    />
+                    {openPath !== null ? (
+                      <p className="wrap-anywhere py-1 text-sm text-muted-foreground">
+                        {statusText("File open requested", "请求打开文件")} <code>{openPath}</code>
+                      </p>
+                    ) : (
+                      <BubbleView
+                        bubble={bubble}
+                        readOnly
+                        sessionId={conversation.id}
+                        isLastAssistant={false}
+                      />
+                    )}
                     {text && (
                       <div className="flex justify-end gap-1 pt-1 opacity-60 transition-opacity md:opacity-0 md:group-hover/archive:opacity-100 md:group-focus-within/archive:opacity-100">
                         <ExplainedAction content="Citation copies this message or response text, its source metadata, and its directed deep link so another session can ingest it as context.">

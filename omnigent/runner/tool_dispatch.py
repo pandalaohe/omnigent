@@ -9843,8 +9843,9 @@ async def _open_in_panel_via_rest(
                 "A connected stream may be in the background. Select the session to view "
                 "a deferred request; navigation can be declined or file loading can fail."
                 if viewers
-                else "No session streams subscribed: request not delivered and not queued "
-                "on the server. Open the session in the web UI, then retry."
+                else "No session streams subscribed. The request was not delivered live "
+                "and will not open automatically. On supported servers, check Files > "
+                "Session documents. Retry with the session open only for immediate display."
             ),
         }
     )
