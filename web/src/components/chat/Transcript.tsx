@@ -53,6 +53,7 @@ import {
   type BubbleCache,
   buildBubbles,
   createBubbleCache,
+  foldStandaloneSubagentNotices,
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
 import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
@@ -230,25 +231,26 @@ export function buildTranscriptTurns(
   }
 }
 /**
- * Keep model-facing sub-agent wake messages out of the visible row geometry.
+ * Fold standalone child notices and hide model-facing wake messages.
  *
  * :param hideSessionMessages: Also drop messages other sessions sent, when the
  *     reader chose to hide them.
  */
 export function visibleTranscriptBubbles(bubbles: Bubble[], hideSessionMessages = false): Bubble[] {
-  let visible: Bubble[] | null = null;
-  for (let index = 0; index < bubbles.length; index += 1) {
-    const bubble = bubbles[index]!;
-    if (
-      isHiddenSubagentWakeBubble(bubble) ||
-      (hideSessionMessages && isSessionMessageBubble(bubble))
-    ) {
-      visible ??= bubbles.slice(0, index);
-    } else {
-      visible?.push(bubble);
-    }
+  return foldStandaloneSubagentNotices(
+    bubbles,
+    (bubble) =>
+      isHiddenSubagentWakeBubble(bubble) || (hideSessionMessages && isSessionMessageBubble(bubble)),
+  );
+}
+
+/** Identity shared by a row before and after an older page extends its start. */
+function prependRowIdentity(bubble: Bubble): string | undefined {
+  if (bubble.kind === "assistant") return `assistant:${bubble.responseId}`;
+  if (bubble.kind === "subagent_activity") {
+    return `subagent_activity:${bubble.itemIds?.at(-1) ?? bubble.itemId}`;
   }
-  return visible ?? bubbles;
+  return undefined;
 }
 
 export function isNativeFindShortcut(
@@ -1415,24 +1417,30 @@ export function VirtualBubbleList({
     const renamed = renamedRowKeysRef.current;
     renamed.clear();
     const currentKeys = new Set(bubbles.map(bubbleKey));
-    // Per response, the row key of the assistant bubble that just vanished. A
-    // prepend renames at most one bubble per response (the topmost, which the
-    // page extends), so one entry per response is enough.
-    const vanishedByResponse = new Map<string, string>();
+    // A prepend can extend the first assistant reply or child-notice run.
+    const vanishedRows = new Map<string, string>();
     for (const bubble of renderedBubblesRef.current) {
       const key = bubbleKey(bubble);
-      if (bubble.kind === "assistant" && !currentKeys.has(key)) {
-        vanishedByResponse.set(bubble.responseId, aliases.get(key) ?? key);
-      }
+      const identity = prependRowIdentity(bubble);
+      if (identity !== undefined && !currentKeys.has(key))
+        vanishedRows.set(identity, aliases.get(key) ?? key);
     }
     for (const bubble of bubbles) {
       const key = bubbleKey(bubble);
-      if (bubble.kind !== "assistant" || aliases.has(key)) continue;
-      const aliasKey = vanishedByResponse.get(bubble.responseId);
+      const matchingNoticeId =
+        bubble.kind === "subagent_activity"
+          ? bubble.itemIds?.findLast((id) => vanishedRows.has(`subagent_activity:${id}`))
+          : undefined;
+      const identity =
+        matchingNoticeId === undefined
+          ? prependRowIdentity(bubble)
+          : `subagent_activity:${matchingNoticeId}`;
+      if (identity === undefined || aliases.has(key)) continue;
+      const aliasKey = vanishedRows.get(identity);
       if (aliasKey === undefined) continue;
       aliases.set(key, aliasKey);
       renamed.add(aliasKey);
-      vanishedByResponse.delete(bubble.responseId);
+      vanishedRows.delete(identity);
     }
     for (const key of aliases.keys()) {
       if (!currentKeys.has(key)) aliases.delete(key);

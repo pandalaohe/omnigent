@@ -1,10 +1,17 @@
 import { BotIcon } from "lucide-react";
+import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { Link, useLocation } from "@/lib/routing";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import { readSubagentActivity } from "@/lib/subagentActivity";
 import { useOpenSubagentInPanel } from "@/shell/subagentPanelOpener";
 
-export function SubagentActivityMessage({ data }: { data: Record<string, unknown> }) {
+export interface ActivityNoticeProps {
+  data: Record<string, unknown>;
+  noticeCount?: number;
+  createdAtS?: number;
+}
+
+export function SubagentActivityMessage({ data, noticeCount, createdAtS }: ActivityNoticeProps) {
   const { search } = useLocation();
   const openInPanel = useOpenSubagentInPanel();
   const activity = readSubagentActivity(data);
@@ -20,6 +27,8 @@ export function SubagentActivityMessage({ data }: { data: Record<string, unknown
     if (activity.status === "failed") label = "Failed";
     if (["cancelled", "killed", "stopped"].includes(activity.status ?? "")) label = "Stopped";
   }
+  const timestamp =
+    noticeCount !== undefined && createdAtS ? formatMessageTimestamp(createdAtS) : null;
   return (
     <div
       className="not-prose flex w-full items-center gap-2 py-2 text-sm text-muted-foreground"
@@ -41,6 +50,16 @@ export function SubagentActivityMessage({ data }: { data: Record<string, unknown
           >
             {activity.title}
           </Link>
+          {noticeCount !== undefined && (
+            <>
+              {" "}
+              <span className="whitespace-nowrap" aria-hidden="true">
+                ×{noticeCount}
+              </span>
+              <span className="sr-only">{noticeCount} activity notices</span>
+            </>
+          )}
+          {timestamp && <span className="whitespace-nowrap"> · {timestamp}</span>}
         </span>
       </div>
       <span aria-hidden="true" className="min-w-0 flex-1 border-t border-dashed border-border" />

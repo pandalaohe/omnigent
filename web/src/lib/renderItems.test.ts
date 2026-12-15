@@ -22,6 +22,7 @@ import {
   buildBubbles,
   bubblesEqual,
   createBubbleCache,
+  foldStandaloneSubagentNotices,
   lastRenderableAssistantIndex,
   liveCandidateAssistantIndex,
 } from "./renderItems";
@@ -241,12 +242,22 @@ describe("shell command user turns", () => {
 });
 
 describe("sub-agent timeline events", () => {
-  const notice = (itemId = "notice_1"): AnyBlock => ({
+  const notice = (itemId = "notice_1"): Extract<AnyBlock, { type: "native_tool" }> => ({
     type: "native_tool",
     ctx: ctx({ itemId, responseId: `subagent_${itemId}` }),
     toolType: "subagent_activity",
     label: "Sub-agent activity",
     data: {},
+  });
+  const childNotice = (itemId: string, sessionId = "child") => ({
+    ...notice(itemId),
+    data: {
+      type: "resource_event",
+      event_type: "session.subagent.returned",
+      resource_type: "session",
+      resource_id: sessionId,
+      resource: { title: "Reviewer" },
+    },
   });
   const work: AnyBlock = {
     type: "tool_group",
@@ -523,6 +534,87 @@ describe("sub-agent timeline events", () => {
     };
     expect(buildStreamed([notices[0]!, file, answer])).toMatchObject([
       { kind: "assistant", items: [{ kind: "subagent_activity" }, { kind: "text" }] },
+    ]);
+  });
+
+  it("keeps one row per consecutive child run as notices stream and work resumes", () => {
+    const first = childNotice("returned_1");
+    const duplicate = { ...first, ctx: ctx({ itemId: "returned_2" }) };
+    const last = {
+      ...childNotice("returned_3"),
+      ctx: ctx({ itemId: "returned_3", createdAtS: 300 }),
+    };
+    const notices = [first, duplicate, last];
+    const onlyNotice = {
+      kind: "subagent_activity",
+      itemId: "returned_1",
+      data: last.data,
+      noticeCount: 3,
+      createdAtS: 300,
+    };
+    const standaloneNotice = { ...onlyNotice, itemIds: ["returned_1", "returned_2", "returned_3"] };
+    expect(foldStandaloneSubagentNotices(buildStreamed(notices))).toEqual([standaloneNotice]);
+    const lifecycle: AnyBlock = {
+      type: "response_end",
+      ctx: ctx({ responseId: "parent_turn" }),
+      status: "completed",
+      response: null,
+    };
+    const liveNotices = [first, duplicate, lifecycle, last];
+    expect(foldStandaloneSubagentNotices(buildStreamed(liveNotices))).toEqual([standaloneNotice]);
+    expect(buildStreamed([...liveNotices, answer])).toMatchObject([
+      { kind: "assistant", items: [onlyNotice, { kind: "text" }] },
+    ]);
+    const [single] = buildStreamed([first]);
+    const [repeated] = foldStandaloneSubagentNotices(buildStreamed([first, duplicate]));
+    expect(bubblesEqual(single!, repeated!)).toBe(false);
+  });
+
+  it("keeps other children and intervening messages as separate rows", () => {
+    const notices = [
+      childNotice("first"),
+      childNotice("other", "other_child"),
+      childNotice("before_user"),
+      { ...prompt, ctx: ctx({ itemId: "next_prompt", responseId: "next_turn" }) },
+      childNotice("after_user"),
+    ];
+    expect(foldStandaloneSubagentNotices(buildStreamed(notices))).toMatchObject([
+      { kind: "subagent_activity", itemId: "first" },
+      { kind: "subagent_activity", itemId: "other" },
+      { kind: "subagent_activity", itemId: "before_user" },
+      { kind: "user", itemId: "next_prompt" },
+      { kind: "subagent_activity", itemId: "after_user" },
+    ]);
+    expect(buildStreamed([notices[0]!, answer, notices[4]!])).toMatchObject([
+      {
+        kind: "assistant",
+        items: [
+          { kind: "subagent_activity", itemId: "first" },
+          { kind: "text" },
+          { kind: "subagent_activity", itemId: "after_user" },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps notices apart across a handover within parent work", () => {
+    const handover: AnyBlock = {
+      type: "handover_note",
+      ctx: ctx({ itemId: "handover", responseId: "parent_turn" }),
+      text: "Continue here.",
+    };
+    expect(
+      buildStreamed([work, childNotice("before"), handover, childNotice("after")]),
+    ).toMatchObject([
+      {
+        kind: "assistant",
+        items: [
+          { kind: "tool" },
+          { kind: "subagent_activity", itemId: "before" },
+          { kind: "subagent_activity", itemId: "after" },
+        ],
+      },
+      { kind: "handover_note", itemId: "handover" },
     ]);
   });
 

@@ -26,7 +26,7 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
-import { buildBubbles, type Bubble } from "@/lib/renderItems";
+import { buildBubbles, type Bubble, foldStandaloneSubagentNotices } from "@/lib/renderItems";
 import {
   fetchSessionItemsPage,
   fetchSessionItemsWindow,
@@ -80,8 +80,12 @@ function bubbleKey(bubble: Bubble): string {
 function bubbleItemIds(bubble: Bubble): string[] {
   if (bubble.kind === "user") return [bubble.itemId];
   if (bubble.kind === "assistant") {
-    return bubble.items.flatMap((item) => (item.itemId ? [item.itemId] : []));
+    return bubble.items.flatMap((item) => {
+      if (item.kind === "subagent_activity" && item.itemIds) return item.itemIds;
+      return item.itemId ? [item.itemId] : [];
+    });
   }
+  if (bubble.kind === "subagent_activity" && bubble.itemIds) return bubble.itemIds;
   return [bubble.itemId];
 }
 
@@ -224,7 +228,10 @@ export function ArchiveTranscriptViewer({
       .flatMap((page) => page.items)
       .filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true)));
   }, [focusItemId, focusedQuery.data, historyQuery.data]);
-  const bubbles = useMemo(() => buildBubbles(itemsToBlocks(items), null), [items]);
+  const bubbles = useMemo(
+    () => foldStandaloneSubagentNotices(buildBubbles(itemsToBlocks(items), null)),
+    [items],
+  );
   const turnBubbleIndexes = useMemo(() => {
     const userIndexes = bubbles.flatMap((bubble, index) => (bubble.kind === "user" ? [index] : []));
     return userIndexes.length > 0 ? userIndexes : bubbles.map((_, index) => index);

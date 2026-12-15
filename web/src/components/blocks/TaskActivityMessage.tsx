@@ -14,7 +14,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useChatStore } from "@/store/chatStore";
 import { openTasksTab } from "@/store/sessionTasksActions";
-import { SubagentActivityMessage } from "./SubagentActivityMessage";
+import { type ActivityNoticeProps, SubagentActivityMessage } from "./SubagentActivityMessage";
 
 /** The chat's session and its current tasks, which a marker links to while they last. */
 export interface TaskMarkersValue {
@@ -32,9 +32,9 @@ const LINK =
   "cursor-pointer rounded-sm font-normal text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 /** A centered marker in the chat: a sub-agent's or a task's start and end, or a plan change. */
-export function ActivityNotice({ data }: { data: Record<string, unknown> }) {
-  const task = readTaskActivity(data);
-  return task ? <TaskActivityMessage activity={task} /> : <SubagentActivityMessage data={data} />;
+export function ActivityNotice(props: ActivityNoticeProps) {
+  const task = readTaskActivity(props.data);
+  return task ? <TaskActivityMessage activity={task} /> : <SubagentActivityMessage {...props} />;
 }
 
 /**

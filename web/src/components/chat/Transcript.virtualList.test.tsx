@@ -17,6 +17,7 @@ import type { AnyBlock, BlockContext, ElicitationBlock } from "@/lib/blocks";
 import { useChatStore } from "@/store/chatStore";
 import type { Virtualizer } from "@tanstack/react-virtual";
 import type * as StickToBottomModule from "use-stick-to-bottom";
+import { withUncommittedUserBubbles } from "./chatBubbleParts";
 import {
   isNativeFindShortcut,
   measureRowAndPin,
@@ -78,6 +79,34 @@ const assistantBubble: Extract<Bubble, { kind: "assistant" }> = {
   items: [{ kind: "text", itemId: "assistant-1", text: "hello back", final: true }],
 };
 
+const childNotice: Extract<Bubble, { kind: "subagent_activity" }> = {
+  kind: "subagent_activity",
+  itemId: "returned",
+  data: {
+    type: "resource_event",
+    event_type: "session.subagent.returned",
+    resource_type: "session",
+    resource_id: "child",
+    resource: { title: "Reviewer" },
+  },
+};
+
+it("does not fold notices around an undelivered send anchored between them", () => {
+  const first = { ...childNotice, itemId: "started" };
+  const withSend = withUncommittedUserBubbles(
+    [first, childNotice],
+    [],
+    [{ pendingId: "pending", precedingItemIds: [first.itemId], content: [] }],
+    null,
+  );
+  expect(visibleTranscriptBubbles([first, childNotice])).toHaveLength(1);
+  expect(visibleTranscriptBubbles(withSend)).toMatchObject([
+    { kind: "subagent_activity", itemId: "started" },
+    { kind: "user", itemId: "pending", undelivered: true },
+    { kind: "subagent_activity", itemId: "returned" },
+  ]);
+});
+
 it("omits hidden sub-agent wakes from visible row geometry", () => {
   const wake: Bubble = {
     kind: "user",
@@ -98,6 +127,11 @@ it("omits hidden sub-agent wakes from visible row geometry", () => {
   const visible = visibleTranscriptBubbles(bubbles);
 
   expect(visible).toEqual([assistantBubble, timer, bubble]);
+  const beforeWake = { ...childNotice, itemId: "before_wake" };
+  expect(visibleTranscriptBubbles([beforeWake, wake, childNotice])).toEqual([
+    beforeWake,
+    childNotice,
+  ]);
   const malformed: Bubble = {
     kind: "user",
     itemId: "malformed",
@@ -920,10 +954,34 @@ it.each([
   expect(pane.state).toEqual({ isAtBottom: true, escapedFromLock: false, scrollTop: 100 });
 });
 
-it("keeps a renamed top bubble's row across a history prepend", () => {
-  // An assistant bubble is keyed by its first item, so a page that continues
-  // the top turn renames it. The row must keep its node: a remount replays the
-  // action row's hover fade on every page while older history loads.
+it.each<{ before: Bubble; after: Bubble; oldKey: string; newKey: string }>([
+  {
+    before: assistantBubble,
+    after: {
+      ...assistantBubble,
+      stableId: "assistant-0",
+      items: [
+        { kind: "text", itemId: "assistant-0", text: "hello first", final: true },
+        ...assistantBubble.items,
+      ],
+    },
+    oldKey: "assistant:response-1",
+    newKey: "assistant:assistant-0",
+  },
+  {
+    before: childNotice,
+    after: {
+      ...childNotice,
+      itemId: "started",
+      // A live notice can arrive in the same render as the older history page.
+      itemIds: ["started", "returned", "returned_later"],
+      noticeCount: 3,
+    },
+    oldKey: "subagent_activity:returned",
+    newKey: "subagent_activity:started",
+  },
+])("keeps $oldKey mounted across a history prepend", ({ before, after, oldKey, newKey }) => {
+  // A page that adds an earlier item renames the top row. Keep its node and measurement.
   const scrollEl = document.createElement("div");
   Object.defineProperties(scrollEl, {
     scrollTop: { configurable: true, writable: true, value: 0 },
@@ -932,48 +990,41 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   });
   scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
   const transcript = (bubbles: Bubble[], conversationId = "conv-1") => (
-    <Conversation>
-      <ConversationContent>
-        <VirtualBubbleList
-          bubbles={bubbles}
-          scrollEl={scrollEl}
-          lastAssistantIndex={bubbles.length - 1}
-          showsWorking={false}
-          sessionIdle
-          conversationId={conversationId}
-          hasTasks={false}
-          loadingMoreHistory={false}
-          disableVirtualization={false}
-          onGeometryChange={vi.fn()}
-        />
-      </ConversationContent>
-    </Conversation>
+    <MemoryRouter>
+      <Conversation>
+        <ConversationContent>
+          <VirtualBubbleList
+            bubbles={bubbles}
+            scrollEl={scrollEl}
+            lastAssistantIndex={bubbles.length - 1}
+            showsWorking={false}
+            sessionIdle
+            conversationId={conversationId}
+            hasTasks={false}
+            loadingMoreHistory={false}
+            disableVirtualization={false}
+            onGeometryChange={vi.fn()}
+          />
+        </ConversationContent>
+      </Conversation>
+    </MemoryRouter>
   );
 
-  const view = render(transcript([assistantBubble]));
+  const view = render(transcript([before]));
   const row = view.container.querySelector<HTMLElement>('[data-index="0"]')!;
-  expect(row).toHaveAttribute("data-bubble-key", "assistant:response-1");
+  expect(row).toHaveAttribute("data-bubble-key", oldKey);
   const getItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
 
-  // The page lands an earlier item of the same response: same bubble, new key.
-  const renamed: Bubble = {
-    ...assistantBubble,
-    stableId: "assistant-0",
-    items: [
-      { kind: "text", itemId: "assistant-0", text: "hello first", final: true },
-      ...assistantBubble.items,
-    ],
-  };
-  view.rerender(transcript([renamed]));
+  view.rerender(transcript([after]));
 
   const renamedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
   expect(renamedGetItemKey).not.toBe(getItemKey);
-  expect(renamedGetItemKey(0)).toBe("assistant:response-1");
+  expect(renamedGetItemKey(0)).toBe(oldKey);
   expect(view.container.querySelector('[data-index="0"]')).toBe(row);
-  expect(row).toHaveAttribute("data-bubble-key", "assistant:response-1");
+  expect(row).toHaveAttribute("data-bubble-key", oldKey);
 
   // A genuinely earlier turn is a new row above; the renamed bubble keeps its node.
-  view.rerender(transcript([bubble, renamed]));
+  view.rerender(transcript([bubble, after]));
   expect(view.container.querySelector('[data-index="1"]')).toBe(row);
   expect(view.container.querySelector('[data-index="0"]')).toHaveAttribute(
     "data-bubble-key",
@@ -981,13 +1032,13 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   );
   const prependedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
   expect(prependedGetItemKey).not.toBe(renamedGetItemKey);
-  expect(prependedGetItemKey(1)).toBe("assistant:response-1");
+  expect(prependedGetItemKey(1)).toBe(oldKey);
 
   // A switch clears aliases even if the new conversation has the same raw keys.
-  view.rerender(transcript([bubble, renamed], "conv-2"));
+  view.rerender(transcript([bubble, after], "conv-2"));
   const switchedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
   expect(switchedGetItemKey).not.toBe(prependedGetItemKey);
-  expect(switchedGetItemKey(1)).toBe("assistant:assistant-0");
+  expect(switchedGetItemKey(1)).toBe(newKey);
 });
 
 function fakeTranscriptScroller() {

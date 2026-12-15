@@ -1078,7 +1078,13 @@ export const BubbleView = memo(
       );
     }
     if (bubble.kind === "subagent_activity") {
-      return <ActivityNotice data={bubble.data} />;
+      return (
+        <ActivityNotice
+          data={bubble.data}
+          noticeCount={bubble.noticeCount}
+          createdAtS={bubble.createdAtS}
+        />
+      );
     }
     if (bubble.kind === "routing_decision") {
       return (
@@ -2112,6 +2118,8 @@ function AssistantBubble({
             <ActivityNotice
               key={notice.itemId ?? `subagent-activity-${index}`}
               data={notice.data}
+              noticeCount={notice.noticeCount}
+              createdAtS={notice.createdAtS}
             />
           ) : null,
         )}
