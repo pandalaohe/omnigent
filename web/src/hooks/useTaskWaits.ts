@@ -141,7 +141,7 @@ export function useTaskWaits(
         if (!handled) update(id, { ...current()[id], anchor: target, form, missing: false });
       },
       report:
-        manual && send && !handled
+        manual && !tasks.motherPlan && send && !handled
           ? async () => {
               const before = current()[id];
               if (before?.receipt === "sending" || before?.receipt === "accepted") return;

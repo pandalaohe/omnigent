@@ -382,46 +382,37 @@ def _build_sys_session_send_schema(
                     "correlation_id": {
                         "type": "string",
                         "maxLength": 64,
-                        "description": (
-                            "Optional id echoed in the peer envelope and "
-                            "returned in the reply; use the same value "
-                            "when replying."
-                        ),
+                        "description": "Optional peer reply id; reuse ref.",
                     },
                     "wait_seconds": {
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": (
-                            "Peer mode only: how long a message to an "
-                            "offline / not-ready receiver may wait before "
-                            "it fails; 0 = fail immediately; capped at your "
-                            "undelivered-message lifetime setting (default 24 h)."
-                        ),
+                        "description": "Peer-only: offline/unready wait;0=fail; msg TTL",
                     },
                     "wait_for_reply_seconds": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 600,
                         "default": 0,
-                        "description": (
-                            "Peer mode only: block until the receiver "
-                            "replies (matched by correlation_id / ref), "
-                            "else return at once."
-                        ),
+                        "description": "Peer: block for id/ref reply; 0=now.",
                     },
                     "delivery": {
                         "type": "string",
                         "enum": ["queue", "steer"],
                         "description": (
-                            "Optional delivery mode. 'queue': run as the next "
-                            "turn (wait if a turn is running; never inject "
-                            "mid-turn). 'steer': inject into the currently "
-                            "running turn only — refused with a reason when "
-                            "no turn is running, the harness cannot steer, or "
-                            "input is blocked on a prompt/approval. Omit for "
-                            "default behaviour."
+                            "Optional delivery mode. 'queue': 'steer' refused. "
+                            "'steer': injects into a running turn only; refused "
+                            "with a reason when no turn runs, the harness cannot "
+                            "steer, or input is blocked on a prompt/approval. "
+                            "'queue': run as the next turn (wait if a turn is "
+                            "running; never inject mid-turn). Omit for default "
+                            "behaviour."
                         ),
+                    },
+                    "plan_step": {
+                        "type": "string",
+                        "description": "Optional plan step ID; links dispatch.",
                     },
                     "args": {
                         "anyOf": [
@@ -431,9 +422,7 @@ def _build_sys_session_send_schema(
                                 "properties": {
                                     "input": {
                                         "type": "string",
-                                        "description": (
-                                            "The user-input message to send to the sub-agent."
-                                        ),
+                                        "description": "Input message.",
                                     },
                                     "purpose": {
                                         "type": "string",
@@ -1498,6 +1487,14 @@ class SysSessionCreateTool(Tool):
                                 "steps as its plan, and the workflow's page lists the run. "
                                 "Still give it a message asking it to run the workflow "
                                 "with the workflow skill."
+                            ),
+                        },
+                        "plan_step": {
+                            "type": "string",
+                            "description": (
+                                "Optional plan step ID; records a dispatch link "
+                                "from that step to the new session for the "
+                                "Tasks tab."
                             ),
                         },
                     },

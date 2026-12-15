@@ -81,6 +81,8 @@ import {
   WAITING_FOR_YOU,
   type JournalEntry,
   type JournalPlanStep,
+  type LinkedSessionChip,
+  type LinkedSessionStatus,
   type PausedLabel,
   type StepProgress,
   type StepState,
@@ -186,6 +188,51 @@ export const STATE_LEGEND_ITEMS: readonly StateLegendItem[] = [
     description: "An earlier step it depends on failed",
   },
 ];
+
+const MOTHER_PLAN_LEGEND_KEYS = new Set(["running", "needs_input", "queued", "done", "failed"]);
+
+const LINKED_CHIP_META: Record<LinkedSessionStatus, { text: string; dot: string; pill: string }> = {
+  running: {
+    text: "Running",
+    dot: "bg-session-active animate-pulse motion-reduce:animate-none",
+    pill: "border-session-active/35 bg-session-active/[0.06] text-foreground hover:bg-session-active/12",
+  },
+  waiting_user: {
+    text: "Waiting",
+    dot: "bg-brand-accent",
+    pill: "border-brand-accent/40 bg-brand-accent/[0.08] text-brand-accent hover:bg-brand-accent/15",
+  },
+  idle: {
+    text: "Idle",
+    dot: "bg-session-active/60",
+    pill: "border-border bg-muted/40 text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+  },
+  failed: {
+    text: "Failed",
+    dot: "bg-destructive",
+    pill: "border-destructive/35 bg-destructive/[0.06] text-destructive hover:bg-destructive/12",
+  },
+  offline: {
+    text: "Offline",
+    dot: "bg-muted-foreground",
+    pill: "border-border bg-muted/40 text-muted-foreground hover:bg-muted/70",
+  },
+  unverified: {
+    text: "Disconnected",
+    dot: "bg-muted-foreground",
+    pill: "border-border bg-muted/40 text-muted-foreground hover:bg-muted/70",
+  },
+  archived: {
+    text: "Archived",
+    dot: "bg-muted-foreground/60",
+    pill: "border-border bg-muted/30 text-muted-foreground hover:bg-muted/60",
+  },
+  unavailable: {
+    text: "Unavailable",
+    dot: "bg-muted-foreground/40",
+    pill: "border-border/70 bg-muted/20 text-muted-foreground/80",
+  },
+};
 
 export const SEGMENT_COLORS: Record<StepState, string> = {
   waiting: "bg-foreground/10",
@@ -331,6 +378,7 @@ function stepDetail(
   failedNames: readonly string[] = [],
 ): ReactNode {
   const text = item.status ? textOf(item.status) : null;
+  const statusKind = item.status ? statusOf(item.status) : null;
   switch (item.state) {
     case "waiting":
       if (failedNames.length > 0) return <CantStart failedNames={failedNames} />;
@@ -338,10 +386,12 @@ function stepDetail(
       return STATE_LABELS.waiting;
     case "ready":
       return <span className="font-medium text-session-active">Ready to start</span>;
-    case "running":
-      if (text) return text;
+    case "running": {
+      if (item.derivedReason) return item.derivedReason;
+      const statusMatches = !item.linkedSessions?.length || statusKind === "started";
+      if (text && statusMatches) return text;
       if (item.activeForm) return item.activeForm;
-      if (item.startedAt !== null) {
+      if (item.startedAt !== null && statusMatches) {
         return (
           <>
             In progress for{" "}
@@ -352,7 +402,16 @@ function stepDetail(
         );
       }
       return STATE_LABELS.running;
+    }
     case "needs_input": {
+      if (item.derivedChildWait) {
+        return (
+          <>
+            <span className="font-medium text-brand-accent">{WAITING_FOR_YOU}</span>
+            {` · ${item.derivedReason ?? "Waiting on linked session"}`}
+          </>
+        );
+      }
       // A running task becomes this while a live prompt waits; keep its work text
       // out of the waiting reason so the user sees how to unblock it.
       const reason = item.status && statusOf(item.status) === "needs_input" ? text : null;
@@ -370,7 +429,8 @@ function stepDetail(
       return `${started}, nobody working`;
     }
     case "queued":
-      return text ?? STATE_LABELS.queued;
+      if (item.derivedReason) return item.derivedReason;
+      return (statusKind === "queued" ? text : null) ?? STATE_LABELS.queued;
     case "failed":
       return text ?? item.activeForm ?? STATE_LABELS.failed;
     case "done":
@@ -618,6 +678,101 @@ export function TaskMenu({
   );
 }
 
+function LinkedSessionChips({
+  chips,
+  onOpenSession,
+}: {
+  chips: readonly LinkedSessionChip[];
+  onOpenSession: (sessionId: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const focusRevealedRef = useRef(false);
+  useEffect(() => {
+    if (!expanded || !focusRevealedRef.current) return;
+    focusRevealedRef.current = false;
+    const revealed = containerRef.current?.querySelectorAll<HTMLElement>(
+      '[data-testid="tasks-linked-session-chip"]',
+    )[2];
+    revealed?.focus();
+  }, [expanded]);
+  if (chips.length === 0) return null;
+  const visible = expanded ? chips : chips.slice(0, 2);
+  const hiddenCount = chips.length - visible.length;
+  return (
+    <div
+      ref={containerRef}
+      className="mt-1 flex flex-wrap items-center gap-1.5 pb-1 pl-[38px]"
+      data-testid="tasks-linked-sessions"
+    >
+      {visible.map((chip) => {
+        const meta = LINKED_CHIP_META[chip.status];
+        const chipTitle = `${chip.fullLabel} · ${meta.text}`;
+        const content = (
+          <>
+            <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", meta.dot)} />
+            <span className="max-w-[130px] truncate font-medium">{chip.label}</span>
+            <span className="shrink-0 opacity-80">{meta.text}</span>
+          </>
+        );
+        const chipClass = cn(
+          "inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs transition-colors",
+          meta.pill,
+          chip.available &&
+            "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        );
+        return chip.available ? (
+          <button
+            key={chip.id}
+            type="button"
+            title={chipTitle}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenSession(chip.id);
+            }}
+            className={chipClass}
+            data-testid="tasks-linked-session-chip"
+            data-session-id={chip.id}
+            data-session-status={chip.status}
+          >
+            {content}
+          </button>
+        ) : (
+          <span
+            key={chip.id}
+            tabIndex={-1}
+            title={chipTitle}
+            className={cn(
+              chipClass,
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            )}
+            data-testid="tasks-linked-session-chip"
+            data-session-id={chip.id}
+            data-session-status={chip.status}
+          >
+            {content}
+          </span>
+        );
+      })}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            focusRevealedRef.current = true;
+            setExpanded(true);
+          }}
+          aria-label={`Show ${hiddenCount} more linked sessions`}
+          className="inline-flex cursor-pointer items-center rounded-full border border-border bg-muted/40 px-2 py-0.5 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          data-testid="tasks-linked-session-overflow"
+        >
+          {`+${hiddenCount}`}
+        </button>
+      )}
+    </div>
+  );
+}
+
 // A task row's small icon buttons: its ⋯ menu and the chevron that opens its history.
 const ROW_ICON_BUTTON =
   "mt-1.5 shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
@@ -625,11 +780,13 @@ const ROW_ICON_BUTTON =
 function StepRow({
   item,
   wait,
+  motherPlan,
   last,
   entries,
   names,
   flash,
   onShowInChat,
+  onOpenSession,
   menuAction,
   pending,
   failedNames,
@@ -637,6 +794,7 @@ function StepRow({
 }: {
   item: StepProgress;
   wait?: TaskWait;
+  motherPlan?: boolean;
   last: boolean;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
@@ -644,6 +802,8 @@ function StepRow({
   flash: boolean;
   /** Scroll the chat to a marker, e.g. ``journal-<entry id>``. */
   onShowInChat: (markerId: string) => void;
+  /** Navigate directly to a linked child or peer session. */
+  onOpenSession: (sessionId: string) => void;
   /** What its ⋯ menu offers: Run, Continue, Retry or Stop; absent for none. */
   menuAction?: TaskMenuAction;
   /** Unfinished prerequisites by name. */
@@ -659,9 +819,14 @@ function StepRow({
   const waiting = item.state === "waiting";
   const emphasized =
     item.state === "running" || item.state === "needs_input" || item.state === "failed";
-  // A click goes to the task's marker in the chat; one that hasn't started has none.
+  const childWaitTarget = item.derivedChildWait?.sessionId ?? null;
+  // A click goes to the waiting child session, else to the task's marker in the chat.
   const target = wait?.target ?? taskMarkerTarget(item);
-  const markerId = item.native && target && !nativeMarkerIds.has(target) ? null : target;
+  const markerId = childWaitTarget
+    ? null
+    : item.native && target && !nativeMarkerIds.has(target)
+      ? null
+      : target;
   // The agent's own tasks have no history to open.
   const hasHistory = !item.native;
   const tint = flash
@@ -673,9 +838,10 @@ function StepRow({
         : item.state === "needs_input"
           ? "bg-brand-accent/[0.06]"
           : undefined;
+  const rowInteractive = Boolean(markerId || childWaitTarget);
   const rowClassName = cn(
     "grid min-w-0 flex-1 grid-cols-[18px_minmax(0,1fr)_auto] items-start gap-x-3 rounded-lg px-2 py-1.5 text-left",
-    markerId &&
+    rowInteractive &&
       "cursor-pointer hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
   );
   const content = (
@@ -726,7 +892,17 @@ function StepRow({
         />
       )}
       <div className={cn("flex items-start rounded-lg transition-colors duration-500", tint)}>
-        {markerId ? (
+        {childWaitTarget ? (
+          <button
+            type="button"
+            onClick={() => onOpenSession(childWaitTarget)}
+            className={rowClassName}
+            title="Open session"
+            data-testid="tasks-row-open-linked-session-row"
+          >
+            {content}
+          </button>
+        ) : markerId ? (
           <button
             type="button"
             onClick={() => {
@@ -766,9 +942,21 @@ function StepRow({
           </button>
         )}
       </div>
+      {childWaitTarget && !wait && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 pb-1 pl-[38px] text-sm">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenSession(childWaitTarget)}
+            data-testid="tasks-row-open-linked-session"
+          >
+            Open session
+          </Button>
+        </div>
+      )}
       {wait && !reviewing && (
         <div className="flex flex-wrap items-center gap-2 pl-[38px] text-sm">
-          {wait.report && (
+          {wait.report && !motherPlan && (
             <Button
               variant="outline"
               size="sm"
@@ -795,6 +983,9 @@ function StepRow({
             </span>
           )}
         </div>
+      )}
+      {item.linkedSessions && item.linkedSessions.length > 0 && (
+        <LinkedSessionChips chips={item.linkedSessions} onOpenSession={onOpenSession} />
       )}
       {open && (
         <div className="pr-2 pl-[38px]">
@@ -880,8 +1071,19 @@ export function TaskCardDetails({
   menu?: ReactNode;
 }) {
   const text = item.status ? textOf(item.status) : null;
+  const statusKind = item.status ? statusOf(item.status) : null;
+  const statusTextMatches =
+    item.state === "running"
+      ? statusKind === "started" || !item.linkedSessions?.length
+      : item.state === "queued"
+        ? statusKind === "queued"
+        : item.state === "needs_input"
+          ? statusKind === "needs_input"
+          : true;
   const detail =
-    item.state === "waiting" || item.state === "ready" ? item.step.goal : (text ?? item.step.goal);
+    item.state === "waiting" || item.state === "ready"
+      ? item.step.goal
+      : (item.derivedReason ?? (statusTextMatches ? text : null) ?? item.step.goal);
   const detailIsGoal = detail === item.step.goal;
   // A cut card shows the start of its goal as plain text, if any text remains.
   const shownDetail = detailIsGoal && !full ? goalPreview(item.step) : detail;
@@ -1161,9 +1363,12 @@ function WorkflowChip({ workflowId }: { workflowId: string }) {
  * "?" button beside the summary line: hover shows the state legend, click pins
  * it open, and clicking outside or pressing Escape closes it.
  */
-export function TasksLegend() {
+export function TasksLegend({ motherPlan = false }: { motherPlan?: boolean }) {
   const { open, setOpen, triggerHandlers, contentHandlers } = useHoverPinFloat();
   const [pinned, setPinned] = useState(false);
+  const legendItems = motherPlan
+    ? STATE_LEGEND_ITEMS.filter((entry) => MOTHER_PLAN_LEGEND_KEYS.has(entry.key))
+    : STATE_LEGEND_ITEMS;
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
@@ -1206,7 +1411,7 @@ export function TasksLegend() {
       >
         <p className="font-semibold text-foreground">What each icon means</p>
         <ul className="flex flex-col gap-1.5" aria-label="State legend">
-          {STATE_LEGEND_ITEMS.map((entry) => (
+          {legendItems.map((entry) => (
             <li
               key={entry.key}
               className="grid grid-cols-[18px_auto_minmax(0,1fr)] items-start gap-x-2"
@@ -1232,6 +1437,7 @@ export function TasksLegend() {
 function TasksHeader({
   reviewing,
   plan,
+  motherPlan = false,
   workflowId,
   progress,
   paused,
@@ -1246,6 +1452,7 @@ function TasksHeader({
 }: {
   reviewing: number;
   plan: JournalEntry | null;
+  motherPlan?: boolean;
   /** The saved workflow the plan came from, or null. */
   workflowId: string | null;
   progress: readonly StepProgress[];
@@ -1440,7 +1647,7 @@ function TasksHeader({
               )}
             </>
           )}
-          <TasksLegend />
+          <TasksLegend motherPlan={motherPlan} />
         </div>
       </div>
       <ProgressStrip
@@ -1457,6 +1664,7 @@ function TasksHeader({
 function TaskList({
   progress,
   waits,
+  motherPlan,
   fold,
   expanded,
   onToggle,
@@ -1464,11 +1672,13 @@ function TaskList({
   names,
   flashStep,
   onShowInChat,
+  onOpenSession,
   menuActionFor,
   nativeMarkerIds,
 }: {
   progress: readonly StepProgress[];
   waits: Map<string, TaskWait>;
+  motherPlan: boolean;
   fold: "none" | "inline" | "end";
   expanded: boolean;
   onToggle: () => void;
@@ -1476,6 +1686,7 @@ function TaskList({
   names: ReadonlyMap<string, string>;
   flashStep: string | null;
   onShowInChat: (markerId: string) => void;
+  onOpenSession: (sessionId: string) => void;
   /** What a task's ⋯ menu offers: Run, Continue, Retry or Stop; none when absent. */
   menuActionFor: (item: StepProgress) => TaskMenuAction | undefined;
   nativeMarkerIds: ReadonlySet<string>;
@@ -1484,10 +1695,12 @@ function TaskList({
   const done = new Set(
     progress.filter((item) => item.state === "done").map((item) => item.step.id),
   );
-  const pinned = progress.filter((item) => waits.has(item.step.id));
+  const isPinned = (item: StepProgress) =>
+    waits.has(item.step.id) || Boolean(item.derivedChildWait);
+  const pinned = progress.filter(isPinned);
   const others = progress.filter(
     (item) =>
-      !waits.has(item.step.id) &&
+      !isPinned(item) &&
       (item.state !== "done" || fold === "none" || (expanded && fold === "inline")),
   );
   const visible = [...pinned, ...others];
@@ -1497,11 +1710,13 @@ function TaskList({
         key={item.step.id}
         item={item}
         wait={waits.get(item.step.id)}
+        motherPlan={motherPlan}
         last={index === items.length - 1}
         entries={entries}
         names={names}
         flash={flashStep === item.step.id}
         onShowInChat={onShowInChat}
+        onOpenSession={onOpenSession}
         menuAction={menuActionFor(item)}
         nativeMarkerIds={nativeMarkerIds}
         pending={item.step.depends_on
@@ -1658,6 +1873,14 @@ export function TasksPanel({
     },
     [conversationId, location.pathname, location.search, navigate, onShowInChat],
   );
+  const openSession = useCallback(
+    (targetSessionId: string) => {
+      setGraphOpen(false);
+      onShowInChat?.();
+      navigate(`/c/${encodeURIComponent(targetSessionId)}`);
+    },
+    [navigate, onShowInChat],
+  );
   // The question each waiting task's agent waits on, by step ID. A string, so the
   // selection only changes when the questions do.
   const questionsJson = useConversationEntryValue(conversationId, (state) =>
@@ -1688,6 +1911,7 @@ export function TasksPanel({
         return { action: "continue" as const, onSelect: () => continuePlan(planName(plan)) };
       return undefined;
     }
+    if (item.derivedChildWait) return undefined;
     const menuAction = taskMenuAction(item, taskAction, stopActiveWork);
     const questionId = item.state === "needs_input" ? questions.get(item.step.id) : undefined;
     return menuAction && questionId
@@ -1757,6 +1981,7 @@ export function TasksPanel({
             <TasksHeader
               reviewing={[...waits.values()].filter((wait) => wait.receipt === "accepted").length}
               plan={plan}
+              motherPlan={Boolean(tasks.motherPlan)}
               workflowId={workflowId}
               progress={progress}
               paused={tasks.paused}
@@ -1777,6 +2002,7 @@ export function TasksPanel({
             <TaskList
               progress={progress}
               waits={waits}
+              motherPlan={Boolean(tasks.motherPlan)}
               fold={fold}
               expanded={expanded}
               onToggle={() => setExpandedGroup(expanded ? null : group)}
@@ -1784,6 +2010,7 @@ export function TasksPanel({
               names={names}
               flashStep={flashStep}
               onShowInChat={showInChat}
+              onOpenSession={openSession}
               menuActionFor={menuActionFor}
               nativeMarkerIds={nativeMarkerIds}
             />

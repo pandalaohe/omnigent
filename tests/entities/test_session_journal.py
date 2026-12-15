@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 
 from omnigent.entities.session_journal import (
+    LINKED_SESSION_ID_MAX,
+    LINKED_SESSIONS_MAX,
     NOTE_BODY_MAX_BYTES,
     PLAN_DESCRIPTION_MAX_CHARS,
     PLAN_MAX_RAW_BYTES,
@@ -14,8 +16,11 @@ from omnigent.entities.session_journal import (
     JournalEntryTooLargeError,
     is_cleared_plan,
     normalize_content,
+    normalize_dispatch,
+    normalize_linked_sessions,
     normalize_note,
     normalize_plan,
+    normalize_session_id,
     normalize_status,
     normalize_step_id,
 )
@@ -251,8 +256,8 @@ def test_plan_raw_size_is_capped() -> None:
 def test_contents_only_for_kinds_with_a_writer() -> None:
     with pytest.raises(InvalidJournalEntryError, match="unknown plan fields: version"):
         normalize_content("plan", {"name": "A", "steps": [_step("a")], "version": 7})
-    with pytest.raises(InvalidJournalEntryError, match="dispatch entries can't be written yet"):
-        normalize_content("dispatch", {})
+    with pytest.raises(InvalidJournalEntryError, match="dispatch_result entries can't be written"):
+        normalize_content("dispatch_result", {})
     with pytest.raises(InvalidJournalEntryError, match="kind must be one of"):
         normalize_content("objective", {})
 
@@ -276,3 +281,48 @@ def test_explicit_plan_clear_and_validation() -> None:
         normalize_content("plan", {"clear": "true"})
     with pytest.raises(InvalidJournalEntryError, match="use clear=true"):
         normalize_content("plan", {"cleared": True, "name": "", "steps": []})
+
+
+def test_dispatch_and_status_linked_sessions_validation() -> None:
+    sid1 = "a" * 32
+    sid2 = "b" * 32
+    dashed_sid1 = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+    prefixed_sid1 = f"conv_{sid1}"
+    assert normalize_session_id(f"  {prefixed_sid1}  ") == sid1
+    assert normalize_session_id(dashed_sid1) == sid1
+    assert normalize_dispatch({"session_id": f" conv_{sid2} "}) == {"session_id": sid2}
+    assert normalize_content("dispatch", {"session_id": sid2}) == {"session_id": sid2}
+    assert normalize_linked_sessions([sid1, sid2, dashed_sid1, prefixed_sid1]) == [sid1, sid2]
+    assert normalize_linked_sessions([]) == []
+
+    # Omitting linked_sessions keeps status payloads free of an empty key.
+    assert normalize_status("started") == {"status": "started", "text": None}
+    assert normalize_status("started", linked_sessions=[sid1, dashed_sid1, sid2]) == {
+        "status": "started",
+        "text": None,
+        "linked_sessions": [sid1, sid2],
+    }
+    assert normalize_content(
+        "status", {"status": "queued", "text": "Hold", "linked_sessions": []}
+    ) == {
+        "status": "queued",
+        "text": "Hold",
+        "linked_sessions": [],
+    }
+
+    with pytest.raises(InvalidJournalEntryError, match="one field, session_id"):
+        normalize_dispatch({"session_id": sid1, "extra": 1})
+    with pytest.raises(InvalidJournalEntryError, match="must not be empty"):
+        normalize_session_id("   ")
+    with pytest.raises(InvalidJournalEntryError, match="control characters"):
+        normalize_session_id(f"{sid1}\nb")
+    with pytest.raises(InvalidJournalEntryError, match="must be a valid session ID"):
+        normalize_session_id("not-a-uuid")
+    with pytest.raises(InvalidJournalEntryError, match="must be a valid session ID"):
+        normalize_session_id("conv_a")
+    with pytest.raises(InvalidJournalEntryError, match=f"at most {LINKED_SESSION_ID_MAX}"):
+        normalize_session_id("x" * (LINKED_SESSION_ID_MAX + 1))
+    with pytest.raises(InvalidJournalEntryError, match="must be a list"):
+        normalize_linked_sessions(sid1)
+    with pytest.raises(InvalidJournalEntryError, match=f"at most {LINKED_SESSIONS_MAX}"):
+        normalize_linked_sessions([f"{i:032x}" for i in range(1, LINKED_SESSIONS_MAX + 2)])

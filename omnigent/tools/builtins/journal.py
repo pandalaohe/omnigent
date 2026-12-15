@@ -22,6 +22,8 @@ from typing import Any
 
 from omnigent.entities.session_journal import (
     JOURNAL_KINDS,
+    LINKED_SESSION_ID_MAX,
+    LINKED_SESSIONS_MAX,
     MESSAGE_ID_MAX_CHARS,
     NOTE_BODY_MAX_BYTES,
     PLAN_DESCRIPTION_MAX_CHARS,
@@ -271,7 +273,10 @@ class SysJournalWriteStatusTool(Tool):
             "the step started. In an unattended automation or its workers, needs_input is "
             "refused: resolve within the user's authorization. Write failed for a remaining "
             "blocker only with the same evidence; continue independent work. Being unattended "
-            "or uncertain is not itself a failure."
+            "or uncertain is not itself a failure. "
+            "Prefer passing plan_step on sys_session_create or sys_session_send when dispatching "
+            "work; pass linked_sessions here only to manually relink or clear an already-running "
+            "session on a step."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -323,6 +328,20 @@ class SysJournalWriteStatusTool(Tool):
                         "queued or failed. For insufficient evidence write a fresh needs_input "
                         "with this same recheck_of. Only the current wait of this session, "
                         "run and step can be rechecked."
+                    ),
+                },
+                "linked_sessions": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": LINKED_SESSION_ID_MAX,
+                    },
+                    "maxItems": LINKED_SESSIONS_MAX,
+                    "description": (
+                        "Manual relink override for already-running sessions: replaces this "
+                        "step's linked session IDs (pass [] to clear). Prefer plan_step on "
+                        "sys_session_create or sys_session_send when dispatching."
                     ),
                 },
             },

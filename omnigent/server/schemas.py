@@ -4119,6 +4119,26 @@ class SessionJournalEntry(BaseModel):
     workflow_id: str | None = None
 
 
+class LinkedSessionSummary(BaseModel):
+    """
+    Live/archived status summary for a session referenced by a journal page.
+
+    Populated by ``GET /v1/sessions/{id}/journal`` for sessions the caller has
+    read access to so linked tasks still show accurate status when a child is
+    archived or outside ``child_sessions``.
+    """
+
+    id: str
+    title: str | None = None
+    archived: bool = False
+    busy: bool = False
+    current_task_status: str | None = None
+    pending_elicitations_count: int = 0
+    last_task_error: dict[str, str] | None = None
+    activity_unverified: bool = False
+    host_id: str | None = None
+
+
 class SessionJournalPage(BaseModel):
     """
     One page of a session's journal, for ``GET /v1/sessions/{id}/journal``.
@@ -4129,6 +4149,7 @@ class SessionJournalPage(BaseModel):
     first_id: str | None = None
     last_id: str | None = None
     has_more: bool = False
+    linked_sessions: dict[str, LinkedSessionSummary] = Field(default_factory=dict)
 
 
 class WorkflowStep(BaseModel):
@@ -4442,6 +4463,22 @@ class SessionJournalAppendRequest(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=128)
     workflow_id: str | None = None
     start_run: bool = True
+
+
+class SessionJournalDispatchRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/journal/dispatches``, sent by the runner.
+
+    Appends an Omnigent-authored ``dispatch`` entry linking *step* to
+    *session_id* when ``sys_session_create`` or ``sys_session_send`` is called
+    with ``plan_step``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    step: str = Field(min_length=1, max_length=64)
+    session_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
 
 
 class SessionJournalInputRequest(BaseModel):

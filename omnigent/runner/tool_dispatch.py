@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import hashlib
 import io
 import json
 import logging
@@ -63,6 +64,11 @@ import httpx
 import psutil
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.session_journal import (
+    IDEMPOTENCY_KEY_MAX_CHARS,
+    InvalidJournalEntryError,
+    normalize_step_id,
+)
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -87,6 +93,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    record_plan_step_dispatch,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -2801,6 +2808,99 @@ async def _send_to_in_flight_child(
     return json.dumps(handle_payload)
 
 
+def _plan_step_from_args(args: _JsonObject) -> str | None:
+    """Validate optional ``plan_step`` on ``sys_session_create`` / ``sys_session_send``."""
+    raw = args.get("plan_step")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("plan_step must be a string")
+    try:
+        return normalize_step_id(raw)
+    except InvalidJournalEntryError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _extract_dispatched_session_id(output: str, caller_session_id: str) -> str | None:
+    """Return the dispatched session ID when *output* represents a created/sent session."""
+    if output.startswith("Error:"):
+        return None
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if "error" in payload and payload.get("status") != "unknown":
+        return None
+    if payload.get("peer") is True and payload.get("disposition") in (
+        "refused",
+        "failed",
+        "expired",
+    ):
+        return None
+    sid = payload.get("conversation_id")
+    if not isinstance(sid, str) or not sid or sid == caller_session_id:
+        return None
+    return sid
+
+
+def _dispatch_link_idempotency_key(
+    call_id: str | None, conversation_id: str, step: str, target_sid: str
+) -> str:
+    raw = (
+        f"dispatch:{call_id}"
+        if call_id
+        else f"dispatch:{conversation_id}:{step}:{target_sid}:{uuid.uuid4().hex[:12]}"
+    )
+    if len(raw) > IDEMPOTENCY_KEY_MAX_CHARS or not raw.isascii():
+        return f"dispatch:sha256:{hashlib.sha256(raw.encode()).hexdigest()}"
+    return raw
+
+
+async def _attach_plan_step_dispatch(
+    output: str,
+    *,
+    plan_step: str | None,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+    publish_event: Callable[[str, _JsonObject], None] | None,
+    call_id: str | None,
+) -> str:
+    """Record a ``dispatch`` journal entry when *output* succeeded and *plan_step* is set."""
+    if plan_step is None or server_client is None or conversation_id is None:
+        return output
+    target_sid = _extract_dispatched_session_id(output, conversation_id)
+    if target_sid is None:
+        return output
+    idem = _dispatch_link_idempotency_key(call_id, conversation_id, plan_step, target_sid)
+    try:
+        entry, warn = await record_plan_step_dispatch(
+            server_client,
+            conversation_id=conversation_id,
+            step=plan_step,
+            target_session_id=target_sid,
+            idempotency_key=idem,
+            publish_event=publish_event,
+        )
+    except Exception as exc:
+        _logger.warning(
+            "Unexpected failure recording dispatch link for %s[%s] -> %s: %s",
+            conversation_id,
+            plan_step,
+            target_sid,
+            exc,
+            exc_info=True,
+        )
+        entry, warn = None, str(exc)
+    payload = json.loads(output)
+    if entry is not None:
+        payload["plan_step"] = plan_step
+    if warn is not None:
+        payload["plan_step_link_warning"] = warn
+    return json.dumps(payload)
+
+
 def _subagent_model_from_args(args: _JsonObject) -> str | None:
     """
     Extract and validate the per-dispatch model from ``sys_session_send`` args.
@@ -4619,6 +4719,38 @@ async def _member_workspace_on_host(
 
 
 async def _execute_subagent_tool(
+    args: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None = None,
+    conversation_id: str | None = None,
+    agent_spec: AgentSpec | None = None,
+    publish_event: Callable[[str, _JsonObject], None] | None = None,
+    session_inbox: asyncio.Queue[_JsonObject] | None = None,
+    call_id: str | None = None,
+) -> str:
+    try:
+        plan_step = _plan_step_from_args(args)
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'plan_step': {exc}"
+    output = await _execute_subagent_tool_impl(
+        args,
+        server_client=server_client,
+        conversation_id=conversation_id,
+        agent_spec=agent_spec,
+        publish_event=publish_event,
+        session_inbox=session_inbox,
+    )
+    return await _attach_plan_step_dispatch(
+        output,
+        plan_step=plan_step,
+        server_client=server_client,
+        conversation_id=conversation_id,
+        publish_event=publish_event,
+        call_id=call_id,
+    )
+
+
+async def _execute_subagent_tool_impl(
     args: _JsonObject,
     *,
     server_client: httpx.AsyncClient | None = None,
@@ -7556,12 +7688,17 @@ async def _execute_session_create(
     agent_spec: AgentSpec | None = None,
     runner_workspace: Path | None = None,
     session_runtime_cwd: Callable[[str], Awaitable[Path | None]] | None = None,
+    call_id: str | None = None,
 ) -> str:
+    try:
+        plan_step = _plan_step_from_args(args)
+    except ValueError as exc:
+        return json.dumps({"error": f"invalid plan_step: {exc}"})
     progress = _SessionCreateProgress()
     token = _SESSION_START_DEADLINE.set(time.time() + min(300.0, _SESSION_CREATE_TOOL_TIMEOUT_S))
     try:
         async with asyncio.timeout(_SESSION_CREATE_TOOL_TIMEOUT_S):
-            return await _execute_session_create_impl(
+            output = await _execute_session_create_impl(
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
@@ -7574,7 +7711,7 @@ async def _execute_session_create(
     except TimeoutError:
         if progress.data is not None:
             if args.get("placement", "child") != "child":
-                return json.dumps(
+                output = json.dumps(
                     {
                         "conversation_id": progress.data.get("id"),
                         "status": "unknown",
@@ -7586,21 +7723,30 @@ async def _execute_session_create(
                         ),
                     }
                 )
-            return _pending_created_session(progress.data, args)
-        return json.dumps(
-            {
-                "status": "unknown",
-                "detail": (
-                    "Creation timed out before its id was received; the first task "
-                    "was not sent by this call. Inspect sub_agents and use "
-                    "sys_session_get_info with a discovered id. Do not automatically "
-                    "retry creation or resend the task."
-                ),
-            }
-        )
-
+            else:
+                output = _pending_created_session(progress.data, args)
+        else:
+            output = json.dumps(
+                {
+                    "status": "unknown",
+                    "detail": (
+                        "Creation timed out before its id was received; the first task "
+                        "was not sent by this call. Inspect sub_agents and use "
+                        "sys_session_get_info with a discovered id. Do not automatically "
+                        "retry creation or resend the task."
+                    ),
+                }
+            )
     finally:
         _SESSION_START_DEADLINE.reset(token)
+    return await _attach_plan_step_dispatch(
+        output,
+        plan_step=plan_step,
+        server_client=server_client,
+        conversation_id=conversation_id,
+        publish_event=publish_event,
+        call_id=call_id,
+    )
 
 
 async def _execute_session_create_impl(
@@ -15418,6 +15564,7 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 publish_event=publish_event,
                 session_inbox=session_inbox,
+                call_id=call_id,
             )
             if output.startswith("Error:"):
                 _note_member_dispatch_failure(conversation_id, args.get("agent"), output)
@@ -15480,6 +15627,7 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 runner_workspace=runner_workspace,
                 session_runtime_cwd=session_runtime_cwd,
+                call_id=call_id,
             )
         elif tool_name in _UI_TOOLS:
             output = await _open_file_via_rest(args, conversation_id, server_client)

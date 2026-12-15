@@ -183,6 +183,7 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
 )
+from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -331,6 +332,7 @@ from omnigent.server.schemas import (
     CreatedSessionResponse,
     ErrorDetail,
     ErrorEvent,
+    LinkedSessionSummary,
     McpServerStartup,
     ModelUsage,
     NativeModelOption,
@@ -433,6 +435,7 @@ from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import parse_uuid
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
@@ -13285,6 +13288,97 @@ async def _evaluate_output_policy(
     }
 
 
+async def _can_read_stream_target(
+    request: Request,
+    target_id: str,
+    *,
+    user_id: str | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
+) -> bool:
+    """Whether the stream viewer may observe *target_id* in a journal entry."""
+    canonical = parse_uuid(target_id)
+    if canonical is None:
+        return False
+    if permission_store is not None and conversation_store is not None:
+        try:
+            allowed = await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                canonical,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+            )
+        except ValueError:
+            return False
+        except OmnigentError as error:
+            if error.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.INVALID_INPUT}:
+                return False
+            raise
+        if not allowed:
+            return False
+    try:
+        await require_session_scope(request, canonical, "read")
+    except OmnigentError as error:
+        if error.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.INVALID_INPUT}:
+            return False
+        raise
+    return True
+
+
+async def _redact_stream_journal_event(
+    request: Request,
+    payload: dict[str, Any],
+    *,
+    user_id: str | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
+) -> dict[str, Any]:
+    """Redact unreadable target IDs from a serialized ``session.journal.appended`` event."""
+    entry = payload.get("entry")
+    if not isinstance(entry, dict):
+        return payload
+    kind = entry.get("kind")
+    content = entry.get("content")
+    if not isinstance(content, dict):
+        return payload
+    if permission_store is None:
+        permission_store = getattr(request.app.state, "permission_store", None)
+    if conversation_store is None:
+        conversation_store = getattr(request.app.state, "conversation_store", None)
+    if kind == "dispatch":
+        sid = content.get("session_id")
+        if isinstance(sid, str) and not await _can_read_stream_target(
+            request,
+            sid,
+            user_id=user_id,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        ):
+            return {**payload, "entry": {**entry, "content": {"redacted": True}}}
+        return payload
+    if kind == "status":
+        links = content.get("linked_sessions")
+        if not isinstance(links, list) or not links:
+            return payload
+        filtered: list[str] = []
+        for sid in links:
+            if isinstance(sid, str) and await _can_read_stream_target(
+                request,
+                sid,
+                user_id=user_id,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ):
+                filtered.append(sid)
+        dropped = len(links) - len(filtered)
+        if dropped > 0:
+            new_content = {**content, "linked_sessions": filtered, "redacted_links": dropped}
+            return {**payload, "entry": {**entry, "content": new_content}}
+    return payload
+
+
 async def _stream_live_events(
     request: Request,
     session_id: str,
@@ -13292,6 +13386,10 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    *,
+    stream_user_id: str | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -13405,6 +13503,14 @@ async def _stream_live_events(
                             continue
                         raise
                 payload = validated.model_dump()
+                if event_type == "session.journal.appended":
+                    payload = await _redact_stream_journal_event(
+                        request,
+                        payload,
+                        user_id=stream_user_id if stream_user_id is not None else viewer_user_id,
+                        permission_store=permission_store,
+                        conversation_store=conversation_store,
+                    )
                 if isinstance(validated, SessionCodexApprovalModeEvent):
                     # The typed model re-materializes absent optional fields as null;
                     # only the published keys decide presence on the wire.
@@ -16458,6 +16564,82 @@ def _live_run_supersedes_terminal(conv: Conversation, live_status: str | None) -
     return live_status in ("running", "waiting") and not _is_harness_subagent_mirror(conv)
 
 
+def _session_summary_status(
+    conv: Conversation,
+    labels: Mapping[str, str],
+    *,
+    cached_status: str | None = None,
+) -> tuple[bool, bool, str | None, dict[str, str] | None, int]:
+    """Compute linked-session status fields for a conversation summary.
+
+    Uses :func:`pending_elicitations.display_count` so approvals offered to the
+    parent within the 30-min triage window stay hidden from user-waiting counts.
+    """
+    durable_status = labels.get(_SUBAGENT_TERMINAL_STATUS_LABEL_KEY)
+    live = cached_status if cached_status is not None else _session_status_cache.get(conv.id)
+    if durable_status in ("completed", "failed", "stopped", "killed") and not (
+        _live_run_supersedes_terminal(conv, live)
+    ):
+        resolved_status = durable_status
+    else:
+        resolved_status = live
+        if resolved_status is None and conv.live_status in (
+            "idle",
+            "running",
+            "waiting",
+            "failed",
+        ):
+            resolved_status = conv.live_status
+    busy = resolved_status in ("running", "waiting")
+    activity_unverified = durable_status not in ("completed", "failed", "stopped", "killed") and (
+        resolved_status == "activity_unverified"
+        or labels.get(_SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY) == "true"
+    )
+    if activity_unverified:
+        busy = False
+        # Durable quarantine wins after restart even if live_status is stale.
+        resolved_status = "activity_unverified"
+    last_task_error = _last_task_error_from_labels(labels)
+    current_task_status = _child_session_current_task_status_from_cached_status(resolved_status)
+    if last_task_error is not None:
+        current_task_status = "failed"
+    pending_count = pending_elicitations.display_count(
+        conv.id, pending_elicitations.count_for(conv.id)
+    )
+    return busy, activity_unverified, current_task_status, last_task_error, pending_count
+
+
+def linked_session_summary_from_conversation(
+    conv: Conversation,
+    *,
+    conv_store: ConversationStore | None = None,
+) -> LinkedSessionSummary:
+    """Build a :class:`LinkedSessionSummary` for a child or peer session."""
+    display_title = title_without_closed_marker(conv.title)
+    raw_labels = drop_server_secret_labels(conv.labels)
+    labels = labels_with_closed_status(raw_labels, conv.title)
+    busy, activity_unverified, current_task_status, last_task_error, pending_count = (
+        _session_summary_status(conv, labels)
+    )
+    inherited = (
+        _inherited_placement(conv_store, conv.parent_conversation_id)
+        if conv_store is not None and conv.parent_conversation_id
+        else Placement(None, None, None)
+    )
+    placement = _effective_placement(conv, inherited)
+    return LinkedSessionSummary(
+        id=conv.id,
+        title=display_title or None,
+        archived=bool(conv.archived),
+        busy=busy,
+        current_task_status=current_task_status,
+        pending_elicitations_count=pending_count,
+        last_task_error=last_task_error,
+        activity_unverified=activity_unverified,
+        host_id=placement.host_id,
+    )
+
+
 def _child_session_summary_from_conversation(
     conv: Conversation,
     parent_session_id: str,
@@ -16572,32 +16754,9 @@ def _child_session_summary_from_conversation(
     # A terminal label is stronger than quarantine and transient cache/live
     # state for a one-shot harness sub-agent mirror; a reusable child's live
     # run beats the label its last dispatch left.
-    durable_status = labels.get(_SUBAGENT_TERMINAL_STATUS_LABEL_KEY)
-    live = cached_status if cached_status is not None else _session_status_cache.get(conv.id)
-    if durable_status in ("completed", "failed", "stopped", "killed") and not (
-        _live_run_supersedes_terminal(conv, live)
-    ):
-        cached_status = durable_status
-    else:
-        cached_status = live
-        if cached_status is None and conv.live_status in ("idle", "running", "waiting", "failed"):
-            cached_status = conv.live_status
-    if cached_status in ("running", "waiting"):
-        busy = True
-    else:
-        busy = False
-    activity_unverified = durable_status not in ("completed", "failed", "stopped", "killed") and (
-        cached_status == "activity_unverified"
-        or labels.get(_SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY) == "true"
+    busy, activity_unverified, current_task_status, last_task_error, pending_count = (
+        _session_summary_status(conv, labels, cached_status=cached_status)
     )
-    if activity_unverified:
-        busy = False
-        # Durable quarantine wins after restart even if live_status is stale.
-        cached_status = "activity_unverified"
-    last_task_error = _last_task_error_from_labels(labels)
-    current_task_status = _child_session_current_task_status_from_cached_status(cached_status)
-    if last_task_error is not None:
-        current_task_status = "failed"
 
     # For Codex children, fall back to the prompt label as preview when the
     # real transcript has not arrived yet — avoids synthesizing a user message
@@ -16653,9 +16812,7 @@ def _child_session_summary_from_conversation(
         # Surface the sub-agent's parked-elicitation count from the same
         # in-memory index that feeds the sidebar badge, so the Agents
         # rail can flag a child that's awaiting user input.
-        pending_elicitations_count=pending_elicitations.display_count(
-            conv.id, pending_elicitations.count_for(conv.id)
-        ),
+        pending_elicitations_count=pending_count,
         # The model routing picked for this child, reported only when a
         # decision actually produced it: a user-pinned model_override is not a
         # routed model, and reporting one with a null decision id makes the
@@ -17895,6 +18052,7 @@ __all__ = [
     "_record_project_usage",
     "_record_usage_hours",
     "_recorded_token_total",
+    "_redact_stream_journal_event",
     "_registered_runner_id",
     "_reject_model_resolution_label_seed",
     "_reject_reserved_cost_control_label_seed",

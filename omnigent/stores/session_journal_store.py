@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
@@ -51,6 +51,7 @@ from omnigent.entities.session_journal import (
     JOURNAL_KINDS,
     JOURNAL_MAX_ENTRIES,
     JOURNAL_PAGE_MAX,
+    LINKED_SESSIONS_MAX,
     InvalidJournalEntryError,
     JournalAppend,
     JournalEntry,
@@ -68,6 +69,7 @@ from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _PLAN_KIND = encode_journal_entry_kind("plan")
 _STATUS_KIND = encode_journal_entry_kind("status")
+_DISPATCH_KIND = encode_journal_entry_kind("dispatch")
 _PLAN_STATUS_KIND = encode_journal_entry_kind("plan_status")
 # A fork doesn't own the parent's workers, so their dispatches stay behind.
 _KINDS_A_FORK_LEAVES = frozenset(
@@ -451,6 +453,40 @@ class SessionJournalStore:
             )
         ).scalar_one_or_none()
 
+    def _dispatches_after(
+        self,
+        session: Session,
+        conversation_id: str,
+        step: str,
+        *,
+        after_position: int,
+    ) -> list[str]:
+        """Session IDs dispatched for *step* strictly after *after_position*, oldest first."""
+        entries = SqlSessionJournalEntry
+        rows = (
+            session.execute(
+                _using(
+                    select(entries)
+                    .where(
+                        entries.workspace_id == current_workspace_id(),
+                        entries.conversation_id == conversation_id,
+                        entries.kind == _DISPATCH_KIND,
+                        entries.step == step,
+                        entries.position > after_position,
+                    )
+                    .order_by(entries.position),
+                    "ix_session_journal_entries_kind_step",
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [
+            sid
+            for entry in self._entries(rows)
+            if isinstance((sid := entry.content.get("session_id")), str) and sid
+        ]
+
     def _require_current_recheck_wait(
         self,
         session: Session,
@@ -530,6 +566,8 @@ class SessionJournalStore:
             if kind == "plan":
                 raise InvalidJournalEntryError("a plan names no step; its steps are in the graph")
             step = normalize_step_id(step)
+        elif kind == "dispatch":
+            raise InvalidJournalEntryError("dispatch requires a step")
         recheck_of = fields.get("recheck_of") if kind == "status" else None
         if recheck_of is not None:
             # A resumed agent may retry the same evidence check with a new tool call ID.
@@ -571,8 +609,11 @@ class SessionJournalStore:
                     )
                 if recheck_of is not None:
                     saved = self._entries([earlier])[0]
+                    ignored_keys = {"graph_revision"}
+                    if "linked_sessions" not in fields:
+                        ignored_keys.add("linked_sessions")
                     previous_fields = {
-                        k: v for k, v in saved.content.items() if k != "graph_revision"
+                        k: v for k, v in saved.content.items() if k not in ignored_keys
                     }
                     if (
                         previous_fields != fields
@@ -719,8 +760,35 @@ class SessionJournalStore:
                 )
                 if waiting:
                     raise StepNotReadyError(entry_step, waiting)
+                carried_links: list[str] | None = None
+                if "linked_sessions" not in fields and not starts_run:
+                    prior_status = self._newest_status_row(
+                        session,
+                        conversation_id,
+                        entry_step,
+                        start_position=boundary.position if boundary is not None else None,
+                    )
+                    if prior_status is not None:
+                        prior_content = self._entries([prior_status])[0].content
+                        if "linked_sessions" in prior_content:
+                            raw_prior = prior_content["linked_sessions"]
+                            prior_list = (
+                                [s for s in raw_prior if isinstance(s, str) and s]
+                                if isinstance(raw_prior, list)
+                                else []
+                            )
+                            newer = self._dispatches_after(
+                                session,
+                                conversation_id,
+                                entry_step,
+                                after_position=prior_status.position,
+                            )
+                            carried_links = list(dict.fromkeys([*prior_list, *newer]))[
+                                :LINKED_SESSIONS_MAX
+                            ]
                 entry_content = {
                     **fields,
+                    **({"linked_sessions": carried_links} if carried_links is not None else {}),
                     **({"graph_revision": graph_revision} if graph_revision is not None else {}),
                 }
                 entry_text = self._stored_contents([entry_content])[0]
@@ -1336,6 +1404,8 @@ def copy_journal_for_fork(
     fork_id: str,
     *,
     through_entry_ids: Sequence[str] | None = None,
+    decode_contents: Callable[[Sequence[bytes]], list[str]] | None = None,
+    encode_contents: Callable[[Sequence[str]], list[bytes]] | None = None,
 ) -> int:
     """Stage a fixed journal prefix in bounded transactions before publishing the fork.
 
@@ -1409,12 +1479,37 @@ def copy_journal_for_fork(
             )
         ).all()
         cursor, position = after, copied
+        kept: list[SqlSessionJournalEntry] = []
         for row in rows:
             if row.position != cursor + 1:
                 raise JournalSessionNotFoundError(source_id)
             cursor = row.position
-            if row.kind in _KINDS_A_FORK_LEAVES:
-                continue
+            if row.kind not in _KINDS_A_FORK_LEAVES:
+                kept.append(row)
+        status_rows = [row for row in kept if row.kind == _STATUS_KIND]
+        rewritten_status: dict[str, bytes] = {}
+        if status_rows:
+            decode_fn = decode_contents or (
+                lambda batch: [compression.decode(bytes(value)) or "" for value in batch]
+            )
+            encode_fn = encode_contents or (
+                lambda texts: [compression.encode(text) or b"" for text in texts]
+            )
+            decoded = decode_fn([row.content for row in status_rows])
+            to_encode_ids: list[str] = []
+            to_encode_texts: list[str] = []
+            for row, raw_json in zip(status_rows, decoded, strict=True):
+                content_obj = json.loads(raw_json)
+                if isinstance(content_obj, dict) and "linked_sessions" in content_obj:
+                    stripped = {k: v for k, v in content_obj.items() if k != "linked_sessions"}
+                    to_encode_ids.append(row.id)
+                    to_encode_texts.append(
+                        json.dumps(stripped, ensure_ascii=False, separators=(",", ":"))
+                    )
+            if to_encode_texts:
+                for row_id, encoded in zip(to_encode_ids, encode_fn(to_encode_texts), strict=True):
+                    rewritten_status[row_id] = encoded
+        for row in kept:
             session.add(
                 SqlSessionJournalEntry(
                     workspace_id=row.workspace_id,
@@ -1427,7 +1522,7 @@ def copy_journal_for_fork(
                     workflow_id=None,
                     step=row.step,
                     idempotency_key=row.idempotency_key,
-                    content=row.content,
+                    content=rewritten_status.get(row.id, row.content),
                 )
             )
             position += 1

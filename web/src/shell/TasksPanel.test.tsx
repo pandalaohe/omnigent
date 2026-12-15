@@ -4,6 +4,7 @@ import type * as UseSessionJournalModule from "@/hooks/useSessionJournal";
 import type * as SidebarDataModule from "@/hooks/useSidebarData";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -1920,5 +1921,363 @@ describe("TasksPanel", () => {
     } finally {
       withdraw();
     }
+  });
+
+  it("renders mother plans strictly in 5 states with clickable linked chips, pinned child waits, and +N overflow", () => {
+    const child = (
+      id: string,
+      session_name: string,
+      overrides: Partial<ChildSessionInfo> = {},
+    ): ChildSessionInfo => ({
+      id,
+      title: `worker:${session_name}`,
+      task_summary: null,
+      tool: "worker",
+      session_name,
+      current_task_status: "completed",
+      busy: false,
+      last_message_preview: null,
+      pending_elicitations_count: 0,
+      ...overrides,
+    });
+    const dispatch = (position: number, step: string, sid: string) =>
+      journalEntry(position, {
+        kind: "dispatch",
+        step,
+        author: { type: "omnigent" },
+        content: { session_id: sid },
+      });
+
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        child("c-run", "build-worker", { busy: true, current_task_status: "in_progress" }),
+        child("c-idle", "gate-worker", { busy: false }),
+        child("c-wait", "review-worker", { busy: true, pending_elicitations_count: 1 }),
+        child("c-arch", "old-worker", { busy: false, archived: true }),
+        child("c-extra-1", "extra-1", { busy: true }),
+        child("c-extra-2", "extra-2", { busy: true }),
+      ],
+    } as never);
+
+    showJournal(
+      [
+        journalPlan(
+          0,
+          ["build"],
+          ["gate"],
+          ["review"],
+          ["arch"],
+          ["unlinked"],
+          ["multi"],
+          ["done-step"],
+        ),
+        dispatch(1, "build", "c-run"),
+        dispatch(2, "gate", "c-idle"),
+        dispatch(3, "review", "c-wait"),
+        dispatch(4, "arch", "c-arch"),
+        dispatch(5, "multi", "c-run"),
+        dispatch(6, "multi", "c-extra-1"),
+        dispatch(7, "multi", "c-extra-2"),
+        status(8, "done-step", "done", "Verified output"),
+      ],
+      {
+        linkedSessions: {
+          "c-arch": { id: "c-arch", title: "worker:old-worker", archived: true, busy: false },
+        },
+      },
+    );
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+
+    const rows = screen.getAllByTestId("tasks-row");
+    // Derived child wait row ("review") is pinned first!
+    expect(rows[0]).toHaveAttribute("data-step-id", "review");
+    expect(rows[0]).toHaveAttribute("data-state", "needs_input");
+    expect(rows[0]).toHaveTextContent("Waiting for you · Waiting on linked session");
+    // Open session button rendered directly instead of I've handled this.
+    expect(within(rows[0]).getByTestId("tasks-row-open-linked-session")).toBeInTheDocument();
+    expect(within(rows[0]).queryByText("I've handled this")).toBeNull();
+
+    const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+    expect(byStep.build).toHaveAttribute("data-state", "running");
+    expect(byStep.gate).toHaveAttribute("data-state", "running");
+    expect(byStep.gate).toHaveTextContent("Linked session idle, awaiting parent");
+    expect(byStep.arch).toHaveAttribute("data-state", "queued");
+    expect(byStep.arch).toHaveTextContent("Linked session archived");
+    expect(byStep.unlinked).toHaveAttribute("data-state", "queued");
+    expect(byStep.unlinked).toHaveTextContent("Waiting for a session");
+    expect(byStep["done-step"]).toHaveAttribute("data-state", "done");
+
+    // Never shows Ready to start or Paused on mother plan.
+    expect(screen.queryByText("Ready to start")).toBeNull();
+    expect(screen.queryByTestId("tasks-paused")).toBeNull();
+
+    // Multi-session overflow +1 expands inline and moves focus to the newly revealed chip; clicking chip navigates to /c/<id>.
+    const multiRow = byStep.multi!;
+    expect(within(multiRow).getAllByTestId("tasks-linked-session-chip")).toHaveLength(2);
+    const overflowBtn = within(multiRow).getByTestId("tasks-linked-session-overflow");
+    overflowBtn.focus();
+    fireEvent.click(overflowBtn);
+    const revealedChips = within(multiRow).getAllByTestId("tasks-linked-session-chip");
+    expect(revealedChips).toHaveLength(3);
+    expect(revealedChips[2]).toHaveFocus();
+
+    fireEvent.click(within(rows[0]).getByTestId("tasks-row-open-linked-session"));
+    expect(screen.getByTestId("search")).toHaveAttribute("data-pathname", "/c/c-wait");
+
+    fireEvent.click(within(byStep.build!).getByTestId("tasks-linked-session-chip"));
+    expect(screen.getByTestId("search")).toHaveAttribute("data-pathname", "/c/c-run");
+
+    // Legend shows ONLY the 5 mother-plan states.
+    fireEvent.click(screen.getByTestId("tasks-legend-trigger"));
+    const legend = screen.getByTestId("tasks-legend-popover");
+    for (const allowed of ["In progress", "Waiting for you", "Queued", "Completed", "Failed"]) {
+      expect(within(legend).getByText(allowed)).toBeInTheDocument();
+    }
+    for (const forbidden of ["Ready", "Not started", "Paused", "Can't start"]) {
+      expect(within(legend).queryByText(forbidden)).toBeNull();
+    }
+  });
+
+  it("ignores stale status text when derived mother-plan state supersedes it", () => {
+    const dispatch = (position: number, step: string, sid: string) =>
+      journalEntry(position, {
+        kind: "dispatch",
+        step,
+        author: { type: "omnigent" },
+        content: { session_id: sid },
+      });
+
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "c-run",
+          title: "worker:runner",
+          task_summary: null,
+          tool: "worker",
+          session_name: "runner",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+        {
+          id: "c-arch",
+          title: "worker:archived",
+          task_summary: null,
+          tool: "worker",
+          session_name: "archived",
+          current_task_status: "completed",
+          busy: false,
+          archived: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+
+    showJournal([
+      journalPlan(0, ["arch-stale"], ["run-stale"]),
+      dispatch(1, "arch-stale", "c-arch"),
+      status(2, "arch-stale", "started", "Running tests"),
+      dispatch(3, "run-stale", "c-run"),
+      status(4, "run-stale", "queued", "Waiting for slot"),
+    ]);
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+
+    const rows = screen.getAllByTestId("tasks-row");
+    const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+
+    expect(byStep["arch-stale"]).toHaveAttribute("data-state", "queued");
+    expect(byStep["arch-stale"]).toHaveTextContent("Linked session archived");
+    expect(byStep["arch-stale"]).not.toHaveTextContent("Running tests");
+
+    expect(byStep["run-stale"]).toHaveAttribute("data-state", "running");
+    expect(byStep["run-stale"]).toHaveTextContent("In progress");
+    expect(byStep["run-stale"]).not.toHaveTextContent("Waiting for slot");
+  });
+
+  it("limits mother detection to current steps and known top-level identity, separates unlinked worker activity, and omits manual receipt", async () => {
+    const dispatch = (position: number, step: string, sid: string) =>
+      journalEntry(position, {
+        kind: "dispatch",
+        step,
+        author: { type: "omnigent" },
+        content: { session_id: sid },
+      });
+
+    // Replanned-away dispatch on old step never triggers motherPlan on current plan steps.
+    showJournal([journalPlan(0, ["old"]), dispatch(1, "old", "c-old"), journalPlan(2, ["fresh"])]);
+    setSession({ sessionStatus: "idle" });
+    const replanView = renderPanel();
+    expect(screen.getByText("Ready to start")).toBeInTheDocument();
+    replanView.unmount();
+
+    // Under QueryClientProvider, unloaded ["session", id] waits before resolving motherPlan.
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    showJournal([journalPlan(0, ["fresh"]), dispatch(1, "fresh", "c-1")]);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/c/conv"]}>
+          <TasksPanel conversationId="conv" active />
+          <SearchProbe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText("Ready to start")).toBeInTheDocument();
+    act(() => {
+      qc.setQueryData(["session", "conv"], { id: "conv", parentSessionId: null });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("tasks-row")).toHaveAttribute("data-state", "queued"),
+    );
+    expect(screen.getByText("Linked session unavailable")).toBeInTheDocument();
+    cleanup();
+
+    // Busy child alone keeps unlinked mother started step queued, and mother manual_receipt hides "I've handled this".
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "c-linked",
+          title: "worker:linked",
+          task_summary: null,
+          tool: "worker",
+          session_name: "linked",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+        {
+          id: "c-worker",
+          title: "worker:bg",
+          task_summary: null,
+          tool: "worker",
+          session_name: "bg",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+    const manualWait = status(3, "manual", "needs_input", "Confirm manually");
+    Object.assign(manualWait.content, { user_action: "manual_receipt", message_id: "msg-1" });
+    showJournal([
+      {
+        ...journalPlan(0, ["linked"], ["unlinked"], ["manual"]),
+        content: {
+          name: "Plan",
+          steps: [
+            { id: "linked", name: "linked", goal: "Run child", depends_on: [] },
+            { id: "unlinked", name: "unlinked", goal: "Wait turn", depends_on: [] },
+            { id: "manual", name: "manual", goal: "Manual check", depends_on: [] },
+          ],
+        },
+      },
+      dispatch(1, "linked", "c-linked"),
+      status(2, "unlinked", "started", "Started earlier"),
+      manualWait,
+    ]);
+    const send = vi.fn().mockResolvedValue(true);
+    let withdraw!: () => void;
+    act(() => {
+      withdraw = registerTaskReceipt("conv", send);
+    });
+    onTestFinished(() => act(withdraw));
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+    const rows = screen.getAllByTestId("tasks-row");
+    const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
+    expect(byStep.linked).toHaveAttribute("data-state", "running");
+    expect(byStep.manual).toHaveAttribute("data-state", "needs_input");
+    expect(byStep.unlinked).toHaveAttribute("data-state", "queued");
+    expect(screen.queryByText("I've handled this")).toBeNull();
+  });
+
+  it("hides stale started text from HoverCard when unlinked mother step waits on a live prompt", async () => {
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "c-child",
+          title: "worker:step",
+          task_summary: null,
+          tool: "worker",
+          session_name: "step",
+          current_task_status: null,
+          busy: false,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+    showJournal([
+      {
+        ...journalPlan(0, ["build"]),
+        content: {
+          name: "Plan",
+          steps: [{ id: "build", name: "build", goal: "Ship binary", depends_on: [] }],
+        },
+      },
+      status(1, "build", "started", "Working on build"),
+    ]);
+    setSession({
+      sessionStatus: "idle",
+      blocks: [
+        {
+          type: "elicitation",
+          elicitationId: "own-prompt",
+          status: "pending",
+          message: "Confirm?",
+        },
+      ] as unknown as ConversationState["blocks"],
+    });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row).toHaveAttribute("data-state", "needs_input");
+    fireEvent.focus(screen.getByTestId("tasks-progress-segment"));
+    const card = await screen.findByTestId("tasks-progress-card");
+    expect(card).toHaveTextContent("Waiting for you");
+    expect(card).toHaveTextContent("Ship binary");
+    expect(card).not.toHaveTextContent("Working on build");
+  });
+
+  it("prefers fresh polled journalLinked status over stale sidebar loadedPages rows", () => {
+    const peerId = "p".repeat(32);
+    vi.mocked(useOptionalLoadedConversations).mockReturnValue({
+      ...conversationPage([
+        conversation(peerId, { status: "running", pending_elicitations_count: 0 }),
+      ]).data!,
+      pageParams: [undefined],
+    });
+    showJournal(
+      [
+        journalPlan(0, ["deploy"]),
+        journalEntry(1, {
+          kind: "dispatch",
+          step: "deploy",
+          author: { type: "omnigent" },
+          content: { session_id: peerId },
+        }),
+      ],
+      {
+        linkedSessions: {
+          [peerId]: {
+            id: peerId,
+            title: "peer:deploy",
+            busy: false,
+            archived: false,
+            pending_elicitations_count: 1,
+          },
+        },
+      },
+    );
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row).toHaveAttribute("data-state", "needs_input");
+    expect(row).toHaveTextContent("Waiting for you · Waiting on linked session");
+    expect(within(row).getByTestId("tasks-row-open-linked-session")).toBeInTheDocument();
   });
 });

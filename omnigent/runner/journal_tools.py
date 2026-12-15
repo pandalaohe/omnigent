@@ -43,6 +43,7 @@ from omnigent.entities.session_journal import (
     is_cleared_plan,
     normalize_note,
     normalize_plan,
+    normalize_session_id,
     normalize_status,
     normalize_step_id,
 )
@@ -230,6 +231,7 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
             user_action=args.get("user_action"),
             message_id=args.get("message_id"),
             recheck_of=args.get("recheck_of"),
+            linked_sessions=args.get("linked_sessions"),
         )
         return {"kind": "status", "content": content, "step": step}
     clear = args.get("clear")
@@ -340,6 +342,99 @@ async def _write(
     if entry.get("kind") == "plan":
         result["version"] = entry["content"]["version"]
     return json.dumps(result)
+
+
+async def record_plan_step_dispatch(
+    server_client: httpx.AsyncClient,
+    *,
+    conversation_id: str,
+    step: str,
+    target_session_id: str,
+    idempotency_key: str,
+    publish_event: _Publisher | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Record an Omnigent ``dispatch`` link after a child/peer session dispatch succeeds.
+
+    Never raises: returns ``(entry, None)`` on success or ``(None, reason)`` so
+    the caller keeps and returns the created/sent session handle intact.
+    """
+    try:
+        norm_step = normalize_step_id(step)
+        norm_target = normalize_session_id(target_session_id)
+        url = f"{_journal_url(conversation_id)}/dispatches"
+    except (InvalidJournalEntryError, ValueError) as exc:
+        return None, str(exc)
+    body: dict[str, Any] = {
+        "step": norm_step,
+        "session_id": norm_target,
+        "idempotency_key": idempotency_key[:IDEMPOTENCY_KEY_MAX_CHARS],
+    }
+    response = await _post_with_retries(server_client, url, body, conversation_id)
+    if isinstance(response, str):
+        _logger.warning(
+            "Failed to record dispatch link for %s[%s] -> %s: %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+            response,
+        )
+        return None, response
+    if _is_unrouted(response):
+        return None, _UNSUPPORTED
+    if response.status_code >= 400:
+        reason = _server_message(response)
+        _logger.warning(
+            "Server refused dispatch link for %s[%s] -> %s (%s): %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+            response.status_code,
+            reason,
+        )
+        return None, reason
+    try:
+        entry = response.json()
+    except (ValueError, TypeError) as exc:
+        _logger.warning(
+            "Invalid dispatch link response for %s[%s] -> %s: %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+            exc,
+        )
+        return None, f"invalid dispatch response: {exc}"
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("id"), str)
+        or not entry["id"].strip()
+        or not isinstance(entry.get("position"), int)
+        or isinstance(entry.get("position"), bool)
+        or entry["position"] < 0
+        or not isinstance(entry.get("created_at"), int)
+        or isinstance(entry.get("created_at"), bool)
+        or entry.get("kind") not in JOURNAL_KINDS
+        or not isinstance(entry.get("content"), dict)
+    ):
+        _logger.warning(
+            "Malformed dispatch link payload for %s[%s] -> %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+        )
+        return None, "invalid dispatch response: malformed journal entry"
+    try:
+        _publish(publish_event, conversation_id, entry)
+    except Exception as exc:
+        _logger.warning(
+            "Dispatch link recorded for %s[%s] -> %s, but stream publish failed: %s",
+            conversation_id,
+            norm_step,
+            norm_target,
+            exc,
+            exc_info=True,
+        )
+        return entry, f"stream publish failed: {exc}"
+    return entry, None
 
 
 # ── Asking the user ───────────────────────────────────
@@ -665,9 +760,17 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
     if kind == "status":
         status = str(content.get("status"))
         text = f": {content['text']}" if content.get("text") else ""
+        links = content.get("linked_sessions")
+        linked = (
+            f" [linked: {', '.join(str(s) for s in links) if links else 'none'}]"
+            if isinstance(links, list)
+            else ""
+        )
         if status == "needs_input":
             head += f" wait {entry['id']}"
-        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}"
+        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}{linked}"
+    if kind == "dispatch":
+        return f"{head} · dispatch{step} → {content.get('session_id', '')}"
     if kind == "note":
         first, _, rest = str(content.get("body", "")).partition("\n")
         line = f"{head} · note{step}: {first}"
