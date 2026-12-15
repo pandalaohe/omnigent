@@ -58,12 +58,18 @@ class HarnessStartup(BaseModel):
 def describe_harness_startup(harness: str, *, config_path: Path | None = None) -> HarnessStartup:
     """Describe host defaults for web launches; workspace overrides may differ."""
     from omnigent.host.connect import _build_runner_env
+    from omnigent.host.runner_env import current_runner_config_path
 
     harness = canonicalize_harness(harness) or harness
     if harness not in SUPPORTED_HARNESSES:
         raise ValueError("launch settings are not reported for this harness")
-    effective_config_path = config_path if config_path is not None else global_config_path()
-    _, overrides = resolve_harness_config(load_global_config(effective_config_path))
+    scoped_config = current_runner_config_path(config_path)
+    if scoped_config is not None:
+        effective_config_path = scoped_config
+        _, overrides = resolve_harness_config(load_global_config(effective_config_path))
+    else:
+        effective_config_path = global_config_path()
+        _, overrides = resolve_harness_config(load_global_config())
     entry = overrides.get(harness, {})
     env = _build_runner_env(
         os.environ,

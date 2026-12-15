@@ -161,10 +161,18 @@ def resolve_pi_executable(
     :returns: Absolute executable path.
     :raises click.ClickException: If no Pi CLI is available.
     """
-    env = os.environ if env is None else env
-    which = shutil.which if which is None else which
-    command = _configured_pi_command(env)
-    resolved = resolve_cli_binary(command, which=which, env=env)
+    from omnigent._platform import effective_env, scoped_env
+
+    resolved_env = effective_env(env)
+    if which is None:
+        if resolved_env is not os.environ:
+            env_path = resolved_env.get("PATH")
+            which = lambda target: shutil.which(target, path=env_path)  # noqa: E731
+        else:
+            which = shutil.which
+    command = _configured_pi_command(resolved_env)
+    with scoped_env(resolved_env):
+        resolved = resolve_cli_binary(command, which=which)
     if resolved is None:
         raise click.ClickException(
             "Native Pi requires the 'pi' CLI on PATH. Install Pi, add it to PATH, "
@@ -236,11 +244,13 @@ def pi_version(
     """
     import re
 
+    from omnigent._platform import scoped_env
     from omnigent._windows_launcher import merge_shim_env
     from omnigent.inner._proc import run_isolated
 
     try:
-        cmd_argv, shim_env = _resolve_pi_probe_command(executable)
+        with scoped_env(env):
+            cmd_argv, shim_env = _resolve_pi_probe_command(executable)
         probe_parent: str | None = None
         if scratch_dir is not None:
             scratch_path = Path(scratch_dir)

@@ -173,17 +173,18 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
 def test_build_helper_env_active_honors_runner_passthrough_and_keeps_denies() -> None:
     parent = {
         "PATH": "/usr/bin",
-        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+        "OMNIGENT_RUNNER_EXTRA_ENV_NAMES": (
             f"TOOL_GATE,{RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR},"
             f"DBUS_SESSION_BUS_ADDRESS,{HOST_SANDBOX_BACKEND_ENV},"
             "LD_PRELOAD,DYLD_INSERT_LIBRARIES,PYTHONSTARTUP,BASH_ENV,NODE_OPTIONS"
         ),
-        "OMNIGENT_RUNNER_SESSION_ENV_NAMES": "SESSION_TOOL,LD_LIBRARY_PATH",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "HARNESS_ONLY_SECRET",
+        "OMNIGENT_RUNNER_SESSION_ENV_NAMES": "SESSION_TOOL",
         "TOOL_GATE": "/opt/tools/shims",
-        "SESSION_TOOL": "enabled",
+        "HARNESS_ONLY_SECRET": "must-stay-out-of-sandbox",
+        "SESSION_TOOL": "must-stay-out-of-sandbox",
         "UNLISTED_SECRET": "must-not-pass",
         "LD_PRELOAD": "/opt/test/evil.so",
-        "LD_LIBRARY_PATH": "/opt/test/lib",
         "DYLD_INSERT_LIBRARIES": "/opt/test/evil.dylib",
         "PYTHONSTARTUP": "/opt/test/startup.py",
         "BASH_ENV": "/opt/test/bashenv.sh",
@@ -196,14 +197,14 @@ def test_build_helper_env_active_honors_runner_passthrough_and_keeps_denies() ->
     env = build_helper_env(parent, _active_policy())
 
     assert env["TOOL_GATE"] == "/opt/tools/shims"
-    assert env["SESSION_TOOL"] == "enabled"
+    assert "HARNESS_ONLY_SECRET" not in env
+    assert "SESSION_TOOL" not in env
     assert "UNLISTED_SECRET" not in env
     assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
     assert "DBUS_SESSION_BUS_ADDRESS" not in env
     assert HOST_SANDBOX_BACKEND_ENV not in env
     for startup_var in (
         "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
         "PYTHONSTARTUP",
         "BASH_ENV",

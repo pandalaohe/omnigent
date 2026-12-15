@@ -1188,7 +1188,7 @@ def _build_runner_env(
     :returns: The runner subprocess environment.
     """
     extra_names = {
-        name.strip()
+        name.strip().upper() if IS_WINDOWS else name.strip()
         for name in base_env.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
         if name.strip()
     }
@@ -1216,13 +1216,16 @@ def _build_runner_env(
         config_env_vars |= provider_credential_env_vars(
             inference_config, include_dollar_key_refs=True
         )
-    forwarded = HARNESS_CREDENTIAL_ENV_VARS | extra_names | config_env_vars
+    forwarded = {
+        name.upper() if IS_WINDOWS else name
+        for name in (HARNESS_CREDENTIAL_ENV_VARS | extra_names | config_env_vars)
+    }
     env = {
         key: value
         for key, value in base_env.items()
         if key in _RUNNER_ENV_ALLOWLIST
         or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
-        or key in forwarded
+        or (key.upper() if IS_WINDOWS else key) in forwarded
     }
     from omnigent.host.agent_settings import agent_settings_launch_env
 
@@ -2550,6 +2553,7 @@ class HostProcess:
         #
         # Off the loop: the check runs ``<cli> --version``, up to 10s on a hung
         # CLI, which inline would stall the keepalive pong and every other frame.
+        from omnigent._platform import scoped_env
         from omnigent.host.runner_env import build_env_with_runner_env
         from omnigent.inference_config import binding_for_harness
 
@@ -2563,48 +2567,45 @@ class HostProcess:
             and frame.inference_config is not None
             and (binding_for_harness(frame.inference_config, frame.harness) is not None)
         )
-        if has_binding:
-            from omnigent.onboarding.harness_install import (
-                READINESS_CLI_PROBE_TIMEOUT_S,
-                missing_harness_cli,
-            )
-
-            assert frame.harness is not None
-            missing = await asyncio.to_thread(
-                missing_harness_cli,
-                frame.harness,
-                READINESS_CLI_PROBE_TIMEOUT_S,
-                env=preflight_env,
-            )
-            harness_ready = missing is None
-        else:
-            harness_ready = frame.harness is None or await asyncio.to_thread(
-                harness_is_configured, frame.harness, env=preflight_env
-            )
-        if frame.harness in {"pi", "pi-native"}:
-            from omnigent.harnesses.pi_native.main import (
-                PiNativeCliOutdatedError,
-                check_pi_cli_version_floor,
-                pi_version,
-                resolve_pi_executable,
-            )
-
-            try:
-                executable = resolve_pi_executable(
-                    env=preflight_env,
-                    which=lambda cmd: shutil.which(cmd, path=preflight_env.get("PATH")),
+        with scoped_env(preflight_env):
+            if has_binding:
+                from omnigent.onboarding.harness_install import (
+                    READINESS_CLI_PROBE_TIMEOUT_S,
+                    missing_harness_cli,
                 )
-            except click.ClickException:
-                version = None
+
+                assert frame.harness is not None
+                missing = await asyncio.to_thread(
+                    missing_harness_cli,
+                    frame.harness,
+                    READINESS_CLI_PROBE_TIMEOUT_S,
+                )
+                harness_ready = missing is None
             else:
-                version = await asyncio.to_thread(pi_version, executable, env=preflight_env)
-            if version is not None:
+                harness_ready = frame.harness is None or await asyncio.to_thread(
+                    harness_is_configured, frame.harness
+                )
+            if frame.harness in {"pi", "pi-native"}:
+                from omnigent.harnesses.pi_native.main import (
+                    PiNativeCliOutdatedError,
+                    check_pi_cli_version_floor,
+                    pi_version,
+                    resolve_pi_executable,
+                )
+
                 try:
-                    check_pi_cli_version_floor(version)
-                except PiNativeCliOutdatedError as exc:
-                    return self._launch_failed(
-                        frame, str(exc), error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE
-                    )
+                    executable = resolve_pi_executable(env=preflight_env)
+                except click.ClickException:
+                    version = None
+                else:
+                    version = await asyncio.to_thread(pi_version, executable, env=preflight_env)
+                if version is not None:
+                    try:
+                        check_pi_cli_version_floor(version)
+                    except PiNativeCliOutdatedError as exc:
+                        return self._launch_failed(
+                            frame, str(exc), error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE
+                        )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
             return self._launch_failed(
@@ -4761,12 +4762,13 @@ class HostProcess:
     ) -> HostHarnessStartupResultFrame:
         """Read launch metadata locally, keeping config values off the tunnel."""
         from omnigent.host.harness_startup import describe_harness_startup
+        from omnigent.host.runner_env import scoped_runner_config_path
 
         try:
-            return HostHarnessStartupResultFrame(
-                frame.request_id,
-                describe_harness_startup(frame.harness, config_path=self._config_path),
-            )
+            with scoped_runner_config_path(self._config_path):
+                return HostHarnessStartupResultFrame(
+                    frame.request_id, describe_harness_startup(frame.harness)
+                )
         except Exception:
             _logger.exception("Harness launch settings failed")
             return HostHarnessStartupResultFrame(frame.request_id)
@@ -5919,12 +5921,12 @@ class HostProcess:
     ) -> dict[str, HarnessAvailability] | None:
         """Collect harness readiness without letting a probe break the channel."""
         try:
+            from omnigent._platform import scoped_env
             from omnigent.host.runner_env import build_env_with_runner_env
 
             probe_env = build_env_with_runner_env(os.environ, self._config_path)
-            return await self._run_host_subprocess_in_thread(
-                functools.partial(configured_harness_map, env=probe_env)
-            )
+            with scoped_env(probe_env):
+                return await self._run_host_subprocess_in_thread(configured_harness_map)
         except Exception as exc:
             _logger.exception("Host harness readiness probe failed")
             if startup:

@@ -83,9 +83,32 @@ def test_apply_runner_env_expands_tilde_and_updates_passthrough(
     apply_runner_env(env, config)
 
     assert env["TOOL_GATE"] == shim_dir
-    assert env["PATH"] == f"{shim_dir}{os.pathsep}/usr/bin:/bin"
-    assert env[RUNNER_PATH_PREPEND_ENV_VAR] == shim_dir
+    path_parts = [os.path.normpath(p) for p in env["PATH"].split(os.pathsep)]
+    assert path_parts[0] == os.path.normpath(shim_dir)
+    assert path_parts[1:] == [os.path.normpath(p) for p in "/usr/bin:/bin".split(os.pathsep)]
+    assert os.path.normpath(env[RUNNER_PATH_PREPEND_ENV_VAR]) == os.path.normpath(shim_dir)
     assert env["OMNIGENT_RUNNER_ENV_PASSTHROUGH"] == "EXISTING_VAR,TOOL_GATE"
+
+
+def test_build_runner_env_preserves_mixed_case_passthrough_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host import connect as _connect_mod
+
+    monkeypatch.setattr(_connect_mod, "IS_WINDOWS", True)
+    env = _build_runner_env(
+        {
+            "PATH": r"C:\Windows\System32",
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "Tool_Mode",
+            "TOOL_MODE": "enabled",
+        },
+        server_url="http://server",
+        runner_id="runner_win",
+        binding_token="tok",
+        workspace=r"C:\work\repo",
+        parent_pid=10,
+    )
+    assert env["TOOL_MODE"] == "enabled"
 
 
 def test_apply_runner_env_normalizes_mixed_case_keys_on_windows(
@@ -295,6 +318,31 @@ def test_preflight_readiness_honors_configured_runner_env(
     assert harness_cli_binary("kimi", env=preflight_env) == str(fake_kimi)
     assert missing_harness_cli("kimi", env=preflight_env) is None
     assert harness_is_configured("kimi", env=preflight_env) is True
+
+    # Pi override in scoped env is honored by harness_cli_binary("pi") without mutating os.environ.
+    pi_override = shim_dir / "custom-pi"
+    pi_override.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pi_override.chmod(0o755)
+    assert harness_cli_binary(
+        "pi", env={**preflight_env, "OMNIGENT_PI_PATH": str(pi_override)}
+    ) == str(pi_override)
+
+    # Native executable resolvers search the supplied env PATH when which is omitted.
+    from omnigent.harnesses.cursor_native.main import resolve_cursor_executable
+    from omnigent.harnesses.devin_native.main import resolve_devin_executable
+    from omnigent.harnesses.kiro_native.main import resolve_kiro_executable
+    from omnigent.harnesses.pi_native.main import resolve_pi_executable
+
+    for binary_name, resolver in (
+        ("cursor-agent", resolve_cursor_executable),
+        ("devin", resolve_devin_executable),
+        ("kiro-cli", resolve_kiro_executable),
+        ("pi", resolve_pi_executable),
+    ):
+        cli_file = shim_dir / binary_name
+        cli_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cli_file.chmod(0o755)
+        assert resolver(env={"PATH": str(shim_dir)}) == str(cli_file)
 
 
 def test_start_cli_runner_process_applies_host_runner_env(

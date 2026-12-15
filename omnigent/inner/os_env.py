@@ -279,7 +279,7 @@ def build_helper_env(
         env.pop(SHARED_ENVIRONMENT_VAR, None)
         return env
 
-    from omnigent.inner.agent_env import forwarded_session_env_names
+    from omnigent.host.runner_env import RUNNER_EXTRA_ENV_NAMES_ENV_VAR
 
     startup_sensitive_exact = frozenset(
         {
@@ -307,18 +307,12 @@ def build_helper_env(
         upper = name.upper()
         return upper in startup_sensitive_exact or upper.startswith(startup_sensitive_prefixes)
 
-    operator_names = {
+    host_extra_names = {
         name.strip().upper() if IS_WINDOWS else name.strip()
-        for name in parent_env.get("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "").split(",")
-        if name.strip()
+        for name in parent_env.get(RUNNER_EXTRA_ENV_NAMES_ENV_VAR, "").split(",")
+        if name.strip() and not _is_startup_sensitive(name.strip())
     }
-    forwarded_names = {
-        name.upper() if IS_WINDOWS else name for name in forwarded_session_env_names(parent_env)
-    }
-    auto_allowed = {
-        name for name in (operator_names | forwarded_names) if not _is_startup_sensitive(name)
-    }
-    allowed = set(_DEFAULT_ENV_PASSTHROUGH) | auto_allowed
+    allowed = set(_DEFAULT_ENV_PASSTHROUGH) | host_extra_names
     if sandbox.env_passthrough is not None:
         allowed.update(sandbox.env_passthrough)
     prefixes = _DEFAULT_ENV_PASSTHROUGH_PREFIXES

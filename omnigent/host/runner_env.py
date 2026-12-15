@@ -19,7 +19,9 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,12 +33,18 @@ from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 _logger = logging.getLogger(__name__)
 
 RUNNER_PATH_PREPEND_ENV_VAR = "OMNIGENT_RUNNER_PATH_PREPEND"
+RUNNER_EXTRA_ENV_NAMES_ENV_VAR = "OMNIGENT_RUNNER_EXTRA_ENV_NAMES"
+_SCOPED_CONFIG_PATH: ContextVar[Path | None] = ContextVar(
+    "omnigent_runner_config_path", default=None
+)
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_EXACT = frozenset(
     {
         *(name.upper() for name in RUNNER_AUTH_SECRET_ENV_VARS),
         "PATH",
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH",
+        RUNNER_PATH_PREPEND_ENV_VAR,
+        RUNNER_EXTRA_ENV_NAMES_ENV_VAR,
         "RUNNER_SESSION_ENV_NAMES",
         # Mirrors sandbox SHARED_ENVIRONMENT_VAR / HOST_SANDBOX_BACKEND_ENV
         # without importing omnigent.inner.sandbox at CLI startup.
@@ -182,6 +190,8 @@ def apply_runner_env(
     config = load_runner_env_config(config_path)
     if not config.path_prepend:
         env.pop(RUNNER_PATH_PREPEND_ENV_VAR, None)
+    if not config.env:
+        env.pop(RUNNER_EXTRA_ENV_NAMES_ENV_VAR, None)
     if not config.env and not config.path_prepend:
         return
     if config.env:
@@ -193,6 +203,7 @@ def apply_runner_env(
                     env.pop(existing, None)
             env[target_key] = value
             added_names.append(target_key)
+        env[RUNNER_EXTRA_ENV_NAMES_ENV_VAR] = ",".join(dict.fromkeys(added_names))
         existing_passthrough = [
             name.strip().upper() if IS_WINDOWS else name.strip()
             for name in env.get(passthrough_var, "").split(",")
@@ -218,3 +229,21 @@ def build_env_with_runner_env(
     env = dict(base_env)
     apply_runner_env(env, config_path)
     return env
+
+
+def current_runner_config_path(config_path: Path | None = None) -> Path | None:
+    """Return explicit *config_path*, else the active scoped config path."""
+    return config_path if config_path is not None else _SCOPED_CONFIG_PATH.get()
+
+
+@contextmanager
+def scoped_runner_config_path(config_path: Path | None) -> Iterator[None]:
+    """Temporarily bind *config_path* for startup diagnostics in this context."""
+    if config_path is None:
+        yield
+        return
+    token = _SCOPED_CONFIG_PATH.set(config_path)
+    try:
+        yield
+    finally:
+        _SCOPED_CONFIG_PATH.reset(token)

@@ -21,8 +21,9 @@ import os
 import platform
 import shutil
 import sys
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,30 @@ from typing import Any
 _logger = logging.getLogger(__name__)
 
 CLI_FALLBACK_DIRS_ENV_VAR = "OMNIGENT_CLI_FALLBACK_DIRS"
+
+
+_SCOPED_ENV: ContextVar[Mapping[str, str] | None] = ContextVar("omnigent_scoped_env", default=None)
+
+
+def effective_env(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """Return *env*, else the active scoped environment, else ``os.environ``."""
+    if env is not None:
+        return env
+    scoped = _SCOPED_ENV.get()
+    return os.environ if scoped is None else scoped
+
+
+@contextmanager
+def scoped_env(env: Mapping[str, str] | None) -> Iterator[None]:
+    """Temporarily bind *env* for environment-aware lookups in this context."""
+    if env is None:
+        yield
+        return
+    token = _SCOPED_ENV.set(env)
+    try:
+        yield
+    finally:
+        _SCOPED_ENV.reset(token)
 
 
 # Common global install dirs for npm/homebrew CLIs, probed when a binary isn't
@@ -45,8 +70,8 @@ def _cli_fallback_dirs(*, env: Mapping[str, str] | None = None) -> tuple[Path, .
     ``OMNIGENT_CLI_FALLBACK_DIRS`` replaces this list with path-separated
     directories; an empty value disables fallback discovery.
     """
-    effective_env = os.environ if env is None else env
-    if (override := effective_env.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
+    resolved_env = effective_env(env)
+    if (override := resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
         return tuple(Path(directory) for directory in override.split(os.pathsep) if directory)
     home = Path.home()
     dirs = [
@@ -112,15 +137,15 @@ def resolve_cli_binary(
     :param env: Optional environment mapping to inspect instead of ``os.environ``.
     :returns: An absolute path to the executable, or ``None``.
     """
-    effective_env = os.environ if env is None else env
+    resolved_env = effective_env(env)
     if which is None:
-        if env is not None:
-            env_path = effective_env.get("PATH")
+        if resolved_env is not os.environ:
+            env_path = resolved_env.get("PATH")
             which = lambda target: shutil.which(target, path=env_path)  # noqa: E731
         else:
             which = shutil.which
     if env_var:
-        override = effective_env.get(env_var, "").strip()
+        override = resolved_env.get(env_var, "").strip()
         if override:
             resolved = which(override)
             if resolved:
@@ -155,12 +180,12 @@ def resolve_cli_binary(
 
         # Probe Machine + User registry PATH when fallback discovery is not
         # overridden, so tools installed after host startup resolve too.
-        if effective_env.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
+        if resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
             for directory in windows_registry_path_dirs():
                 probed = probe_windows_binary_in_dir(directory, name)
                 if probed:
                     return probed
-        for directory in _cli_fallback_dirs(env=env):
+        for directory in _cli_fallback_dirs(env=resolved_env):
             probed = probe_windows_binary_in_dir(directory, name)
             if probed:
                 return probed
@@ -170,7 +195,7 @@ def resolve_cli_binary(
             if resolved:
                 return resolved
         return None
-    for directory in _cli_fallback_dirs(env=env):
+    for directory in _cli_fallback_dirs(env=resolved_env):
         candidate = directory / name
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return str(candidate)
