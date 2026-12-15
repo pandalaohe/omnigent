@@ -12,9 +12,10 @@ import ntpath
 import posixpath
 import re
 import shlex
+import subprocess
 import sys
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from omnigent.permission_tiers import (
@@ -62,6 +63,7 @@ _PLAN_READ_TOOLS = frozenset(
         *_CONTROL_TOOLS,
         "sys_child_cap",
         "sys_child_checkin",
+        "sys_session_wait",
         *_PLAN_ACTION_TOOLS,
     )
 )
@@ -232,6 +234,12 @@ def _plan_refusal(name: str) -> TierDecision:
 def _plan(
     name: str, arguments: Mapping[str, object], facts: PiHostFacts, tool_search: bool
 ) -> TierDecision:
+    if name == "sys_session_wait":
+        try:
+            action = _session_wait_action(arguments)
+        except ValueError:
+            return _plan_refusal(name)
+        return TierDecision(Verdict.ALLOW) if action == "read" else _plan_refusal(name)
     if name in _EXEC_COMMAND:
         refusal = _plan_shell_refusal(arguments.get(_EXEC_COMMAND[name]), facts)
         return (
@@ -319,6 +327,8 @@ def _read_target(name: str, arguments: Mapping[str, object]) -> str | None:
 
 
 def _auto_reason(name: str, arguments: Mapping[str, object], facts: PiHostFacts) -> str | None:
+    if name == "sys_session_wait":
+        return _session_wait_reason(arguments, facts)
     base = name.rsplit("__", 1)[-1]
     if base in _EXEC_COMMAND or base in _READ_PATH or base in _EDIT_PATH:
         name = base
@@ -345,6 +355,46 @@ def _auto_reason(name: str, arguments: Mapping[str, object], facts: PiHostFacts)
     if name in _EDIT_PATH:
         target = arguments.get(_EDIT_PATH[name])
         return _write_reason(target, facts) if isinstance(target, str) else None
+    return None
+
+
+def _session_wait_action(arguments: Mapping[str, object]) -> str:
+    """Validate wait arguments, surfacing which action the call performs."""
+    from omnigent.tools.builtins.session_wait import validate_session_wait_arguments
+
+    return validate_session_wait_arguments(arguments)
+
+
+def _session_wait_reason(arguments: Mapping[str, object], facts: PiHostFacts) -> str | None:
+    """Severe-set reason for an auto-tier wait: key reads and the command check."""
+    try:
+        action = _session_wait_action(arguments)
+    except ValueError:
+        return "unclassified:invalid-arguments"
+    if action != "set":
+        return None
+    kind = arguments.get("kind")
+    if kind == "manual":
+        return None
+    if kind == "command":
+        argv = arguments.get("argv")
+        if not isinstance(argv, list):
+            return None
+        words = [word for word in argv if isinstance(word, str)]
+        command = (
+            subprocess.list2cmdline(words) if facts.platform == "windows" else shlex.join(words)
+        )
+        effective_facts = facts
+        cwd = arguments.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            effective_facts = replace(facts, cwd=_resolve(cwd, facts))
+        try:
+            return _command_reason(command, effective_facts, windows_shell=False, depth=0)
+        except _Unparseable:
+            return "unclassified:unparseable"
+    target = arguments.get("exit_file") if kind == "process" else arguments.get("path")
+    if isinstance(target, str) and target:
+        return "reads key material" if _is_key_material(_resolve(target, facts)) else None
     return None
 
 

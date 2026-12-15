@@ -361,6 +361,58 @@ def test_move_transfers_checkin_state_and_preserves_successor_overrides(
     } == expected
 
 
+def test_move_drops_wait_labels_instead_of_copying_them(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A wait spec belongs to the old session's runtime, not the moved work.
+
+    Succession still carries policy, instructions and follow-ups forward, but
+    every ``WAIT_LABEL_PREFIX`` key is left behind and deleted from the old
+    session — a copied spec would probe a process the successor never started.
+    """
+    from omnigent.session_wait import (
+        WAIT_LABEL_PREFIX,
+        WAIT_META_KEY,
+        WAIT_SPEC_KEY,
+        WAIT_STATE_KEY,
+    )
+
+    store = conversation_store
+    old = store.create_conversation()
+    new = store.create_conversation()
+    _child(store, old.id, "child")
+    wait_labels = {
+        WAIT_SPEC_KEY: '{"kind":"file","path":"/tmp/ready"}',
+        f"{WAIT_SPEC_KEY}.0": "spec chunk",
+        WAIT_META_KEY: '{"label":"waiting"}',
+        WAIT_STATE_KEY: '{"status":"waiting"}',
+    }
+    store.set_labels(
+        old.id,
+        {
+            POLICY_KEY: '{"g":0,"c":"summary"}',
+            f"{INSTRUCTIONS_PREFIX}0": "source start",
+            f"{FOLLOWUP_PREFIX}11111111": encode_followup(FollowUp("11111111", 10, "old work")),
+            **wait_labels,
+        },
+    )
+
+    _move(store, old.id, new.id)
+
+    predecessor = store.get_conversation(old.id)
+    successor = store.get_conversation(new.id)
+    assert predecessor is not None and successor is not None
+    assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in successor.labels)
+    assert not any(key.startswith(WAIT_LABEL_PREFIX) for key in predecessor.labels)
+    # The non-wait check-in state still transfers.
+    assert successor.labels[POLICY_KEY] == '{"g":0,"c":"summary"}'
+    assert successor.labels[f"{INSTRUCTIONS_PREFIX}0"] == "source start"
+    assert successor.labels[f"{FOLLOWUP_PREFIX}11111111"] == encode_followup(
+        FollowUp("11111111", 10, "old work")
+    )
+    assert successor.labels[FOLLOWUP_NEXT_KEY] == "10"
+
+
 def test_move_merges_followup_collisions_and_keeps_overflow(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -433,7 +485,14 @@ def test_failed_receipt_rolls_back_checkin_transfer_and_children(
     old = store.create_conversation()
     new = store.create_conversation()
     child = _child(store, old.id, "second child")
-    state = {f"{FOLLOWUP_PREFIX}11111111": encode_followup(FollowUp("", 1, "work"))}
+    from omnigent.session_wait import WAIT_META_KEY, WAIT_SPEC_KEY, WAIT_STATE_KEY
+
+    state = {
+        f"{FOLLOWUP_PREFIX}11111111": encode_followup(FollowUp("", 1, "work")),
+        WAIT_SPEC_KEY: '{"kind":"process","pid":1}',
+        WAIT_META_KEY: '{"label":"waiting"}',
+        WAIT_STATE_KEY: '{"status":"waiting"}',
+    }
     store.set_labels(old.id, state)
 
     with pytest.raises(IntegrityError):
