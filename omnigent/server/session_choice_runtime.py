@@ -2337,11 +2337,13 @@ def with_resolved_quotas(
             official_provider = provider == "default" or (
                 product == "antigravity" and provider == "launcher"
             )
+            host_official = (
+                (host_route.official or (product == "antigravity" and host_route.launcher))
+                if host_route is not None
+                else True
+            )
             is_official = bool(
-                product
-                and official_provider
-                and route_prefix in {None, product}
-                and (host_route.official if host_route is not None else True)
+                product and official_provider and route_prefix in {None, product} and host_official
             )
             queries.append(
                 {

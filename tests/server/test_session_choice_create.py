@@ -8746,9 +8746,7 @@ async def test_round2_fixes_refusal_visibility_holds_antigravity_and_readiness(
 
     from omnigent.host.frames import AntigravityQuotaWindow, AntigravityUsageBuckets
 
-    assert read_harness_routes("antigravity", Path("/opt/work/ag")) == HarnessRoutes(
-        launcher=True, official=True
-    )
+    assert read_harness_routes("antigravity", Path("/opt/work/ag")) == HarnessRoutes(launcher=True)
     ag_id = env.agents[1]["id"]
     ag_settings = SessionChoice.model_validate(
         {
@@ -8772,7 +8770,7 @@ async def test_round2_fixes_refusal_visibility_holds_antigravity_and_readiness(
         host=HOST,
         products={ag_id: "antigravity"},
         harnesses={ag_id: "antigravity"},
-        host_routes={"antigravity": HarnessRoutes(launcher=True, official=True)},
+        host_routes={"antigravity": HarnessRoutes(launcher=True)},
     )
     ag_resolved = with_resolved_quotas(env.app, ag_settings, ag_req, {}, now, work_type="work")
     ag_res = ag_resolved.quota_resolutions.get((ag_id, "gemini-3-pro"))

@@ -5352,3 +5352,33 @@ async def test_round2_fixes_router_pick_archival_cap_and_cycle(db_uri, monkeypat
             ),
             now=NOW + 11,
         )
+
+
+def test_pool_readings_delegates_through_overview_with_host_and_settings(db_uri, monkeypatch):
+    service = service_with_store(db_uri)
+    service.report_account(
+        OWNER,
+        "acc-deleg",
+        usage_report(account_product="codex", observed_at=NOW),
+        now=NOW,
+    )
+    calls: list[dict[str, object]] = []
+    original = service.overview
+
+    def spy_overview(owner: str, **kwargs: object):
+        calls.append({"owner": owner, **kwargs})
+        return original(owner, **kwargs)
+
+    monkeypatch.setattr(service, "overview", spy_overview)
+    from omnigent.server.session_choice import SessionChoice
+
+    custom_settings = SessionChoice()
+    readings = service.pool_readings(
+        QuotaContext(OWNER, "host-x"), now=NOW, settings=custom_settings
+    )
+    assert "acc-deleg" in readings
+    assert len(calls) == 1
+    assert calls[0]["owner"] == OWNER
+    assert calls[0]["host_id"] == "host-x"
+    assert calls[0]["settings"] is not None
+    assert calls[0]["include_marks"] is False

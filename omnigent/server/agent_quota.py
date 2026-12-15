@@ -4997,6 +4997,8 @@ class AgentQuotaService:
         include_marks: bool = True,
         display_source_rejections: bool = True,
         record_evidence: bool = True,
+        host_id: str | None = None,
+        settings: Any = None,
         include_archived: bool = False,
     ) -> UsageOverview:
         return self._build_overview_accounts(
@@ -5005,6 +5007,8 @@ class AgentQuotaService:
             include_marks=include_marks,
             display_source_rejections=display_source_rejections,
             record_evidence=record_evidence,
+            host_id=host_id,
+            settings=settings,
             include_archived=include_archived,
         )
 
@@ -6075,7 +6079,7 @@ class AgentQuotaService:
             settings = replace(owner_settings, session_choice=settings)
         result: dict[str, UsageAccountView] = {}
         # Selection reads no error marks; skip the 24-hour activity fold behind them.
-        for tile in self._build_overview_accounts(
+        for tile in self.overview(
             context.owner_id,
             now=now,
             include_marks=False,
