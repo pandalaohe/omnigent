@@ -5557,7 +5557,10 @@ async def test_codex_native_approval_mode_tighten_stops_running_helpers_or_retur
     )
 
     monkeypatch.setattr(bridge, "bridge_dir_for_bridge_id", lambda _: bridge_dir)
-    monkeypatch.setattr(native_controls, "_CODEX_HELPER_STOP_TIMEOUT_S", 0.05)
+    # The drained case runs a real forwarder event. Its response already has an
+    # outer deadline, so only the unconfirmed-stop cases need to expire early.
+    if scenario != "drained":
+        monkeypatch.setattr(native_controls, "_CODEX_HELPER_STOP_TIMEOUT_S", 0.05)
     monkeypatch.setattr(native_controls, "_CODEX_HELPER_STOP_POLL_S", 0.01)
     monkeypatch.setattr(native_controls, "_CODEX_HELPER_PROCESS_GRACE_S", 0.01)
     selected = ""
