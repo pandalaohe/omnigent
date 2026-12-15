@@ -1,3 +1,5 @@
+import { withBasePath } from "./basePath";
+
 /** Query param for deep-linking to a transcript message. */
 export const MESSAGE_QUERY_PARAM = "message";
 /** Changes with each in-app request, so asking for the same message again scrolls again. */
@@ -14,6 +16,25 @@ export const MESSAGE_REQUEST_PARAM = "message_request";
  */
 export function buildMessageDeepLink(messageId: string, href?: string): string {
   const url = new URL(href ?? window.location.href);
+  url.searchParams.set(MESSAGE_QUERY_PARAM, messageId);
+  return url.toString();
+}
+
+/**
+ * Build a canonical deep link to a specific session transcript message even when
+ * triggered from a non-session surface (for example `/frame/task-board#tab=routes`).
+ */
+export function buildSessionMessageDeepLink(
+  sessionId: string,
+  messageId: string,
+  originOrOptions?: string | { origin?: string; rebasePath?: (path: string) => string },
+): string {
+  const opts =
+    typeof originOrOptions === "string" ? { origin: originOrOptions } : (originOrOptions ?? {});
+  const baseOrigin = opts.origin ?? new URL(window.location.href).origin;
+  const rawPath = `/c/${encodeURIComponent(sessionId)}`;
+  const rebased = opts.rebasePath ? opts.rebasePath(rawPath) : rawPath;
+  const url = new URL(withBasePath(rebased), baseOrigin);
   url.searchParams.set(MESSAGE_QUERY_PARAM, messageId);
   return url.toString();
 }

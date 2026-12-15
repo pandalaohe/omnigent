@@ -475,6 +475,7 @@ export interface ServerInfo {
   usage_board_enabled?: boolean;
   task_board_enabled?: boolean;
   task_board_native_attention_enabled?: boolean;
+  task_board_digest_contract?: number;
   attention_hub_enabled?: boolean;
   /** Latest sessionless automation failures can be listed for Inbox. */
   scheduled_task_inbox?: boolean;
@@ -983,6 +984,12 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       usage_board_enabled: data.usage_board_enabled === true,
       task_board_enabled: data.task_board_enabled === true,
       task_board_native_attention_enabled: data.task_board_native_attention_enabled === true,
+      task_board_digest_contract:
+        typeof data.task_board_digest_contract === "number" &&
+        Number.isInteger(data.task_board_digest_contract) &&
+        data.task_board_digest_contract >= 1
+          ? data.task_board_digest_contract
+          : 0,
       attention_hub_enabled: data.attention_hub_enabled === true,
       session_mute: data.session_mute === true,
       project_mute: data.project_mute === true,
@@ -1170,6 +1177,10 @@ export function taskBoardNativeAttentionAvailable(
   return (
     typeof info === "object" && info !== null && info.task_board_native_attention_enabled === true
   );
+}
+
+export function taskBoardDigestAvailable(info: ServerInfo | "loading" | undefined): boolean {
+  return typeof info === "object" && info !== null && (info.task_board_digest_contract ?? 0) >= 1;
 }
 
 export function attentionHubAvailable(info: ServerInfo | "loading" | undefined): boolean {

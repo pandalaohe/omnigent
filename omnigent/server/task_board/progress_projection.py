@@ -367,6 +367,22 @@ def _acceptance_in_done_window(
     return float(eff_decided)
 
 
+def _active_board_mark(
+    row: SqlTaskBoardItem,
+    summary: _OpenItemSummary,
+    active_marks: Mapping[tuple[str, str], tuple[str, float | None]],
+) -> str | None:
+    """Return active non-native board_mark unless superseded by source update."""
+    if row.source_id == NATIVE_SOURCE:
+        return None
+    mark = active_marks.get((row.source_id, row.uid))
+    if mark is None:
+        return None
+    if mark[1] is not None and summary.changed_at > mark[1] + 1e-6:
+        return None
+    return mark[0]
+
+
 def classify_progress_status(
     *,
     is_ask: bool,
@@ -405,14 +421,9 @@ def classify_progress_status(
     all_marked_shelved = bool(item_rows)
     any_closed_mark = False
     for row, summary in zip(item_rows, item_summaries, strict=True):
-        mark = (
-            active_marks.get((row.source_id, row.uid)) if row.source_id != NATIVE_SOURCE else None
-        )
-        mark_active = mark is not None and (
-            mark[1] is None or summary.changed_at <= mark[1] + 1e-6
-        )
-        marked_closed = mark_active and mark is not None and mark[0] == "closed"
-        marked_shelved = mark_active and mark is not None and mark[0] == "shelved"
+        active_mark = _active_board_mark(row, summary, active_marks)
+        marked_closed = active_mark == "closed"
+        marked_shelved = active_mark == "shelved"
         if not (marked_closed or row.closed_key is not None or row.progress in _TERMINAL_PROGRESS):
             all_marked_closed = False
         if marked_closed:
@@ -1797,7 +1808,7 @@ def read_project_digest(
         waiting_entries: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
         in_progress_entries: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
         done_entries: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
-        shelved_raw: list[tuple[float, str, str | None, str | None, str, str | None]] = []
+        shelved_raw: list[tuple[float, str, str | None, str | None, str, str | None, bool]] = []
         ask_cards_by_id: dict[str, dict[str, Any]] = {}
 
         in_progress_rank = {
@@ -1917,7 +1928,15 @@ def read_project_digest(
                 ser_id = ask_rows[0].group_id if ask_rows and ask_rows[0].group_id else None
                 ser_name = group_names.get(ser_id or "") if ser_id else None
                 shelved_raw.append(
-                    (sh_ts, ask.title, ser_id, ser_name, ask.ask_id, ask.origin_url)
+                    (
+                        sh_ts,
+                        ask.title,
+                        ser_id,
+                        ser_name,
+                        ask.ask_id,
+                        ask.origin_url,
+                        ask.shelved_at is not None,
+                    )
                 )
             elif classified.status == "done":
                 done_ts: float | None = None
@@ -2029,6 +2048,10 @@ def read_project_digest(
                 )
             elif classified.status == "shelved":
                 sh_ts = _extract_item_shelved_at(row) or summary.changed_at
+                marked_shelved = _active_board_mark(row, summary, marks) == "shelved"
+                can_restore = (row.source_id == NATIVE_SOURCE) or (
+                    marked_shelved and not summary.shelved
+                )
                 shelved_raw.append(
                     (
                         sh_ts,
@@ -2037,6 +2060,7 @@ def read_project_digest(
                         group_names.get(row.group_id) if row.group_id else None,
                         ref_key,
                         None,
+                        can_restore,
                     )
                 )
             elif classified.status == "done" and ref not in decided_offer_by_item:
@@ -2386,7 +2410,7 @@ def read_project_digest(
         tier_30d_titles: dict[str, list[str]] = {}
         older_30d_items: list[dict[str, Any]] = []
         older_30d_count = 0
-        for sh_ts, sh_title, ser_id, ser_name, ref_id, origin_url in shelved_raw:
+        for sh_ts, sh_title, ser_id, ser_name, ref_id, origin_url, can_restore in shelved_raw:
             age_seconds = max(0.0, as_of - sh_ts)
             age_days = round(age_seconds / DAY_SECONDS, 1)
             if age_seconds <= _WEEK_SECONDS:
@@ -2398,6 +2422,7 @@ def read_project_digest(
                         "age_days": age_days,
                         "series_name": ser_name or ser_id,
                         "origin_url": origin_url,
+                        "can_restore": can_restore,
                         "_sort_ts": sh_ts,
                     }
                 )

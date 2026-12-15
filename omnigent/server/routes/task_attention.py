@@ -1239,6 +1239,10 @@ def add_task_digest_routes(
             (existing_envelope or {}).get("settings", {}).get(TASK_BOARD_ORGANIZER_NAMESPACE, {})
         )
         try:
+            prior = parse_organizer_settings(existing_raw)
+        except ValidationError:
+            prior = parse_organizer_settings({})
+        try:
             merged = merge_and_validate_organizer_settings(existing_raw, patch)
             candidate = parse_organizer_settings(merged)
         except (ValueError, ValidationError) as exc:
@@ -1246,7 +1250,8 @@ def add_task_digest_routes(
 
         model_keys = {"mode", "agent_id", "connection", "model_row", "model"}
         if candidate.cadence != "off" and (
-            candidate.mode == "custom" or model_keys.intersection(patch)
+            bool(model_keys.intersection(patch))
+            or (prior.cadence == "off" and candidate.mode == "custom")
         ):
             await resolve_organizer_target(
                 candidate,

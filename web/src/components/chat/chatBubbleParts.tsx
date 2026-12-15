@@ -23,6 +23,7 @@ import {
   CornerDownRightIcon,
   FileTextIcon,
   Link2Icon,
+  ListPlusIcon,
   Loader2Icon,
   PencilIcon,
   RepeatIcon,
@@ -148,7 +149,10 @@ import { ImageAttachmentPlaceholder, InlineImage, SessionImage } from "@/compone
 import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
 import { EditSentMessageContext } from "@/components/chat/editSentMessage";
 import { lookupSentViewingSource } from "@/lib/activeViewingTarget";
-import { buildMessageDeepLink } from "@/lib/messageDeepLink";
+import { buildMessageDeepLink, MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+import { useRebasePath } from "@/lib/routing";
+import { getShareableAppLink } from "@/lib/shareLink";
+import { createAsk } from "@/pages/taskBoard/taskBoardDigestApi";
 import { copyText } from "@/lib/clipboard";
 import { copyMarkdown } from "@/lib/copyMarkdown";
 import { codexAsyncQuestionReplyText } from "@/lib/codexAsyncQuestionReply";
@@ -156,9 +160,9 @@ import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useFoldAssistantNarration } from "@/lib/foldNarrationPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { isFeatureEnabled, taskBoardDigestAvailable } from "@/lib/capabilities";
 import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
-import type { BackgroundTaskInfo, PendingInput, SessionStatus } from "@/lib/types";
+import type { BackgroundTaskInfo, PendingInput, Session, SessionStatus } from "@/lib/types";
 import {
   TRANSCRIPT_SCROLLBAR_DRAG_EVENT,
   type TranscriptScrollbarDragDetail,
@@ -1386,6 +1390,45 @@ function UserBubble({
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
     useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
+  const serverInfo = useServerInfo();
+  const digestAvailable = taskBoardDigestAvailable(serverInfo);
+  const queryClient = useContext(QueryClientContext);
+  const rebasePath = useRebasePath();
+  // `sessionId` already follows: explicit prop -> ConversationScopeContext -> active chat.
+  const captureLinkId = userMessageLinkId(bubble);
+  const [askCaptured, setAskCaptured] = useState(false);
+  const [capturingAsk, setCapturingAsk] = useState(false);
+  const handleCaptureAsk = useCallback(async () => {
+    if (!sessionId || !captureLinkId || capturingAsk) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setCapturingAsk(true);
+    try {
+      const cachedSession = queryClient?.getQueryData<Session>(["session", sessionId]);
+      const firstLine = trimmed.split(/\r?\n/, 1)[0].trim().slice(0, 120) || "Captured request";
+      const originUrl = getShareableAppLink(
+        `/c/${encodeURIComponent(sessionId)}`,
+        rebasePath,
+        new URLSearchParams({ [MESSAGE_QUERY_PARAM]: captureLinkId }),
+      );
+      await createAsk({
+        project: cachedSession?.projectId ?? "",
+        title: firstLine,
+        quote: trimmed.slice(0, 2000),
+        origin_session_id: sessionId,
+        origin_message_id: captureLinkId,
+        origin_url: originUrl,
+      });
+      setAskCaptured(true);
+      void queryClient?.invalidateQueries({ queryKey: ["taskBoard", "progress"] });
+      void queryClient?.invalidateQueries({ queryKey: ["taskBoard", "asks"] });
+      showToast(<span className="text-ui">Tracked on task board</span>, { duration: 2000 });
+    } catch {
+      showToast(<span className="text-ui">Could not track request</span>, { duration: 2000 });
+    } finally {
+      setCapturingAsk(false);
+    }
+  }, [captureLinkId, capturingAsk, queryClient, rebasePath, sessionId, text]);
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
@@ -1777,6 +1820,18 @@ function UserBubble({
               >
                 {isLinkCopied ? <CheckIcon size={14} /> : <Link2Icon size={14} />}
               </MessageAction>
+              {digestAvailable && !bubble.pending && sessionId && captureLinkId && text.trim() && (
+                <MessageAction
+                  tooltip={askCaptured ? "Tracked on task board" : "Track as task ask"}
+                  size="icon-xxs"
+                  className="max-md:size-8"
+                  data-testid="capture-task-ask"
+                  disabled={capturingAsk}
+                  onClick={() => void handleCaptureAsk()}
+                >
+                  {askCaptured ? <CheckIcon size={14} /> : <ListPlusIcon size={14} />}
+                </MessageAction>
+              )}
               {canEdit && (
                 <MessageAction
                   tooltip="Edit and resend"

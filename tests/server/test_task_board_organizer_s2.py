@@ -374,6 +374,9 @@ async def test_organizer_batch_output_strict_and_filtering_on_preview_and_commit
     local_owner = "local"
 
     with TestClient(app) as client:
+        lifespan_worker = getattr(app.state, "task_board_digest_worker", None)
+        if lifespan_worker is not None and client.portal is not None:
+            client.portal.call(lifespan_worker.shutdown)
         tb_store: TaskBoardStore = app.state.task_board_store
         ask_ok = tb_store.create_ask(local_owner, project_key="p-filt", title="Valid Ask")["ask"]
         item_ok = tb_store.native_create(
@@ -493,6 +496,9 @@ async def test_worker_sweep_once_disabled_rows_do_not_starve_and_live_claim_uses
     local_owner = "local"
 
     with TestClient(app) as client:
+        lifespan_worker = getattr(app.state, "task_board_digest_worker", None)
+        if lifespan_worker is not None and client.portal is not None:
+            client.portal.call(lifespan_worker.shutdown)
         tb_store: TaskBoardStore = app.state.task_board_store
         t0 = datetime(2026, 12, 15, 12, 0, 0, tzinfo=UTC)
 
@@ -582,3 +588,87 @@ async def test_worker_sweep_once_disabled_rows_do_not_starve_and_live_claim_uses
         sw_live = await worker.sweep_once(wait_for_dispatched=True)
         assert sw_live["dispatched"] == 1
         assert seen_now_args == [None]
+
+
+def test_organizer_settings_delay_only_patch_succeeds_when_saved_custom_agent_unavailable(
+    runtime_init: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        get_caps(),
+        "llm",
+        SimpleNamespace(model="openai/test-digest-model"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        get_caps(),
+        "policy_llm_connection_factory",
+        lambda: {"base_url": "https://llm.example.test/v1", "api_key": "test-key"},
+        raising=False,
+    )
+    app = _build_full_app(
+        tmp_path / "b2_delay_only",
+        server_config={"task_board": {"enabled": True}, "attention_hub": False},
+    )
+    with TestClient(app) as client:
+        custom_store: CustomAgentsStore = app.state.custom_agents_store
+        artifacts: LocalArtifactStore = app.state.artifact_store
+        local_owner = "local"
+
+        bundle_key = "bundles/ca_ephemeral.tar.gz"
+        artifacts.put(
+            bundle_key,
+            _make_agent_bundle(
+                harness="open-responses",
+                model="openai/test-ephemeral-model",
+                instructions="Keep short.",
+            ),
+        )
+        custom_store.create(
+            local_owner,
+            {
+                "id": "ca_ephemeral",
+                "name": "Ephemeral Agent",
+                "description": "API agent",
+                "harness": "open-responses",
+                "model": "openai/test-ephemeral-model",
+                "bundle_location": bundle_key,
+            },
+        )
+
+        saved = client.patch(
+            "/v1/me/tasks/organizer/settings",
+            json={"mode": "custom", "agent_id": "ca_ephemeral", "cadence": "2h"},
+        )
+        assert saved.status_code == 200
+
+        # Saved custom agent later disappears -> delay-only edit still succeeds.
+        custom_store.delete(local_owner, "ca_ephemeral")
+
+        delay_only = client.patch(
+            "/v1/me/tasks/organizer/settings",
+            json={"auto_accept_days": 7},
+        )
+        assert delay_only.status_code == 200
+        assert delay_only.json()["settings"]["auto_accept_days"] == 7
+        assert delay_only.json()["settings"]["agent_id"] == "ca_ephemeral"
+
+        # Switching model/agent still validates target availability.
+        change_agent = client.patch(
+            "/v1/me/tasks/organizer/settings",
+            json={"agent_id": "missing-agent"},
+        )
+        assert change_agent.status_code == 422
+
+        # Disabling cadence works, and re-enabling from off validates the saved custom agent.
+        turned_off = client.patch(
+            "/v1/me/tasks/organizer/settings",
+            json={"cadence": "off"},
+        )
+        assert turned_off.status_code == 200
+        re_enabled = client.patch(
+            "/v1/me/tasks/organizer/settings",
+            json={"cadence": "2h"},
+        )
+        assert re_enabled.status_code == 422

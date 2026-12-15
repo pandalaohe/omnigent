@@ -1320,3 +1320,98 @@ async def test_overview_stopped_recovery_rows_dedupe_by_session_and_include_bloc
     assert by_sid[sid_shared]["affected_count"] == 2
     assert by_sid[sid_blocked]["affected_count"] == 1
     assert set(by_sid[sid_blocked]["actions"]) >= {"resume", "close_session"}
+
+
+async def test_shelved_within_7d_can_restore_reflects_actual_shelving_signal(
+    db_uri: str,
+    progress_env: tuple[httpx.AsyncClient, TaskBoardStore, SessionLivenessStore, str],
+) -> None:
+    from omnigent.stores.task_board_attention_store import AttentionStore
+
+    client, store, _liveness_store, project_id = progress_env
+    now_dt = datetime.now(UTC)
+    now_ts = now_dt.timestamp()
+    attention = AttentionStore(db_uri, board=store)
+
+    # 1. Explicitly shelved Ask -> restorable.
+    explicit_ask = store.create_ask(
+        OWNER, project_key=project_id, title="Ask explicitly shelved", now=now_dt
+    )["ask"]
+    store.shelve_ask(OWNER, explicit_ask["ask_id"], shelved=True, now=now_dt)
+
+    # 2. Native shelved task -> restorable.
+    native_sh = store.native_create(
+        OWNER,
+        "user:alice",
+        {"title": "Native shelved task", "project": project_id, "shelved": True},
+    )
+
+    # 3. External feed tasks: one feed-shelved, one board-mark shelved.
+    _publish_snapshot(
+        store,
+        "feed-sh",
+        [
+            {
+                "@type": "Task",
+                "uid": "sh-feed-kw",
+                "updated": utc_text(now_ts - 60),
+                "title": "Feed keyword shelved",
+                "keywords": {"shelved": True},
+                "omnigent.ai:shelvedAt": utc_text(now_ts - 60),
+            },
+            {
+                "@type": "Task",
+                "uid": "sh-board-mark",
+                "updated": utc_text(now_ts - 60),
+                "title": "Board mark shelved",
+                "progress": "needs-action",
+            },
+            {
+                "@type": "Task",
+                "uid": "sh-ask-feed-kw",
+                "updated": utc_text(now_ts - 60),
+                "title": "Linked feed shelved child",
+                "keywords": {"shelved": True},
+                "omnigent.ai:shelvedAt": utc_text(now_ts - 60),
+            },
+        ],
+        snapshot_id="sh-1",
+        updated=now_dt,
+    )
+    store.assign_source_project(OWNER, "feed-sh", project_id)
+    attention.set(OWNER, OWNER, "feed-sh/sh-board-mark", board_mark="shelved")
+
+    # 4. Ask without shelved_at, linked only to feed-keyword shelved item -> not restorable.
+    ask_via_feed = store.create_ask(
+        OWNER, project_key=project_id, title="Ask shelved only via feed", now=now_dt
+    )["ask"]
+    store.update_ask_link(
+        OWNER,
+        ask_via_feed["ask_id"],
+        source_id="feed-sh",
+        uid="sh-ask-feed-kw",
+        action="confirm",
+        now=now_dt,
+    )
+
+    resp = await client.get(
+        "/v1/me/tasks/progress/project",
+        params={"project": project_id, "shelved_open": "true"},
+    )
+    assert resp.status_code == 200
+    rows_by_title = {r["title"]: r for r in resp.json()["shelved"]["within_7d"]}
+
+    assert rows_by_title["Ask explicitly shelved"]["ref_id"] == explicit_ask["ask_id"]
+    assert rows_by_title["Ask explicitly shelved"]["can_restore"] is True
+
+    assert rows_by_title["Native shelved task"]["ref_id"] == f"native/{native_sh['uid']}"
+    assert rows_by_title["Native shelved task"]["can_restore"] is True
+
+    assert rows_by_title["Board mark shelved"]["ref_id"] == "feed-sh/sh-board-mark"
+    assert rows_by_title["Board mark shelved"]["can_restore"] is True
+
+    assert rows_by_title["Feed keyword shelved"]["ref_id"] == "feed-sh/sh-feed-kw"
+    assert rows_by_title["Feed keyword shelved"]["can_restore"] is False
+
+    assert rows_by_title["Ask shelved only via feed"]["ref_id"] == ask_via_feed["ask_id"]
+    assert rows_by_title["Ask shelved only via feed"]["can_restore"] is False

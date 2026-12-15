@@ -3,6 +3,7 @@ import {
   MESSAGE_QUERY_PARAM,
   MESSAGE_REQUEST_PARAM,
   buildMessageDeepLink,
+  buildSessionMessageDeepLink,
   findMessageElement,
   messageDeepLinkParams,
 } from "./messageDeepLink";
@@ -27,6 +28,30 @@ describe("buildMessageDeepLink", () => {
   it("replaces an existing message param", () => {
     const link = buildMessageDeepLink("msg_new", "https://app.example/c/conv_1?message=msg_old");
     expect(new URL(link).searchParams.get(MESSAGE_QUERY_PARAM)).toBe("msg_new");
+  });
+});
+
+describe("buildSessionMessageDeepLink", () => {
+  it("always points at the target session path even when called from task board", () => {
+    window.history.replaceState({}, "", "/frame/task-board#tab=routes");
+    const link = buildSessionMessageDeepLink("conv 1", "msg_42", "https://app.example");
+    const url = new URL(link);
+    expect(url.origin).toBe("https://app.example");
+    expect(url.pathname).toBe("/c/conv%201");
+    expect(url.searchParams.get(MESSAGE_QUERY_PARAM)).toBe("msg_42");
+    expect(url.hash).toBe("");
+  });
+  it("rebased mount prefix is preserved when rebasePath is supplied", () => {
+    window.history.replaceState({}, "", "/mount/frame/task-board#tab=routes");
+    const link = buildSessionMessageDeepLink("conv 1", "msg_42", {
+      origin: "https://app.example",
+      rebasePath: (path) => `/mount${path}`,
+    });
+    const url = new URL(link);
+    expect(url.origin).toBe("https://app.example");
+    expect(url.pathname).toBe("/mount/c/conv%201");
+    expect(url.searchParams.get(MESSAGE_QUERY_PARAM)).toBe("msg_42");
+    expect(url.hash).toBe("");
   });
 });
 

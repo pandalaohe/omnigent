@@ -313,7 +313,12 @@ import { isAdminViewEnabled, setAdminViewEnabled } from "@/lib/adminView";
 import { UsageTelemetrySetting } from "./settings/UsageTelemetrySetting";
 import { archiveDateRangeBounds } from "@/lib/archiveDateRange";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { usageBoardAvailable, taskBoardAvailable, isFeatureEnabled } from "@/lib/capabilities";
+import {
+  usageBoardAvailable,
+  taskBoardAvailable,
+  taskBoardDigestAvailable,
+  isFeatureEnabled,
+} from "@/lib/capabilities";
 import { TaskBoardSettings, TaskBoardSourceSettings } from "@/pages/taskBoard/TaskBoardSettings";
 import { PersonalAttentionSettingsSection } from "@/pages/taskBoard/TaskAttentionSettings";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
@@ -2987,6 +2992,19 @@ function GeneralSection() {
               <TaskBoardSettings />
               <TaskBoardSourceSettings />
               <PersonalAttentionSettingsSection />
+              {taskBoardDigestAvailable(info) && (
+                <SettingRow
+                  label={taskBoardText("organizer.title")}
+                  hint={taskBoardText("organizer.settingsLink")}
+                >
+                  <Link
+                    to="/frame/task-board#tab=settings&section=organizer"
+                    className="inline-flex h-8 items-center rounded-md border border-border px-3 text-ui font-medium hover:bg-accent"
+                  >
+                    {taskBoardText("organizer.openSettings")}
+                  </Link>
+                </SettingRow>
+              )}
             </ExpandableSettings>
           </SettingsGroup>
         )}

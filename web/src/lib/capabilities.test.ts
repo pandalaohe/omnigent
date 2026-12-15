@@ -814,3 +814,29 @@ describe.each(["scheduled_task_worktrees", "scheduled_task_notifications"] as co
     });
   },
 );
+
+describe("taskBoardDigestAvailable", () => {
+  it("treats loading as unavailable", async () => {
+    const { taskBoardDigestAvailable } = await import("./capabilities");
+    expect(taskBoardDigestAvailable("loading")).toBe(false);
+  });
+
+  it.each([
+    [undefined, 0, false],
+    [0, 0, false],
+    ["1", 0, false],
+    [true, 0, false],
+    [1, 1, true],
+    [2, 2, true],
+  ] as const)(
+    "parses task_board_digest_contract=%s as version %s (available=%s)",
+    async (advertised, expectedVersion, expectedAvailable) => {
+      const { taskBoardDigestAvailable } = await import("./capabilities");
+      const parsed = await probe(
+        advertised === undefined ? {} : { task_board_digest_contract: advertised },
+      );
+      expect(parsed.task_board_digest_contract).toBe(expectedVersion);
+      expect(taskBoardDigestAvailable(parsed)).toBe(expectedAvailable);
+    },
+  );
+});
