@@ -514,6 +514,8 @@ class SystemStatusHub:
         if machine is not None:
             if machine.cpu_pct is not None:
                 point["machine_cpu_pct"] = machine.cpu_pct
+            if machine.cpu_pct_60s is not None:
+                point["machine_cpu_pct_60s"] = machine.cpu_pct_60s
             if machine.mem_available is not None:
                 point["mem_available"] = machine.mem_available
             if machine.mem_total is not None:
@@ -1344,8 +1346,15 @@ class SystemStatusHub:
         cpu_lines = self.effective_cpu_load_lines(workspace_id, host_id)
         cpu_10s = machine.get("cpu_pct_10s") if isinstance(machine, dict) else None
         cpu_60s = machine.get("cpu_pct_60s") if isinstance(machine, dict) else None
-        if cpu_10s is None and isinstance(machine, dict) and "cpu_pct" in machine:
-            cpu_10s = machine.get("cpu_pct")
+        if cpu_10s is None and isinstance(machine, dict):
+            legacy_cpu = machine.get("cpu_pct")
+            # The live sampler reports a pressure grade even while CPU windows
+            # warm up. In that case its required legacy scalar can be a zero sentinel.
+            missing_rolling_cpu = (
+                cpu_60s is None and machine.get("memory_pressure") is not None and legacy_cpu == 0
+            )
+            if not missing_rolling_cpu:
+                cpu_10s = legacy_cpu
         cpu_pct: dict[str, float | None] | None = (
             {"10s": cpu_10s, "60s": cpu_60s} if machine else None
         )
@@ -1757,6 +1766,7 @@ def _server_machine_view(
         )
         return {
             "cpu_pct": machine.cpu_pct,
+            "cpu_pct_60s": machine.cpu_pct_60s,
             "mem_available": mem_avail,
             "mem_total": mem_total,
             "mem_pct": mem_pct,
@@ -1799,6 +1809,7 @@ def _server_machine_view(
         grade = last_point.get("memory_pressure")
         return {
             "cpu_pct": last_point.get("machine_cpu_pct"),
+            "cpu_pct_60s": last_point.get("machine_cpu_pct_60s"),
             "mem_available": mem_avail,
             "mem_total": mem_total,
             "mem_pct": mem_pct,

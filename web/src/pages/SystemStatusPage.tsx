@@ -45,7 +45,9 @@ import {
   type SystemHostState,
   type SystemHostStatusEntry,
   type SystemLoadLinePair,
+  type SystemMemoryPressure,
   type SystemProcessRow,
+  type SystemResourceGpu,
   type SystemServerStatus,
   type SystemStatusSettings,
   type SystemStatusSettingsUpdate,
@@ -68,9 +70,6 @@ import { cn } from "@/lib/utils";
 function formatPct(value: number, digits = 1): string {
   return `${value.toFixed(digits)}%`;
 }
-
-// A process at this share of one core is at its single-thread ceiling (as the server's flag).
-const ONE_CORE_LIMIT_PCT = 90;
 
 function formatLoad(load1: number | null): string {
   return load1 === null ? "No reading" : load1.toFixed(1);
@@ -162,17 +161,20 @@ function Metric({
   value,
   detail,
   alert,
+  emptyReason = statusText("No reading", "暂无读数"),
 }: {
   label: string;
-  value: ReactNode;
+  value?: ReactNode;
   detail?: ReactNode;
   /** The alert line that governs this metric, when it has one. */
   alert?: ReactNode;
+  emptyReason?: string;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/40 p-2.5 wrap-anywhere">
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/40 p-2 wrap-anywhere">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="text-base font-semibold tabular-nums">{value}</dd>
+      <dd className="text-base font-semibold tabular-nums">{value ?? "—"}</dd>
+      {value == null && <dd className="text-xs text-muted-foreground">{emptyReason}</dd>}
       {detail !== undefined && (
         <dd className="text-xs break-words text-muted-foreground">{detail}</dd>
       )}
@@ -571,6 +573,323 @@ const PRESSURE_LABELS = {
   unknown: statusText("Unknown", "未知"),
 };
 
+type PresenceState = NonNullable<SystemStatusHost["presence"]>["state"];
+
+interface AgentSignal {
+  state: "ok" | "info" | "warn" | "alert" | "unknown";
+  label: string;
+  reason?: string;
+}
+
+const NOT_ENOUGH_DATA = statusText("Not enough data", "读数不足");
+const AGENT_SESSION_SIGNAL: Record<SystemHostLoadLevel, AgentSignal> = {
+  spare: {
+    state: "ok",
+    label: statusText("Can start agent sessions", "可开 Agent 会话"),
+    reason: statusText("Assign new tasks as usual", "可以照常派新任务"),
+  },
+  normal: {
+    state: "info",
+    label: statusText("Can start agent sessions", "可开 Agent 会话"),
+    reason: statusText("Assign fewer new tasks", "少派一些新任务"),
+  },
+  heavy_hold: {
+    state: "warn",
+    label: statusText("Can start agent sessions", "可开 Agent 会话"),
+    reason: statusText("Defer resource-intensive agent tasks", "耗资源的 Agent 任务先缓一缓"),
+  },
+  new_session_hold: {
+    state: "alert",
+    label: statusText("New agent sessions should wait", "新 Agent 会话先等"),
+    reason: statusText("Defer assigning new tasks", "先缓派新任务"),
+  },
+  unknown: {
+    state: "unknown",
+    label: statusText("No agent session status", "暂无 Agent 会话判档"),
+  },
+};
+const PRESENCE_LABELS = {
+  active: statusText("In use", "有人在用"),
+  away: statusText("Away", "不在"),
+  live_play: statusText("Full screen or gaming", "全屏或游戏"),
+  unknown: NOT_ENOUGH_DATA,
+};
+const CARD_CLASS = "grid min-w-0 content-start gap-3 rounded-lg border bg-card p-4";
+function CardResources({
+  memoryPct,
+  memoryUsed,
+  memoryTotal,
+  diskPct,
+  gpu,
+  swapUsed,
+  swapTotal,
+  swapoutPerS,
+  settings,
+  gpuEmptyReason,
+}: {
+  memoryPct: number | null;
+  memoryUsed?: number | null;
+  memoryTotal?: number | null;
+  diskPct: number | null;
+  gpu?: SystemResourceGpu | null;
+  swapUsed?: number | null;
+  swapTotal?: number | null;
+  swapoutPerS?: number | null;
+  settings?: SystemStatusSettings | null;
+  gpuEmptyReason?: string;
+}) {
+  return (
+    <dl
+      className="row-start-3 grid grid-cols-2 items-stretch gap-2 sm:grid-cols-4 [&>div]:min-h-[4.75rem]"
+      data-status-row="resources"
+    >
+      <Metric
+        label={statusText("Memory", "内存")}
+        value={memoryPct === null ? null : formatPct(memoryPct)}
+        detail={
+          memoryUsed != null && memoryTotal != null && memoryTotal > 0
+            ? `${statusBytes(memoryUsed)} / ${statusBytes(memoryTotal)}`
+            : undefined
+        }
+        alert={settings && <MetricAlert field="mem_pct" threshold={settings.mem_pct} />}
+      />
+      <Metric
+        label={statusText("Disk", "磁盘")}
+        value={diskPct === null ? null : formatPct(diskPct)}
+        alert={settings && <MetricAlert field="disk_pct" threshold={settings.disk_pct} />}
+      />
+      <Metric
+        label="GPU"
+        value={gpu ? formatPct(gpu.util_pct, 0) : null}
+        detail={
+          gpu
+            ? statusText("VRAM ", "显存 ") + formatVram(gpu.vram_used_mb, gpu.vram_total_mb)
+            : undefined
+        }
+        emptyReason={gpuEmptyReason ?? statusText("No GPU reading", "暂无 GPU 读数")}
+      />
+      <Metric
+        label={statusText("Swap space", "交换空间")}
+        value={
+          swapTotal === 0
+            ? statusText("None", "未启用")
+            : swapUsed == null
+              ? null
+              : statusBytes(swapUsed)
+        }
+        detail={
+          <>
+            {swapTotal != null && swapTotal > 0 && (
+              <ReadingPair name={statusText("Total", "总量")}>{statusBytes(swapTotal)}</ReadingPair>
+            )}
+            {swapoutPerS != null && (
+              <ReadingPair name={statusText("Swap out", "换出")}>
+                {statusBytes(Math.round(swapoutPerS))}
+                {statusText("/s", "/秒")}
+              </ReadingPair>
+            )}
+          </>
+        }
+      />
+    </dl>
+  );
+}
+
+function CardService({
+  point,
+  settings,
+}: {
+  point?: SystemServerStatus["last_point"];
+  settings?: SystemStatusSettings | null;
+}) {
+  return (
+    <div className="row-start-6 min-w-0 rounded-lg border p-3" data-status-row="service">
+      <h3 className="text-sm font-semibold">{statusText("Service", "服务")}</h3>
+      {point === undefined ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {statusText("Reported by the server", "仅服务端上报")}
+        </p>
+      ) : (
+        <>
+          {point === null && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              {statusText("Waiting for the first metrics tick.", "等待首次服务采样")}
+            </p>
+          )}
+          <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-xs text-muted-foreground">
+            <div>
+              <dt>{statusText("Process RSS", "进程常驻内存")}</dt>
+              <dd className="font-medium text-foreground">
+                {point ? statusBytes(point.rss) : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>{statusText("5xx failure rate", "5xx 错误率")}</dt>
+              <dd className="font-medium text-foreground">
+                {point === null
+                  ? "—"
+                  : point.req > 0
+                    ? formatPct((point.err / point.req) * 100)
+                    : statusText("No requests", "无请求")}
+              </dd>
+              {settings && (
+                <dd className="mt-1">
+                  <MetricAlert field="server_5xx_pct" threshold={settings.server_5xx_pct} />
+                </dd>
+              )}
+            </div>
+            <div>
+              <dt>{statusText("In-flight requests", "处理中请求")}</dt>
+              <dd className="font-medium text-foreground">{point?.in_flight ?? "—"}</dd>
+            </div>
+            <div>
+              <dt>{statusText("Open connections", "打开的连接")}</dt>
+              <dd className="font-medium text-foreground">{point?.websockets ?? "—"}</dd>
+            </div>
+          </dl>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function StatusCardGrid({
+  children,
+  three = false,
+}: {
+  children: ReactNode;
+  three?: boolean;
+}) {
+  return (
+    <div className="@container/status-cards">
+      <div
+        className={cn(
+          "grid gap-3",
+          three
+            ? "@min-[54rem]/status-cards:grid-cols-3 @min-[54rem]/status-cards:[&>section]:row-span-6 @min-[54rem]/status-cards:[&>section]:grid-rows-subgrid"
+            : "@min-[42rem]/status-cards:grid-cols-2 @min-[42rem]/status-cards:[&>section]:row-span-6 @min-[42rem]/status-cards:[&>section]:grid-rows-subgrid",
+        )}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function machineCpuShare(cpu: number, logicalCpus: number | null | undefined): string {
+  return logicalCpus && logicalCpus > 0 ? formatPct(cpu / logicalCpus) : "—";
+}
+
+function cpuReading(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100
+    ? value
+    : null;
+}
+
+function WorkCapacity({
+  signal,
+  cpu,
+  latestCpu,
+  sampledAtMs,
+  pressure,
+  presence,
+  userIdleS,
+  process,
+  children,
+}: {
+  signal: AgentSignal;
+  cpu: number | null;
+  latestCpu: number | null;
+  sampledAtMs: number;
+  pressure?: SystemMemoryPressure["grade"] | null;
+  presence?: PresenceState;
+  userIdleS?: number | null;
+  process?: { name: string; cpu: number; logicalCpus?: number | null } | null;
+  children?: ReactNode;
+}) {
+  const timestamp = Number.isFinite(sampledAtMs) ? new Date(sampledAtMs) : null;
+  return (
+    <details
+      className="group/cpu h-full min-w-0 rounded-lg border bg-muted/20"
+      data-testid="cpu-capacity"
+    >
+      <summary className="grid min-h-11 cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 px-3 py-2 [&::-webkit-details-marker]:hidden">
+        <span
+          className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"
+          data-testid="cpu-capacity-answer"
+        >
+          <StatusBadge state={signal.state}>{signal.label}</StatusBadge>
+          {signal.reason && (
+            <span className="min-w-0 text-xs text-muted-foreground wrap-anywhere">
+              {signal.reason}
+            </span>
+          )}
+        </span>
+        <span className="inline-flex items-center gap-1 py-1 text-xs font-medium text-primary">
+          {statusText("CPU details", "详情")}
+          <ChevronDownIcon className="size-3.5 group-open/cpu:rotate-180" aria-hidden="true" />
+        </span>
+        <span className="col-span-2 text-xs text-muted-foreground">
+          <ReadingPair name={statusText("Machine CPU · 1 minute", "整机 CPU · 1 分钟")}>
+            {cpu === null ? NOT_ENOUGH_DATA : formatPct(cpu)}
+          </ReadingPair>
+          {presence && (
+            <ReadingPair name={statusText("Foreground", "前台状态")}>
+              {PRESENCE_LABELS[presence]}
+            </ReadingPair>
+          )}
+          {process && process.logicalCpus && process.logicalCpus > 0 && (
+            <span data-testid="cpu-process-share">
+              <ReadingPair name={process.name}>
+                {machineCpuShare(process.cpu, process.logicalCpus)}
+              </ReadingPair>
+            </span>
+          )}
+        </span>
+      </summary>
+      <div className="border-t px-3 py-2">
+        <div className="min-w-0 space-y-1 py-1 text-xs text-muted-foreground">
+          {latestCpu !== null && (
+            <ReadingPair name={statusText("Machine CPU · latest sample", "整机 CPU · 最新采样")}>
+              {formatPct(latestCpu)}
+            </ReadingPair>
+          )}
+          {pressure && (
+            <ReadingPair name={statusText("Memory pressure", "内存压力")}>
+              {PRESSURE_LABELS[pressure]}
+            </ReadingPair>
+          )}
+          {userIdleS != null && (
+            <ReadingPair name={statusText("User idle", "用户空闲")}>
+              {formatAge(userIdleS)}
+            </ReadingPair>
+          )}
+          <ReadingPair name={statusText("Sampled at", "采样时间")}>
+            {timestamp ? (
+              <time dateTime={timestamp.toISOString()}>{timestamp.toLocaleString(uiLanguage)}</time>
+            ) : (
+              "—"
+            )}
+          </ReadingPair>
+        </div>
+        {children}
+        {process && (
+          <div
+            className="mt-2 border-t pt-1 text-xs text-muted-foreground"
+            data-testid="cpu-process-time"
+          >
+            <ReadingPair name={process.name}>{formatPct(process.cpu)}</ReadingPair>
+            {statusText(
+              "CPU time: 100% equals one fully busy logical processor.",
+              "这里按单个逻辑处理器计算，100% 相当于用满一个。",
+            )}
+          </div>
+        )}
+      </div>
+    </details>
+  );
+}
+
 function filterActiveStatusEntries(
   entries: SystemHostStatusEntry[] | undefined,
   nowMs: number,
@@ -581,7 +900,7 @@ function filterActiveStatusEntries(
   });
 }
 
-function ServerCard({
+export function ServerCard({
   server,
   threshold,
   settings,
@@ -598,20 +917,27 @@ function ServerCard({
   const machine = server.machine ?? null;
   const entries = history.data ?? [];
   const cpuCount = server.cpu_count && server.cpu_count > 0 ? server.cpu_count : null;
-  const coreLabel =
-    cpuCount === null
-      ? undefined
-      : statusText(`${cpuCount} ${cpuCount === 1 ? "core" : "cores"}`, `${cpuCount} 核`);
-  const chartThreshold = cpuCount === null ? null : threshold;
-  const cpuScale = cpuCount ?? 1;
-  const points = entries.map((entry) => {
-    if ("machine_cpu_pct" in entry && typeof entry.machine_cpu_pct === "number") {
-      return entry.machine_cpu_pct;
-    }
-    return "cpu" in entry ? entry.cpu / cpuScale : entry.cpu_avg;
+  const machineHistory = entries.flatMap((entry) => {
+    const cpu =
+      "cpu" in entry ? cpuReading(entry.machine_cpu_pct_60s ?? entry.machine_cpu_pct) : null;
+    return cpu === null ? [] : [{ t: entry.t, cpu }];
   });
-  const firstEntry = entries[0];
-  const failureRate = point !== null && point.req > 0 ? (point.err / point.req) * 100 : null;
+  const hasMachineHistory = machineHistory.length > 0;
+  const cpuHistory = hasMachineHistory
+    ? machineHistory
+    : entries.flatMap((entry) =>
+        "cpu" in entry && Number.isFinite(entry.cpu) && entry.cpu >= 0
+          ? [{ t: entry.t, cpu: entry.cpu }]
+          : [],
+      );
+  const firstEntry = cpuHistory[0];
+  const chartThreshold = hasMachineHistory && cpuCount !== null ? threshold : null;
+  const chartLabel = hasMachineHistory
+    ? statusText("Server CPU, last 24 hours", "服务端整机 CPU · 最近 24 小时")
+    : statusText(
+        "Server process CPU per logical processor, last 24 hours",
+        "服务进程 CPU · 按单个逻辑处理器 · 最近 24 小时",
+      );
   const machineSampledAtMs =
     machine?.sampled_at !== null && machine?.sampled_at !== undefined
       ? Date.parse(machine.sampled_at)
@@ -623,7 +949,8 @@ function ServerCard({
       : Number.NaN;
   const stale = Number.isFinite(sampledAtMs) && isStale(sampledAtMs, SERVER_STALE_AFTER_S, nowMs);
   const activeStatusEntries = filterActiveStatusEntries(server.status_entries, nowMs);
-  const machineCpuPct = machine?.cpu_pct ?? null;
+  const cpuFresh = Number.isFinite(sampledAtMs) && !stale;
+  const cpu = cpuFresh ? cpuReading(machine?.cpu_pct_60s) : null;
   const memAvail = machine?.mem_available ?? null;
   const memTotal = machine?.mem_total ?? null;
   const swapUsed = machine?.swap_used ?? null;
@@ -633,26 +960,13 @@ function ServerCard({
   const load1 = machine?.load1 ?? point?.load1 ?? null;
   const loadPerCore =
     machine?.load_per_core ?? (load1 !== null && cpuCount !== null ? load1 / cpuCount : null);
-  const processCpuDetail =
-    point === null ? undefined : (
-      <>
-        {cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT && (
-          <StatusBadge state="warn">
-            {statusText("Near one core's limit", "接近单核上限")}
-          </StatusBadge>
-        )}
-        {cpuCount === null && machineCpuPct === null ? (
-          statusText("of one core", "按单核计算")
-        ) : (
-          <ReadingPair name={statusText("Process", "进程占用")}>
-            {(point.cpu / 100).toFixed(1)}
-            {cpuCount === null
-              ? statusText(" cores", " 核")
-              : " / " + cpuCount + statusText(" cores", " 核")}
-          </ReadingPair>
-        )}
-      </>
-    );
+  const memUsed =
+    memAvail !== null && memTotal !== null && memTotal > 0 ? memTotal - memAvail : null;
+  const memPct = memUsed !== null && memTotal ? (memUsed / memTotal) * 100 : null;
+  const process =
+    point !== null && !isStale(point.t * 1000, SERVER_STALE_AFTER_S, nowMs)
+      ? { name: statusText("Server process", "服务进程"), cpu: point.cpu, logicalCpus: cpuCount }
+      : null;
   const pressureDetail =
     pressure &&
     typeof pressure.psi_some_avg60 === "number" &&
@@ -670,191 +984,84 @@ function ServerCard({
       </>
     ) : undefined;
   return (
-    <section className="rounded-lg border bg-card p-4" data-testid="system-status-server-card">
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 className="text-ui font-semibold">Server</h2>
+    <section className={CARD_CLASS} data-testid="system-status-server-card">
+      <div
+        className="row-start-1 flex flex-wrap content-start items-center gap-2"
+        data-status-row="header"
+      >
+        <h2 className="text-ui font-semibold">{statusText("Server", "服务端")}</h2>
         <StatePill state="online" />
         {Number.isFinite(sampledAtMs) && (
           <Freshness sampledAtMs={sampledAtMs} staleAfterS={SERVER_STALE_AFTER_S} nowMs={nowMs} />
         )}
       </div>
-      {point === null && machine === null ? (
-        <p className="text-sm text-muted-foreground">Waiting for the first metrics tick.</p>
-      ) : (
-        <>
-          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            {(machineCpuPct !== null || point !== null) && (
-              <Metric
-                label={
-                  machineCpuPct !== null
-                    ? statusText("Machine CPU", "整机 CPU")
-                    : statusText("Process CPU", "进程 CPU")
-                }
-                value={
-                  machineCpuPct !== null
-                    ? formatPct(machineCpuPct)
-                    : formatPct((point?.cpu ?? 0) / cpuScale)
-                }
-                detail={processCpuDetail}
-                alert={
-                  settings !== null ? (
-                    <MetricAlert
-                      field="cpu_pct"
-                      threshold={settings.cpu_pct}
-                      sustainMinutes={settings.cpu_sustain_min}
-                    />
-                  ) : undefined
-                }
-              />
-            )}
-            {(memAvail !== null && memTotal !== null && memTotal > 0) || point !== null ? (
-              <Metric
-                label={
-                  memAvail !== null && memTotal !== null && memTotal > 0
-                    ? statusText("Free memory", "可用内存")
-                    : statusText("Process RSS", "进程常驻内存")
-                }
-                value={
-                  memAvail !== null && memTotal !== null && memTotal > 0
-                    ? statusBytes(memAvail)
-                    : statusBytes(point?.rss ?? 0)
-                }
-                detail={
-                  memAvail !== null && memTotal !== null && memTotal > 0 ? (
-                    <>
-                      <ReadingPair name={statusText("Total", "总量")}>
-                        {statusBytes(memTotal)}
-                      </ReadingPair>
-                      {point !== null && (
-                        <ReadingPair name={statusText("Process RSS", "进程常驻")}>
-                          {statusBytes(point.rss)}
-                        </ReadingPair>
-                      )}
-                    </>
-                  ) : undefined
-                }
-                alert={
-                  settings !== null ? (
-                    <MetricAlert field="mem_pct" threshold={settings.mem_pct} />
-                  ) : undefined
-                }
-              />
-            ) : null}
-            {machine !== null && (swapTotal !== null || swapUsed !== null) && (
-              <Metric
-                label={statusText("Swap used", "已用交换空间")}
-                value={
-                  swapTotal === 0
-                    ? statusText("None", "无")
-                    : swapUsed === null
-                      ? "—"
-                      : statusBytes(swapUsed)
-                }
-                detail={
-                  <>
-                    {swapTotal !== null && swapTotal > 0 && (
-                      <ReadingPair name={statusText("Total", "总量")}>
-                        {statusBytes(swapTotal)}
-                      </ReadingPair>
-                    )}
-                    {swapoutPerS !== null && (
-                      <ReadingPair name={statusText("Swap out", "换出")}>
-                        {statusBytes(Math.round(swapoutPerS))}
-                        {statusText("/s", "/秒")}
-                      </ReadingPair>
-                    )}
-                  </>
-                }
-              />
-            )}
-            {pressure !== null && (
-              <Metric
-                label="Memory pressure"
-                value={
-                  <StatusBadge
-                    state={
-                      pressure.grade === "none"
-                        ? "ok"
-                        : pressure.grade === "critical"
-                          ? "alert"
-                          : pressure.grade
-                    }
-                  >
-                    {PRESSURE_LABELS[pressure.grade]}
-                  </StatusBadge>
-                }
-                detail={pressureDetail}
-              />
-            )}
-            {point !== null && (
-              <Metric
-                label="Disk"
-                value={formatPct(point.disk_pct)}
-                alert={
-                  settings !== null ? (
-                    <MetricAlert field="disk_pct" threshold={settings.disk_pct} />
-                  ) : undefined
-                }
-              />
-            )}
-            {point !== null && (
-              <Metric
-                label="5xx failure rate"
-                value={failureRate === null ? "No requests" : formatPct(failureRate)}
-                alert={
-                  settings !== null ? (
-                    <MetricAlert field="server_5xx_pct" threshold={settings.server_5xx_pct} />
-                  ) : undefined
-                }
-              />
-            )}
-            <Metric
-              label="Load"
-              value={
-                machine !== null && loadPerCore !== null && load1 !== null
-                  ? loadPerCore.toFixed(2) + statusText(" / core", " / 核")
-                  : formatLoad(load1)
-              }
-              detail={
-                machine !== null && loadPerCore !== null && load1 !== null ? (
-                  <ReadingPair name={statusText("Total load", "总负载")}>
-                    {load1.toFixed(1)}
-                  </ReadingPair>
-                ) : load1 !== null ? (
-                  coreLabel
-                ) : undefined
-              }
-            />
-            {point !== null && (
-              <Metric
-                label="In-flight requests"
-                value={String(point.in_flight)}
-                detail={
-                  <ReadingPair name={statusText("Open connections", "打开的连接")}>
-                    {point.websockets}
-                  </ReadingPair>
-                }
-              />
-            )}
-          </dl>
-          {points.length > 0 && firstEntry !== undefined && (
+      <div className="row-start-2" data-status-row="cpu">
+        <WorkCapacity
+          signal={AGENT_SESSION_SIGNAL.unknown}
+          cpu={cpu}
+          latestCpu={cpuFresh ? cpuReading(machine?.cpu_pct) : null}
+          sampledAtMs={sampledAtMs}
+          pressure={(cpuFresh ? pressure?.grade : null) ?? "unknown"}
+          process={process}
+        >
+          {firstEntry !== undefined && (
             <>
+              {!hasMachineHistory && (
+                <p className="mt-2 text-xs text-muted-foreground">{chartLabel}</p>
+              )}
               <Sparkline
-                points={points}
+                points={cpuHistory.map(({ cpu: pointCpu }) => pointCpu)}
                 threshold={chartThreshold}
                 thresholdLabel={
                   chartThreshold === null ? undefined : `${formatThreshold(chartThreshold)}%`
                 }
-                label={`Server CPU (% of ${cpuCount === null ? "one core" : "machine"}), last 24 hours`}
+                label={chartLabel}
                 className="mt-3"
                 latest={stale ? "stale" : "live"}
               />
               <SparklineAxis firstT={firstEntry.t} nowMs={nowMs} />
             </>
           )}
-        </>
-      )}
+          {cpuFresh && load1 !== null && (
+            <div className="mt-2 text-xs text-muted-foreground">
+              {loadPerCore !== null && (
+                <ReadingPair name={statusText("Load per logical CPU", "每逻辑处理器负载")}>
+                  {loadPerCore.toFixed(2)}
+                  {statusText(" / core", " / 核")}
+                </ReadingPair>
+              )}
+              <ReadingPair name={statusText("Total load", "总负载")}>
+                {formatLoad(load1)}
+              </ReadingPair>
+            </div>
+          )}
+          {cpuFresh && pressureDetail && (
+            <div className="mt-2 text-xs text-muted-foreground">{pressureDetail}</div>
+          )}
+          {settings !== null && (
+            <div className="mt-2">
+              <MetricAlert
+                field="cpu_pct"
+                threshold={settings.cpu_pct}
+                sustainMinutes={settings.cpu_sustain_min}
+              />
+            </div>
+          )}
+        </WorkCapacity>
+      </div>
+      <CardResources
+        memoryPct={memPct}
+        memoryUsed={memUsed}
+        memoryTotal={memTotal}
+        diskPct={point?.disk_pct ?? null}
+        swapUsed={swapUsed}
+        swapTotal={swapTotal}
+        swapoutPerS={swapoutPerS}
+        settings={settings}
+        gpuEmptyReason={statusText("Sampling not connected", "未接入采样")}
+      />
       <StatusEntries entries={activeStatusEntries} nowMs={nowMs} testIdPrefix="server-status" />
+      <CardService point={point} settings={settings} />
     </section>
   );
 }
@@ -905,11 +1112,15 @@ function ProcessRows({
   nodes,
   sessionTitles,
   nowS,
+  logicalCpus,
+  cpuLabel,
   depth = 0,
 }: {
   nodes: ProcessNode[];
   sessionTitles: Map<string, string>;
   nowS: number;
+  logicalCpus?: number | null;
+  cpuLabel: string;
   depth?: number;
 }) {
   return (
@@ -943,8 +1154,8 @@ function ProcessRows({
               )}
             </td>
             <td className="py-1 pr-3 text-right whitespace-nowrap tabular-nums">
-              <span className="block text-muted-foreground @[28rem]:hidden">CPU</span>
-              {formatPct(node.cpu)}
+              <span className="block text-muted-foreground @[28rem]:hidden">{cpuLabel}</span>
+              {logicalCpus ? machineCpuShare(node.cpu, logicalCpus) : formatPct(node.cpu)}
             </td>
             <td className="py-1 pr-3 text-right whitespace-nowrap tabular-nums">
               <span className="block text-muted-foreground @[28rem]:hidden">
@@ -964,6 +1175,8 @@ function ProcessRows({
               nodes={node.children}
               sessionTitles={sessionTitles}
               nowS={nowS}
+              logicalCpus={logicalCpus}
+              cpuLabel={cpuLabel}
               depth={depth + 1}
             />
           )}
@@ -978,12 +1191,18 @@ const ProcessTree = memo(function ProcessTree({
   processes,
   sessionTitles,
   nowS,
+  logicalCpus,
 }: {
   processes: SystemProcessRow[];
   sessionTitles: Map<string, string>;
   nowS: number;
+  logicalCpus?: number | null;
 }) {
   const roots = buildProcessTree(processes);
+  const cores = logicalCpus && logicalCpus > 0 ? logicalCpus : undefined;
+  const cpuLabel = cores
+    ? statusText("Machine CPU", "整机 CPU")
+    : statusText("CPU per logical processor", "按单个逻辑处理器");
   return (
     <div className="@container max-h-80 overflow-auto" data-testid="process-tree-scroll">
       <table
@@ -1006,7 +1225,7 @@ const ProcessTree = memo(function ProcessTree({
               Session
             </th>
             <th className="sticky top-0 z-10 bg-card-solid py-1 pr-3 text-right font-medium">
-              CPU
+              {cpuLabel}
             </th>
             <th className="sticky top-0 z-10 bg-card-solid py-1 pr-3 text-right font-medium">
               Memory
@@ -1015,7 +1234,13 @@ const ProcessTree = memo(function ProcessTree({
           </tr>
         </thead>
         <tbody>
-          <ProcessRows nodes={roots} sessionTitles={sessionTitles} nowS={nowS} />
+          <ProcessRows
+            nodes={roots}
+            sessionTitles={sessionTitles}
+            nowS={nowS}
+            logicalCpus={cores}
+            cpuLabel={cpuLabel}
+          />
         </tbody>
       </table>
     </div>
@@ -1506,9 +1731,11 @@ function HostLoad({
   const basis: SystemHostLoadBasis = host.level_basis === "cpu" ? "cpu" : "load";
   const isCpu = basis === "cpu";
   const tone = host.state === "needs_update" ? "warn" : LOAD_LEVEL_STATES[level];
-  const perCore = host.load_per_core ?? null;
-  const loadEquiv = host.load_equiv ?? null;
-  const cpu60s = host.cpu_pct?.["60s"] ?? host.last_snapshot?.machine.cpu_pct_60s ?? null;
+  const perCore = fresh ? (host.load_per_core ?? null) : null;
+  const loadEquiv = fresh ? (host.load_equiv ?? null) : null;
+  const cpu60s = fresh
+    ? cpuReading(host.cpu_pct?.["60s"] ?? host.last_snapshot?.machine.cpu_pct_60s)
+    : null;
   const cores = host.cpu_count ?? null;
   const lines = isCpu ? host.cpu_lines : host.lines;
   const hasOwnLines = isCpu ? host.cpu_lines_source === "host" : host.lines_source === "host";
@@ -1521,13 +1748,22 @@ function HostLoad({
       : Number.NaN;
   const showSince =
     Number.isFinite(levelSinceMs) && host.state !== "needs_update" && !readingExpired;
-  const busiest = fresh ? (host.busiest_process ?? null) : null;
   return (
     <div
       className="mt-3 rounded-lg border p-2.5 wrap-anywhere"
       data-testid={`host-load-${host.host_id}`}
     >
-      <div className="text-xs text-muted-foreground">Load</div>
+      <div className="text-xs text-muted-foreground">
+        {statusText("Scheduler reading", "调度读数")}
+      </div>
+      {!isCpu && (
+        <p className="text-xs text-muted-foreground">
+          {statusText(
+            "Load per logical processor is the average number of tasks running or waiting for CPU, divided by the number of logical processors. The scheduler changes level after three consecutive minute readings.",
+            "每核负载是平均有多少个任务在用或排队等 CPU，除以逻辑处理器数。调度等级由连续三分钟的读数决定。",
+          )}
+        </p>
+      )}
       <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-ui">
         {isCpu ? (
           <>
@@ -1567,6 +1803,8 @@ function HostLoad({
             )}
           </>
         )}
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-2">
         <span
           className="min-w-0"
           data-testid="host-load-level"
@@ -1585,32 +1823,17 @@ function HostLoad({
           </span>
         )}
       </div>
-      {busiest !== null && (
-        <p
-          className={cn(
-            "mt-0.5 text-xs tabular-nums",
-            busiest.saturated ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground",
-          )}
-          data-testid="host-load-busiest"
-          data-saturated={busiest.saturated ? "true" : "false"}
-          title="CPU of the busiest Omnigent process, where 100% is one full core. A whole-machine average hides one process at its core's limit."
-        >
-          <span className="mr-1">
-            {statusText("Busiest process", "最忙进程")} {busiest.name}
-          </span>{" "}
-          <span className="mr-1">
-            {formatPct(busiest.cpu_pct, 0)}
-            {statusText(" of one core", " / 单核")}
-          </span>
-          {busiest.saturated && (
-            <StatusBadge state="warn">
-              {statusText("Near one core's limit", "接近单核上限")}
-            </StatusBadge>
-          )}
-        </p>
-      )}
       {lines !== undefined && (
         <>
+          <p className="mt-1 text-xs text-muted-foreground" data-testid="host-heavy-line">
+            {statusText("Interim heavy-work line", "现行暂用重活线")} ·{" "}
+            {isCpu
+              ? formatThreshold(lines.heavy) + "%"
+              : lines.heavy.toLocaleString(uiLanguage, {
+                  minimumFractionDigits: 1,
+                  maximumFractionDigits: 3,
+                }) + statusText(" load / core", " 负载 / 核")}
+          </p>
           <LoadRuler
             host={host}
             lines={lines}
@@ -1674,30 +1897,31 @@ export function HostCard({
   const sampledAtMs = snapshot === null ? Number.NaN : Date.parse(snapshot.sampled_at);
   const hasSample = snapshot !== null && Number.isFinite(sampledAtMs);
   const staleAfterS = snapshot === null ? 0 : 3 * snapshot.interval_s;
-  const stale = hasSample && isStale(sampledAtMs, staleAfterS, nowMs);
   // Uptime labels change once a minute, so the memoized tree needs no second tick.
   const uptimeNowS = Math.floor(nowMs / 60_000) * 60;
   // Offline hosts say "Last seen …", so they carry no freshness label.
   const showFreshness = hasSample && host.state === "online";
-  const isCpuBasis = host.level_basis === "cpu";
-  const hasWindowedCpu =
-    (host.cpu_pct !== undefined && host.cpu_pct !== null) ||
-    machine?.cpu_pct_10s !== undefined ||
-    machine?.cpu_pct_60s !== undefined;
-  const rawCpu10s = host.cpu_pct?.["10s"] ?? machine?.cpu_pct_10s ?? null;
-  const cpu60s = machine === null ? null : (host.cpu_pct?.["60s"] ?? machine.cpu_pct_60s ?? null);
-  const cpu10s: number | null =
-    machine === null
-      ? null
-      : rawCpu10s !== null
-        ? rawCpu10s
-        : isCpuBasis || hasWindowedCpu
-          ? null
-          : machine.cpu_pct;
+  const loadFresh =
+    host.state === "online" &&
+    hasSample &&
+    !isStale(sampledAtMs, Math.min(staleAfterS, SERVER_STALE_AFTER_S), nowMs);
+  const cpu = loadFresh ? cpuReading(host.cpu_pct?.["60s"] ?? machine?.cpu_pct_60s) : null;
+  const level = loadFresh ? (host.level ?? "unknown") : "unknown";
+  const oldSnapshotCpu =
+    host.cpu_pct == null && machine?.cpu_pct_10s === undefined && machine?.cpu_pct_60s === undefined
+      ? machine?.cpu_pct
+      : undefined;
+  const latestCpu = loadFresh
+    ? cpuReading(host.cpu_pct?.["10s"] ?? machine?.cpu_pct_10s ?? oldSnapshotCpu)
+    : null;
+  const pressure = (loadFresh ? host.memory_pressure : null) ?? "unknown";
+  const presenceAt = host.presence?.reading_at ? Date.parse(host.presence.reading_at) : sampledAtMs;
+  const presence =
+    loadFresh && !isStale(presenceAt, SERVER_STALE_AFTER_S, nowMs)
+      ? (host.presence?.state ?? "unknown")
+      : "unknown";
   const memPct =
-    machine === null || machine.mem_total <= 0
-      ? null
-      : (host.mem_pct ?? (machine.mem_used / machine.mem_total) * 100);
+    machine !== null && machine.mem_total > 0 ? (machine.mem_used / machine.mem_total) * 100 : null;
   // Explicit null from host_load() clears stale GPU / idle readings even while
   // last_snapshot still holds the older machine payload.
   const gpu = host.gpu !== undefined ? host.gpu : (machine?.gpu ?? null);
@@ -1705,131 +1929,127 @@ export function HostCard({
     host.user_idle_s !== undefined ? host.user_idle_s : (machine?.user_idle_s ?? null);
   // Drop hook entries as soon as the 1 s clock passes expires_at, even between polls.
   const activeStatusEntries = filterActiveStatusEntries(host.status_entries, nowMs);
-  const loadFresh = host.state === "online" && !stale;
   return (
-    <section
-      className="min-w-0 rounded-lg border bg-card p-4"
-      data-testid={`host-card-${host.host_id}`}
-    >
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 className="min-w-0 text-ui font-semibold wrap-anywhere">{name}</h2>
-        <StatePill state={host.state} />
-        {showFreshness && (
-          <Freshness sampledAtMs={sampledAtMs} staleAfterS={staleAfterS} nowMs={nowMs} />
-        )}
-        {controlHost && (
-          <div
-            className={cn(
-              "flex items-center gap-2 [&>button]:ml-0 max-md:[&>button]:min-h-10",
-              isMobileViewport ? "w-full" : "ml-auto",
-            )}
-          >
-            <HostTerminalLink host={controlHost} />
-            <HostRestartControl host={controlHost} sessionTitles={sessionTitles} />
-          </div>
-        )}
-      </div>
-      {host.state === "offline" && (
-        <p className="mb-3 text-sm text-muted-foreground">
-          {host.since === null
-            ? "Never connected."
-            : statusText(
-                `Last seen ${relativeTime(host.since * 1000)} ago.`,
-                `上次在线 ${statusDuration(nowMs / 1000 - host.since)}前`,
-              )}
-        </p>
-      )}
-      {host.state === "needs_update" && machine === null && (
-        <p className="mb-3 text-sm text-muted-foreground">Update host to see resources.</p>
-      )}
-      {machine !== null && (
-        <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3">
-          <Metric
-            label="CPU"
-            value={cpu10s !== null ? formatPct(cpu10s) : "—"}
-            detail={
-              cpu60s !== null
-                ? statusText("60s avg ", "1 分钟平均 ") + formatPct(cpu60s)
-                : undefined
-            }
-          />
-          <Metric
-            label="Memory"
-            value={memPct !== null ? formatPct(memPct) : "—"}
-            detail={
-              machine.mem_total > 0
-                ? `${statusBytes(machine.mem_used)} / ${statusBytes(machine.mem_total)}`
-                : undefined
-            }
-          />
-          <Metric
-            label="Disk"
-            value={
-              machine.disk_total > 0
-                ? formatPct((machine.disk_used / machine.disk_total) * 100)
-                : "—"
-            }
-          />
-          {gpu !== null && (
-            <Metric
-              label="GPU"
-              value={formatPct(gpu.util_pct, 0)}
-              detail={
-                statusText("VRAM ", "显存 ") + formatVram(gpu.vram_used_mb, gpu.vram_total_mb)
-              }
-            />
+    <section className={CARD_CLASS} data-testid={`host-card-${host.host_id}`}>
+      <div className="row-start-1" data-status-row="header">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="min-w-0 text-ui font-semibold wrap-anywhere">{name}</h2>
+          <StatePill state={host.state} />
+          {showFreshness && (
+            <Freshness sampledAtMs={sampledAtMs} staleAfterS={staleAfterS} nowMs={nowMs} />
           )}
-          {userIdleS !== null && <Metric label="User idle" value={formatAge(userIdleS)} />}
-        </dl>
-      )}
-      {/* Lines stay editable while a host is offline or has not sent resources yet. */}
-      {(machine !== null || host.lines !== undefined || host.cpu_lines !== undefined) && (
-        <HostLoad host={host} isAdmin={isAdmin} nowMs={nowMs} fresh={loadFresh} />
-      )}
-      <StatusEntries entries={activeStatusEntries} nowMs={nowMs} />
-      {machine !== null && points.length > 0 && firstEntry !== undefined && (
-        <>
-          <Sparkline
-            points={points}
-            threshold={threshold}
-            thresholdLabel={thresholdLabel}
-            label={`${name} CPU, last 24 hours`}
-            className="mt-3"
-            latest={hasSample ? (stale ? "stale" : "live") : undefined}
-          />
-          <SparklineAxis firstT={firstEntry.t} nowMs={nowMs} />
-        </>
-      )}
-      {snapshot !== null && snapshot.processes.length > 0 && (
-        <div className="mt-3 border-t pt-2">
-          <button
-            type="button"
-            className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-            aria-expanded={processesOpen}
-            onClick={() => setProcessesOpen((open) => !open)}
-          >
-            {processesOpen ? (
-              <ChevronDownIcon className="size-3.5" />
-            ) : (
-              <ChevronRightIcon className="size-3.5" />
-            )}
-            {processesOpen ? "Hide processes" : "View processes"}
-          </button>
-          {processesOpen && (
-            <div className="mt-2">
-              <p className="mb-1 text-sm text-muted-foreground">
-                omnigent processes · parent rows include their children · sorted by CPU
-              </p>
-              <ProcessTree
-                processes={snapshot.processes}
-                sessionTitles={sessionTitles}
-                nowS={uptimeNowS}
-              />
+          {controlHost && (
+            <div
+              className={cn(
+                "flex items-center gap-2 [&>button]:ml-0 max-md:[&>button]:min-h-10",
+                isMobileViewport ? "w-full" : "ml-auto",
+              )}
+            >
+              <HostTerminalLink host={controlHost} />
+              <HostRestartControl host={controlHost} sessionTitles={sessionTitles} />
             </div>
           )}
         </div>
-      )}
-      {ownedHost !== undefined && <CliRetentionFold host={ownedHost} />}
+        {host.state === "offline" && (
+          <p className="mb-3 text-sm text-muted-foreground">
+            {host.since === null
+              ? "Never connected."
+              : statusText(
+                  `Last seen ${relativeTime(host.since * 1000)} ago.`,
+                  `上次在线 ${statusDuration(nowMs / 1000 - host.since)}前`,
+                )}
+          </p>
+        )}
+        {host.state === "needs_update" && machine === null && (
+          <p className="mb-3 text-sm text-muted-foreground">Update host to see resources.</p>
+        )}
+      </div>
+      <div className="row-start-2" data-status-row="cpu">
+        <WorkCapacity
+          signal={AGENT_SESSION_SIGNAL[level]}
+          cpu={cpu}
+          latestCpu={latestCpu}
+          sampledAtMs={sampledAtMs}
+          pressure={pressure}
+          presence={presence}
+          userIdleS={loadFresh ? userIdleS : null}
+          process={
+            loadFresh && host.busiest_process
+              ? {
+                  name: `${statusText("Busiest process", "最忙进程")} · ${host.busiest_process.name}`,
+                  cpu: host.busiest_process.cpu_pct,
+                  logicalCpus: host.cpu_count,
+                }
+              : null
+          }
+        >
+          {points.length > 0 && firstEntry !== undefined && (
+            <>
+              <Sparkline
+                points={points}
+                threshold={threshold}
+                thresholdLabel={thresholdLabel}
+                label={`${name} CPU, last 24 hours`}
+                className="mt-3"
+                latest={hasSample ? (loadFresh ? "live" : "stale") : undefined}
+              />
+              <SparklineAxis firstT={firstEntry.t} nowMs={nowMs} />
+            </>
+          )}
+          {(machine !== null || host.lines !== undefined || host.cpu_lines !== undefined) && (
+            <HostLoad host={host} isAdmin={isAdmin} nowMs={nowMs} fresh={loadFresh} />
+          )}
+          {snapshot !== null && snapshot.processes.length > 0 && (
+            <div className="mt-3 border-t pt-2">
+              <button
+                type="button"
+                className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+                aria-expanded={processesOpen}
+                onClick={() => setProcessesOpen((open) => !open)}
+              >
+                {processesOpen ? (
+                  <ChevronDownIcon className="size-3.5" />
+                ) : (
+                  <ChevronRightIcon className="size-3.5" />
+                )}
+                {processesOpen
+                  ? statusText("Hide processes", "收起进程")
+                  : statusText("View processes", "查看进程")}
+              </button>
+              {processesOpen && (
+                <div className="mt-2">
+                  <p className="mb-1 text-sm text-muted-foreground">
+                    {statusText(
+                      "Omnigent processes · parent rows include their children · sorted by CPU",
+                      "Omnigent 进程 · 父进程汇总子进程 · 按 CPU 排序",
+                    )}
+                  </p>
+                  <ProcessTree
+                    processes={snapshot.processes}
+                    sessionTitles={sessionTitles}
+                    nowS={uptimeNowS}
+                    logicalCpus={host.cpu_count}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+          {ownedHost !== undefined && <CliRetentionFold host={ownedHost} />}
+        </WorkCapacity>
+      </div>
+      <CardResources
+        memoryPct={memPct}
+        memoryUsed={machine?.mem_used}
+        memoryTotal={machine?.mem_total}
+        diskPct={
+          machine && machine.disk_total > 0 ? (machine.disk_used / machine.disk_total) * 100 : null
+        }
+        gpu={gpu}
+        swapUsed={machine?.swap_used}
+        swapTotal={machine?.swap_total}
+      />
+      <StatusEntries entries={activeStatusEntries} nowMs={nowMs} />
+      <CardService />
     </section>
   );
 }
@@ -1930,40 +2150,36 @@ export function SystemStatusPage() {
         sessionTitles={sessionTitles}
       />
 
-      {data.server !== null && (
-        <div className="mt-4">
+      <h2 className="mt-6 mb-2 text-ui font-semibold">{statusText("Hosts", "主机")}</h2>
+      {data.hosts.length === 0 && (
+        <p className="mb-3 text-ui text-muted-foreground">No hosts connected.</p>
+      )}
+      <StatusCardGrid three={data.server !== null && data.hosts.length > 1}>
+        {data.server !== null && (
           <ServerCard
             server={data.server}
             threshold={threshold}
             settings={settings.data ?? null}
             nowMs={nowMs}
           />
-        </div>
-      )}
-
-      <h2 className="mt-6 mb-2 text-ui font-semibold">Hosts</h2>
-      {data.hosts.length === 0 ? (
-        <p className="text-ui text-muted-foreground">No hosts connected.</p>
-      ) : (
-        <div className="grid gap-3 lg:grid-cols-2">
-          {data.hosts.map((host) => {
-            const ownedHost = ownedHosts?.find((owned) => owned.host_id === host.host_id);
-            return (
-              <HostCard
-                key={host.host_id}
-                host={host}
-                threshold={threshold}
-                thresholdLabel={thresholdLabel}
-                sessionTitles={sessionTitles}
-                nowMs={nowMs}
-                isAdmin={isAdmin}
-                controlHost={ownedHost}
-                ownedHost={ownedHost}
-              />
-            );
-          })}
-        </div>
-      )}
+        )}
+        {data.hosts.map((host) => {
+          const ownedHost = ownedHosts?.find((owned) => owned.host_id === host.host_id);
+          return (
+            <HostCard
+              key={host.host_id}
+              host={host}
+              threshold={threshold}
+              thresholdLabel={thresholdLabel}
+              sessionTitles={sessionTitles}
+              nowMs={nowMs}
+              isAdmin={isAdmin}
+              controlHost={ownedHost}
+              ownedHost={ownedHost}
+            />
+          );
+        })}
+      </StatusCardGrid>
 
       <MonitorSettingsDialog
         open={monitorOpen}

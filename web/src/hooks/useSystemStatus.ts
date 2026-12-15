@@ -99,6 +99,8 @@ export interface SystemMachineMetrics {
   disk_used: number;
   disk_total: number;
   load1: number | null;
+  swap_used?: number | null;
+  swap_total?: number | null;
   cpu_pct_10s?: number | null;
   cpu_pct_60s?: number | null;
   gpu?: SystemResourceGpu | null;
@@ -187,10 +189,15 @@ export interface SystemStatusHost {
   mem_pct?: number | null;
   gpu?: SystemResourceGpu | null;
   user_idle_s?: number | null;
+  memory_pressure?: SystemMemoryPressure["grade"] | null;
   /** Unexpired generic status hook entries reported by the host. */
   status_entries?: SystemHostStatusEntry[];
   /** The busiest Omnigent process in the latest fresh snapshot; absent from older servers. */
   busiest_process?: SystemBusiestProcess | null;
+  presence?: {
+    state: "active" | "away" | "live_play" | "unknown";
+    reading_at?: string | null;
+  } | null;
 }
 
 /** One process's CPU, where 100 % is one full core; `saturated` at 90 % or more. */
@@ -219,6 +226,7 @@ export interface SystemMemoryPressure {
 /** Whole-machine CPU, memory, swap, load, and pressure sampled on the server host. */
 export interface SystemServerMachine {
   cpu_pct: number | null;
+  cpu_pct_60s?: number | null;
   mem_available: number | null;
   mem_total: number | null;
   mem_pct: number | null;
@@ -248,6 +256,7 @@ export interface SystemServerPoint {
   loop_max_ms?: number | null;
   /** Whole-machine CPU % over the tick; absent from older servers. */
   machine_cpu_pct?: number | null;
+  machine_cpu_pct_60s?: number | null;
 }
 
 /** The server's event-loop delay and process CPU (last 60 s). */
@@ -319,6 +328,7 @@ export interface SystemServerHistoryPoint {
   loop_max_ms?: number | null;
   /** Whole-machine CPU % over the tick; absent from older servers. */
   machine_cpu_pct?: number | null;
+  machine_cpu_pct_60s?: number | null;
 }
 
 /** The history endpoint returns target-specific points (see the two above). */

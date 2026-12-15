@@ -157,6 +157,13 @@ def test_system_work_slots_layout(
             },
         }
 
+    monitoring = {
+        "writer": "test-monitor",
+        "label": "check_services",
+        "value": "1 alert",
+        "reason": "heartbeat stale 200s > 120s",
+        "expires_at": (now + timedelta(minutes=5)).isoformat(),
+    }
     browser_contract.json("/v1/system/history", {"points": []})
     browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
     browser_contract.json(
@@ -169,7 +176,7 @@ def test_system_work_slots_layout(
                 "state": "online",
                 "since": now.timestamp(),
                 "last_point": None,
-                "status_entries": [report(6, 120, "warn")],
+                "status_entries": [report(6, 120, "warn"), monitoring],
             },
             "hosts": [
                 {
@@ -181,7 +188,7 @@ def test_system_work_slots_layout(
                     "last_runner_count": 0,
                     "status_entries": entries,
                 }
-                for name, entries in [("Builder", [report(4, 0, "ok")]), ("Laptop", [])]
+                for name, entries in [("Builder", [report(4, 0, "ok")]), ("Laptop", [monitoring])]
             ],
             "monitor_overhead": {
                 "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
@@ -200,11 +207,26 @@ def test_system_work_slots_layout(
     expect(server.get_by_text("Free memory", exact=True)).to_be_visible()
     expect(server.get_by_text("19 GiB", exact=True)).to_be_visible()
     expect(server.get_by_text("3 min", exact=True)).to_be_visible()
-    expect(page.get_by_test_id("host-card-Builder").get_by_text("Normal")).to_be_visible()
+    builder = page.get_by_test_id("host-card-Builder")
+    laptop = page.get_by_test_id("host-card-Laptop")
+    expect(builder.get_by_text("Normal")).to_be_visible()
     expect(
-        page.get_by_test_id("host-card-Laptop").get_by_text("No current report")
+        laptop.locator('[data-status-row="work-slots"]').get_by_text("No current report")
     ).to_be_visible()
-    expect(page.get_by_text("Work slots", exact=True)).to_have_count(3)
+    expect(
+        builder.locator('[data-status-row="monitoring"]').get_by_text("No current report")
+    ).to_be_visible()
+    expect(page.get_by_text("Test pool", exact=True)).to_have_count(3)
+    if width >= 1280:
+        for row in ("header", "cpu", "resources", "work-slots", "monitoring", "service"):
+            selector = f'[data-status-row="{row}"]'
+            left = server.locator(selector).bounding_box()
+            assert left is not None
+            for other in (builder, laptop):
+                right = other.locator(selector).bounding_box()
+                assert right is not None
+                assert abs(left["y"] - right["y"]) <= 1
+                assert abs(left["height"] - right["height"]) <= 1
     shots = Path(output_path)
     for card in [
         server,
@@ -214,13 +236,141 @@ def test_system_work_slots_layout(
         card.scroll_into_view_if_needed()
         assert_layout(card, f"work-slots-{width}", shots)
         assert card.evaluate("el => el.scrollWidth <= el.clientWidth")
+        resources = card.locator('[data-status-row="resources"]')
+        assert resources.locator("dt").all_text_contents() == [
+            "Memory",
+            "Disk",
+            "GPU",
+            "Swap space",
+        ]
+        columns = resources.evaluate(
+            "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+        )
+        assert columns == (4 if width >= 1280 else 2)
+        pool = card.locator('[data-status-row="work-slots"] dl').first
+        assert pool.locator("dt").all_text_contents() == ["Running", "Queued", "Base", "Borrowed"]
     page.get_by_role("heading", name="System status", exact=True).scroll_into_view_if_needed()
     page.screenshot(path=shots / f"work-slots-{width}.png", animations="disabled")
     if width == 390:
         page.get_by_test_id("host-card-Laptop").scroll_into_view_if_needed()
         page.screenshot(path=shots / "work-slots-hosts-390.png", animations="disabled")
-    server.get_by_text("View details").click()
+    server.locator('[data-status-row="work-slots"]').get_by_text("View details").click()
     expect(server.get_by_text("6 running")).to_be_visible()
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_system_cpu_capacity_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime.now(UTC)
+    recent = (now - timedelta(seconds=5)).isoformat()
+    stale = (now - timedelta(minutes=5)).isoformat()
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 1,
+            "level": "ok",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp(),
+                "last_point": None,
+                "machine": {
+                    "cpu_pct": 35.2,
+                    "cpu_pct_60s": 37.1,
+                    "sampled_at": recent,
+                    "load1": 16.0,
+                    "load_per_core": 0.5,
+                    "memory_pressure": {"grade": "none"},
+                },
+                "status_entries": [
+                    {
+                        "writer": "test-reporter",
+                        "label": "batch_queue",
+                        "value": "3 run · 7 queued",
+                        "reason": "Memory budget reached",
+                        "expires_at": (now + timedelta(minutes=4)).isoformat(),
+                    },
+                ],
+            },
+            "hosts": [
+                {
+                    "host_id": host_id,
+                    "name": host_id,
+                    "state": "online",
+                    "since": now.timestamp(),
+                    "last_runner_count": 0,
+                    "level": "heavy_hold",
+                    "reason": "load",
+                    "level_basis": "load",
+                    "lines": {"heavy": 3.5, "new_session": 5},
+                    "last_snapshot": {
+                        "sampled_at": sampled_at,
+                        "interval_s": 60,
+                        "machine": {"cpu_pct_60s": 91.2, "mem_total": 0, "disk_total": 0},
+                        "processes": [],
+                    },
+                }
+                for host_id, sampled_at in [("Builder", recent), ("Laptop", stale)]
+            ],
+            "monitor_overhead": {
+                "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
+                "hosts": {},
+            },
+        },
+    )
+    browser_contract.json(
+        "/v1/system/history",
+        {"points": [{"t": now.timestamp() - 60, "cpu_avg": 55}]},
+    )
+    browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
+    page.goto(appearance_url + "/system")
+    server = page.get_by_test_id("system-status-server-card")
+    builder = page.get_by_test_id("host-card-Builder")
+    laptop = page.get_by_test_id("host-card-Laptop")
+    expect(server.get_by_test_id("cpu-capacity-answer")).to_contain_text("No agent session status")
+    expect(server.get_by_test_id("server-test-pool")).to_contain_text(
+        "Waiting for memory pressure to ease"
+    )
+    expect(builder.get_by_test_id("cpu-capacity-answer")).to_contain_text(
+        "Can start agent sessions"
+    )
+    expect(builder.get_by_test_id("cpu-capacity-answer")).to_contain_text(
+        "Defer resource-intensive agent tasks"
+    )
+    expect(laptop.get_by_test_id("cpu-capacity-answer")).to_contain_text("No agent session status")
+
+    if width >= 1280:
+        for row in ("header", "cpu", "resources"):
+            selector = f'[data-status-row="{row}"]'
+            boxes = [card.locator(selector).bounding_box() for card in (builder, laptop)]
+            assert all(box is not None for box in boxes)
+            assert abs(boxes[0]["y"] - boxes[1]["y"]) <= 1
+
+    summary = builder.get_by_text("CPU details", exact=True)
+    expect(builder.get_by_text("91.2%", exact=True)).to_be_visible()
+    expect(builder.get_by_text("Sampled at", exact=True)).to_be_hidden()
+    summary.click()
+    expect(builder.get_by_text("Sampled at", exact=True)).to_be_visible()
+    expect(builder.get_by_test_id("host-heavy-line")).to_contain_text("3.5 load / core")
+    laptop.get_by_text("CPU details", exact=True).click()
+    expect(laptop.get_by_text("91.2%", exact=True)).to_have_count(0)
+    server.get_by_text("CPU details", exact=True).click()
+    expect(server.get_by_text("37.1%", exact=True)).to_be_visible()
+    expect(server.get_by_text("16.0", exact=True)).to_be_visible()
+
+    shots = Path(output_path)
+    for name, card in [("server", server), ("builder", builder), ("stale", laptop)]:
+        card.scroll_into_view_if_needed()
+        assert_layout(card, f"cpu-capacity-{name}-{width}", shots)
+        card.screenshot(path=shots / f"cpu-capacity-{name}-{width}.png", animations="disabled")
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])

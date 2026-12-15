@@ -201,6 +201,7 @@ function makeView({ server, cpuCount }: { server: boolean; cpuCount?: number | n
         host_id: "host_1",
         owner: "alice",
         name: "Laptop",
+        cpu_count: 4,
         state: "online",
         since: 0,
         last_snapshot: hostSnapshot(),
@@ -232,12 +233,20 @@ function makeView({ server, cpuCount }: { server: boolean; cpuCount?: number | n
   };
 }
 
-function renderPage() {
-  return render(
+function renderPage(openCpuDetails = true) {
+  const page = render(
     <MemoryRouter>
       <SystemStatusPage />
     </MemoryRouter>,
   );
+  if (openCpuDetails) {
+    for (const details of page.container.querySelectorAll<HTMLDetailsElement>(
+      '[data-testid="cpu-capacity"]',
+    )) {
+      details.open = true;
+    }
+  }
+  return page;
 }
 
 beforeEach(() => {
@@ -409,7 +418,9 @@ describe("SystemStatusPage", () => {
     expect(screen.getByText(/cpu above 85% for 10 minutes/)).toBeInTheDocument();
 
     const serverCard = screen.getByTestId("system-status-server-card");
-    expect(within(serverCard).getByText("12.0%")).toBeInTheDocument();
+    expect(within(serverCard).getByTestId("cpu-capacity-answer")).toHaveTextContent(
+      "No agent session status",
+    );
     expect(within(serverCard).getByText("14")).toBeInTheDocument();
     // Disk is the server's data-dir usage, the metric its alert line governs.
     expect(within(serverCard).getByText("40.0%")).toBeInTheDocument();
@@ -446,13 +457,14 @@ describe("SystemStatusPage", () => {
     };
     renderPage();
 
+    fireEvent.click(within(screen.getByTestId("host-card-host_1")).getByText("CPU details"));
     fireEvent.click(screen.getByRole("button", { name: "View processes" }));
     const tree = screen.getByTestId("process-tree");
 
-    // runner: own 5 + harness 10 + folded 1 = 16.0% and 100 + 200 + 10 MB.
+    // Runner: 16% of one logical processor is 4% of a four-processor machine.
     const runnerRow = within(tree).getByText("runner").closest("tr");
     expect(runnerRow).not.toBeNull();
-    expect(within(runnerRow as HTMLElement).getByText("16.0%")).toBeInTheDocument();
+    expect(within(runnerRow as HTMLElement).getByText("4.0%")).toBeInTheDocument();
     expect(within(runnerRow as HTMLElement).getByText("310 MiB")).toBeInTheDocument();
 
     const harnessRow = within(tree).getByText("harness").closest("tr");
@@ -478,6 +490,7 @@ describe("SystemStatusPage", () => {
     };
     renderPage();
 
+    fireEvent.click(within(screen.getByTestId("host-card-host_1")).getByText("CPU details"));
     fireEvent.click(screen.getByRole("button", { name: "View processes" }));
 
     const scroll = screen.getByTestId("process-tree-scroll");
@@ -500,6 +513,7 @@ describe("SystemStatusPage", () => {
     };
     renderPage();
 
+    fireEvent.click(within(screen.getByTestId("host-card-host_1")).getByText("CPU details"));
     fireEvent.click(screen.getByRole("button", { name: "View processes" }));
 
     expect(screen.getByText("host daemon")).toHaveAttribute("title", "python3.12 · pid 1");
@@ -521,6 +535,7 @@ describe("SystemStatusPage", () => {
     };
     renderPage();
 
+    fireEvent.click(within(screen.getByTestId("host-card-host_1")).getByText("CPU details"));
     fireEvent.click(screen.getByRole("button", { name: "View processes" }));
     const tree = screen.getByTestId("process-tree");
     const rowFor = (label: string) => within(tree).getByText(label).closest("tr") as HTMLElement;
@@ -546,6 +561,7 @@ describe("SystemStatusPage", () => {
     mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
     renderPage();
 
+    fireEvent.click(within(screen.getByTestId("host-card-host_1")).getByText("CPU details"));
     fireEvent.click(screen.getByRole("button", { name: "View processes" }));
     const tree = screen.getByTestId("process-tree");
     const uptimeCell = (label: string) =>
@@ -630,17 +646,21 @@ describe("SystemStatusPage", () => {
     expect(within(serverCard).getByTestId("freshness")).toHaveTextContent("Updated 23 s ago");
   });
 
-  it("marks server CPU at one core's limit without a responsiveness verdict", () => {
+  it("does not substitute process CPU for missing server machine CPU", () => {
     const view = makeView({ server: true, cpuCount: 32 });
     if (view.server === null) throw new Error("the server card is expected");
-    // One core busy reads as ~3.6 % of 32 cores; the one-core mark shows it.
     view.server.last_point.cpu = 115;
+    view.server.last_point.t = Date.now() / 1000;
     mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
     renderPage();
 
     const serverCard = screen.getByTestId("system-status-server-card");
-    expect(within(serverCard).getByText("1.1 / 32 cores")).toBeInTheDocument();
-    expect(within(serverCard).getByText("Near one core's limit")).toBeVisible();
+    expect(within(serverCard).getByTestId("cpu-capacity-answer")).toHaveTextContent(
+      "No agent session status",
+    );
+    expect(within(serverCard).getByTestId("cpu-process-time")).toHaveTextContent("115.0%");
+    expect(within(serverCard).getByTestId("cpu-process-share")).toHaveTextContent("3.6%");
+    expect(within(serverCard).queryByText("Near one core's limit")).toBeNull();
     expect(within(serverCard).queryByTestId("system-status-server-verdict")).toBeNull();
     expect(within(serverCard).queryByText("Event-loop delay")).toBeNull();
   });
@@ -743,8 +763,8 @@ function renderLoad(fields: LoadFields) {
 }
 
 describe("SystemStatusPage host load", () => {
-  it("flags the busiest process at one core's limit under a low machine average", () => {
-    const row = renderLoad({
+  it("shows the busiest process for diagnosis without a single-core warning", () => {
+    renderLoad({
       busiest_process: {
         pid: 20,
         name: "node",
@@ -754,33 +774,55 @@ describe("SystemStatusPage host load", () => {
         saturated: true,
       },
     });
-    const busiest = within(row).getByTestId("host-load-busiest");
-    expect(busiest).toHaveTextContent("Busiest process node 99% of one core");
-    expect(busiest).toHaveTextContent("Near one core's limit");
-    expect(busiest).toHaveAttribute("data-saturated", "true");
+    const card = within(screen.getByTestId("host-card-host_1"));
+    expect(card.getByTestId("cpu-process-share")).toHaveTextContent("8.3%");
+    expect(card.getByTestId("cpu-process-time")).toHaveTextContent("99.0%");
+    expect(card.queryByText("Near one core's limit")).toBeNull();
   });
 
   it("omits the busiest process without a fresh snapshot", () => {
-    const row = renderLoad({ busiest_process: null });
-    expect(within(row).queryByTestId("host-load-busiest")).toBeNull();
+    renderLoad({ busiest_process: null });
+    expect(screen.queryByTestId("cpu-process-share")).toBeNull();
+  });
+
+  it("keeps the agent session level independent of a newer machine CPU reading", () => {
+    const view = viewWithLoad({
+      level: "spare",
+      load_per_core: 1.15,
+      cpu_pct: { "10s": 82.8, "60s": 83.8 },
+      cpu_lines: { heavy: 85, new_session: 95 },
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false };
+    renderPage(false);
+    const card = within(screen.getByTestId("host-card-host_1"));
+    expect(card.getByTestId("cpu-capacity-answer")).toHaveTextContent("Can start agent sessions");
+    expect(card.getByTestId("cpu-capacity-answer")).toHaveTextContent("Assign new tasks as usual");
+    expect(card.getByText("83.8%")).toBeVisible();
+    expect(card.getByTestId("host-load-level")).toHaveTextContent("Spare capacity");
+    expect(card.getByTestId("host-load-level")).not.toBeVisible();
   });
 
   it.each([
-    ["spare", 0.4, "Spare capacity"],
-    ["normal", 2.1, "Normal"],
-    ["heavy_hold", 4.3, "Heavy work waiting"],
-    ["new_session_hold", 6.2, "New sessions waiting"],
-    ["unknown", null, "Incomplete data"],
-  ] as const)("names level %s in text beside its colour", (level, perCore, label) => {
-    const row = renderLoad({ level, load_per_core: perCore });
+    ["spare", 0.4, "Spare capacity", "Assign new tasks as usual"],
+    ["normal", 2.1, "Normal", "Assign fewer new tasks"],
+    ["heavy_hold", 4.3, "Heavy work waiting", "Defer resource-intensive agent tasks"],
+    ["new_session_hold", 6.2, "New sessions waiting", "New agent sessions should wait"],
+    ["unknown", null, "Incomplete data", "No agent session status"],
+  ] as const)(
+    "names level %s in the detail and session signal",
+    (level, perCore, label, signal) => {
+      const row = renderLoad({ level, load_per_core: perCore });
 
-    const levelText = within(row).getByTestId("host-load-level");
-    expect(levelText).toHaveTextContent(label);
-    expect(levelText).toHaveAttribute("data-level", level);
-    expect(row).toHaveTextContent(
-      perCore === null ? "No reading per core" : `${perCore.toFixed(2)} per core`,
-    );
-  });
+      const levelText = within(row).getByTestId("host-load-level");
+      expect(levelText).toHaveTextContent(label);
+      expect(levelText).toHaveAttribute("data-level", level);
+      const card = within(screen.getByTestId("host-card-host_1"));
+      expect(card.getByTestId("cpu-capacity-answer")).toHaveTextContent(signal);
+      expect(row).toHaveTextContent(
+        perCore === null ? "No reading per core" : `${perCore.toFixed(2)} per core`,
+      );
+    },
+  );
 
   it("draws the ruler with a numbered tick per line and the load on it", () => {
     const row = renderLoad({});
@@ -1174,26 +1216,31 @@ describe("SystemStatusPage alert lines", () => {
 });
 
 describe("SystemStatusPage chart and panel entry", () => {
-  it.each([undefined, null])("labels raw server CPU when the core count is %s", (cpuCount) => {
-    const view = makeView({ server: true, cpuCount });
-    if (view.server === null) throw new Error("the server card is expected");
-    view.server.last_point.cpu = 110;
-    mocks.settings.current = { data: { cpu_pct: 85 } };
-    mocks.status.current = { data: view, isLoading: false, isError: false };
-    mocks.history.set("server", [{ t: 0, cpu: 110 }]);
-    renderPage();
+  it.each([undefined, null])(
+    "labels legacy process history when the core count is %s",
+    (cpuCount) => {
+      const view = makeView({ server: true, cpuCount });
+      if (view.server === null) throw new Error("the server card is expected");
+      view.server.last_point.cpu = 110;
+      mocks.settings.current = { data: { cpu_pct: 85 } };
+      mocks.status.current = { data: view, isLoading: false, isError: false };
+      mocks.history.set("server", [{ t: 0, cpu: 110 }]);
+      renderPage(false);
 
-    const card = within(screen.getByTestId("system-status-server-card"));
-    expect(card.getByText("110.0%")).toBeInTheDocument();
-    expect(card.getByText("of one core")).toBeInTheDocument();
-    expect(
-      card.getByRole("button", { name: "Alert line for host CPU, currently 85 percent" }),
-    ).toHaveTextContent("host alert 85%");
-    expect(
-      card.getByRole("img", { name: "Server CPU (% of one core), last 24 hours" }),
-    ).toBeInTheDocument();
-    expect(card.queryByTestId("sparkline-threshold-label")).not.toBeInTheDocument();
-  });
+      const card = within(screen.getByTestId("system-status-server-card"));
+      expect(card.getByTestId("cpu-capacity-answer")).toHaveTextContent("No agent session status");
+      expect(
+        card.getByRole("button", { name: "Alert line for host CPU, currently 85 percent" }),
+      ).toHaveTextContent("host alert 85%");
+      expect(card.queryByRole("img", { name: /Server CPU/ })).not.toBeInTheDocument();
+      const details = card.getByTestId("cpu-capacity") as HTMLDetailsElement;
+      const legacyChartLabel = "Server process CPU per logical processor, last 24 hours";
+      expect(card.getByText(legacyChartLabel)).not.toBeVisible();
+      details.open = true;
+      expect(card.getByRole("img", { name: legacyChartLabel })).toBeVisible();
+      expect(card.queryByTestId("sparkline-threshold-label")).not.toBeInTheDocument();
+    },
+  );
 
   it("labels the alert line in a gutter that opens nothing", () => {
     const view = makeView({ server: true, cpuCount: 32 });
@@ -1206,16 +1253,13 @@ describe("SystemStatusPage chart and panel entry", () => {
       isError: false,
       error: null,
     };
-    mocks.history.set("server", [{ t: 0, cpu: 110 }]);
+    mocks.history.set("server", [{ t: 0, cpu: 110, machine_cpu_pct: 42.5 }]);
     renderPage();
 
     const card = within(screen.getByTestId("system-status-server-card"));
-    expect(card.getByText("3.4%")).toBeInTheDocument();
-    expect(card.getByText("1.1 / 32 cores")).toBeInTheDocument();
-    expect(card.getByText("32 cores")).toBeInTheDocument();
-    // A stored 110% point is about 4% of the distance from zero to the 85% line.
+    fireEvent.click(card.getByText("CPU details"));
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
-    expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,95.96");
+    expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,50.00");
     const label = card.getByTestId("sparkline-threshold-label");
     expect(label).toHaveTextContent("85%");
     fireEvent.click(label);
@@ -1286,7 +1330,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
 
     const card = screen.getByTestId("host-card-host_1");
     expect(within(card).getByText("94.2%")).toBeInTheDocument();
-    expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
+    expect(within(card).getByText("88.5%")).toBeInTheDocument();
     expect(within(card).getByText("65.6%")).toBeInTheDocument();
     expect(within(card).getByText("21 MiB / 32 MiB")).toBeInTheDocument();
     expect(within(card).getByText("GPU")).toBeInTheDocument();
@@ -1317,7 +1361,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(entry).toHaveTextContent("for 5 min");
   });
 
-  it("omits GPU, User idle, and status hook section when absent, empty, or cleared as stale", () => {
+  it("keeps empty GPU and report slots while omitting an unavailable idle reading", () => {
     const view = viewWithLoad({
       level_basis: "load",
       gpu: null,
@@ -1334,7 +1378,8 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     renderPage();
 
     const card = screen.getByTestId("host-card-host_1");
-    expect(within(card).queryByText("GPU")).toBeNull();
+    expect(within(card).getByText("GPU")).toBeInTheDocument();
+    expect(within(card).getByText("No GPU reading")).toBeInTheDocument();
     expect(within(card).queryByText("User idle")).toBeNull();
     expect(within(card).queryByTestId("host-status-entries")).toBeNull();
   });
@@ -1529,7 +1574,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(labelEl).toHaveClass("min-w-0", "max-w-full", "break-words");
   });
 
-  it("shows unavailable instead of 0.0% for null CPU windows or zero memory total, keeping legacy scalar fallback", () => {
+  it("shows unavailable instead of 0.0% for null CPU windows or zero memory total", () => {
     const cpuView = viewWithLoad({
       level_basis: "cpu",
       level: "unknown",
@@ -1545,19 +1590,31 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
 
     const cpuCard = screen.getByTestId("host-card-host_1");
     expect(within(cpuCard).queryByText("0.0%")).toBeNull();
-    const unavailableValues = within(cpuCard).getAllByText("—");
-    expect(unavailableValues.length).toBeGreaterThanOrEqual(2);
+    expect(within(cpuCard).getByTestId("cpu-capacity-answer")).toHaveTextContent(
+      "No agent session status",
+    );
     cleanup();
 
-    // Legacy host without windowed cpu_pct still falls back to scalar machine.cpu_pct.
     const legacyView = makeView({ server: false });
     legacyView.hosts[0].last_snapshot!.machine.cpu_pct = 42.5;
+    Object.assign(legacyView.hosts[0], { cpu_count: undefined });
     mocks.status.current = { data: legacyView, isLoading: false, isError: false, error: null };
-    renderPage();
-    expect(within(screen.getByTestId("host-card-host_1")).getByText("42.5%")).toBeInTheDocument();
+    renderPage(false);
+    const card = within(screen.getByTestId("host-card-host_1"));
+    const details = card.getByTestId("cpu-capacity") as HTMLDetailsElement;
+    const latest = within(card.getByText("Machine CPU · latest sample").parentElement!);
+    expect(latest.getByText("42.5%")).not.toBeVisible();
+    details.open = true;
+    expect(latest.getByText("42.5%")).toBeVisible();
+    fireEvent.click(card.getByRole("button", { name: "View processes" }));
+    const tree = within(card.getByTestId("process-tree"));
+    expect(
+      tree.getByRole("columnheader", { name: "CPU per logical processor" }),
+    ).toBeInTheDocument();
+    expect(within(tree.getByText("runner").closest("tr")!).getByText("16.0%")).toBeInTheDocument();
   });
 
-  it("drops the current ruler marker when level is unknown or snapshot is stale while keeping last-known metrics", () => {
+  it("drops the ruler marker without a level and hides stale current CPU values", () => {
     vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
     const unknownView = viewWithLoad({
       level_basis: "cpu",
@@ -1572,7 +1629,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
 
     let card = screen.getByTestId("host-card-host_1");
     expect(within(card).getByText("91.0%")).toBeInTheDocument();
-    expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
+    expect(within(card).getByText("88.5%")).toBeInTheDocument();
     expect(within(card).queryByTestId("host-load-marker")).toBeNull();
     expect(within(card).queryByTestId("host-load-since")).toBeNull();
     cleanup();
@@ -1590,7 +1647,11 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     renderPage();
 
     card = screen.getByTestId("host-card-host_1");
-    expect(within(card).getByText("91.0%")).toBeInTheDocument();
+    expect(within(card).queryByText("91.0%")).toBeNull();
+    expect(within(card).queryByText("88.5%")).toBeNull();
+    expect(within(card).getByTestId("cpu-capacity-answer")).toHaveTextContent(
+      "No agent session status",
+    );
     expect(within(card).queryByTestId("host-load-marker")).toBeNull();
     expect(within(card).queryByTestId("host-load-since")).toBeNull();
   });
@@ -1689,7 +1750,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
 });
 
 describe("SystemStatusPage server machine view and status entries", () => {
-  it("renders machine CPU, available memory, swap, memory pressure, load per core, secondary process detail, and machine CPU sparkline", () => {
+  it("shows one-minute CPU with a memory-pressure reason and whole-machine history", () => {
     vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
     const nowMs = Date.now();
     const GB = 1024 * MB;
@@ -1709,6 +1770,7 @@ describe("SystemStatusPage server machine view and status entries", () => {
     Object.assign(view.server, {
       machine: {
         cpu_pct: 64.2,
+        cpu_pct_60s: 67.5,
         mem_available: 10 * GB,
         mem_total: 32 * GB,
         mem_pct: 68.75,
@@ -1732,37 +1794,45 @@ describe("SystemStatusPage server machine view and status entries", () => {
     mocks.history.set("server", [{ t: nowMs / 1000 - 120, cpu: 120, machine_cpu_pct: 42.5 }]);
     renderPage();
 
-    const card = within(screen.getByTestId("system-status-server-card"));
+    const cardElement = screen.getByTestId("system-status-server-card");
+    const card = within(cardElement);
     expect(card.getByTestId("freshness")).toHaveTextContent("Updated 4 s ago");
     expect(card.getByText("64.2%")).toBeInTheDocument();
-    for (const label of [
-      "1.2 / 32 cores",
-      "Near one core's limit",
-      "10 GiB",
-      "32 GiB",
-      "Process RSS",
-      "410 MiB",
-      "3.0 GiB",
-      "4.0 GiB",
-      "2.0 KiB/s",
-      "Warn",
-      "Some stalled",
-      "14.5%",
-      "All stalled",
-      "1.2%",
-      "Last 60 seconds",
-      "0.50 / core",
-      "Total load",
-      "16.0",
+    expect(card.getByText("67.5%")).toBeVisible();
+    expect(card.getByTestId("cpu-capacity-answer")).toHaveTextContent("No agent session status");
+    const details = card.getByTestId("cpu-capacity") as HTMLDetailsElement;
+    // Browser tests exercise the native click. Set the open state for the readings in jsdom.
+    details.open = true;
+
+    const resources = within(
+      cardElement.querySelector<HTMLElement>('[data-status-row="resources"]')!,
+    );
+    for (const label of ["22 GiB / 32 GiB", "3.0 GiB", "4.0 GiB", "2.0 KiB/s"]) {
+      expect(resources.getByText(label), label).toBeVisible();
+    }
+    const service = within(cardElement.querySelector<HTMLElement>('[data-status-row="service"]')!);
+    expect(service.getByText("Process RSS")).toBeVisible();
+    expect(service.getByText("410 MiB")).toBeVisible();
+
+    const cpuDetails = within(details);
+    for (const label of ["Warn", "Last 60 seconds"]) {
+      expect(cpuDetails.getByText(label), label).toBeVisible();
+    }
+    for (const [label, value] of [
+      ["Some stalled", "14.5%"],
+      ["All stalled", "1.2%"],
+      ["Load per logical CPU", "0.50 / core"],
+      ["Total load", "16.0"],
     ]) {
-      expect(card.getByText(label)).toBeVisible();
+      const row = within(cpuDetails.getByText(label).parentElement!);
+      expect(row.getByText(value), label).toBeVisible();
     }
 
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
     expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,50.00");
   });
 
-  it("renders server-status.d entries literally, shows them before first metrics tick, and expires them on the 1 s clock", () => {
+  it("keeps a partial legacy test pool before metrics are available and expires it on the 1 s clock", () => {
     vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
     const view = makeView({ server: true, cpuCount: 32 });
     if (view.server === null) throw new Error("the server card is expected");
@@ -1785,10 +1855,12 @@ describe("SystemStatusPage server machine view and status entries", () => {
     const card = within(screen.getByTestId("system-status-server-card"));
     expect(card.getByText("Waiting for the first metrics tick.")).toBeInTheDocument();
     const section = card.getByTestId("server-status-entries");
-    const entry = within(section).getByTestId("server-status-entry-door");
-    expect(entry).toHaveTextContent("queue");
-    expect(entry).toHaveTextContent("3/4 run");
-    expect(entry).toHaveTextContent("<b>headroom</b>");
+    const entry = within(section).getByTestId("server-test-pool");
+    expect(entry).toHaveTextContent("Test pool");
+    expect(within(entry).getByText("3", { selector: "dd" })).toBeVisible();
+    expect(within(entry).getAllByText("—", { selector: "dd" })).toHaveLength(3);
+    expect(entry).toHaveTextContent("Waiting for the test pool to admit queued tasks");
+    expect(entry).not.toHaveTextContent("<b>headroom</b>");
     expect(entry).toHaveTextContent("for 3 min");
     expect(entry.querySelector("b")).toBeNull();
 
