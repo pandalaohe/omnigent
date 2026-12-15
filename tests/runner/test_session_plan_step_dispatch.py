@@ -266,6 +266,7 @@ async def test_dispatch_link_failure_preserves_session_handle_with_warning(
                 json={
                     "id": "e1",
                     "position": 0,
+                    "created_at": 1_762_534_900,
                     "kind": "dispatch",
                     "step": "step-a",
                     "content": {"session_id": _TARGET},

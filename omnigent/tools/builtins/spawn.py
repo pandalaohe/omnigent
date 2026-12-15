@@ -382,33 +382,20 @@ def _build_sys_session_send_schema(
                     "correlation_id": {
                         "type": "string",
                         "maxLength": 64,
-                        "description": (
-                            "Optional id echoed in the peer envelope and "
-                            "returned in the reply; use the same value "
-                            "when replying."
-                        ),
+                        "description": "Optional id echoed in peer replies.",
                     },
                     "wait_seconds": {
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": (
-                            "Peer mode only: how long a message to an "
-                            "offline / not-ready receiver may wait before "
-                            "it fails; 0 = fail immediately; capped at your "
-                            "undelivered-message lifetime setting (default 24 h)."
-                        ),
+                        "description": "Peer: offline wait seconds; 0=fail.",
                     },
                     "wait_for_reply_seconds": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 600,
                         "default": 0,
-                        "description": (
-                            "Peer mode only: block until the receiver "
-                            "replies (matched by correlation_id / ref), "
-                            "else return at once."
-                        ),
+                        "description": "Peer: block until peer replies.",
                     },
                     "delivery": {
                         "type": "string",
@@ -416,23 +403,15 @@ def _build_sys_session_send_schema(
                         "description": (
                             "Optional delivery mode. 'queue': run as the next "
                             "turn (wait if a turn is running; never inject "
-                            "mid-turn). 'steer': inject into the currently "
-                            "running turn only — refused with a reason when "
-                            "no turn is running, the harness cannot steer, or "
-                            "input is blocked on a prompt/approval. Omit for "
-                            "default behaviour."
+                            "mid-turn). 'steer': inject into the running turn "
+                            "only — refused when no turn is running, the "
+                            "harness cannot steer, or input is blocked on a "
+                            "prompt/approval. Omit for default."
                         ),
                     },
                     "plan_step": {
                         "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": (
-                            "Optional plan step ID in your session's journal. "
-                            "When given, Omnigent records a dispatch link from "
-                            "that step to the target session so the Tasks tab "
-                            "tracks its status automatically."
-                        ),
+                        "description": "Optional plan step ID for dispatch.",
                     },
                     "args": {
                         "anyOf": [
@@ -442,9 +421,7 @@ def _build_sys_session_send_schema(
                                 "properties": {
                                     "input": {
                                         "type": "string",
-                                        "description": (
-                                            "The user-input message to send to the sub-agent."
-                                        ),
+                                        "description": "Input message.",
                                     },
                                     "purpose": {
                                         "type": "string",
@@ -1506,13 +1483,10 @@ class SysSessionCreateTool(Tool):
                         },
                         "plan_step": {
                             "type": "string",
-                            "minLength": 1,
-                            "maxLength": 64,
                             "description": (
-                                "Optional plan step ID in your session's journal. "
-                                "When given, Omnigent records a dispatch link from "
-                                "that step to the created session so the Tasks tab "
-                                "tracks its status automatically."
+                                "Optional plan step ID; records a dispatch link "
+                                "from that step to the new session for the "
+                                "Tasks tab."
                             ),
                         },
                     },

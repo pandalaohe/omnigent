@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -2694,10 +2695,9 @@ async def test_journal_linked_sessions_enforce_agent_session_scope(
         client.get(f"/v1/sessions/{parent_a}/stream", headers=_runner(parent_a, ALICE))
     )
     try:
-        for _ in range(2000):
-            if session_stream.has_subscribers(parent_a):
-                break
-            await asyncio.sleep(0)
+        deadline = time.monotonic() + 5.0
+        while not session_stream.has_subscribers(parent_a) and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
         assert session_stream.has_subscribers(parent_a), "stream route never subscribed"
         base_entry = ok_dispatch.json()
         session_stream.publish(
