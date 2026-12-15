@@ -287,12 +287,22 @@ def resolve_pool_scope(
             matched = canon_limits.get(canon)
             if getattr(matched, "scope", None) is not None:
                 return matched.scope
-    if group_decl is not None and group_decl.scope is not None:
-        return group_decl.scope
+    if group_decl is not None:
+        if group_decl.scope is not None:
+            return group_decl.scope
+        if len(group_decl.hosts) > 1:
+            return PoolScope(mode="shared")
+        if len(group_decl.hosts) == 1:
+            return PoolScope(mode="exclusive", host_id=group_decl.hosts[0])
     if record is not None:
         group_from_record = _has_active_account_group(dict(record))
-        if group_from_record is not None and group_from_record.scope is not None:
-            return group_from_record.scope
+        if group_from_record is not None:
+            if group_from_record.scope is not None:
+                return group_from_record.scope
+            if len(group_from_record.hosts) > 1:
+                return PoolScope(mode="shared")
+            if len(group_from_record.hosts) == 1:
+                return PoolScope(mode="exclusive", host_id=group_from_record.hosts[0])
         rec_host = record.get("host_id")
         if isinstance(rec_host, str) and rec_host:
             return PoolScope(mode="exclusive", host_id=rec_host)
@@ -332,6 +342,27 @@ def _select_scope_display_records(
     return [item for item in records if item[0] is None], None
 
 
+def _declared_record_hosts(record: Mapping[str, Any]) -> tuple[str, ...] | None:
+    group_decl = _has_active_account_group(dict(record))
+    if group_decl is not None and group_decl.hosts:
+        return tuple(group_decl.hosts)
+    raw_route = (record.get("report") or {}).get("route")
+    route_sec = (record.get("sections") or {}).get("route") or {}
+    if isinstance(raw_route, Mapping) and not route_sec.get("cleared"):
+        hosts: list[str] = []
+        single = raw_route.get("host_id")
+        if isinstance(single, str) and single:
+            hosts.append(single)
+        many = raw_route.get("host_ids")
+        if isinstance(many, list):
+            for item in many:
+                if isinstance(item, str) and item and item not in hosts:
+                    hosts.append(item)
+        if hosts:
+            return tuple(hosts)
+    return None
+
+
 def _account_visible_for_host(
     record: Mapping[str, Any],
     host_id: str | None,
@@ -341,10 +372,17 @@ def _account_visible_for_host(
     if host_id is None:
         return True, None
     rec_host = record.get("host_id") if isinstance(record.get("host_id"), str) else None
+    declared_hosts = _declared_record_hosts(record)
     if scope is not None and scope.mode == "exclusive":
         if host_id != scope.host_id:
             return False, None
+        if declared_hosts is not None:
+            return (host_id in declared_hosts), None
         if rec_host is not None and rec_host != scope.host_id:
+            return False, None
+        return True, None
+    if declared_hosts is not None:
+        if host_id not in declared_hosts:
             return False, None
         return True, None
     if scope is not None and scope.mode == "shared":
@@ -3997,6 +4035,7 @@ class AgentQuotaService:
                 declared_by="router",
                 model=model,
                 work_type_id=work_type_id,
+                host_id=host_id,
             )
             combined.plan = base_leaf.plan
             combined.band = base_leaf.band
@@ -4020,11 +4059,12 @@ class AgentQuotaService:
                     combined.source_host = borrowed_hosts[pick_id]
                 elif pick_id and pick_id in member_views and member_views[pick_id].source_host:
                     combined.source_host = member_views[pick_id].source_host
-                else:
+                elif not (pick_id and pick_id in member_views):
                     for mid, mv in member_views.items():
                         src = mv.source_host or borrowed_hosts.get(mid)
                         if src:
                             combined.source_host = src
+                            break
                             break
             if combined.source_host is None and base_leaf.source_host is not None:
                 combined.source_host = base_leaf.source_host
@@ -4102,7 +4142,7 @@ class AgentQuotaService:
         account_records: list[tuple[str, dict[str, Any]]],
         now: float,
     ) -> str | None:
-        best: tuple[tuple[int, int, int, float, str], str] | None = None
+        best: tuple[tuple[int, int, int, int, float, str], str] | None = None
         for account_id, record in account_records:
             if _silent_account(record, now) and _has_active_account_group(record) is None:
                 continue
@@ -4127,10 +4167,16 @@ class AgentQuotaService:
             if not target.product or claim.product != target.product:
                 continue
             specificity = 0
-            if claim.host_id is not None:
-                if target.host_id != claim.host_id:
+            exact_host = 0
+            claim_hosts = list(
+                dict.fromkeys(([claim.host_id] if claim.host_id else []) + list(claim.host_ids))
+            )
+            if claim_hosts:
+                if target.host_id not in claim_hosts:
                     continue
                 specificity += 1
+                if len(claim_hosts) == 1:
+                    exact_host = 1
             if claim.endpoint is not None:
                 if target.endpoint != claim.endpoint:
                     continue
@@ -4153,7 +4199,7 @@ class AgentQuotaService:
                 bucket_flag = 0
                 bucket_len = 0
             obs = float(route_sec.get("observed_at") or 0)
-            score = (specificity, bucket_flag, bucket_len, obs, account_id)
+            score = (specificity, exact_host, bucket_flag, bucket_len, obs, account_id)
             if best is None or score > best[0]:
                 best = (score, account_id)
         return best[1] if best is not None else None

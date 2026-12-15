@@ -791,6 +791,7 @@ def account_group_view(
     model: str | None = None,
     candidate_period: str | None = None,
     work_type_id: str | None = None,
+    host_id: str | None = None,
 ) -> UsageAccountView:
     """Combine declared member account views into one authoritative UsageAccountView."""
     resolved_limits: Mapping[str, Any] = (
@@ -822,7 +823,8 @@ def account_group_view(
 
     by_id = {item.entry.id: item for item in evaluated}
     pick_disagrees = False
-    fresh_pick = by_id.get(declaration.pick) if router_fresh and declaration.pick else None
+    active_pick_id = (declaration.host_picks.get(host_id) if host_id else None) or declaration.pick
+    fresh_pick = by_id.get(active_pick_id) if router_fresh and active_pick_id else None
     if fresh_pick is not None and fresh_pick.entry.status in {"exhausted", "held", "disabled"}:
         fresh_pick.entry.pick_disagrees = True
         pick_disagrees = True

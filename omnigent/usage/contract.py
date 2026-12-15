@@ -392,6 +392,12 @@ class AccountGroupSection(BaseModel):
     bucket: _Id | None = None
     members: Annotated[list[GroupMember], Field(min_length=1, max_length=16)]
     pick: _MemberId | None = None
+    hosts: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
+    ] = Field(default_factory=list)
+    host_picks: dict[Annotated[str, Field(min_length=1, max_length=128)], _MemberId] = Field(
+        default_factory=dict
+    )
     scope: PoolScope | None = None
 
     @model_validator(mode="after")
@@ -401,6 +407,13 @@ class AccountGroupSection(BaseModel):
             raise ValueError("duplicate member ids")
         if self.pick is not None and self.pick not in member_ids:
             raise ValueError("pick must name a listed member")
+        if len(set(self.hosts)) != len(self.hosts):
+            self.hosts = list(dict.fromkeys(self.hosts))
+        for host_name, pick_id in self.host_picks.items():
+            if pick_id not in member_ids:
+                raise ValueError("host_picks must name listed members")
+            if self.hosts and host_name not in self.hosts:
+                raise ValueError("host_picks keys must be listed in hosts")
         return self
 
 
@@ -411,6 +424,9 @@ class RouteClaim(BaseModel):
 
     product: str = Field(min_length=1, max_length=64)
     host_id: str | None = Field(default=None, min_length=1, max_length=128)
+    host_ids: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
+    ] = Field(default_factory=list)
     endpoint: _EndpointId | None = None
     model_prefixes: Annotated[list[_NonEmptyText], Field(max_length=32)] = Field(
         default_factory=list
@@ -424,8 +440,10 @@ class RouteClaim(BaseModel):
 
     @model_validator(mode="after")
     def validate_claim(self) -> RouteClaim:
-        if self.launcher and self.host_id is None:
-            raise ValueError("launcher route claim requires host_id")
+        if len(set(self.host_ids)) != len(self.host_ids):
+            self.host_ids = list(dict.fromkeys(self.host_ids))
+        if self.launcher and self.host_id is None and not self.host_ids:
+            raise ValueError("launcher route claim requires host_id or host_ids")
         if len(set(self.model_prefixes)) != len(self.model_prefixes):
             self.model_prefixes = list(dict.fromkeys(self.model_prefixes))
         return self

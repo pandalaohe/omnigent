@@ -2084,3 +2084,120 @@ def test_shared_reserve_helper_matches_floor_off_exempt_and_retained_grace():
     )
     by_m_fl = {m.id: m for m in grp_floor.group.members}
     assert by_m_fl["krill"].status == "available"
+
+
+def test_f2_multihost_unified_group_host_picks_and_route_host_ids(db_uri):
+    from pydantic import ValidationError
+
+    from omnigent.usage.contract import AccountGroupSection, RouteClaim
+
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {
+                "hosts": ["tmb", "hds"],
+                "host_picks": {"tmb": "unknown-member"},
+                "members": [{"account_id": "gw-tr1"}],
+            }
+        )
+    with pytest.raises(ValidationError):
+        AccountGroupSection.model_validate(
+            {
+                "hosts": ["tmb"],
+                "host_picks": {"hds": "gw-tr1"},
+                "members": [{"account_id": "gw-tr1"}],
+            }
+        )
+    multi_claim = RouteClaim.model_validate(
+        {"product": "antigravity", "host_ids": ["tmb", "hds", "tmb"], "launcher": True}
+    )
+    assert multi_claim.host_ids == ["tmb", "hds"]
+
+    service = service_with_store(db_uri)
+    win = [
+        {
+            "id": "weekly",
+            "kind": "weekly",
+            "percent_used": 25.0,
+            "window_minutes": 10080,
+            "resets_at": NOW + 86400,
+        }
+    ]
+    for mid, host in (("gw-tr1", "tmb"), ("gw-tr2", "hds")):
+        service.report_account(
+            OWNER,
+            mid,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "fresh_until": NOW + 3600,
+                    "product": "antigravity",
+                    "host_id": host,
+                    "source": "ag-router",
+                    "windows": win,
+                }
+            ),
+            now=NOW,
+        )
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "antigravity",
+                "host_id": "tmb",
+                "source": "ag-router",
+                "account_group": {
+                    "bucket": "gemini",
+                    "hosts": ["tmb", "hds"],
+                    "host_picks": {"tmb": "gw-tr1", "hds": "gw-tr2"},
+                    "members": [{"account_id": "gw-tr1"}, {"account_id": "gw-tr2"}],
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_ids": ["tmb", "hds"],
+                    "launcher": True,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=NOW,
+    )
+
+    tmb_readings = service.pool_readings(QuotaContext(OWNER, "tmb"), now=NOW)
+    hds_readings = service.pool_readings(QuotaContext(OWNER, "hds"), now=NOW)
+    other_readings = service.pool_readings(QuotaContext(OWNER, "other-host"), now=NOW)
+    assert tmb_readings["gemini"].group is not None
+    assert tmb_readings["gemini"].group.pick == "gw-tr1"
+    assert hds_readings["gemini"].group is not None
+    assert hds_readings["gemini"].group.pick == "gw-tr2"
+    assert hds_readings["gemini"].source_host is None
+    assert "gemini" not in other_readings
+
+    res_tmb = service.resolve_quota(
+        OWNER,
+        "gemini",
+        None,
+        NOW,
+        host_id="tmb",
+        product="antigravity",
+        model="gemini-3-pro",
+        is_launcher=True,
+    )
+    res_hds = service.resolve_quota(
+        OWNER,
+        "gemini",
+        None,
+        NOW,
+        host_id="hds",
+        product="antigravity",
+        model="gemini-3-pro",
+        is_launcher=True,
+    )
+    assert res_tmb.matched_claim is True and res_tmb.view is not None
+    assert res_tmb.view.group is not None and res_tmb.view.group.pick == "gw-tr1"
+    assert res_hds.matched_claim is True and res_hds.view is not None
+    assert res_hds.view.group is not None and res_hds.view.group.pick == "gw-tr2"
