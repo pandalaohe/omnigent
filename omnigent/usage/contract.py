@@ -409,14 +409,23 @@ class RouteClaim(BaseModel):
 POOL_ADMISSION_MAX_AGE_SECONDS = 900
 POOL_ADMISSION_CLOCK_SKEW_SECONDS = 300
 
+_PoolKey = Annotated[
+    str,
+    Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"),
+]
+_AdmissionReason = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$"),
+]
+
 
 class PoolAdmissionObservation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, alias_generator=to_camel)
 
     host: Annotated[str, Field(min_length=1, max_length=128)]
-    pool: Literal["gemini", "claude-gpt", "gemini-hds", "claude-gpt-hds"]
+    pool: _PoolKey
     admission: Literal["unavailable", "ready"]
-    reason: Literal["agrouter-exhausted"] | None = None
+    reason: _AdmissionReason | None = None
     observed_at: AwareDatetime
     valid_until: AwareDatetime
     retry_at: AwareDatetime | None

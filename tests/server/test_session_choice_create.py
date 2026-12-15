@@ -7938,3 +7938,81 @@ async def test_drain_lock_continuing_after_host_load_hold_refreshes_lock_on_rele
         route=f'["{HOST}", "{codex["id"]}", "krill"]',
     )
     assert env.prefs.session_choice_snapshot(owner).locks == {}
+
+
+def test_pool_admission_blocks_match_policy_pool_product_model_and_resolved_reading_id() -> None:
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        SessionChoice,
+        evaluate_candidate_link,
+    )
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
+
+    now = 1_800_000_000.0
+    settings = SessionChoice.model_validate(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [
+                            {
+                                "name": "Primary",
+                                "links": [
+                                    {"agent": "cx", "meter": "krill", "model": "gpt-6.2-sol"}
+                                ],
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    work_type = settings.work_types[0]
+    link = settings.hosts[HOST]["work"][0][0].links[0]
+    readings = {
+        "krill": UsageAccountView(
+            id="codex-router-tmb",
+            kind="account",
+            display_name="Codex Router",
+            state="ok",
+            freshness="fresh",
+            read_at=now - 5,
+            windows=[
+                UsageWindowView(
+                    id="5h",
+                    kind="session",
+                    state="ok",
+                    percent_used=10.0,
+                    percent_remaining=90.0,
+                    window_minutes=300,
+                    resets_at=now + 3600,
+                )
+            ],
+        )
+    }
+
+    for blocked_key in ("krill", "codex-router-tmb", "codex:gpt-6.2-sol"):
+        request = ChoiceRequest(
+            owner=RESERVED_USER_LOCAL,
+            host=HOST,
+            products={"cx": "codex"},
+            pool_admission_blocks={blocked_key: now + 300},
+            pool_admission_retry_at={blocked_key: now + 600},
+        )
+        skipped, skipped_pool, _, _ = evaluate_candidate_link(
+            settings,
+            work_type,
+            link,
+            request,
+            readings,
+            {},
+            {},
+            {},
+            now,
+        )
+        assert skipped is not None, f"expected admission skip for key={blocked_key}"
+        assert skipped.why == "pool_unavailable"
+        assert skipped_pool == "krill"
+        assert skipped.clears_at == pytest.approx(now + 600)

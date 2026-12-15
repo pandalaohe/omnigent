@@ -1508,6 +1508,66 @@ def rule_limits(
     return limits, fields
 
 
+def _readings_for_candidate(
+    settings: SessionChoice,
+    link: Link,
+    request: ChoiceRequest,
+    readings: Mapping[str, UsageAccountView],
+    pool: str,
+) -> Mapping[str, UsageAccountView]:
+    if not isinstance(readings, EffectiveQuotaReadings):
+        return readings
+    product = request.products.get(link.agent_id, link.agent_id)
+    default_route = provider_route(
+        request.host,
+        link.agent_id,
+        link.model,
+        route_pools=settings.codex_route_pools,
+        product=product,
+        groups=request.provider_groups,
+        host_routes=request.host_routes,
+        harness=request.harnesses.get(link.agent_id),
+        host_capabilities=request.host_capabilities,
+    )
+    routes = link._bound_routes or (default_route,)
+    return readings.for_routes(routes, pool)
+
+
+def _candidate_admission_keys(
+    settings: SessionChoice,
+    link: Link,
+    request: ChoiceRequest,
+    readings: Mapping[str, UsageAccountView] | None,
+    pool: str | None,
+    raw_pool: str | None = None,
+) -> tuple[str, ...]:
+    if not pool:
+        return ()
+    product = request.products.get(link.agent_id, link.agent_id)
+    keys: list[str] = [pool]
+    if raw_pool:
+        keys.append(raw_pool)
+    if product and link.model:
+        keys.append(f"{product}:{link.model}")
+    if readings is not None:
+        scoped = _readings_for_candidate(settings, link, request, readings, pool)
+        reading = scoped.get(pool)
+        if reading is not None:
+            keys.append(reading.id)
+    return tuple(dict.fromkeys(keys))
+
+
+def _matched_admission_block_key(
+    request: ChoiceRequest,
+    keys: Sequence[str],
+    now: float,
+) -> str | None:
+    for key in keys:
+        if request.pool_admission_blocks.get(key, 0) > now:
+            return key
+    return None
+
+
 def candidate_lines(
     settings,
     link,
@@ -1527,20 +1587,7 @@ def candidate_lines(
         if pool_override is not None
         else pool_of(settings, link, product, request.provider_groups)
     )
-    if isinstance(readings, EffectiveQuotaReadings):
-        default_route = provider_route(
-            request.host,
-            link.agent_id,
-            link.model,
-            route_pools=settings.codex_route_pools,
-            product=product,
-            groups=request.provider_groups,
-            host_routes=request.host_routes,
-            harness=request.harnesses.get(link.agent_id),
-            host_capabilities=request.host_capabilities,
-        )
-        routes = link._bound_routes or (default_route,)
-        readings = readings.for_routes(routes, pool)
+    readings = _readings_for_candidate(settings, link, request, readings, pool)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
     effective_raw = raw_pool_override if raw_pool_override is not None else link._bound_raw_pool
     limits = [
@@ -1879,9 +1926,21 @@ def _evaluate_pool_candidate(
     pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, tuple[tuple[TileLimits, TileLine], ...]]:
     product = request.products.get(link.agent_id, link.agent_id)
+    admission_keys = _candidate_admission_keys(settings, link, request, readings, pool, raw_pool)
     if include_admission_and_cooldown:
-        if request.pool_admission_blocks.get(pool, 0) > now:
-            return pool_block_skip(link, pool, request, cooldowns, now, raw_pool=raw_pool), ()
+        if _matched_admission_block_key(request, admission_keys, now) is not None:
+            return (
+                pool_block_skip(
+                    link,
+                    pool,
+                    request,
+                    cooldowns,
+                    now,
+                    raw_pool=raw_pool,
+                    admission_keys=admission_keys,
+                ),
+                (),
+            )
     if include_request_exclude and pool in {
         canonical_pool(value, request.provider_groups) for value in request.exclude
     }:
@@ -1970,7 +2029,14 @@ def _evaluate_pool_candidate(
     if include_admission_and_cooldown:
         if (
             router_skip := pool_block_skip(
-                link, pool, request, cooldowns, now, raw_pool=raw_pool, lines=lines
+                link,
+                pool,
+                request,
+                cooldowns,
+                now,
+                raw_pool=raw_pool,
+                lines=lines,
+                admission_keys=admission_keys,
             )
         ) is not None:
             return router_skip, lines
@@ -2775,13 +2841,25 @@ def evaluate_candidate_link(
             raw_pool,
             (),
         )
-    if len(candidates) == 1 and request.pool_admission_blocks.get(pool, 0) > now:
-        return (
-            pool_block_skip(link, pool, request, cooldowns, now, raw_pool=raw_pool),
-            pool,
-            raw_pool,
-            (),
+    if len(candidates) == 1:
+        admission_keys = _candidate_admission_keys(
+            settings, _candidate_link(settings, link, request), request, readings, pool, raw_pool
         )
+        if _matched_admission_block_key(request, admission_keys, now) is not None:
+            return (
+                pool_block_skip(
+                    link,
+                    pool,
+                    request,
+                    cooldowns,
+                    now,
+                    raw_pool=raw_pool,
+                    admission_keys=admission_keys,
+                ),
+                pool,
+                raw_pool,
+                (),
+            )
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2890,13 +2968,18 @@ def pool_block_skip(
     *,
     raw_pool: str | None = None,
     lines: tuple[tuple[TileLimits, TileLine], ...] = (),
+    admission_keys: Sequence[str] | None = None,
 ) -> Skipped | None:
     """Return a structured skip when pool admission or a router cooldown blocks *pool*."""
     if not pool:
         return None
-    if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
-        refusal = request.pool_refusals.get(pool)
-        retry_at = request.pool_admission_retry_at.get(pool)
+    keys = admission_keys or ((pool, raw_pool) if raw_pool else (pool,))
+    if (matched_key := _matched_admission_block_key(request, keys, now)) is not None:
+        valid_until = request.pool_admission_blocks[matched_key]
+        refusal = request.pool_refusals.get(matched_key) or request.pool_refusals.get(pool)
+        retry_at = request.pool_admission_retry_at.get(matched_key)
+        if retry_at is None and matched_key != pool:
+            retry_at = request.pool_admission_retry_at.get(pool)
         if retry_at is None and refusal is not None:
             retry_at = refusal.clears_at
         account = refusal.earliest_candidate if refusal is not None else None
@@ -2907,7 +2990,7 @@ def pool_block_skip(
             until=valid_until,
             clears_at=retry_at,
             earliest_candidate=account,
-            display_pool=(refusal.pool if refusal and refusal.pool else None) or pool,
+            display_pool=(refusal.pool if refusal and refusal.pool else None) or matched_key,
             raw_pool=raw_pool,
             lines=lines,
         )
