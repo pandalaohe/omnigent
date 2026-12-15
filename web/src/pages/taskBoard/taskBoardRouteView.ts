@@ -1,3 +1,5 @@
+import { useRef } from "react";
+import { useBoardPreferences } from "./taskBoardPreferences";
 import {
   LEGACY_BOARD_ROUTE_VIEW_KEY,
   hasTaskBoardLegacyFallback,
@@ -39,4 +41,28 @@ export function readRouteView(): RouteViewSettings {
   } catch {
     return routeViewDefaults;
   }
+}
+export function useRouteViewSettings() {
+  const [preferences, save, storage] = useBoardPreferences();
+  const settings =
+    storage === "memory"
+      ? { scope: preferences.routeScope, rows: preferences.routeRows, pins: preferences.pins }
+      : readRouteView();
+  const update = (patch: Partial<RouteViewSettings>) => {
+    save({
+      ...(patch.scope && { routeScope: patch.scope }),
+      ...(patch.rows && { routeRows: patch.rows }),
+      ...(patch.pins && { pins: patch.pins }),
+    });
+  };
+  return [settings, update] as const;
+}
+
+/** Keep the previous array while every element is the same object, so memoized work survives. */
+export function useStableList<T>(list: T[]): T[] {
+  const previous = useRef(list);
+  const last = previous.current;
+  if (last !== list && (last.length !== list.length || list.some((item, i) => item !== last[i])))
+    previous.current = list;
+  return previous.current;
 }

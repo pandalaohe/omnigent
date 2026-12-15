@@ -797,25 +797,14 @@ function orderMapGroups(
         sourceMetadata.findIndex((source) => source.id === a.source) -
           sourceMetadata.findIndex((source) => source.id === b.source),
     );
-  const hubMembers = new Map(
-    tasks.flatMap((task) => {
-      const members = task["omnigent.ai:sourceDisplay"]?.hub?.members;
-      return members
-        ? [
-            [
-              taskIdentity(task),
-              new Set(members.map((ref) => JSON.stringify([ref.source, ref.uid]))),
-            ] as const,
-          ]
-        : [];
-    }),
-  );
+  const relations = mapRelations(tasks);
+  const hubMembers = mapHubs(tasks, relations);
   // Many relations join the same two groups: lay out and score each group pair once, weighted.
   const pairs = new Map<string, { pair: [string, string]; weight: number }>();
-  for (const edge of mapRelations(tasks)) {
+  for (const edge of relations) {
     const from = taskIdentity(edge.from),
       to = taskIdentity(edge.to);
-    if (hubMembers.get(from)?.has(to)) continue;
+    if (edge.kind === "parent" && hubMembers.get(from)?.has(to)) continue;
     const a = groupByTask.get(from),
       b = groupByTask.get(to);
     if (!a || !b || a === b) continue;
@@ -887,20 +876,36 @@ export interface MapRelation {
   since?: string;
   rank?: number;
   labelKey?: "relation.next";
+  waitingForFrom?: boolean;
 }
 export function mapRelations(tasks: BoardTask[]): MapRelation[] {
   const byId = new Map(tasks.map((task) => [taskIdentity(task), task]));
   const out = new Map<string, MapRelation>();
+  const waits = new Map<string, MapRelation | null>();
   for (const task of tasks)
     for (const relation of task["omnigent.ai:sourceDisplay"]?.relations ?? []) {
       const from = byId.get(JSON.stringify([relation.from.source, relation.from.uid])),
         to = byId.get(JSON.stringify([relation.to.source, relation.to.uid]));
+      if (!from && to && relation.kind === "dependency") waits.set(taskIdentity(to), null);
       if (!from || !to) continue;
       const id = JSON.stringify([taskIdentity(from), taskIdentity(to), relation.kind]);
       out.set(id, { ...relation, id, from, to });
     }
+  // Snapshot reporters can supply only a hub membership list instead of repeating each edge.
+  for (const parent of tasks) {
+    for (const ref of parent["omnigent.ai:sourceDisplay"]?.hub?.members ?? []) {
+      const child = byId.get(JSON.stringify([ref.source, ref.uid]));
+      if (!child) continue;
+      const id = JSON.stringify([taskIdentity(parent), taskIdentity(child), "parent"]);
+      if (!out.has(id)) out.set(id, { id, from: parent, to: child, kind: "parent" });
+    }
+  }
   for (const relation of taskRelations(tasks)) {
-    if (!relation.to) continue;
+    if (!relation.to) {
+      // An unresolved depends-on reference retains the declaring task in "from".
+      if (relation.kind === "dependency") waits.set(taskIdentity(relation.from), null);
+      continue;
+    }
     const kind = relation.kind === "next" ? "include" : relation.kind,
       id = JSON.stringify([taskIdentity(relation.from), taskIdentity(relation.to), kind]);
     if (!out.has(id))
@@ -912,6 +917,19 @@ export function mapRelations(tasks: BoardTask[]): MapRelation[] {
         ...(relation.kind === "next" ? { labelKey: "relation.next" as const } : {}),
       });
   }
+  // The waiting field names a reason, not a task. Attribute it only to a unique open prerequisite.
+  for (const relation of out.values()) {
+    if (
+      relation.kind !== "dependency" ||
+      relation.to["omnigent.ai:waiting"]?.on !== "dependency" ||
+      !isOpenTask(relation.from) ||
+      !isOpenTask(relation.to)
+    )
+      continue;
+    const key = taskIdentity(relation.to);
+    waits.set(key, waits.has(key) ? null : relation);
+  }
+  for (const relation of waits.values()) if (relation) relation.waitingForFrom = true;
   return [...out.values()].sort(
     (a, b) => (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER),
   );
@@ -923,6 +941,40 @@ export function mapHubMembers(task: BoardTask, tasks: BoardTask[]): BoardTask[] 
   return [...new Set(members.map((ref) => JSON.stringify([ref.source, ref.uid])))].flatMap((id) =>
     byId.has(id) ? [byId.get(id)!] : [],
   );
+}
+/** Older reports supply just parent relations. Derive the same open, cross-series set
+ * before windowing or paging, so zooming does not change which parents are hubs. */
+export function mapHubs(tasks: BoardTask[], relations: MapRelation[]) {
+  const explicit = new Set(
+    tasks
+      .filter((task) => task["omnigent.ai:sourceDisplay"]?.hub?.members.length)
+      .map(taskIdentity),
+  );
+  const members = new Map<string, Set<string>>();
+  const series = (task: BoardTask) =>
+    JSON.stringify([
+      task["omnigent.ai:source"],
+      task["omnigent.ai:project"] ?? "",
+      task["omnigent.ai:sourceDisplay"]?.identity?.groupId ??
+        task["omnigent.ai:groupId"] ??
+        task["omnigent.ai:group"]?.id ??
+        "",
+    ]);
+  for (const { kind, from, to } of relations) {
+    if (
+      kind !== "parent" ||
+      !isOpenTask(to) ||
+      routeState(to) === "done" ||
+      series(from) === series(to)
+    )
+      continue;
+    const id = taskIdentity(from);
+    const group = members.get(id) ?? new Set<string>();
+    group.add(taskIdentity(to));
+    members.set(id, group);
+  }
+  for (const [id, group] of members) if (group.size < 8 && !explicit.has(id)) members.delete(id);
+  return members;
 }
 export interface MapFold {
   tasks: BoardTask[];
@@ -1470,7 +1522,7 @@ export function mapScene(
     };
     const add = (tasks: BoardTask[], x: number, x1 = x, density?: MapDensity, row = 0) => {
       const node: MapNode = {
-        id: `${lane.id}:${nodes.length}`,
+        id: JSON.stringify([lane.id, density?.from ?? tasks.map(taskIdentity)]),
         lane: lane.id,
         tasks,
         x,
@@ -1481,7 +1533,7 @@ export function mapScene(
         color: lane.color,
         queued: tasks.length > 0 && tasks.every(routeQueued),
         density,
-        hub: tasks.length === 1 && (hubs.get(taskIdentity(tasks[0]))?.size ?? 0) > 0,
+        hub: tasks.some((task) => hubs.has(taskIdentity(task))),
       };
       nodes.push(node);
       lane.nodes.push(node);
@@ -1613,8 +1665,10 @@ export function mapScene(
       const a = positions.get(taskIdentity(relation.from)),
         b = positions.get(taskIdentity(relation.to));
       if (!a || !b || a === b || a.lane === b.lane) continue;
-      const hub = hubs.get(taskIdentity(relation.from))?.has(taskIdentity(relation.to)) ?? false,
-        key = JSON.stringify([a.id, b.id, hub]),
+      const hub =
+          relation.kind === "parent" &&
+          !!hubs.get(taskIdentity(relation.from))?.has(taskIdentity(relation.to)),
+        key = JSON.stringify([a.id, b.id, hub ? taskIdentity(relation.from) : null]),
         existing = edgeMap.get(key);
       if (existing) {
         existing.relations.push(relation);

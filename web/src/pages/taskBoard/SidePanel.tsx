@@ -1,7 +1,6 @@
 import { ArrowLeftIcon, PinIcon, XIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useBoardKeyboard } from "./boardKeyboard";
 import { useTaskBoardLayers } from "./taskBoardLayers";
 import { t } from "./taskBoardText";
@@ -19,6 +18,21 @@ export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>, s
         trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     openPanel(id, "page");
   };
+  // The narrow panel covers the entire board. Keep focus off covered controls.
+  useLayoutEffect(() => {
+    const board = returnFocus?.current;
+    if (!board || item === null || !window.matchMedia) return;
+    const screen = window.matchMedia("(max-width: 760px)");
+    const sync = () => {
+      board.inert = screen.matches;
+    };
+    sync();
+    screen.addEventListener("change", sync);
+    return () => {
+      screen.removeEventListener("change", sync);
+      board.inert = false;
+    };
+  }, [item, returnFocus]);
   const wasOpen = useRef(item !== null);
   useLayoutEffect(() => {
     const closed = wasOpen.current && item === null;
@@ -58,13 +72,11 @@ export function SidePanel({
   title,
   children,
   onStep,
-  popup = false,
 }: {
   controller: ReturnType<typeof useBoardSidePanel>;
   title: string;
   children: ReactNode;
   onStep?: (direction: -1 | 1) => void;
-  popup?: boolean;
 }) {
   const { item, close, pinned, setPinned, canStepBack, closeTop, top } = controller;
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -80,58 +92,13 @@ export function SidePanel({
   }, [item]);
   useBoardKeyboard(
     {
-      Escape: popup ? undefined : close,
+      Escape: close,
       j: onStep && (() => onStep(1)),
       k: onStep && (() => onStep(-1)),
     },
     open && (top === undefined || top.kind === "panel"),
   );
   if (item === null) return null;
-  if (popup) {
-    return (
-      <Dialog
-        open
-        onOpenChange={(visible) => {
-          if (!visible) close();
-        }}
-      >
-        <DialogContent
-          className="tb-route-dialog flex max-h-[90dvh] flex-col gap-1 overflow-hidden p-3 sm:max-w-2xl"
-          aria-describedby={undefined}
-          showCloseButton={false}
-          onCloseAutoFocus={(event) => event.preventDefault()}
-        >
-          <header className="flex items-center gap-2">
-            {canStepBack && (
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                aria-label={t("sidePanel.back")}
-                onClick={closeTop}
-              >
-                <ArrowLeftIcon />
-              </Button>
-            )}
-            <DialogTitle className="flex-1">{title}</DialogTitle>
-            <Button
-              ref={closeButton}
-              type="button"
-              size="icon"
-              variant="ghost"
-              aria-label={t("sidePanel.close")}
-              onClick={close}
-            >
-              <XIcon />
-            </Button>
-          </header>
-          <div key={item} className="tb-side-panel-body">
-            {children}
-          </div>
-        </DialogContent>
-      </Dialog>
-    );
-  }
   return (
     <aside id={BOARD_SIDE_PANEL_ID} className="tb-side-panel" aria-label={title}>
       <header>

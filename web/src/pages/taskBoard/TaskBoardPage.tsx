@@ -1045,7 +1045,6 @@ function TaskBoardContent({
         {board}
         <SidePanel
           controller={sidePanel}
-          popup={isTimeline && !!sidePanelTaskRef}
           title={t("sidePanel.title")}
           onStep={(direction) => {
             if (panelSessionId) {
