@@ -827,14 +827,16 @@ def create_session_journal_router(
                 )
         await _session(request, target_id, LEVEL_READ)
         await require_session_scope(request, target_id, "read")
-        entry = await _append(
-            session,
-            "dispatch",
-            {"session_id": target_id},
-            idempotency_key=body.idempotency_key,
-            step=step,
-            user_id=get_user_id(request, auth_provider),
-        )
+        entry = (
+            await _append(
+                session,
+                "dispatch",
+                {"session_id": target_id},
+                idempotency_key=body.idempotency_key,
+                step=step,
+                user_id=get_user_id(request, auth_provider),
+            )
+        ).entry
         return entry_to_response(entry)
 
     async def _require_workflow(request: Request, kind: str, workflow_id: str) -> None:
