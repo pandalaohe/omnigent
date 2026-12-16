@@ -1171,7 +1171,6 @@ def test_mobile_file_close_returns_to_entry_source(
 
     mobile_viewer = page.get_by_test_id("file-viewer")
     expect(mobile_viewer).to_be_visible(timeout=15_000)
-    expect(mobile_viewer).to_have_css("position", "fixed", timeout=10_000)
     expect(mobile_viewer).to_contain_text("Opened from the file tree.", timeout=15_000)
     expect(page).to_have_url(re.compile(r"[?&]file=README\.md(?:&|$)"))
     page.screenshot(

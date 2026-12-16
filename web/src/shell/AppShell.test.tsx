@@ -83,6 +83,7 @@ import {
 import { setEmbedRoot } from "@/lib/host";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { RoutingProvider, reactRouterRouting, type RoutingApi } from "@/lib/routing";
+import { contentSearchResultKey } from "./contentSearchCache";
 import { emitArtifactOpenRequest } from "@/lib/artifactOpenBus";
 import { emitUiOpenFile } from "@/lib/uiFileRequests";
 import { emitBrowserActionClaimed, emitBrowserActionRequest } from "@/lib/browserActionBus";
@@ -9347,6 +9348,143 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
     } finally {
       window.matchMedia = realMatchMedia;
     }
+  });
+
+  function mockPhoneResizableViewport(initialWidth: number) {
+    let width = initialWidth;
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const matches = (query: string) => {
+      if (query === DESKTOP_VIEWPORT_QUERY) return width >= MOBILE_BREAKPOINT_PX;
+      if (query.includes("max-width")) return width < MOBILE_BREAKPOINT_PX;
+      return false;
+    };
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: matches(query),
+      addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (!listeners.has(query)) listeners.set(query, new Set());
+        listeners.get(query)?.add(listener);
+      },
+      removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        listeners.get(query)?.delete(listener);
+      },
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    return (nextWidth: number) =>
+      act(() => {
+        const before = new Map([...listeners.keys()].map((query) => [query, matches(query)]));
+        width = nextWidth;
+        for (const [query, queryListeners] of listeners) {
+          const event = { matches: matches(query), media: query } as MediaQueryListEvent;
+          if (before.get(query) === event.matches) continue;
+          for (const listener of queryListeners) {
+            if (typeof listener === "function") listener(event);
+            else listener.handleEvent(event);
+          }
+        }
+      });
+  }
+
+  it("does not surface desktop tabs after a live resize to phone width", () => {
+    const resize = mockPhoneResizableViewport(1280);
+    setupDesktopFilesSession("conv_mobile_resize");
+    renderShell("/c/conv_mobile_resize", undefined, { chatFileOpener: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "chat: open README.md" }));
+    openInPanel("conv_mobile_resize", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+
+    resize(390);
+
+    fireEvent.click(
+      within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+        name: /file-viewer: close/i,
+      }),
+    );
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "closed");
+    expect(readSessionWorkspaceState("conv_mobile_resize").openFiles).toEqual(["README.md"]);
+  });
+
+  it("closes ui_open_file, ?file= nav, and post-search URLs straight to chat even after drawer or search activity", () => {
+    const resize = mockPhoneResizableViewport(390);
+    setupDesktopFilesSession("conv_mobile_edge");
+    renderShell(
+      "/c/conv_mobile_edge",
+      serverInfo({ features: { workspace_content_search: true } }),
+      {
+        sessionNavTo: "/c/conv_mobile_edge?file=README.md",
+        seedQueryClient: (client) => {
+          client.setQueryData(contentSearchResultKey("conv_mobile_edge"), {
+            query: "needle",
+            matches: [
+              {
+                path: "README.md",
+                line: 1,
+                column: 1,
+                text: "needle in readme",
+                match_start: 0,
+                match_end: 6,
+              },
+            ],
+            truncated: false,
+            warning: null,
+          });
+        },
+      },
+    );
+
+    const filesDrawer = screen.getByTestId("files-panel-drawer");
+    const closeActiveFile = () =>
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+
+    // 1) ui_open_file while Files drawer is open must still close straight to chat.
+    fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+    expect(filesDrawer).toHaveAttribute("data-state", "open");
+    act(() => emitUiOpenFile({ type: "ui_open_file", path: "AGENTS.md" }, "conv_mobile_edge"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 2) Same-session ?file= navigation while Files drawer is open must also close straight to chat.
+    fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+    expect(filesDrawer).toHaveAttribute("data-state", "open");
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 3) Content search result closed on desktop must not leave a stale marker for a later phone ?file= URL.
+    fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Content search$/i }));
+    const searchDrawer = screen.getByTestId("content-search-panel-drawer");
+    expect(searchDrawer).toHaveAttribute("data-state", "open");
+    fireEvent.click(within(searchDrawer).getByRole("button", { name: "Open README.md at line 1" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    resize(1280);
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+
+    resize(390);
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("content-search-panel-drawer")).toHaveAttribute(
+      "data-state",
+      "closed",
+    );
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
   });
 });
 
