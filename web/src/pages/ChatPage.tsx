@@ -405,6 +405,7 @@ import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspace
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
+import { WorktreeSetupNotice } from "@/components/composer/WorktreeSetupNotice";
 import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
@@ -1464,13 +1465,13 @@ export function ChatPage() {
     else void reconnect();
   }, [routesToResumePicker, reconnect]);
 
-  const newSessionProjectId =
+  const sessionProjectId =
     activeConv?.project_id !== undefined ? activeConv.project_id : activeSession?.projectId;
   const newSessionProjectLabel = (activeConv?.labels ?? activeSession?.labels)?.[PROJECT_LABEL_KEY];
   const openNewSession = useCallback(async () => {
     try {
-      const projectName = newSessionProjectId
-        ? (await getProject(newSessionProjectId)).name
+      const projectName = sessionProjectId
+        ? (await getProject(sessionProjectId)).name
         : newSessionProjectLabel;
       navigate(projectName ? `/?project=${encodeURIComponent(projectName)}` : "/");
     } catch (error) {
@@ -1480,7 +1481,7 @@ export function ChatPage() {
       }
       toast.error("Couldn't open a new session in this project. Please try again.");
     }
-  }, [newSessionProjectId, newSessionProjectLabel, navigate]);
+  }, [sessionProjectId, newSessionProjectLabel, navigate]);
 
   // Loading + error gates for `/c/:id` hydration. Placed after all hooks so the
   // early return can't change the hook order between renders.
@@ -1533,6 +1534,7 @@ export function ChatPage() {
       loadingMoreHistory={loadingMoreHistory}
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
+      sessionProjectId={sessionProjectId}
       readOnlyReason={readOnlyReason}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
@@ -1659,6 +1661,7 @@ function SessionLayout({ mainAgent }: SessionLayoutProps) {
 interface MainAgentSurfaceProps {
   terminalSession?: Session | null;
   sessionUiKey: number;
+  sessionProjectId: string | null | undefined;
   onNewSession: () => void;
   /**
    * Active conversation id, or null when on the landing page. Forwarded
@@ -1876,6 +1879,7 @@ export function updateWarmTerminalSurfaces(
  */
 const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   sessionUiKey,
+  sessionProjectId,
   conversationId,
   terminalSession,
   status,
@@ -2325,6 +2329,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             selectedAgentId={selectedAgentId}
             permissionLevel={permissionLevel}
             permissionPending={permissionPending}
+            sessionProjectId={sessionProjectId}
             readOnlyReason={readOnlyReason}
             sendDisabledReason={sendDisabledReason}
             effortLevels={effortLevels}
@@ -2477,6 +2482,7 @@ interface ComposerHandle {
 }
 
 interface ComposerProps {
+  sessionProjectId?: string | null;
   /**
    * Where the composer shows instead of in place: a full screen space's popover. It stays the
    * same mounted composer, so its draft and state go with it.
@@ -3224,6 +3230,7 @@ function ComposerImpl(
     selectedAgentId,
     permissionLevel,
     permissionPending = false,
+    sessionProjectId,
     readOnlyReason,
     sendDisabledReason = null,
     effortLevels,
@@ -6409,9 +6416,24 @@ function ComposerImpl(
         )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
-          {(composerGit) =>
+          {(composerGit) => [
+            composerGit.isWorktree === true &&
+              composerGit.worktreePath &&
+              composerSession?.hostId &&
+              sessionProjectId &&
+              !composerSession.archived &&
+              !permissionPending &&
+              isOwnerLevel(permissionLevel) && (
+                <WorktreeSetupNotice
+                  key={`setup:${sessionProjectId}`}
+                  hostId={composerSession.hostId}
+                  worktree={composerGit.worktreePath}
+                  projectId={sessionProjectId}
+                />
+              ),
             (!isMobile || composerSessionId) && (
               <ComposerWorkspaceBar
+                key="workspace"
                 data-testid="composer-workspace-controls"
                 className={cn(
                   hasQueuedComposerMessages &&
@@ -6506,8 +6528,8 @@ function ComposerImpl(
                   </div>
                 </PhoneBarScroller>
               </ComposerWorkspaceBar>
-            )
-          }
+            ),
+          ]}
         </ComposerGitStatusSource>
       </div>
       <ChatComposer

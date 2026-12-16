@@ -96,6 +96,23 @@ def _normalized_orchestration(config: Mapping[str, Any] | None) -> dict[str, Any
     return out
 
 
+def _is_agent_caller(request: Request) -> bool:
+    return (
+        ORCHESTRATION_SOURCE_HEADER in request.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+        or getattr(request.state, "auth_purpose", None) == "runner"
+    )
+
+
+def _check_worktree_setup_write(
+    current: Mapping[str, Any], replacement: Mapping[str, Any]
+) -> None:
+    if current.get("worktree_setup") != replacement.get("worktree_setup"):
+        raise OmnigentError(
+            "Only the project owner can edit worktree setup steps.", code=ErrorCode.FORBIDDEN
+        )
+
+
 def _validate_config(config: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize project config fields before persistence.
 
@@ -209,6 +226,8 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         validated_config = _validate_config(preserve_project_attention(body.config, {}))
+        if _is_agent_caller(request):
+            _check_worktree_setup_write({}, validated_config)
         project = await asyncio.to_thread(
             project_store.create,
             uuid.uuid4().hex,
@@ -382,16 +401,11 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        is_agent_caller = (
-            ORCHESTRATION_SOURCE_HEADER in request.headers
-            or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
-            or getattr(request.state, "auth_purpose", None) == "runner"
-        )
         validated_config: dict[str, Any] | None = None
         project: Project | None = None
         if body.config is not None:
             validated_config = _validate_config(preserve_project_attention(body.config, {}))
-            if is_agent_caller:
+            if _is_agent_caller(request):
                 existing = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
                 if existing is None:
                     raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
@@ -415,6 +429,7 @@ def create_projects_router(
                 def _guarded_config_write(live_config: dict[str, Any]) -> dict[str, Any]:
                     assert validated_config is not None
                     replacement = preserve_project_attention(validated_config, live_config)
+                    _check_worktree_setup_write(live_config, replacement)
                     live_blocked = live_config.get("blocked_agents")
                     norm_live_blocked = (
                         validate_blocked_agents(live_blocked)

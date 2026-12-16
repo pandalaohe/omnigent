@@ -175,6 +175,55 @@ async def test_refuses_other_users_unknown_hosts_and_bad_paths(client: Any) -> N
     assert len(sent) == 1
 
 
+async def test_checks_only_relative_worktree_markers_in_one_host_read(
+    client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    http, _store, sent, _answer = client
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / "node_modules").mkdir()
+    url = f"/v1/hosts/{_HOST}/worktree-markers"
+    params = {
+        "worktree": str(worktree),
+        "marker": [".venv/pyvenv.cfg", "node_modules", "../other"],
+    }
+    monkeypatch.setattr(
+        HostProcess, "_workspace_reader", lambda *_: pytest.fail("opened the Git-aware reader")
+    )
+    stranger = await http.get(url, params=params, headers={"x-test-user": "other@example.com"})
+    assert stranger.status_code == 403
+    checked = await http.get(url, params=params)
+    assert checked.status_code == 200
+    assert checked.json() == {"missing": [".venv/pyvenv.cfg"], "unconfirmed": True}
+    assert len(sent) == 1
+    assert sent[0].op == "worktree_markers"
+
+    (worktree / ".venv").mkdir()
+    (worktree / ".venv" / "pyvenv.cfg").write_text("test marker")
+    assert (await http.get(url, params=params)).json() == {"missing": [], "unconfirmed": True}
+    assert len(sent) == 2
+
+
+async def test_worktree_marker_does_not_follow_a_link_outside_the_root(
+    client: Any, tmp_path: Path
+) -> None:
+    http, _store, _sent, _answer = client
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (worktree / "link").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable on this host")
+    response = await http.get(
+        f"/v1/hosts/{_HOST}/worktree-markers",
+        params={"worktree": str(worktree), "marker": "link/missing"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"missing": [], "unconfirmed": True}
+
+
 async def test_offline_and_older_hosts_say_so(client: Any, db_uri: str) -> None:
     http, store, _sent, answer = client
     store.upsert_on_connect(_ASLEEP, "laptop", _OWNER)
@@ -192,7 +241,12 @@ async def test_offline_and_older_hosts_say_so(client: Any, db_uri: str) -> None:
     offline = await http.get(f"/v1/hosts/{_ASLEEP}/file-state", params={"path": "/opt/a"})
     answer["host"] = older_host
     older = await http.get(f"/v1/hosts/{_HOST}/file-state", params={"path": "/opt/a"})
+    older_markers = await http.get(
+        f"/v1/hosts/{_HOST}/worktree-markers",
+        params={"worktree": "/opt/work", "marker": "node_modules"},
+    )
 
     assert offline.status_code == 409
     assert older.status_code == 409
     assert older.json()["detail"].startswith("host_update_required")
+    assert older_markers.status_code == 409
