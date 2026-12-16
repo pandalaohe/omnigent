@@ -6,7 +6,7 @@
 // cleared, the floating "Add comment" button shown/hidden, and click-to-
 // navigate / click-away-to-clear of the active selection.
 
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -34,6 +34,8 @@ function makeFakeEditor(content: string) {
     return { dispose: vi.fn() };
   };
   const lastDecorations: FakeDecorations = { set: vi.fn(), clear: vi.fn() };
+  const editorNode = document.createElement("div");
+  editorNode.tabIndex = 0;
   // Selection state the hook reads via getSelection().
   let selection: {
     isEmpty: () => boolean;
@@ -60,7 +62,8 @@ function makeFakeEditor(content: string) {
     createDecorationsCollection: vi.fn(() => lastDecorations),
     getSelection: () => selection,
     getScrolledVisiblePosition: () => ({ left: 10, top: 20 }),
-    getDomNode: () => ({ getBoundingClientRect: () => ({ left: 100, top: 200 }) }),
+    getDomNode: () => editorNode,
+    hasTextFocus: () => document.activeElement === editorNode,
     revealRangeInCenterIfOutsideViewport: vi.fn(),
     onDidChangeCursorSelection: on("selection"),
     onDidScrollChange: on("scroll"),
@@ -70,6 +73,7 @@ function makeFakeEditor(content: string) {
 
   return {
     editor: editor as unknown as CodeEditorInstance,
+    editorNode,
     lastDecorations,
     fire(name: string, e?: unknown) {
       for (const cb of listeners[name] ?? []) cb(e);
@@ -270,6 +274,33 @@ describe("useMonacoCommentLayer — add-comment button", () => {
     expect(onSet).toHaveBeenCalledWith({
       start_index: 1,
       end_index: 3,
+      anchor_content: "selected",
+    });
+  });
+
+  it("uses the live Monaco selection after scrolling and ignores a hidden editor", () => {
+    const fake = makeFakeEditor(CONTENT);
+    const onSet = vi.fn();
+    const { container } = renderLayer(fake, { onSetActiveSelection: onSet });
+    container.append(fake.editorNode);
+    fake.editorNode.focus();
+    fake.setSelection(1, 3);
+    act(() => fake.fire("selection"));
+    act(() => fake.fire("scroll"));
+    expect(document.querySelector("[data-add-comment-btn]")).toBeNull();
+    const chord = { key: "Ç", code: "KeyC", altKey: true, shiftKey: true };
+    container.hidden = true;
+    expect(fireEvent.keyDown(fake.editorNode, chord)).toBe(true);
+    expect(onSet).not.toHaveBeenCalled();
+    container.hidden = false;
+    fake.clearSelection();
+    expect(fireEvent.keyDown(fake.editorNode, chord)).toBe(true);
+    fake.setSelection(2, 4);
+    expect(fireEvent.keyDown(fake.editorNode, chord)).toBe(false);
+    fireEvent.keyUp(fake.editorNode, { code: "KeyC" });
+    expect(onSet).toHaveBeenCalledExactlyOnceWith({
+      start_index: 2,
+      end_index: 4,
       anchor_content: "selected",
     });
   });

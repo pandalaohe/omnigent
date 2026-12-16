@@ -144,6 +144,7 @@ export type ShortcutActionId =
   | "toggleViewMode"
   | "toggleConversationsSidebar"
   | "toggleWorkspaceSidebar"
+  | "addComment"
   | "toggleAnnotationMode"
   | "searchWorkspaceContents"
   | "selectWorkspaceTab1"
@@ -419,12 +420,19 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     scope: "global",
     defaultBindings: [chord("BracketRight", ["primary", "alt"])],
   },
+  addComment: {
+    id: "addComment",
+    label: "Add comment",
+    group: "view",
+    scope: "annotation",
+    defaultBindings: [chord("KeyC", ["alt", "shift"])],
+  },
   toggleAnnotationMode: {
     id: "toggleAnnotationMode",
     label: "Toggle annotation mode",
     group: "view",
     scope: "global",
-    defaultBindings: [chord("Period", ["alt", "shift"])],
+    defaultBindings: [chord("KeyV", ["alt", "shift"])],
   },
   selectWorkspaceTab1: {
     id: "selectWorkspaceTab1",
@@ -842,9 +850,6 @@ function rawDefaultShortcutBindings(
 ): ShortcutChord[] {
   if (platform === "macos" && actionId === "stackComment") {
     return [chord("Enter", ["meta"])];
-  }
-  if (actionId === "toggleAnnotationMode" && platform === "macos") {
-    return [chord("Period", ["meta", "shift"])];
   }
   if (actionId === "focusQuestionCard" && platform === "macos") {
     return [chord("KeyG", ["meta", "shift"])];

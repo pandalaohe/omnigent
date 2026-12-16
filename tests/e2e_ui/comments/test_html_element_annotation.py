@@ -477,7 +477,7 @@ def test_open_dropdown_annotated_with_screenshot(
     expect(preview.locator("#fixture-menu")).to_be_visible()
     expect(preview.locator("#fixture-menu-toggle")).to_be_focused()
 
-    page.keyboard.press(f"{_annotation_modifier(page)}+Shift+Period")
+    page.keyboard.press("Alt+Shift+KeyV")
     expect(toggle).to_have_attribute("aria-pressed", "true", timeout=15_000)
 
     _pick_and_note(page, preview, "#fixture-option-2", "Annotate the second option.", send=False)
@@ -537,7 +537,7 @@ def test_hover_menu_annotated_while_composer_owns_focus(
     expect(hover_menu).to_be_visible()
     expect(trigger).to_be_focused()
 
-    page.keyboard.press(f"{_annotation_modifier(page)}+Shift+Period")
+    page.keyboard.press("Alt+Shift+KeyV")
     expect(toggle).to_have_attribute("aria-pressed", "true", timeout=15_000)
 
     _click_in_frame(page, preview, "#fixture-hover-rename")
@@ -731,7 +731,7 @@ def test_rebinding_takes_effect_without_reload(
 
     page.keyboard.press(_NEW_CHORD)
     expect(toggle).to_have_attribute("aria-pressed", "true", timeout=15_000)
-    page.keyboard.press(f"{_annotation_modifier(page)}+Shift+Period")
+    page.keyboard.press("Alt+Shift+KeyV")
     page.keyboard.press(_NEW_CHORD)
     expect(toggle).to_have_attribute("aria-pressed", "false", timeout=15_000)
 

@@ -162,7 +162,10 @@ export function shortcutGroupsFor(context: ShortcutCatalogContext): ShortcutGrou
       );
     }
     if (group.title === "View") {
-      items.push({ label: "Toggle annotation mode", keys: shortcutKeys("toggleAnnotationMode") });
+      items.push(
+        { label: "Add comment", keys: shortcutKeys("addComment") },
+        { label: "Toggle annotation mode", keys: shortcutKeys("toggleAnnotationMode") },
+      );
     }
     return { ...group, items };
   });

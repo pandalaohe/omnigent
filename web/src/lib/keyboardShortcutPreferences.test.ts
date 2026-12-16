@@ -54,6 +54,8 @@ describe("keyboardShortcutPreferences", () => {
   });
 
   it.each([
+    "addComment",
+    "toggleAnnotationMode",
     "cycleModel",
     "cycleEffort",
     "cyclePermissionMode",
@@ -243,7 +245,8 @@ describe("keyboardShortcutPreferences", () => {
       ["newBrowserTab", [{ code: "KeyB", modifiers: ["primary", "alt"] }]],
       ["newShell", [{ code: "Backquote", modifiers: ["control"] }]],
       ["searchWorkspaceContents", [{ code: "KeyF", modifiers: ["primary", "shift"] }]],
-      ["toggleAnnotationMode", [{ code: "Period", modifiers: ["meta", "shift"] }]],
+      ["addComment", [{ code: "KeyC", modifiers: ["alt", "shift"] }]],
+      ["toggleAnnotationMode", [{ code: "KeyV", modifiers: ["alt", "shift"] }]],
     ];
 
     for (const [actionId, bindings] of expected) {
@@ -252,12 +255,14 @@ describe("keyboardShortcutPreferences", () => {
   });
 
   it("resolves action chords to concrete platform modifier flags", () => {
-    expect(resolvedShortcutChords("toggleAnnotationMode", "macos")).toEqual([
-      { code: "Period", ctrl: false, meta: true, alt: false, shift: true },
-    ]);
-    expect(resolvedShortcutChords("toggleAnnotationMode", "windows")).toEqual([
-      { code: "Period", ctrl: false, meta: false, alt: true, shift: true },
-    ]);
+    for (const platform of ["macos", "windows", "linux"] as const) {
+      expect(resolvedShortcutChords("toggleAnnotationMode", platform)).toEqual([
+        { code: "KeyV", ctrl: false, meta: false, alt: true, shift: true },
+      ]);
+      expect(resolvedShortcutChords("addComment", platform)).toEqual([
+        { code: "KeyC", ctrl: false, meta: false, alt: true, shift: true },
+      ]);
+    }
 
     writeShortcutPreference("toggleAnnotationMode", { enabled: false });
     expect(resolvedShortcutChords("toggleAnnotationMode", "windows")).toEqual([]);
@@ -374,7 +379,6 @@ describe("keyboardShortcutPreferences", () => {
       const macDefaults: Partial<Record<ShortcutActionId, ShortcutChord[]>> = {
         focusQuestionCard: [{ code: "KeyG", modifiers: ["meta", "shift"] }],
         stackComment: [{ code: "Enter", modifiers: ["meta"] }],
-        toggleAnnotationMode: [{ code: "Period", modifiers: ["meta", "shift"] }],
       };
       for (const actionId of SHORTCUT_ACTION_IDS) {
         for (const platform of ALL_PLATFORMS) {

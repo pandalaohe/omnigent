@@ -802,7 +802,7 @@ export function KeyboardShortcutEditor() {
           </label>
         </SettingsItem>
       </div>
-      <p className="mb-4 text-sm text-muted-foreground">Click a shortcut to record.</p>
+      <p className="mb-2 text-sm text-muted-foreground">Click a shortcut to record.</p>
       {error ? (
         <p
           role="alert"

@@ -468,6 +468,26 @@ describe("CodeMirrorFileViewer comments", () => {
     expect(container.querySelector(".cm-comment")).not.toBeNull();
   });
 
+  it("adds a comment with Option+Shift+C only in the focused editor", () => {
+    const onSetActiveSelection = vi.fn();
+    const { container } = renderViewer(commentProps({ onSetActiveSelection }));
+    const view = editorView(container);
+    const chord = { key: "Ç", code: "KeyC", altKey: true, shiftKey: true };
+    act(() => {
+      view.dispatch({ selection: { anchor: 0, head: 7 } });
+    });
+    expect(fireEvent.keyDown(document.body, chord)).toBe(true);
+    expect(onSetActiveSelection).not.toHaveBeenCalled();
+    act(() => view.focus());
+    expect(fireEvent.keyDown(view.contentDOM, { ...chord, repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(view.contentDOM, chord)).toBe(false);
+    expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith({
+      start_index: 0,
+      end_index: 7,
+      anchor_content: CRLF_NOTES.slice(0, 7),
+    });
+  });
+
   it("copies with the file's CRLF breaks and follows a refresh that changes only line breaks", () => {
     const { container, rerender } = renderViewer(commentProps());
     const view = editorView(container);

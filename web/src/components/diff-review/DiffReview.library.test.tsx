@@ -13,8 +13,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { DiffReview, type DiffReviewProps } from "./DiffReview";
 import { reviewFile } from "./diffReviewModel";
 import { computeFileDiff } from "./fileDiffComputation";
-import { sideRow } from "./renderedRows";
+import { currentSideRow, sideRow, textRange } from "./renderedRows";
 import type { ReviewRevealTarget } from "./reviewNavigation";
+import type { ReviewTextEvent } from "./useReviewTextLayer";
 
 const PATH = "src/long.ts";
 const numbered = (count: number) =>
@@ -62,6 +63,40 @@ describe("DiffReview with the real CodeView", () => {
   });
   afterAll(() => {
     Element.prototype.getBoundingClientRect = measure;
+  });
+
+  it("checks that the reported current-side range still exists in the rendered diff", async () => {
+    const fileDiff = computeFileDiff({
+      path: PATH,
+      before: "const name = 'old';\n",
+      after: "const name = 'new';\n",
+      ignoreWhitespace: false,
+      revision: "r1",
+    });
+    const onTextEvent = vi.fn<(event: ReviewTextEvent) => void>();
+    render(reviewOf(fileDiff, { onTextEvent }));
+    const row = await waitFor(() => {
+      const current = currentSideRow(renderedFile(), 1);
+      expect(current).toBeDefined();
+      return current!;
+    });
+    let range = textRange(row, 14, 17)!;
+    const selection = vi.spyOn(document, "getSelection").mockReturnValue({
+      rangeCount: 1,
+      getComposedRanges: () => [range],
+      toString: () => range.toString(),
+    } as unknown as Selection);
+    try {
+      fireEvent.keyUp(row, { key: "Shift", composed: true });
+      const event = onTextEvent.mock.lastCall?.[0];
+      expect(event).toMatchObject({ kind: "select", path: PATH, start: 14, end: 17 });
+      if (event?.kind !== "select") throw new Error("Expected the rendered diff selection.");
+      expect(event.owner?.isCurrent()).toBe(true);
+      range = textRange(row, 6, 10)!;
+      expect(event.owner?.isCurrent()).toBe(false);
+    } finally {
+      selection.mockRestore();
+    }
   });
 
   describe("a file the library can't draw", () => {

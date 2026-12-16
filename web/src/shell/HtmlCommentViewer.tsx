@@ -16,6 +16,8 @@
 
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { AddCommentShortcutKeys } from "./CommentSelectionActions";
+import { isVisibleCommentSurface, suppressAddCommentRepeats } from "./useAddCommentShortcut";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MessageSquarePlusIcon } from "lucide-react";
 import type { Comment } from "@/hooks/useComments";
@@ -33,6 +35,13 @@ import { getEmbedRoot, getOmnigentHtmlPreviewFrame, hasOmnigentHostFetcher } fro
 import { withBasePath } from "@/lib/basePath";
 import { randomUUID } from "@/lib/randomUUID";
 import { showToast } from "@/components/ui/toast";
+import { useShortcutHint } from "@/components/KeyboardShortcut";
+import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen } from "@/lib/hotkeys";
+import {
+  KEYBOARD_SHORTCUTS_CHANGED_EVENT,
+  isShortcutRecordingActive,
+  resolvedShortcutChords,
+} from "@/lib/keyboardShortcutPreferences";
 import {
   type ActiveSelection,
   HTML_PANEL_SANDBOX,
@@ -369,6 +378,9 @@ export function HtmlCommentViewer({
   contentFitBaselineOffsetPx = 0,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
+  const addCommentShortcut = useShortcutHint("addComment");
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
   const isEmbed = hasOmnigentHostFetcher();
   const HtmlPreviewFrame = isEmbed ? getOmnigentHtmlPreviewFrame() : null;
   const openFile = useFileViewer();
@@ -443,6 +455,28 @@ export function HtmlCommentViewer({
   const entryDocumentLoadedRef = useRef(false);
   const [bridgeMissing, setBridgeMissing] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const readyPortRef = useRef<MessagePort | null>(null);
+  const shortcutRevisionRef = useRef(0);
+  const postAddCommentShortcut = useCallback(() => {
+    const port = readyPortRef.current;
+    if (!port || !nonce) return;
+    port.postMessage({
+      source: BRIDGE_SOURCE,
+      nonce,
+      type: BRIDGE_MSG.setAddCommentShortcut,
+      revision: ++shortcutRevisionRef.current,
+      bindings: canEditRef.current ? resolvedShortcutChords("addComment") : [],
+    });
+  }, [nonce]);
+  useEffect(() => {
+    postAddCommentShortcut();
+    window.addEventListener(KEYBOARD_SHORTCUTS_CHANGED_EVENT, postAddCommentShortcut);
+    window.addEventListener("storage", postAddCommentShortcut);
+    return () => {
+      window.removeEventListener(KEYBOARD_SHORTCUTS_CHANGED_EVENT, postAddCommentShortcut);
+      window.removeEventListener("storage", postAddCommentShortcut);
+    };
+  }, [canEdit, postAddCommentShortcut]);
   // Preview-only zoom; it survives content reloads, which remount just the frame.
   const [zoom, setZoom] = useState(1);
   const zoomRef = useRef(zoom);
@@ -490,7 +524,7 @@ export function HtmlCommentViewer({
       Math.min(floating.x, Math.min(window.innerWidth, preview.right) - bounds.width - 8),
     )}px`;
     button.style.top = `${Math.max(bounds.height + 8, floating.y)}px`;
-  }, [floating, canEdit]);
+  }, [floating, canEdit, addCommentShortcut.aria]);
   const [renderedOrphans, setRenderedOrphans] = useState<ReadonlySet<string>>(new Set());
 
   // Single writer for the displayed page: keeps displayedPathRef in lockstep
@@ -681,7 +715,8 @@ export function HtmlCommentViewer({
     const commentsForFrame = () =>
       commentsRef.current.filter((comment) => comment.path === (displayedPathRef.current ?? path));
 
-    const handleInbound = (raw: unknown) => {
+    const handleInbound = (raw: unknown, port: MessagePort) => {
+      if (port !== portRef.current) return;
       const msg = parseBridgeMessage(raw, nonce);
       if (!msg) return;
       if (msg.type === BRIDGE_MSG.ready) {
@@ -693,11 +728,32 @@ export function HtmlCommentViewer({
           setSettledFitKey(fitKey);
         }
         if (!isEmbed) handleFrameReady(msg.pathname);
+        readyPortRef.current = port;
+        postAddCommentShortcut();
         postState();
       } else if (msg.type === BRIDGE_MSG.selection) {
         // The displayed page's own source has not arrived yet: anchoring now
         // would compute offsets against the previous page's bytes.
         if (sourcePendingRef.current) return;
+        const shortcut = msg.shortcut;
+        // Page scripts share the frame's realm, but cannot grant the parent user activation.
+        if (
+          shortcut &&
+          (port !== readyPortRef.current ||
+            shortcut.revision !== shortcutRevisionRef.current ||
+            !canEditRef.current ||
+            isShortcutRecordingActive() ||
+            !resolvedShortcutChords("addComment").some(
+              ({ code }) =>
+                code === shortcut.code || (code === "Digit*" && /^Digit[0-9]$/.test(shortcut.code)),
+            ) ||
+            navigator.userActivation?.isActive !== true ||
+            document.activeElement !== iframe ||
+            !isVisibleCommentSurface(iframe) ||
+            isFocusInDialogOrMenu() ||
+            isKeyOwningOverlayOpen(iframe))
+        )
+          return;
         const anchorContent = encodeRenderedTextAnchor({
           v: 1,
           kind: "html",
@@ -721,6 +777,16 @@ export function HtmlCommentViewer({
             end_index: existing.end_index,
             anchor_content: existing.anchor_content ?? "",
             comment_id: existing.id,
+          });
+          setFloating(null);
+          return;
+        }
+        if (shortcut) {
+          suppressAddCommentRepeats(shortcut.code);
+          onSetActiveSelectionRef.current({
+            start_index: 0,
+            end_index: 0,
+            anchor_content: anchorContent,
           });
           setFloating(null);
           return;
@@ -826,9 +892,11 @@ export function HtmlCommentViewer({
         return;
       }
       channel?.port1.close();
+      readyPortRef.current = null;
       channel = new MessageChannel();
-      channel.port1.onmessage = (ev) => handleInbound(ev.data);
-      portRef.current = channel.port1;
+      const port = channel.port1;
+      port.onmessage = (ev) => handleInbound(ev.data, port);
+      portRef.current = port;
       // targetOrigin "*" is required: the sandboxed frame has an opaque ("null")
       // origin, so we cannot name a concrete origin. The transferred port + the
       // nonce are the trust mechanism, not the origin.
@@ -861,6 +929,7 @@ export function HtmlCommentViewer({
       clearReadyTimer();
       channel?.port1.close();
       portRef.current = null;
+      readyPortRef.current = null;
     };
   }, [
     nonce,
@@ -873,6 +942,7 @@ export function HtmlCommentViewer({
     scrollKey,
     conversationId,
     fitKey,
+    postAddCommentShortcut,
   ]);
 
   // Push comment-list changes into the frame.
@@ -1085,6 +1155,7 @@ export function HtmlCommentViewer({
             ref={floatingButtonRef}
             data-add-comment-btn
             type="button"
+            aria-keyshortcuts={addCommentShortcut.aria}
             className={`fixed z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
             style={{ left: floating.x, top: floating.y, transform: "translateY(-100%)" }}
             onClick={() => {
@@ -1098,6 +1169,7 @@ export function HtmlCommentViewer({
           >
             <MessageSquarePlusIcon className="size-3.5" />
             Add comment
+            <AddCommentShortcutKeys keys={addCommentShortcut.keys} />
           </button>,
           getEmbedRoot() ?? document.body,
         )}

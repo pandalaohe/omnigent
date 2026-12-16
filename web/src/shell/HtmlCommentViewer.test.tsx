@@ -29,6 +29,10 @@ import {
   HTML_PREVIEW_SANDBOX,
 } from "./codeViewerHelpers";
 import { BRIDGE_MSG, BRIDGE_SOURCE } from "./htmlCommentBridge";
+import {
+  resetShortcutPreference,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 import { ANNOTATE_SOURCE } from "./htmlAnnotateBridge";
 import { encodeRenderedTextAnchor } from "./renderedTextAnchor";
 import { setOmnigentHostConfig, type HtmlPreviewFrameProps } from "@/lib/host";
@@ -851,6 +855,88 @@ describe("HtmlCommentViewer standalone (artifact URL)", () => {
     );
   });
 
+  it("accepts a current shortcut only from the focused frame with user activation", async () => {
+    const onSetActiveSelection = vi.fn();
+    renderViewer({ onSetActiveSelection });
+    const { getByRole } = render(<textarea aria-label="Comment draft" />);
+    const draft = getByRole("textbox", { name: "Comment draft" });
+    const { iframe, postMessage } = await openFrame();
+    const port = initPosts(postMessage, BRIDGE_MSG.init)[0]![2][0] as MessagePort;
+    const messages: Record<string, unknown>[] = [];
+    port.onmessage = ({ data }) => {
+      if (data.type === BRIDGE_MSG.setAddCommentShortcut) messages.push(data);
+    };
+    const originalActivation = Object.getOwnPropertyDescriptor(navigator, "userActivation");
+    const activation = { isActive: true };
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: activation });
+    try {
+      await sendFromFrame(postMessage, { type: BRIDGE_MSG.ready, pathname: ENTRY_URL });
+      await waitFor(() =>
+        expect(messages.at(-1)?.bindings).toEqual([
+          { code: "KeyC", ctrl: false, meta: false, alt: true, shift: true },
+        ]),
+      );
+      const initialRevision = messages.at(-1)!.revision;
+      const selection = {
+        type: BRIDGE_MSG.selection,
+        text: "entry",
+        occ: 0,
+        prefix: "",
+        suffix: "",
+        rect: { left: 0, top: 0, right: 1, bottom: 1 },
+      };
+      const sendShortcut = (code: string, revision: unknown) =>
+        sendFromFrame(postMessage, { ...selection, shortcut: { code, revision } });
+      await sendShortcut("KeyC", initialRevision);
+      expect(onSetActiveSelection).not.toHaveBeenCalled();
+      iframe.focus();
+      activation.isActive = false;
+      await sendShortcut("KeyC", initialRevision);
+      expect(onSetActiveSelection).not.toHaveBeenCalled();
+      activation.isActive = true;
+      act(() =>
+        writeShortcutPreference("addComment", {
+          common: [{ code: "KeyJ", modifiers: ["control"] }],
+        }),
+      );
+      await waitFor(() =>
+        expect(messages.at(-1)?.bindings).toEqual([
+          { code: "KeyJ", ctrl: true, meta: false, alt: false, shift: false },
+        ]),
+      );
+      await sendShortcut("KeyJ", initialRevision);
+      expect(onSetActiveSelection).not.toHaveBeenCalled();
+      const reboundRevision = messages.at(-1)!.revision;
+      await sendShortcut("KeyC", reboundRevision);
+      expect(onSetActiveSelection).not.toHaveBeenCalled();
+      onSetActiveSelection.mockImplementation(() => draft.focus());
+      await sendShortcut("KeyJ", reboundRevision);
+      expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          anchor_content: expect.stringContaining('"text":"entry"'),
+        }),
+      );
+      expect(draft).toHaveFocus();
+      expect(fireEvent.keyDown(draft, { key: "Shift", code: "ShiftLeft" })).toBe(true);
+      expect(fireEvent.keyDown(draft, { key: "j", code: "KeyJ", repeat: true })).toBe(false);
+      expect(fireEvent.keyDown(draft, { key: "x", code: "KeyX", repeat: true })).toBe(true);
+      fireEvent.keyUp(draft, { key: "j", code: "KeyJ" });
+      expect(fireEvent.keyDown(draft, { key: "j", code: "KeyJ", repeat: true })).toBe(true);
+      expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+      act(() => writeShortcutPreference("addComment", { enabled: false }));
+      await waitFor(() => expect(messages.at(-1)?.bindings).toEqual([]));
+      iframe.focus();
+      await sendShortcut("KeyJ", reboundRevision);
+      expect(onSetActiveSelection).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalActivation)
+        Object.defineProperty(navigator, "userActivation", originalActivation);
+      else Reflect.deleteProperty(navigator, "userActivation");
+      act(() => resetShortcutPreference("addComment"));
+      port.close();
+    }
+  });
+
   it("keeps the selection action inside the preview at its top right edge", async () => {
     renderViewer();
     const { iframe, postMessage } = await openFrame();
@@ -1354,7 +1440,7 @@ describe("HtmlCommentViewer annotation path", () => {
 
     const textarea = await screen.findByPlaceholderText("What should change?");
     fireEvent.change(textarea, { target: { value: "linked note" } });
-    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    fireEvent.click(screen.getByRole("button", { name: /^Stack\b/ }));
 
     const post = await waitFor(() => {
       const call = authenticatedFetchMock.mock.calls.find(

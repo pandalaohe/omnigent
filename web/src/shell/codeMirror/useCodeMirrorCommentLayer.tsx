@@ -15,6 +15,7 @@ import {
   useCanAttachToAgent,
   useSelectionActionCommands,
 } from "../CommentSelectionActions";
+import { useAddCommentShortcut } from "../useAddCommentShortcut";
 import {
   commentHighlighting,
   positionOfRawOffset,
@@ -151,11 +152,20 @@ export function useCodeMirrorCommentLayer(
     if (!canComment) setButtonPosition(null);
   }, [canComment]);
 
-  const addComment = useCallback(() => {
-    const anchor = view && optionsRef.current.canComment ? selectionAnchor(view.state) : null;
-    if (anchor) optionsRef.current.onSetActiveSelection(anchor);
+  const addComment = useCallback((): boolean => {
+    if (!view || !optionsRef.current.canComment) return false;
+    const anchor = selectionAnchor(view.state);
+    if (!anchor) return false;
+    optionsRef.current.onSetActiveSelection(anchor);
     setButtonPosition(null);
+    return true;
   }, [view]);
+  useAddCommentShortcut({
+    enabled: canComment && onScreen && hasSelectionText,
+    surface: () => view?.contentDOM,
+    editorFocused: () => view?.hasFocus === true,
+    onAddComment: addComment,
+  });
   const attachToAgent = useCallback(() => {
     const lineRange = view ? selectionLineRange(view.state) : null;
     if (lineRange) attachLinesToAgent(optionsRef.current.path, lineRange);

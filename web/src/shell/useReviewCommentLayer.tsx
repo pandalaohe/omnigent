@@ -16,6 +16,7 @@ import {
   useCanAttachToAgent,
   useSelectionActionCommands,
 } from "./CommentSelectionActions";
+import { useAddCommentShortcut } from "./useAddCommentShortcut";
 import {
   openCommentsByPath,
   reviewCommentHighlights,
@@ -71,6 +72,7 @@ interface PendingSelection {
   /** The file's text when it was selected; the offsets only mean something in it. */
   text: string;
   position: SelectionActionsPosition;
+  owner?: { surface: HTMLElement; isCurrent: () => boolean };
 }
 
 export function useReviewCommentLayer({
@@ -78,12 +80,15 @@ export function useReviewCommentLayer({
   currentPath,
   context,
   currentLines,
+  active = true,
 }: {
   conversationId: string;
   currentPath: string;
   context: ReviewCommentContext | undefined;
   /** Each loaded file's current text, as lines. */
   currentLines: ReadonlyMap<string, readonly string[]>;
+  /** False while the review is mounted but hidden. */
+  active?: boolean;
 }) {
   const showsStored = context !== undefined && context.storedComments !== false;
   const commentsQuery = useComments(showsStored ? conversationId : undefined);
@@ -152,6 +157,7 @@ export function useReviewCommentLayer({
           end: event.end,
           text,
           position: event.position,
+          owner: event.owner,
         });
         setActionsShown(true);
         return;
@@ -188,16 +194,17 @@ export function useReviewCommentLayer({
     if (pending && !pendingAllowed) clearPending();
   }, [pending, pendingAllowed, clearPending]);
 
-  const addComment = useCallback(() => {
+  const addComment = useCallback((): boolean => {
     const state = latest.current;
     if (
       !pending ||
       !pendingAllowed ||
+      active === false ||
       !canEditRef.current ||
       !state.context?.canCommentOn(pending.path)
     ) {
       clearPending();
-      return;
+      return false;
     }
     const selection = {
       start_index: pending.start,
@@ -209,7 +216,8 @@ export function useReviewCommentLayer({
     else state.context.onSetActiveSelection(pending.path, selection);
     clearPending();
     document.getSelection()?.removeAllRanges();
-  }, [pending, pendingAllowed, clearPending]);
+    return true;
+  }, [pending, pendingAllowed, active, clearPending]);
 
   const attachToAgent = useCallback(() => {
     setActionsShown(false);
@@ -219,6 +227,12 @@ export function useReviewCommentLayer({
     const sessionPath = latest.current.context?.sessionPath;
     if (lineRange) attachLinesToAgent(sessionPath?.(pending.path) ?? pending.path, lineRange);
   }, [pending, pendingAllowed, currentLines]);
+
+  useAddCommentShortcut({
+    enabled: active && pendingAllowed && !!pending?.owner,
+    surface: () => pending?.owner?.surface,
+    onAddComment: () => pending?.owner?.isCurrent() === true && addComment(),
+  });
 
   const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath);
   useSelectionActionCommands({

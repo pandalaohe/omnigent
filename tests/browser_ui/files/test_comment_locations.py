@@ -8,13 +8,40 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Locator, Page, Route, expect
 
 from omnigent.entities import Comment
 from omnigent.server.routes.artifacts import _inject_in_frame_assets
 from omnigent.server.routes.comments import AddCommentRequest, _format_message
-from tests.browser_ui.files.test_file_line_navigation import BrowserSession, _open_viewer
+from tests.browser_ui.files.test_file_line_navigation import (
+    BrowserSession,
+    _open_monaco,
+    _open_viewer,
+    _seed_citation_file,
+)
 from tests.browser_ui.files.test_file_line_navigation import seeded_session as seeded_session
+from tests.browser_ui.files.test_preview_box_annotation import (
+    _drag,
+    _pdf,
+    _seed_file,
+    _widen_panel,
+)
+
+
+def _show_comments(page: Page, viewer: Locator) -> None:
+    """Open the comments panel whether the file toolbar fits inline or has collapsed."""
+    panel = viewer.get_by_test_id("comments-panel")
+    show = viewer.get_by_role("button", name="Show comments", exact=True)
+    more = viewer.get_by_role("button", name="More actions", exact=True)
+    expect(show.or_(more).or_(panel).first).to_be_visible()
+    if panel.is_visible():
+        return
+    if show.is_visible():
+        show.click()
+    else:
+        more.click()
+        page.get_by_role("menuitem", name="Show comments", exact=True).click()
+    expect(panel).to_be_visible()
 
 
 def test_narrow_comment_card_footer_stays_inside_card(
@@ -39,7 +66,7 @@ def test_narrow_comment_card_footer_stays_inside_card(
     )
     page.emulate_media(color_scheme="dark")
     viewer, _ = _html_viewer(page, session, "<p>Review this page</p>")
-    viewer.get_by_role("button", name="Show comments", exact=True).click()
+    _show_comments(page, viewer)
     edit = viewer.get_by_role("button", name="Edit this comment", exact=True)
     expect(edit).to_be_visible()
     panel = edit.locator("xpath=ancestor::div[.//span[text()='Comments']][1]")
@@ -85,6 +112,8 @@ def test_annotate_toggle_sits_in_the_toolbar_not_over_the_preview(
     toggle = viewer.get_by_role("button", name="Annotate", exact=True)
     more = viewer.get_by_role("button", name="More actions", exact=True)
     desktop = width >= 1024
+    if desktop:
+        _widen_panel(page, 560)
     expect(toggle if desktop else more).to_be_visible(timeout=15_000)
     frame_box = preview.bounding_box()
     assert frame_box
@@ -210,7 +239,7 @@ def test_saved_html_anchor_before_and_after_br_index_change(
         markup = '<div>Alpha <br><span id="second">Beta</span>' + "x" * 40 + "<br>Tail</div>"
     viewer, _ = _html_viewer(page, session, markup + ("<div>AlphaBeta</div>" if duplicate else ""))
     if duplicate:
-        viewer.get_by_role("button", name="Show comments", exact=True).click()
+        _show_comments(page, viewer)
         expect(
             viewer.get_by_text("Original location cannot be confirmed on this page", exact=True)
         ).to_be_visible()
@@ -325,6 +354,126 @@ def _html_viewer(page: Page, session: BrowserSession, markup: str):
     return viewer, sent
 
 
+@pytest.mark.parametrize("width,height", [(1280, 800), (390, 844)])
+def test_html_comment_shortcut_focuses_draft(
+    page: Page,
+    seeded_session: BrowserSession,
+    request: pytest.FixtureRequest,
+    width: int,
+    height: int,
+) -> None:
+    output = Path(request.config.getoption("output"))
+    output.mkdir(parents=True, exist_ok=True)
+    _html_viewer(
+        page,
+        seeded_session,
+        "<style>body{font:16px/1.6 system-ui;margin:24px}</style>"
+        "<h2>Release notes</h2><p>Select a passage to discuss.</p>"
+        '<p id="quote">Review the export format.</p>',
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    viewer = page.locator('[data-testid="file-viewer"]:visible')
+    quote = viewer.frame_locator('iframe[title="HTML preview"]').locator("#quote")
+    expect(quote).to_be_visible()
+    quote.click()
+    if width == 1280:
+        _widen_panel(page, 560)
+        toggle = viewer.get_by_role("button", name="Annotate", exact=True)
+        expect(toggle).to_have_attribute("aria-keyshortcuts", "Alt+Shift+V")
+        quote.click()
+        page.keyboard.press("Alt+Shift+KeyV")
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        page.keyboard.press("Escape")
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        quote.click()
+    quote.select_text()
+    button = page.get_by_role("button", name="Add comment", exact=True)
+    expect(button).to_be_visible()
+    expect(button).to_have_attribute("aria-keyshortcuts", "Alt+Shift+C")
+    expect(button.locator('[data-slot="shortcut-keys"]')).to_be_visible()
+    box = button.bounding_box()
+    assert box and box["x"] >= 0 and box["x"] + box["width"] <= width
+    page.screenshot(path=output / f"comment-shortcut-{width}.png")
+    draft = viewer.get_by_placeholder("Add a comment", exact=False)
+    page.keyboard.down("Alt")
+    page.keyboard.down("Shift")
+    page.keyboard.down("KeyC")
+    try:
+        expect(draft).to_be_focused()
+    finally:
+        page.keyboard.up("Shift")
+        page.keyboard.up("Alt")
+    # Repeat the held key without Alt so an unhandled repeat would type into the draft.
+    page.keyboard.down("KeyC")
+    page.keyboard.up("KeyC")
+    expect(draft).to_have_value("")
+    expect(button).to_have_count(0)
+    page.screenshot(path=output / f"comment-draft-{width}.png")
+    page.keyboard.type("Check compatibility")
+    viewer.get_by_role("button", name="Add Comment", exact=True).click()
+    expect(viewer).to_contain_text("Check compatibility")
+    assert len(seeded_session.comments) == 1
+    saved = seeded_session.comments[0]
+    assert saved["body"] == "Check compatibility"
+    assert json.loads(str(saved["anchor_content"])[8:])["text"] == "Review the export format."
+
+
+def test_markdown_comment_shortcut_preserves_selection(
+    page: Page, seeded_session: BrowserSession
+) -> None:
+    path = "reports/layout.md"
+    _file(seeded_session, path, "## Overview\n\nA paragraph to **review**.", "text/markdown")
+    viewer = _open_viewer(page, seeded_session, path, {})
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.add_style_tag(content=".tiptap p { text-align: right; }")
+    editor = viewer.locator(".tiptap")
+    word = editor.get_by_text("review", exact=True)
+    word.dblclick()
+    button = page.get_by_role("button", name="Add comment", exact=True)
+    expect(button).to_be_visible()
+    bounds = button.bounding_box()
+    assert bounds and bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= 390
+    page.keyboard.press("Alt+Shift+KeyC")
+    expect(viewer.get_by_placeholder("Add a comment", exact=False)).to_be_focused()
+    expect(viewer.get_by_text("Selection: review", exact=True)).to_be_visible()
+    expect(editor).to_contain_text("A paragraph to review.")
+
+
+def test_pdf_comment_shortcut_opens_text_draft(page: Page, seeded_session: BrowserSession) -> None:
+    _seed_file(seeded_session, "review.pdf", _pdf(), "application/pdf")
+    viewer = _open_viewer(page, seeded_session, "review.pdf", {})
+    phrase = viewer.locator(".pdf-viewer .textLayer").get_by_text("Costs held flat")
+    expect(phrase).to_be_visible()
+    phrase.scroll_into_view_if_needed()
+    _drag(page, phrase, (0.01, 0.5), (0.99, 0.5))
+    expect(page.get_by_role("button", name="Add comment", exact=True)).to_be_visible()
+    page.keyboard.press("Alt+Shift+KeyC")
+    expect(viewer.get_by_placeholder("Add a comment", exact=False)).to_be_focused()
+    expect(viewer.locator(".pdf-comment-active").first).to_be_visible()
+
+
+@pytest.mark.parametrize("layout", [None, "split"])
+def test_code_comment_shortcut_opens_draft(
+    page: Page, seeded_session: BrowserSession, layout: str | None
+) -> None:
+    _seed_citation_file(page, seeded_session)
+    _comments_backend(seeded_session)
+    viewer = _open_monaco(page, seeded_session, layout)
+    lines = viewer.locator(".modified .view-lines" if layout else ".monaco-editor .view-lines")
+    line = lines.locator(".view-line").filter(has_text="inserted").first
+    expect(line).to_be_visible()
+    line.dblclick(position={"x": 30, "y": 8})
+    expect(page.get_by_role("button", name="Add comment", exact=True)).to_be_visible()
+    page.keyboard.press("Alt+Shift+KeyC")
+    draft = viewer.get_by_placeholder("Add a comment", exact=False)
+    expect(draft).to_be_focused()
+    page.keyboard.type("Verify this line")
+    viewer.get_by_role("button", name="Add Comment", exact=True).click()
+    expect(viewer).to_contain_text("Verify this line")
+    assert len(seeded_session.comments) == 1
+    assert seeded_session.comments[0]["anchor_content"] == "inserted"
+
+
 @pytest.mark.parametrize(
     "selected,markup",
     [
@@ -376,9 +525,7 @@ def test_dynamic_html_second_selection_survives_reload_and_send(
       }
       throw new Error('Saved highlight did not resolve exclusively to the second element');
     }""")
-    show = viewer.get_by_role("button", name="Show comments", exact=True)
-    if show.is_visible():
-        show.click()
+    _show_comments(page, viewer)
     with page.expect_response(
         lambda r: r.url.endswith("/comments/send") and r.request.method == "POST"
     ):
@@ -458,7 +605,7 @@ def test_legacy_unknown_and_whole_page_comments_keep_distinct_orphan_state(
     viewer, _sent = _html_viewer(page, session, "<p>Alpha Code</p><p>Beta Code</p>")
     frame = viewer.frame_locator('iframe[title="HTML preview"]')
     expect(frame.locator("#root p")).to_have_count(2)
-    viewer.get_by_role("button", name="Show comments", exact=True).click()
+    _show_comments(page, viewer)
     expect(viewer.get_by_text("Legacy comment", exact=True)).to_be_visible()
     expect(viewer.get_by_text("Whole page comment", exact=True)).to_be_visible()
     expect(

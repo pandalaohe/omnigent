@@ -435,6 +435,7 @@ export function WorkingCopyDiffReviewBody({
     currentPath: revealPath,
     context: comments,
     currentLines,
+    active,
   });
 
   // The latest request wins: a citation, or a comment made active elsewhere.
