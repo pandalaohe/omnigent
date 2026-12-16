@@ -226,6 +226,8 @@ def blind_credentials_available(
         browser_approval_supported(auth_provider)
         and permission_store is not None
         and permission_store.storage_location == location
+        and registry.store.storage_location == location
+        and conversation_store.storage_location == location
         and (
             conversation_store.conversation_storage_location or conversation_store.storage_location
         )
@@ -416,7 +418,13 @@ def create_blind_credential_router(
         card = await asyncio.to_thread(store.get, session_id)
         invocation = _request_id(invocation)
         if card is not None and card.runner_id == conv.runner_id and card.invocation == invocation:
-            await asyncio.to_thread(store.close, session_id, card.id, card.actor, "timed_out")
+            state = await asyncio.to_thread(
+                store.close, session_id, card.id, card.actor, "timed_out"
+            )
+            return JSONResponse({"status": state})
+        if card is not None and conv.runner_id is not None:
+            if state := card.receipt(conv.runner_id, invocation, int(time.time())):
+                return JSONResponse({"status": state})
         return Response(status_code=204)
 
     @router.get("/sessions/{session_id}/blind-secrets/pending")

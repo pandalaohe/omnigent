@@ -42,6 +42,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
 from omnigent.spec.types import AgentSpec
+from omnigent.tools.builtins.request_secret import RequestSecretTool
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -354,6 +355,8 @@ class ProxyMcpManager:
         finally:
             if registry is not None:
                 registry.release_operation(self._session_id, operation_id)
+                if tool_name == RequestSecretTool.name():
+                    await registry.cancel_operation(self._session_id, operation_id)
 
     async def _call_tool_with_operation(
         self,

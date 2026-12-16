@@ -49,6 +49,7 @@ from omnigent.runner.permission_tiers import PermissionTierRuntime
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.spec.types import AgentSpec
+from omnigent.tools.builtins.request_secret import RequestSecretTool
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -173,6 +174,10 @@ def register_mcp_routes(
                     params=cast("_JsonObject", {"method": method, "params": params}),
                     run=_run_retained_mcp_execution,
                     reattach=operation.get("reattach") is True,
+                    require_lease=(
+                        params.get("name") == RequestSecretTool.name()
+                        and operation_id.startswith("mcpop_")
+                    ),
                 )
             except McpExecutionConflict as exc:
                 return JSONResponse(

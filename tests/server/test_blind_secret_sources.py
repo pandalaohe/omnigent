@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from dataclasses import replace
 from io import BytesIO
 from threading import Event
@@ -13,7 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from omnigent.db.db_models import workspace_scope
-from omnigent.server import blind_secret_sources
+from omnigent.server import blind_bitwarden, blind_secret_sources
 from omnigent.server.blind_secret_sources import BlindSecretSources, SourceFailure, SourceSettings
 from omnigent.stores.credential_store.local_cipher import LocalSecretCipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
@@ -138,6 +139,45 @@ def test_verified_private_origin_and_defaults() -> None:
     assert settings.base_url == "https://[::1]:8200"
     assert settings.field == "value"
     assert _connect_settings().field == "password"
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_bitwarden_tunnel_dials_only_the_allowed_endpoint(monkeypatch, allowed):
+    deadline = monotonic() + 3
+    configured = ("source.example.test", 8443)
+    authority = b"source.example.test:8443" if allowed else b"other.example.test:8443"
+    dials = []
+    client, inbound = socket.socketpair()
+    upstream, peer = socket.socketpair()
+
+    def open_upstream(destination, *, timeout):
+        assert timeout > 0
+        dials.append(destination)
+        return upstream
+
+    monkeypatch.setattr(blind_bitwarden.socket, "create_connection", open_upstream)
+    with (
+        client,
+        inbound,
+        upstream,
+        peer,
+        blind_bitwarden._DestinationTunnel(
+            (_BASE + "/api", _BASE + "/identity"), deadline
+        ) as tunnel,
+    ):
+        client.sendall(
+            b"CONNECT "
+            + authority
+            + b" HTTP/1.1\r\nProxy-Authorization: "
+            + tunnel.authorization
+            + b"\r\n\r\n"
+        )
+        client.shutdown(socket.SHUT_WR)
+        blind_bitwarden._Connect(inbound, None, tunnel)
+        client.settimeout(1)
+        expected_status = b"200" if allowed else b"403"
+        assert client.recv(4096).startswith(b"HTTP/1.1 " + expected_status)
+        assert dials == ([configured] if allowed else [])
 
 
 async def test_connect_lists_titles_and_fetches_only_the_selected_field(sources, fake_http):

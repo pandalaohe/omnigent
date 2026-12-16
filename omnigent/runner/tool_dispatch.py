@@ -9920,8 +9920,13 @@ async def _request_secret_via_rest(
         final = "timed_out"
     finally:
         if final in (None, "timed_out"):
-            with suppress(httpx.HTTPError):
-                await server_client.delete(wait_path, timeout=3)
+            with suppress(httpx.HTTPError, ValueError):
+                reply = await server_client.delete(wait_path, timeout=3)
+                if reply.status_code == 200:
+                    data = reply.json()
+                    status = data.get("status") if isinstance(data, dict) else None
+                    if isinstance(status, str) and status in statuses:
+                        final = status
     return json.dumps(
         {"status": final} if final else {"error": "The credential request is unavailable."}
     )

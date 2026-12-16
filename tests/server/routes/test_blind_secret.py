@@ -10,7 +10,7 @@ import pytest
 
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
-from omnigent.runner.tool_dispatch import _request_secret_via_rest
+from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
@@ -316,12 +316,15 @@ async def test_runner_receives_only_status_after_a_single_title_selection(blind_
         ) as runner,
     ):
         task = asyncio.create_task(
-            _request_secret_via_rest(
-                {"service_id": "search", "url": _URL, "title": "Search", "tools": ["query"]},
-                _SESSION,
-                runner,
-                "fake-dispatched-call",
-                (_INPUT, 0, None),
+            execute_tool(
+                tool_name="request_secret",
+                arguments=json.dumps(
+                    {"service_id": "search", "url": _URL, "title": "Search", "tools": ["query"]}
+                ),
+                conversation_id=_SESSION,
+                server_client=runner,
+                call_id="fake-dispatched-call",
+                credential_turn=(_INPUT, 0, None),
             )
         )
         try:

@@ -3459,6 +3459,20 @@ def test_blind_secret_settings_layout(
             "features": {"blind_credentials": True},
         },
     )
+    browser_contract.json("/v1/mcp-registry/services", {"data": [], "next_cursor": None})
+    browser_contract.json(
+        "/v1/mcp-registry/admin/services",
+        {
+            "services": [],
+            "capabilities": {
+                "cipher_configured": True,
+                "cipher_backend": "local",
+                "oauth_state_secret_configured": True,
+                "public_url_configured": True,
+                "max_services": 40,
+            },
+        },
+    )
     saved_source = {
         "kind": "onepassword",
         "base_url": "https://connect.example.com",

@@ -73,7 +73,7 @@ class _Connect(socketserver.BaseRequestHandler):
             if not incoming:
                 return
             header.extend(incoming)
-        headers, separator, trailing = header.partition(b"\r\n\r\n")
+        headers, separator, trailing = bytes(header).partition(b"\r\n\r\n")
         if not separator or trailing:
             return
         request_line, *lines = headers.split(b"\r\n")
