@@ -16,6 +16,12 @@ import { removeLocalReviewContext, updateLocalReviewContext } from "@/lib/localR
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import {
+  captureCommentInsertion,
+  forgetInsertedComment,
+  formatComments,
+  markSentCommentsAddressed,
+} from "@/lib/commentDelivery";
 import { authenticatedFetch } from "@/lib/identity";
 import { shouldQueueSend } from "@/lib/messageQueue";
 import { captureQuestionCardInputTarget, insertIntoQuestionCard } from "@/lib/questionCardInput";
@@ -157,7 +163,12 @@ async function deleteComment(sessionId: string, commentId: string): Promise<void
 export function useAddComment(sessionId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: AddCommentPayload) => createComment(sessionId, payload),
+    mutationFn: async (payload: AddCommentPayload) => {
+      const insert = payload.anchor_metadata ? null : captureCommentInsertion(sessionId);
+      const comment = await createComment(sessionId, payload);
+      await insert?.(comment.id);
+      return comment;
+    },
     onSuccess: (comment) => {
       // Invalidate both the full-session list and the per-file list
       // so the sidebar and any per-file views refresh.
@@ -177,6 +188,7 @@ export function useDeleteComment(sessionId: string) {
   return useMutation({
     mutationFn: (commentId: string) => deleteComment(sessionId, commentId),
     onSuccess: (_, commentId) => {
+      forgetInsertedComment(sessionId, commentId);
       removeLocalReviewContext(sessionId, commentId);
       void queryClient.invalidateQueries({
         queryKey: ["comments", sessionId],
@@ -209,6 +221,7 @@ export function useUpdateComment(sessionId: string) {
       return comment;
     },
     onSuccess: (comment) => {
+      forgetInsertedComment(sessionId, comment.id);
       updateLocalReviewContext(comment);
       void queryClient.invalidateQueries({
         queryKey: ["comments", sessionId],
@@ -250,42 +263,7 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
     mutationFn: async (payload: SendCommentsPayload) => {
       const { respectQueue, ...body } = payload;
       const intendedCard = captureQuestionCardInputTarget(sessionId);
-      const res = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(sessionId)}/comments/send`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          // Format the message without marking: the comments become
-          // addressed only once the agent actually received it.
-          body: JSON.stringify({ ...body, mark_addressed: false }),
-        },
-      );
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-      const data = (await res.json()) as {
-        formatted_message: string;
-        sent_comment_ids: string[];
-        attachments?: CommentAttachment[];
-      };
-      const attachments = data.attachments ?? [];
-      // Fetch every stored screenshot before dispatching: a missing image
-      // aborts the whole send, so numbering never drifts from what the agent
-      // receives. Promise.all preserves the reply's image order in `files`.
-      const files = await Promise.all(
-        attachments.map(async (attachment, index) => {
-          try {
-            const fileRes = await authenticatedFetch(
-              `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(attachment.file_id)}/content`,
-            );
-            if (!fileRes.ok) throw new Error(`${fileRes.status} ${fileRes.statusText}`);
-            const blob = await fileRes.blob();
-            return new File([blob], attachment.filename, {
-              type: fileRes.headers.get("Content-Type") ?? "application/octet-stream",
-            });
-          } catch {
-            throw new Error(`Couldn't attach screenshot ${index + 1}; nothing was sent`);
-          }
-        }),
-      );
+      const { data, attachments, files } = await formatComments(sessionId, body);
       const cardInsert = insertIntoQuestionCard(
         sessionId,
         data.formatted_message,
@@ -333,20 +311,4 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
       return { ...data, attachments, delivered };
     },
   });
-}
-
-async function markSentCommentsAddressed(sessionId: string, commentIds: string[]): Promise<void> {
-  await Promise.all(
-    commentIds.map(async (commentId) => {
-      const patch = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(sessionId)}/comments/${encodeURIComponent(commentId)}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: "addressed" }),
-        },
-      );
-      if (!patch.ok) throw new Error(`${patch.status} ${patch.statusText}`);
-    }),
-  );
 }

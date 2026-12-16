@@ -15,7 +15,11 @@ import {
 import type { ActiveSelection } from "../codeViewerHelpers";
 import type { AnnotateControl } from "../HtmlCommentViewer";
 import type { SurfaceBox } from "./surfaceCrop";
-import { type AnnotationScreenshot, useAnnotationSubmit } from "./useAnnotationSubmit";
+import {
+  type AnnotationScreenshot,
+  type AnnotationSubmitAction,
+  useAnnotationSubmit,
+} from "./useAnnotationSubmit";
 
 /** A drawn box waiting for its note. */
 export interface SurfacePick {
@@ -137,7 +141,7 @@ export interface UseSurfaceAnnotateResult {
   pendingPick: SurfacePick | null;
   /** Hold a drawn box for its note; ignored while one is open or the mode is off. */
   pick: (pick: SurfacePick) => void;
-  submit: (note: string, action: "stack" | "send") => void;
+  submit: (note: string, action: AnnotationSubmitAction) => void;
   cancel: () => void;
 }
 
@@ -232,7 +236,7 @@ export function useSurfaceAnnotate({
   }, []);
 
   const submit = useCallback(
-    (note: string, action: "stack" | "send") => {
+    (note: string, action: AnnotationSubmitAction) => {
       const picked = pendingRef.current;
       if (!picked) return;
       setPendingPick(null);

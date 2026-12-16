@@ -47,6 +47,7 @@ import {
   type TokenKind,
 } from "@/lib/composerTokens";
 import { isSessionUploadAvailable, uploadFile } from "@/lib/filesApi";
+import { useCommentInput } from "@/lib/commentDelivery";
 import { clearQuestionCardInputTarget, setQuestionCardInputTarget } from "@/lib/questionCardInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
@@ -399,7 +400,12 @@ function QuestionForm({
     pendingCaretRef.current = { key, offset: caret };
   };
 
-  const addAttachments = (key: string, incoming: File[], insertedText = ""): File[] | null => {
+  const addAttachments = (
+    key: string,
+    incoming: File[],
+    insertedText = "",
+    comment = false,
+  ): File[] | null => {
     if (submittingRef.current) return null;
     const { accepted, errors } = validateAttachments(incoming, attachmentPolicy, attachmentLimits);
     setAttachmentError(errors.length ? errors.join("\n") : null);
@@ -420,7 +426,9 @@ function QuestionForm({
     imagesRef.current = nextImages;
     if (accepted.length) setImages(nextImages);
     const value = customInputsRef.current[key] ?? "";
-    const { start, end } = caretRef.current[key] ?? { start: value.length, end: value.length };
+    const range = caretRef.current[key] ?? { start: value.length, end: value.length };
+    const { end } = range;
+    const start = comment ? end : range.start;
     const before = value.slice(0, start);
     const after = value.slice(end);
     const prefix = insertedText
@@ -434,7 +442,8 @@ function QuestionForm({
       ? tokenInsertion(withPrefix, cursor, cursor, prepared)
       : { insert: "" };
     const field = activeQuestionKey === key ? customInputRef.current : null;
-    const edit = applyFieldEdit(field, value, { start, end }, prefix + insert);
+    const suffix = comment && after && !after.startsWith("\n") ? "\n\n" : "";
+    const edit = applyFieldEdit(field, value, { start, end }, prefix + insert + suffix);
     commitCustomText(key, edit.text, edit.caret);
     setCustomSelected((prev) => ({ ...prev, [key]: true }));
     const question = questions.find((q) => questionKey(q) === key);
@@ -443,6 +452,24 @@ function QuestionForm({
     }
     return prepared;
   };
+
+  const insertAnswer = (text: string, files: File[], ids: string[]) => {
+    const key = activeQuestionKey;
+    if (!key || !customInputRef.current?.isConnected || resolvedRef.current) return false;
+    const prepared = addAttachments(key, files, text, ids.length > 0);
+    if (!prepared) return false;
+    if (ids.length && text)
+      setStagedComments((prev) => ({
+        ...prev,
+        [key]: [...(prev[key] ?? []), { text, files: prepared, ids: [...ids] }],
+      }));
+    return true;
+  };
+  const rememberCommentTarget = useCommentInput(
+    current?.isSecret ? undefined : asyncSessionId,
+    JSON.stringify([asyncCardId, activeQuestionKey]),
+    insertAnswer,
+  );
 
   const canAttachCurrent = Boolean(
     asyncTarget && current && current.isOther !== false && !submitting,
@@ -463,17 +490,7 @@ function QuestionForm({
       ...asyncTarget,
       questionKey: key,
       element,
-      insert: (text, files, ids) => {
-        if (submittingRef.current) return false;
-        const prepared = addAttachments(key, files, text);
-        if (!prepared) return false;
-        if (ids.length && text)
-          setStagedComments((prev) => ({
-            ...prev,
-            [key]: [...(prev[key] ?? []), { text, files: prepared, ids: [...ids] }],
-          }));
-        return true;
-      },
+      insert: insertAnswer,
     });
   });
 
@@ -579,6 +596,7 @@ function QuestionForm({
 
   const handleSingleSelect = (key: string, label: string) => {
     if (submittingRef.current) return;
+    rememberCommentTarget(false);
     // Single-select mutex: clicking a real option clears the
     // custom row selection so the radio group exposes exactly one
     // chosen value.
@@ -610,6 +628,7 @@ function QuestionForm({
 
   const handleCustomToggleMulti = (key: string) => {
     if (submittingRef.current) return;
+    if (customSelected[key]) rememberCommentTarget(false);
     setCustomSelected((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
@@ -1072,7 +1091,10 @@ function QuestionForm({
       }}
       onFocus={(event) => {
         rememberTextareaCaret(event.currentTarget);
-        if (asyncTarget) setFocusedText(event.currentTarget);
+        if (asyncTarget) {
+          rememberCommentTarget();
+          setFocusedText(event.currentTarget);
+        }
         setHighlight(current.options.length);
         if (pendingCaretRef.current?.key === currentKey) return;
         caretRef.current[currentKey] = {

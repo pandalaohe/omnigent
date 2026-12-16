@@ -1,3 +1,5 @@
+import { renderHook } from "@testing-library/react";
+import { captureCommentInsertion, useCommentInput } from "@/lib/commentDelivery";
 import type * as IdentityModule from "@/lib/identity";
 
 import type { ErrorBlock, UserMessageBlock } from "@/lib/blocks";
@@ -39,6 +41,34 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     getCurrentUserId: vi.fn<() => string | null>(() => null),
     subscribeIdentity: vi.fn(actual.subscribeIdentity),
   };
+});
+
+async function stageComment(sessionId: string, text: string) {
+  const id = "review-note";
+  const { unmount } = renderHook(() => useCommentInput(sessionId, null, () => true));
+  fetchMock.mockResolvedValueOnce(
+    mockResponse({ formatted_message: text, sent_comment_ids: [id] }),
+  );
+  await captureCommentInsertion(sessionId, "cursor")?.(id);
+  unmount();
+  return () =>
+    fetchMock.mock.calls.filter(
+      ([url, init]) =>
+        String(url).endsWith(`/sessions/${sessionId}/comments/${id}`) && init?.method === "PATCH",
+    );
+}
+
+it("addresses an inserted comment only after a background queue accepts its message", async () => {
+  const patches = await stageComment("conv_bg", "review this");
+  seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+  useChatStore.setState({
+    conversationId: "conv_active",
+    queuedMessages: [{ queueId: "q_1", text: "review this", conversationId: "conv_bg" }],
+  });
+  expect(patches()).toHaveLength(0);
+  useChatStore.getState().flushBackgroundQueues();
+  await tick();
+  expect(patches()).toHaveLength(1);
 });
 
 describe("chatStore — sendSlashCommand", () => {
@@ -2154,6 +2184,21 @@ describe("chatStore — delivered-but-unacked send", () => {
       return defaultFetchHandler(input, init);
     });
   }
+
+  it("addresses an inserted comment on a confirmed snapshot after POST loss", async () => {
+    const patches = await stageComment("conv_existing", "resend me");
+    failPostWithItemInTranscript("b".repeat(32), () =>
+      mockResponse({
+        id: "conv_existing",
+        agent_id: "agent_xyz",
+        status: "running",
+        created_at: 0,
+        items: [],
+      }),
+    );
+    await useChatStore.getState().send("resend me", "agent_xyz");
+    expect(patches()).toHaveLength(1);
+  });
 
   it("restores a refused draft when the mid-send snapshot predates the rejection", async () => {
     const stableId = "a".repeat(32);

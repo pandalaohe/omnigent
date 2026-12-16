@@ -11,6 +11,7 @@ import { RegionSelectLayer } from "@/shell/annotate/RegionSelectLayer";
 import { cropSurfaceRegion, type SurfaceBox } from "@/shell/annotate/surfaceCrop";
 import {
   type AnnotationScreenshot,
+  type AnnotationSubmitAction,
   useAnnotationSubmit,
 } from "@/shell/annotate/useAnnotationSubmit";
 import { designPlatform } from "../core/designPlatform";
@@ -188,7 +189,7 @@ function StackingAnnotateLayer({
       await hold(current, "region", box, hit);
     });
 
-  const submit = (note: string, action: "stack" | "send") => {
+  const submit = (note: string, action: AnnotationSubmitAction) => {
     const picked = pending;
     if (!picked) return;
     setPending(null);
