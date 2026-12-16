@@ -3771,7 +3771,7 @@ class _QueuedPromptPane:
 
     def _capture_pane(self, *_args: object, **_kwargs: object) -> str:
         draft = self.composer or ("Press up to edit queued messages" if self.queued else "")
-        return f"────────────────\n❯ {draft}\n────────────────\n"
+        return f"────────────────\n❯\u00a0{draft}\n────────────────\n"
 
     def _append(self, records: list[str]) -> None:
         with self.transcript.open("a", encoding="utf-8") as transcript:

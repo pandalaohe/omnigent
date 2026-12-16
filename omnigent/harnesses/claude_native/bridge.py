@@ -6589,7 +6589,9 @@ def edit_queued_user_message(
     queue_hint = (
         box is not None
         and _composer_reads_clear(box)
-        and box.rows[0].strip() == f"{_CLAUDE_PROMPT_GLYPH} {_QUEUED_MESSAGE_HINT}"
+        and (row := box.rows[0].lstrip()).startswith(_CLAUDE_PROMPT_GLYPH)
+        # Claude can use a non-breaking space between the glyph and the hint.
+        and row.removeprefix(_CLAUDE_PROMPT_GLYPH).strip() == _QUEUED_MESSAGE_HINT
     )
     if not queue_hint and not _chat_composer_empty(pane):
         raise ClaudeInputBoxOccupied(
