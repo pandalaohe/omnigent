@@ -21,8 +21,9 @@ import os
 import platform
 import shutil
 import sys
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,30 @@ from typing import Any
 _logger = logging.getLogger(__name__)
 
 CLI_FALLBACK_DIRS_ENV_VAR = "OMNIGENT_CLI_FALLBACK_DIRS"
+
+
+_SCOPED_ENV: ContextVar[Mapping[str, str] | None] = ContextVar("omnigent_scoped_env", default=None)
+
+
+def effective_env(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """Return *env*, else the active scoped environment, else ``os.environ``."""
+    if env is not None:
+        return env
+    scoped = _SCOPED_ENV.get()
+    return os.environ if scoped is None else scoped
+
+
+@contextmanager
+def scoped_env(env: Mapping[str, str] | None) -> Iterator[None]:
+    """Temporarily bind *env* for environment-aware lookups in this context."""
+    if env is None:
+        yield
+        return
+    token = _SCOPED_ENV.set(env)
+    try:
+        yield
+    finally:
+        _SCOPED_ENV.reset(token)
 
 
 # Common global install dirs for npm/homebrew CLIs, probed when a binary isn't
@@ -45,7 +70,8 @@ def _cli_fallback_dirs() -> tuple[Path, ...]:
     ``OMNIGENT_CLI_FALLBACK_DIRS`` replaces this list with path-separated
     directories; an empty value disables fallback discovery.
     """
-    if (override := os.environ.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
+    resolved_env = effective_env()
+    if (override := resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR)) is not None:
         return tuple(Path(directory) for directory in override.split(os.pathsep) if directory)
     home = Path.home()
     dirs = [
@@ -90,6 +116,7 @@ def resolve_cli_binary(
     *,
     env_var: str | None = None,
     which: Callable[[str], str | None] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Resolve a CLI binary that may live off the process ``PATH``.
 
@@ -103,14 +130,22 @@ def resolve_cli_binary(
     :param name: The binary name, e.g. ``"codex"`` or ``"claude"``.
     :param env_var: Optional env var holding an override path/name, e.g.
         ``"OMNIGENT_CODEX_PATH"``.
-    :param which: PATH-lookup hook, defaulting to :func:`shutil.which`. The
-        native harness resolvers thread their own test seam through here; the
-        fallback ladder always uses the real filesystem.
+    :param which: PATH-lookup hook, defaulting to :func:`shutil.which` (scoped to
+        ``env["PATH"]`` when *env* is provided). The native harness resolvers
+        thread their own test seam through here; the fallback ladder always uses
+        the real filesystem.
+    :param env: Optional environment mapping to inspect instead of ``os.environ``.
     :returns: An absolute path to the executable, or ``None``.
     """
-    which = shutil.which if which is None else which
+    resolved_env = effective_env(env)
+    if which is None:
+        if resolved_env is not os.environ:
+            env_path = resolved_env.get("PATH")
+            which = lambda target: shutil.which(target, path=env_path)  # noqa: E731
+        else:
+            which = shutil.which
     if env_var:
-        override = os.environ.get(env_var, "").strip()
+        override = resolved_env.get(env_var, "").strip()
         if override:
             resolved = which(override)
             if resolved:
@@ -137,34 +172,35 @@ def resolve_cli_binary(
     on_path = which(name)
     if on_path is not None:
         return on_path
-    if IS_WINDOWS:
-        from omnigent._windows_launcher import (
-            probe_windows_binary_in_dir,
-            windows_registry_path_dirs,
-        )
+    with scoped_env(resolved_env):
+        if IS_WINDOWS:
+            from omnigent._windows_launcher import (
+                probe_windows_binary_in_dir,
+                windows_registry_path_dirs,
+            )
 
-        # Probe Machine + User registry PATH when fallback discovery is not
-        # overridden, so tools installed after host startup resolve too.
-        if os.environ.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
-            for directory in windows_registry_path_dirs():
+            # Probe Machine + User registry PATH when fallback discovery is not
+            # overridden, so tools installed after host startup resolve too.
+            if resolved_env.get(CLI_FALLBACK_DIRS_ENV_VAR) is None:
+                for directory in windows_registry_path_dirs():
+                    probed = probe_windows_binary_in_dir(directory, name)
+                    if probed:
+                        return probed
+            for directory in _cli_fallback_dirs():
                 probed = probe_windows_binary_in_dir(directory, name)
                 if probed:
                     return probed
+                candidate = directory / name
+                # Keep shutil.which fallback for tests that stub shutil.which on a virtual path.
+                resolved = which(str(candidate))
+                if resolved:
+                    return resolved
+            return None
         for directory in _cli_fallback_dirs():
-            probed = probe_windows_binary_in_dir(directory, name)
-            if probed:
-                return probed
             candidate = directory / name
-            # Keep shutil.which fallback for tests that stub shutil.which on a virtual path.
-            resolved = shutil.which(str(candidate))
-            if resolved:
-                return resolved
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return str(candidate)
         return None
-    for directory in _cli_fallback_dirs():
-        candidate = directory / name
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
 
 
 #: True on native Windows (cmd/PowerShell), i.e. ``os.name == "nt"``. This is

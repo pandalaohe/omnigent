@@ -279,7 +279,40 @@ def build_helper_env(
         env.pop(SHARED_ENVIRONMENT_VAR, None)
         return env
 
-    allowed = set(_DEFAULT_ENV_PASSTHROUGH)
+    from omnigent.host.runner_env import RUNNER_EXTRA_ENV_NAMES_ENV_VAR
+
+    startup_sensitive_exact = frozenset(
+        {
+            "BASH_ENV",
+            "CDPATH",
+            "ENV",
+            "GCONV_PATH",
+            "IFS",
+            "LOCPATH",
+            "NLSPATH",
+            "NODE_OPTIONS",
+            "PERL5OPT",
+            "PROMPT_COMMAND",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+            "RUBYOPT",
+            "ZDOTDIR",
+        }
+    )
+    startup_sensitive_prefixes = ("LD_", "DYLD_")
+
+    def _is_startup_sensitive(name: str) -> bool:
+        upper = name.upper()
+        return upper in startup_sensitive_exact or upper.startswith(startup_sensitive_prefixes)
+
+    host_extra_names = {
+        name.strip().upper() if IS_WINDOWS else name.strip()
+        for name in parent_env.get(RUNNER_EXTRA_ENV_NAMES_ENV_VAR, "").split(",")
+        if name.strip() and not _is_startup_sensitive(name.strip())
+    }
+    allowed = set(_DEFAULT_ENV_PASSTHROUGH) | host_extra_names
     if sandbox.env_passthrough is not None:
         allowed.update(sandbox.env_passthrough)
     prefixes = _DEFAULT_ENV_PASSTHROUGH_PREFIXES

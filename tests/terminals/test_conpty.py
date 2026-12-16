@@ -89,6 +89,32 @@ def test_windows_environment_precedence_and_case_insensitive_exclusions():
     assert "SSH_AUTH_SOCK" not in env and "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN" not in env
 
 
+def test_windows_terminal_environment_preserves_runner_path_prefix():
+    from omnigent.host.runner_env import RUNNER_PATH_PREPEND_ENV_VAR
+
+    env = conpty.windows_terminal_environment(
+        {"Path": r"C:\Windows\System32;C:\Tools"},
+        {
+            "PATH": r"C:\Opt\Shims;C:\OldRunner\bin;C:\Windows\System32",
+            RUNNER_PATH_PREPEND_ENV_VAR: r"C:\Opt\Shims",
+        },
+        {},
+        [],
+        {},
+    )
+    assert env["PATH"] == r"C:\Opt\Shims;C:\Windows\System32;C:\Tools"
+    assert RUNNER_PATH_PREPEND_ENV_VAR not in env
+
+    unconfigured = conpty.windows_terminal_environment(
+        {"Path": r"C:\Windows\System32;C:\Tools"},
+        {"PATH": r"C:\OldRunner\bin;C:\Windows\System32"},
+        {},
+        [],
+        {},
+    )
+    assert unconfigured["PATH"] == r"C:\Windows\System32;C:\Tools"
+
+
 def test_replay_trims_to_line_and_tracks_split_mode_sequences():
     state = _OutputState(limit=24)
     state.append(b"discarded line\r\n")

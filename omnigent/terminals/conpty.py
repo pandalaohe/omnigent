@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
+from omnigent.host.runner_env import prepend_path_entries
 from omnigent.inner.async_utils import run_sync_cleanup, run_sync_on_thread
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import OSEnvironment
@@ -91,9 +92,25 @@ def windows_terminal_environment(
     launch: Mapping[str, str],
 ) -> dict[str, str]:
     """Reconstruct user env, then apply exact case-insensitive overrides and exclusions."""
+    from omnigent.host.runner_env import RUNNER_PATH_PREPEND_ENV_VAR
+
     env = {name.upper(): value for name, value in registered.items()}
     for name, value in runner.items():
-        env.setdefault(name.upper(), value)
+        if name.upper() != RUNNER_PATH_PREPEND_ENV_VAR:
+            env.setdefault(name.upper(), value)
+    runner_prepend = next(
+        (value for key, value in runner.items() if key.upper() == RUNNER_PATH_PREPEND_ENV_VAR),
+        None,
+    )
+    if runner_prepend:
+        prepend_entries = [entry for entry in runner_prepend.split(";") if entry]
+        if prepend_entries:
+            env["PATH"] = prepend_path_entries(
+                env.get("PATH"),
+                prepend_entries,
+                path_sep=";",
+                case_insensitive=True,
+            )
     env.update({name.upper(): value for name, value in overrides.items()})
     env = terminal_pane_environment(
         inherit_env=False,

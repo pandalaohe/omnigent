@@ -46,6 +46,7 @@ from typing import IO
 import httpx
 from packaging.version import InvalidVersion, Version
 
+from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 from omnigent.git_providers.github import gh_config_dir
 from omnigent.harnesses.diagnostics import (
     MAX_STDERR_RECORD_BYTES,
@@ -220,13 +221,17 @@ def resolve_opencode_version(opencode_path: str) -> str:
     :returns: Parsed version string, e.g. ``"1.17.7"``.
     :raises OpenCodeVersionError: When the version cannot be determined.
     """
+    cmd_argv, shim_env = windows_launch_spec(opencode_path)
+    probe_env = merge_shim_env(None, shim_env)
     try:
         completed = subprocess.run(
-            [opencode_path, "--version"],
+            [*cmd_argv, "--version"],
             capture_output=True,
             text=True,
             timeout=30,
+            env=probe_env,
             check=False,
+            **_proc.no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise OpenCodeVersionError(f"Could not run 'opencode --version': {exc}") from exc

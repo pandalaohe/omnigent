@@ -3014,10 +3014,14 @@ def verify_brokered_codex_native_tools_disabled(
     env["CODEX_HOME"] = str(codex_home)
     if runtime_bin is not None:
         env[CODEX_RUNTIME_BIN_ENV] = runtime_bin
+    codex_argv, shim_env = windows_launch_spec(codex_path)
+    merged_env = merge_shim_env(env, shim_env)
+    if merged_env is not None:
+        env = merged_env
     try:
         completed = subprocess.run(
             [
-                codex_path,
+                *codex_argv,
                 *(
                     arg
                     for name in _BROKERED_DISABLED_FEATURES
@@ -3032,6 +3036,7 @@ def verify_brokered_codex_native_tools_disabled(
             timeout=10,
             env=env,
             check=False,
+            **_proc.no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         raise RuntimeError("brokered Codex requires a CLI that disables native tools") from None

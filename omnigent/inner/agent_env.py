@@ -26,7 +26,7 @@ import json
 import os
 from collections.abc import Iterable, Mapping
 
-from omnigent._platform import CLI_FALLBACK_DIRS_ENV_VAR, WINDOWS_ENV_PASSTHROUGH
+from omnigent._platform import CLI_FALLBACK_DIRS_ENV_VAR, IS_WINDOWS, WINDOWS_ENV_PASSTHROUGH
 from omnigent.databricks_ai_gateway import CI_CONTEXT_ENV, ci_request_tags
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
@@ -136,18 +136,15 @@ def clean_agent_env(
     env_source = os.environ if source is None else source
     prefixes = BASE_ALLOW_PREFIXES + tuple(allow_prefixes)
     operator_names = {
-        name.strip()
+        name.strip().upper() if IS_WINDOWS else name.strip()
         for name in env_source.get("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "").split(",")
         if name.strip()
     }
+    forwarded_names = {
+        name.upper() if IS_WINDOWS else name for name in forwarded_session_env_names(env_source)
+    }
     extra = set(extra_allowed)
-    exact = (
-        BASE_ALLOW_EXACT
-        | set(allow_exact)
-        | extra
-        | operator_names
-        | forwarded_session_env_names(env_source)
-    )
+    exact = BASE_ALLOW_EXACT | set(allow_exact) | extra | operator_names | forwarded_names
     denied = set(deny_exact) | RUNNER_AUTH_SECRET_ENV_VARS | (DESKTOP_SESSION_ENV_VARS - extra)
     filtered = {
         key: value

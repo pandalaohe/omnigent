@@ -137,8 +137,11 @@ def resolve_harness_path(canonical: str) -> str | None:
     :param canonical: A harness id (e.g. ``"codex"`` or ``"pi-native"``).
     :returns: The override path/name, or ``None`` when neither env var is set.
     """
+    from omnigent._platform import effective_env
+
+    env = effective_env()
     canonical_env = _harness_path_env_var(canonical)
-    value = os.environ.get(canonical_env, "").strip()
+    value = env.get(canonical_env, "").strip()
     if value:
         return value
     base = _HARNESS_BINARY_BASE.get(canonical) or canonical.removesuffix("-native")
@@ -149,7 +152,7 @@ def resolve_harness_path(canonical: str) -> str | None:
     # ``HARNESS_CURSOR_PATH`` would invent a new knob under a deprecated name.
     if legacy_env not in _LEGACY_PATH_VARS:
         return None
-    legacy = os.environ.get(legacy_env, "").strip()
+    legacy = env.get(legacy_env, "").strip()
     if legacy:
         _warn_legacy_path(legacy_env, canonical_env)
         return legacy

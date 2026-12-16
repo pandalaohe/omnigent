@@ -49,6 +49,7 @@ import tempfile
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
+from omnigent.inner import _proc
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -405,14 +406,28 @@ class HermesExecutor(Executor):
 
         _logger.debug("Hermes subprocess: %s", " ".join(args))
 
+        from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+        from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+        resolved_hermes = (
+            (resolve_cli_binary(args[0], env=proc_env) or args[0])
+            if IS_WINDOWS and not os.path.isabs(args[0])
+            else args[0]
+        )
+        argv_prefix, shim_env = windows_launch_spec(
+            resolved_hermes, env=proc_env, is_windows=IS_WINDOWS
+        )
+        spawn_env = merge_shim_env(proc_env, shim_env) or proc_env
         proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                *args,
+                *argv_prefix,
+                *args[1:],
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._cwd,
-                env=proc_env,
+                env=spawn_env,
+                **_proc.spawn_kwargs(),
             )
             self._proc = proc
 

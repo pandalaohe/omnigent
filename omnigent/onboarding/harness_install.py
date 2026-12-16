@@ -46,12 +46,13 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
 from packaging.version import InvalidVersion, Version
 
-from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent._platform import IS_WINDOWS, effective_env, resolve_cli_binary, scoped_env
 from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.cli_invocation import cli_invocation
@@ -712,7 +713,12 @@ def required_cli_binary_for_harness(harness: str) -> str | None:
     return harness_cli_binary(key) if key is not None else None
 
 
-def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessInstallSpec | None:
+def missing_harness_cli(
+    harness: str,
+    timeout: float | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> HarnessInstallSpec | None:
     """Return a harness's required CLI spec when that CLI can't be used.
 
     Combines :func:`required_cli_for_harness` with the same probe
@@ -742,17 +748,18 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     install_key = _all_harness_name_to_key().get(harness)
     if install_key is None:
         return spec
-    try:
-        probe_timeout = _DEFAULT_CLI_PROBE_TIMEOUT_S if timeout is None else timeout
-        if harness_cli_installed(install_key, probe_timeout, raise_on_timeout=True):
+    with scoped_env(env):
+        try:
+            probe_timeout = _DEFAULT_CLI_PROBE_TIMEOUT_S if timeout is None else timeout
+            if harness_cli_installed(install_key, probe_timeout, raise_on_timeout=True):
+                return None
+        except subprocess.TimeoutExpired:
+            _logger.warning(
+                "%s --version did not respond; letting %r through the CLI preflight unverified",
+                spec.binary,
+                harness,
+            )
             return None
-    except subprocess.TimeoutExpired:
-        _logger.warning(
-            "%s --version did not respond; letting %r through the CLI preflight unverified",
-            spec.binary,
-            harness,
-        )
-        return None
     return spec
 
 
@@ -945,11 +952,14 @@ def _harness_cli_version_readiness(
     timeout: float,
     *,
     raise_on_timeout: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> HarnessAvailability:
     """Report an old CLI only after parsing a version below its floor."""
     if spec.min_version is None and spec.max_version_exclusive is None:
         return True
-    version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
+    version = _harness_cli_version_string(
+        spec, binary, timeout, raise_on_timeout=raise_on_timeout, env=env
+    )
     if version is None:
         return False
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
@@ -1005,17 +1015,18 @@ def harness_install_spec(key: str) -> HarnessInstallSpec | None:
     return _all_harness_install().get(key)
 
 
-def harness_cli_binary(key: str) -> str | None:
+def harness_cli_binary(key: str, *, env: Mapping[str, str] | None = None) -> str | None:
     """Resolve the CLI selected for an install key, including Pi's path override."""
-    spec = harness_install_spec(key)
-    if spec is None:
-        return None
-    command = spec.binary
-    if key == PI_KEY:
-        from omnigent.harness_startup_config import resolve_harness_path
+    with scoped_env(env):
+        spec = harness_install_spec(key)
+        if spec is None:
+            return None
+        command = spec.binary
+        if key == PI_KEY:
+            from omnigent.harness_startup_config import resolve_harness_path
 
-        command = resolve_harness_path("pi") or command
-    return resolve_cli_binary(command)
+            command = resolve_harness_path("pi") or command
+        return resolve_cli_binary(command)
 
 
 def harness_cli_version_satisfies(key: str) -> bool:
@@ -1044,42 +1055,30 @@ def harness_cli_installed(
     timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
     *,
     raise_on_timeout: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether the harness's CLI is present and meets its version range.
-
-    "Installed" now means the CLI binary (:func:`resolve_cli_binary`) is
-    resolvable **and**, when the harness declares ``min_version`` /
-    ``max_version_exclusive`` in its install spec, the binary's
-    ``--version`` output satisfies that range. This prevents an outdated
-    native CLI (e.g. an OpenCode release outside the supported 2.x band)
-    from being treated as ready during setup.
-
-    :param key: A harness family (``"anthropic"`` / ``"openai"``) or
-        :data:`PI_KEY` / :data:`KIMI_KEY`.
-    :param timeout: Seconds to wait for the ``--version`` probe subprocess,
-        e.g. ``10.0`` on the readiness path where a hung CLI must not stall
-        the refresh.
-    :param raise_on_timeout: Raise :class:`subprocess.TimeoutExpired` when the
-        resolved binary's ``--version`` probe does not finish in *timeout*,
-        instead of reporting ``False``.
-    :returns: ``True`` when the CLI resolves and is version-compatible;
-        ``False`` when it doesn't resolve, the key has no associated CLI,
-        or its version falls outside the declared range.
-    """
-    return harness_cli_readiness(key, timeout, raise_on_timeout=raise_on_timeout) is True
+    """Return whether the harness's CLI is present and meets its version range."""
+    return harness_cli_readiness(key, timeout, raise_on_timeout=raise_on_timeout, env=env) is True
 
 
 def harness_cli_readiness(
-    key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S, *, raise_on_timeout: bool = False
+    key: str,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    raise_on_timeout: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> HarnessAvailability:
     """Keep failed probes unavailable without labelling their CLI outdated."""
-    spec = harness_install_spec(key)
-    if spec is None:
-        return False
-    binary = harness_cli_binary(key)
-    if binary is None:
-        return HARNESS_BINARY_MISSING
-    return _harness_cli_version_readiness(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
+    with scoped_env(env):
+        spec = harness_install_spec(key)
+        if spec is None:
+            return False
+        binary = harness_cli_binary(key)
+        if binary is None:
+            return HARNESS_BINARY_MISSING
+        return _harness_cli_version_readiness(
+            spec, binary, timeout, raise_on_timeout=raise_on_timeout
+        )
 
 
 def harness_cli_version(key: str) -> tuple[str | None, str | None]:
@@ -1125,6 +1124,7 @@ def _harness_cli_version_string(
     timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
     *,
     raise_on_timeout: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Return the parsed, normalized version string from *binary* ``--version``.
 
@@ -1149,8 +1149,10 @@ def _harness_cli_version_string(
             cached = _VERSION_PROBE_CACHE.get(sig)
         if cached is not None and time.monotonic() < cached[1]:
             return cached[0]
-    cmd_argv, shim_env = windows_launch_spec(binary, is_windows=IS_WINDOWS)
-    probe_env = merge_shim_env(None, shim_env)
+    resolved_env = effective_env(env)
+    cmd_argv, shim_env = windows_launch_spec(binary, env=resolved_env, is_windows=IS_WINDOWS)
+    probe_base = None if resolved_env is os.environ else resolved_env
+    probe_env = merge_shim_env(probe_base, shim_env)
     try:
         completed = run_isolated(
             [*cmd_argv, "--version"],
@@ -1448,7 +1450,12 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+def harness_cli_logged_in(
+    key: str,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
     Asks the CLI's own status command (``claude auth status`` /
@@ -1482,11 +1489,13 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     spec = harness_install_spec(key)
     if spec is None or spec.status_args is None:
         return False
-    binary = (
-        resolve_cli_binary(spec.binary)
-        if (key == GEMINI_FAMILY or IS_WINDOWS)
-        else shutil.which(spec.binary)
-    )
+    resolved_env = effective_env(env)
+    if key == GEMINI_FAMILY or IS_WINDOWS:
+        binary = resolve_cli_binary(spec.binary)
+    elif resolved_env is os.environ:
+        binary = shutil.which(spec.binary)
+    else:
+        binary = shutil.which(spec.binary, path=resolved_env.get("PATH"))
     if binary is None:
         return False
     probe_cwd = _cli_probe_cwd()
@@ -1503,8 +1512,10 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
-    cmd_argv, shim_env = windows_launch_spec(binary, is_windows=IS_WINDOWS)
-    probe_env = merge_shim_env(None, shim_env)
+    resolved_env = effective_env(env)
+    cmd_argv, shim_env = windows_launch_spec(binary, env=resolved_env, is_windows=IS_WINDOWS)
+    probe_base = None if resolved_env is os.environ else resolved_env
+    probe_env = merge_shim_env(probe_base, shim_env)
     try:
         result = run_isolated(
             [*cmd_argv, *spec.status_args],

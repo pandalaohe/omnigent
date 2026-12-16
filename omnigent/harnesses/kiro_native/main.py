@@ -29,6 +29,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
+from omnigent.inner import _proc
 from omnigent.native._native_resume_hint import (
     echo_native_cold_resume_hint,
     echo_native_resume_hint,
@@ -117,10 +118,18 @@ def resolve_kiro_executable(
     which: Callable[[str], str | None] | None = None,
 ) -> str:
     """Resolve the native Kiro (``kiro-cli``) executable."""
-    env = os.environ if env is None else env
-    which = shutil.which if which is None else which
-    command = _configured_kiro_command(env)
-    resolved = resolve_cli_binary(command, which=which)
+    from omnigent._platform import effective_env, scoped_env
+
+    resolved_env = effective_env(env)
+    if which is None:
+        if resolved_env is not os.environ:
+            env_path = resolved_env.get("PATH")
+            which = lambda target: shutil.which(target, path=env_path)  # noqa: E731
+        else:
+            which = shutil.which
+    command = _configured_kiro_command(resolved_env)
+    with scoped_env(resolved_env):
+        resolved = resolve_cli_binary(command, which=which)
     if resolved is None:
         raise click.ClickException(
             "Native Kiro requires the 'kiro-cli' CLI on PATH. Install and login to "
@@ -135,14 +144,20 @@ def list_kiro_cli_model_options(
     timeout_s: float = 10.0,
 ) -> list[_JsonObject]:
     """Discover Kiro picker options from the installed CLI."""
+    from omnigent._platform import IS_WINDOWS
+    from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
     executable = resolve_kiro_executable(env=env)
+    argv_prefix, shim_env = windows_launch_spec(executable, env=env, is_windows=IS_WINDOWS)
+    spawn_env = merge_shim_env(env, shim_env)
     completed = subprocess.run(
-        [executable, "chat", "--list-models", "--format", "json"],
+        [*argv_prefix, "chat", "--list-models", "--format", "json"],
         check=True,
         capture_output=True,
         text=True,
         timeout=timeout_s,
-        env=dict(env) if env is not None else None,
+        env=spawn_env,
+        **_proc.no_window_kwargs(),
     )
     payload = json.loads(completed.stdout)
     raw_models = payload.get("models") if isinstance(payload, dict) else None

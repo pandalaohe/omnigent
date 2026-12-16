@@ -70,6 +70,7 @@ from pathlib import Path
 
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
+from omnigent.inner import _proc
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -927,13 +928,24 @@ async def _create_subprocess_exec(
     tricky because asyncio caches the bound method. Tests patch this
     module-level helper instead.
     """
+    from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+    from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+    resolved_program = (
+        (resolve_cli_binary(program, env=env) or program)
+        if IS_WINDOWS and not os.path.isabs(program)
+        else program
+    )
+    argv_prefix, shim_env = windows_launch_spec(resolved_program, env=env, is_windows=IS_WINDOWS)
+    spawn_env = merge_shim_env(env, shim_env) or dict(env)
     return await asyncio.create_subprocess_exec(
-        program,
+        *argv_prefix,
         *args,
         stdin=stdin,
         stdout=stdout,
         stderr=stderr,
         cwd=cwd,
-        env=env,
+        env=spawn_env,
         limit=limit,
+        **_proc.spawn_kwargs(),
     )
