@@ -311,8 +311,9 @@ another project, aren't listed.
 ## Automations
 
 An automation's prompt asks the agent to read its journal first, write a plan if
-the session has none, and write a status for each step it worked on before its
-final reply. Before each run's prompt, Omnigent labels the session with the run
+the session has none (or keep existing steps and add or update steps for the run
+when it already has one, since `sys_journal_write_plan` replaces the whole
+plan), and write a status for each step it worked on before its final reply. Before each run's prompt, Omnigent labels the session with the run
 (`omnigent.scheduled_task_run`), so the entries written during the run carry its
 ID. A run of an automation that starts from a session copies the session's
 history but not its journal, so the run plans its own work. See
