@@ -19170,10 +19170,12 @@
           },
           "content": {
             "additionalProperties": true,
+            "description": "e.g. `{\"status\": \"done\", \"text\": \"PR merged\"}` for a status, `{\"body\": \"\u2026\"}` for a note, or `{\"version\": 2, \"source\": \"agent\", \"steps\": [...]}` for a plan.",
             "title": "Content",
             "type": "object"
           },
           "created_at": {
+            "description": "Unix epoch seconds when it was appended.",
             "format": "int64",
             "title": "Created At",
             "type": "integer"
@@ -19190,13 +19192,16 @@
                 "type": "null"
               }
             ],
+            "description": "Unfinished steps from the previous active plan omitted by a non-clear plan write.",
             "title": "Dropped Unfinished Steps"
           },
           "id": {
+            "description": "Entry ID, a bare 32-character hex UUID.",
             "title": "Id",
             "type": "string"
           },
           "kind": {
+            "description": "The entry kind; `content` holds its fields.",
             "enum": [
               "status",
               "note",
@@ -19209,6 +19214,7 @@
             "type": "string"
           },
           "position": {
+            "description": "The entry's place in the journal: 0, 1, 2, \u2026",
             "format": "int64",
             "title": "Position",
             "type": "integer"
@@ -19222,6 +19228,7 @@
                 "type": "null"
               }
             ],
+            "description": "The automation run the session was serving, or `None`.",
             "title": "Scheduled Task Run Id"
           },
           "step": {
@@ -19233,6 +19240,7 @@
                 "type": "null"
               }
             ],
+            "description": "The plan step it is about, e.g. `\"propose\"`, or `None`.",
             "title": "Step"
           },
           "workflow_id": {
@@ -19244,6 +19252,7 @@
                 "type": "null"
               }
             ],
+            "description": "The saved workflow the entry was written under, or `None`: set on the plan that starts a run of it, and on the statuses and notes written while that plan is current.",
             "title": "Workflow Id"
           }
         },

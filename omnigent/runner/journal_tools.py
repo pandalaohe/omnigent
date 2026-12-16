@@ -307,7 +307,7 @@ def _publish(
 _DROPPED_PREVIEW_MAX = 5
 
 
-def _dropped_plan_warning(dropped: Sequence[Mapping[str, Any]], version: object) -> str:
+def _dropped_plan_warning(dropped: Sequence[Mapping[str, Any]], version: int) -> str:
     """Warn the agent when a plan write drops unfinished steps from the prior plan."""
     count = len(dropped)
     noun = "step" if count == 1 else "steps"
@@ -316,19 +316,12 @@ def _dropped_plan_warning(dropped: Sequence[Mapping[str, Any]], version: object)
     )
     if count > _DROPPED_PREVIEW_MAX:
         preview += f", + {count - _DROPPED_PREVIEW_MAX} more"
-    if isinstance(version, int) and version > 1:
-        return (
-            f"plan v{version} replaced v{version - 1} and dropped {count} unfinished {noun} "
-            f"({preview}). sys_journal_write_plan replaces the whole plan on every call. "
-            f'If that was unintended, call sys_journal_read(kind="plan") to read '
-            f"v{version - 1} and write a plan that keeps the existing steps alongside your "
-            f"changes."
-        )
     return (
-        f"dropped {count} unfinished {noun} ({preview}). sys_journal_write_plan replaces the "
-        f"whole plan on every call. If that was unintended, call "
-        f'sys_journal_read(kind="plan") to read the previous plan and write a plan that keeps '
-        f"the existing steps alongside your changes."
+        f"plan v{version} replaced v{version - 1} and dropped {count} unfinished {noun} "
+        f"({preview}). sys_journal_write_plan replaces the whole plan on every call. "
+        f'If that was unintended, call sys_journal_read(kind="plan") '
+        f"(following page.next_cursor until you reach v{version - 1}) and write a plan "
+        f"that keeps the existing steps alongside your changes."
     )
 
 

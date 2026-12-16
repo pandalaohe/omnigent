@@ -595,7 +595,6 @@ def create_session_journal_router(
     @router.post(
         "/sessions/{session_id}/journal",
         response_model=SessionJournalAppendResponse,
-        response_model_exclude_unset=True,
     )
     async def append_session_journal_entry(
         request: Request, session_id: str, body: SessionJournalAppendRequest
@@ -637,32 +636,16 @@ def create_session_journal_router(
             start_run=body.start_run,
         )
         base = (await asyncio.to_thread(_entries_to_responses, _store(), [appended.entry]))[0]
-        if appended.dropped_unfinished_steps:
-            return SessionJournalAppendResponse(
-                id=base.id,
-                position=base.position,
-                created_at=base.created_at,
-                scheduled_task_run_id=base.scheduled_task_run_id,
-                step=base.step,
-                author=base.author,
-                kind=base.kind,
-                content=base.content,
-                workflow_id=base.workflow_id,
-                dropped_unfinished_steps=[
+        return SessionJournalAppendResponse(
+            **base.model_dump(),
+            dropped_unfinished_steps=(
+                [
                     DroppedPlanStep(id=s.id, name=s.name, status=s.status)
                     for s in appended.dropped_unfinished_steps
-                ],
-            )
-        return SessionJournalAppendResponse(
-            id=base.id,
-            position=base.position,
-            created_at=base.created_at,
-            scheduled_task_run_id=base.scheduled_task_run_id,
-            step=base.step,
-            author=base.author,
-            kind=base.kind,
-            content=base.content,
-            workflow_id=base.workflow_id,
+                ]
+                if appended.dropped_unfinished_steps
+                else None
+            ),
         )
 
     async def _require_workflow(request: Request, kind: str, workflow_id: str) -> None:

@@ -628,7 +628,7 @@ class SessionJournalStore:
                         raise InvalidJournalEntryError(
                             "recheck_of names a wait that is no longer current"
                         )
-                if kind == "plan" and not clearing:
+                if kind == "plan":
                     saved = self._entries([earlier])[0]
                     if not is_cleared_plan(saved.content):
                         prev_row = self._newest_kind_row(
@@ -647,10 +647,15 @@ class SessionJournalStore:
                             before_position=earlier.position,
                         )
                         # A plan write that started a run inserted its own plan_status row
-                        # right before earlier; skip it to restore the pre-write run boundary.
+                        # directly before earlier (a fork remaps earlier.id without rewriting
+                        # the run marker's idempotency_key).
                         if (
                             prev_boundary is not None
-                            and prev_boundary.idempotency_key == f"run:{earlier.id}"
+                            and prev_boundary.position == earlier.position - 1
+                            and prev_boundary.idempotency_key is not None
+                            and prev_boundary.idempotency_key.startswith("run:")
+                            and earlier.idempotency_key
+                            != f"plan:{prev_boundary.idempotency_key[4:]}"
                         ):
                             prev_boundary = self._newest_kind_row(
                                 session,

@@ -520,6 +520,7 @@ async def test_write_plan_surfaces_dropped_unfinished_steps_and_strips_stream_en
     assert "6 unfinished steps" in result["warning"]
     assert "plan v4 replaced v3" in result["warning"]
     assert 'sys_journal_read(kind="plan")' in result["warning"]
+    assert "page.next_cursor" in result["warning"]
     assert "step-1 [started]" in result["warning"]
     assert "+ 1 more" in result["warning"]
     assert "step-6" not in result["warning"]

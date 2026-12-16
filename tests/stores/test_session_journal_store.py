@@ -1739,6 +1739,7 @@ def test_replacing_plan_reports_dropped_unfinished_steps_and_ignores_done(
 
 def test_dropped_unfinished_steps_survive_idempotent_retry_and_run_boundaries(
     journal: SessionJournalStore,
+    conversations: SqlAlchemyConversationStore,
 ) -> None:
     journal.append(
         SESSION,
@@ -1858,7 +1859,37 @@ def test_dropped_unfinished_steps_survive_idempotent_retry_and_run_boundaries(
         DroppedPlanStep(id="b", name="B", status="started"),
     )
 
+    run2_clear_key_retry = journal.append(
+        OTHER,
+        "plan",
+        {"clear": True},
+        idempotency_key="run2-plan",
+        scheduled_task_run_id=other_run,
+    )
+    assert run2_clear_key_retry.created is False
+    assert run2_clear_key_retry.dropped_unfinished_steps == (
+        DroppedPlanStep(id="b", name="B", status="started"),
+    )
+
+    forked = conversations.fork_conversation(OTHER)
+    forked_replay = journal.append(
+        forked.id,
+        "plan",
+        _plan("c"),
+        idempotency_key="run2-plan",
+    )
+    assert forked_replay.created is False
+    assert forked_replay.dropped_unfinished_steps == (
+        DroppedPlanStep(id="b", name="B", status="started"),
+    )
+
     journal.append(OTHER, "plan", {"clear": True}, idempotency_key="other-clear")
+    assert (
+        journal.append(
+            OTHER, "plan", _plan("a"), idempotency_key="other-clear"
+        ).dropped_unfinished_steps
+        == ()
+    )
     journal.append(OTHER, "plan", _plan("a", "b"), idempotency_key="after-clear-p1")
     after_clear_replace = journal.append(
         OTHER, "plan", _plan("c"), idempotency_key="after-clear-p2"

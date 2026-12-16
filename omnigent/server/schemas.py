@@ -4092,31 +4092,36 @@ class SessionJournalAuthor(BaseModel):
 class SessionJournalEntry(BaseModel):
     """
     One entry of a session's journal.
-
-    :param id: Entry ID, a bare 32-character hex UUID.
-    :param position: The entry's place in the journal: 0, 1, 2, …
-    :param created_at: Unix epoch seconds when it was appended.
-    :param scheduled_task_run_id: The automation run the session was serving,
-        or ``None``.
-    :param step: The plan step it is about, e.g. ``"propose"``, or ``None``.
-    :param kind: The entry kind; ``content`` holds its fields.
-    :param content: e.g. ``{"status": "done", "text": "PR merged"}`` for a
-        status, ``{"body": "…"}`` for a note, or ``{"version": 2, "source":
-        "agent", "steps": [...]}`` for a plan.
-    :param workflow_id: The saved workflow the entry was written under, or
-        ``None``: set on the plan that starts a run of it, and on the statuses
-        and notes written while that plan is current.
     """
 
-    id: str
-    position: int
-    created_at: int
-    scheduled_task_run_id: str | None = None
-    step: str | None = None
+    id: str = Field(description="Entry ID, a bare 32-character hex UUID.")
+    position: int = Field(description="The entry's place in the journal: 0, 1, 2, …")
+    created_at: int = Field(description="Unix epoch seconds when it was appended.")
+    scheduled_task_run_id: str | None = Field(
+        default=None,
+        description="The automation run the session was serving, or ``None``.",
+    )
+    step: str | None = Field(
+        default=None,
+        description='The plan step it is about, e.g. ``"propose"``, or ``None``.',
+    )
     author: SessionJournalAuthor
-    kind: JournalEntryKind
-    content: dict[str, Any]
-    workflow_id: str | None = None
+    kind: JournalEntryKind = Field(description="The entry kind; ``content`` holds its fields.")
+    content: dict[str, Any] = Field(
+        description=(
+            'e.g. ``{"status": "done", "text": "PR merged"}`` for a status, '
+            '``{"body": "…"}`` for a note, or ``{"version": 2, "source": '
+            '"agent", "steps": [...]}`` for a plan.'
+        ),
+    )
+    workflow_id: str | None = Field(
+        default=None,
+        description=(
+            "The saved workflow the entry was written under, or ``None``: set on "
+            "the plan that starts a run of it, and on the statuses and notes "
+            "written while that plan is current."
+        ),
+    )
 
 
 class DroppedPlanStep(BaseModel):
@@ -4135,7 +4140,13 @@ class SessionJournalAppendResponse(SessionJournalEntry):
     omits unfinished steps from the previous active plan.
     """
 
-    dropped_unfinished_steps: list[DroppedPlanStep] | None = None
+    dropped_unfinished_steps: list[DroppedPlanStep] | None = Field(
+        default=None,
+        description=(
+            "Unfinished steps from the previous active plan omitted by a non-clear plan write."
+        ),
+        exclude_if=lambda value: value is None,
+    )
 
 
 class SessionJournalPage(BaseModel):
