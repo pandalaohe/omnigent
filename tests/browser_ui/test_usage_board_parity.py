@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
@@ -115,7 +115,11 @@ def test_usage_overview_geometry_and_navigation(
         "/v1/me/usage",
         {
             "generated_at": now,
-            "accounts": [*accounts, quiet_account],
+            "accounts": [
+                *accounts,
+                quiet_account,
+                {**quiet_account, "id": "another-source", "display_name": "Another source"},
+            ],
             "attention": [
                 {"account_id": "unused-source", "severity": "critical", "reasons": ["rejected"]}
             ],
@@ -293,6 +297,8 @@ def test_usage_overview_geometry_and_navigation(
                     "tokens": {"input": 120, "output": 80},
                     "total_tokens": 200,
                     "status": "ok",
+                    "duration_ms": 480,
+                    "ttft_ms": 90,
                 }
             ],
         },
@@ -326,26 +332,29 @@ def test_usage_overview_geometry_and_navigation(
             "error": None,
         },
     )
+    preferences = {"version": 1, "settings": {"usage_context": {"version": 6, "board": {}}}}
+    saved_bands = [{"id": "existing", "name": "Saved group", "open": False, "accounts": []}]
+    band_writes = []
+
+    def save_bands(route: Route) -> None:
+        change = route.request.post_data_json["usage_board_bands"]
+        band_writes.append(change)
+        if len(band_writes) == 1:
+            route.fulfill(status=409, json={"detail": {"bands": saved_bands}})
+            return
+        preferences["settings"]["usage_context"]["board"]["bands"] = change["next"]
+        route.fulfill(json=preferences)
+
+    browser_contract.route(f"{appearance_url}/v1/me/preferences/usage_context", save_bands)
     browser_contract.json(
         "/v1/me",
-        {
+        lambda _: {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {
-                "version": 1,
-                "settings": {"usage_context": {"version": 6, "board": {}}},
-            },
+            "preferences": preferences,
         },
     )
-    browser_contract.json(
-        "/v1/me/preferences",
-        {
-            "preferences": {
-                "version": 1,
-                "settings": {"usage_context": {"version": 6, "board": {}}},
-            }
-        },
-    )
+    browser_contract.json("/v1/me/preferences", lambda _: {"preferences": preferences})
     browser_contract.json("/v1/agents", {"data": [], "has_more": False})
     browser_contract.json(
         "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
@@ -365,7 +374,7 @@ def test_usage_overview_geometry_and_navigation(
         {".usage-tiles": 1, '[data-testid="usage-tile"]': 50},
     )
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    quiet_sources = page.get_by_text("Other sources · 1", exact=True)
+    quiet_sources = page.get_by_text("Other sources · 2", exact=True)
     expect(quiet_sources).to_be_visible()
     expect(page.get_by_role("button", name="Unused source")).to_be_hidden()
     quiet_sources.click()
@@ -373,13 +382,13 @@ def test_usage_overview_geometry_and_navigation(
     quiet_sources.click()
     source_attention = page.get_by_text("Needs attention · 1", exact=True)
     source_attention.click()
-    expect(
-        page.get_by_role("button", name=re.compile("Unused source.*Report or quota rejected"))
-    ).to_be_visible()
-    source_attention.click()
+    page.get_by_role("button", name=re.compile("Unused source.*Report or quota rejected")).click()
+    source_drawer = page.get_by_role("dialog", name="Unused source")
+    expect(source_drawer).to_be_visible()
+    source_drawer.get_by_role("button", name="Close pool details").click()
     overview.get_by_role("button", name="Arrange pools").click()
-    expect(quiet_sources).to_have_count(0)
-    expect(overview.get_by_role("button", name="Move Unused source back")).to_be_enabled()
+    expect(quiet_sources).to_be_visible()
+    expect(overview.get_by_role("button", name="Move Example plan 49 forward")).to_be_disabled()
     overview.get_by_role("button", name="Done arranging").click()
     expect(quiet_sources).to_be_visible()
 
@@ -494,6 +503,20 @@ def test_usage_overview_geometry_and_navigation(
     if not prefix:
         request_row.scroll_into_view_if_needed()
         page.screenshot(path=str(output / f"usage-requests-{width}.png"), full_page=False)
+        page.goto(overview_url)
+        quiet_sources.click()
+        page.get_by_role("button", name="Add Unused source to the board").press("Enter")
+        selected_source = overview.locator('[data-account="unused-source"]')
+        expect(selected_source).to_be_visible()
+        assert len(band_writes) == 2
+        assert band_writes[1]["expected"] == saved_bands
+        assert band_writes[1]["next"] == [
+            {**saved_bands[0], "open": True, "accounts": ["unused-source"]}
+        ]
+        page.reload()
+        expect(selected_source).to_be_visible()
+        expect(page.get_by_text("Other sources · 1", exact=True)).to_be_visible()
+        expect(overview.locator('[data-account="another-source"]')).to_have_count(0)
 
 
 @pytest.mark.parametrize("width", [1440, 390])

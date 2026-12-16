@@ -144,6 +144,20 @@ export function seedBands(
   );
 }
 
+/** Persist a quiet source explicitly using the latest saved groups. */
+export function includeBoardSource(
+  board: UsageBoardPreferences,
+  accountId: string,
+): UsageBoardBand[] {
+  const bands = seedBands(board, []);
+  const target = bands.find((band) => band.accounts.includes(accountId)) ?? bands[0];
+  return bands.map((band) =>
+    band === target
+      ? { ...band, open: true, accounts: [...new Set([...band.accounts, accountId])] }
+      : band,
+  );
+}
+
 /** Move a pool to a group's end or to a card's position. Preserve stored hidden members. */
 export function placePool(
   bands: UsageBoardBand[],
