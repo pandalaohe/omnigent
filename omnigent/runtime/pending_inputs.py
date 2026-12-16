@@ -1967,7 +1967,12 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 **_wire_fields(entry),
             }
             for _pending_id, entry in _active_entries(entries, now)
-            if not entry.interrupted and not entry.dismissed and not entry.runtime_notice
+            if (
+                not entry.interrupted
+                and not entry.dismissed
+                and not entry.runtime_notice
+                and not entry.notice_item
+            )
         ]
 
 

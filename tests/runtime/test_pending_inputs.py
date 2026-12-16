@@ -2006,40 +2006,57 @@ def test_queue_recovery_candidates_includes_acknowledged_runtime_notices() -> No
     followup_attempt = str(
         pending_inputs.delivery_attributes_for("conv", followup_id)["delivery_attempt_id"]
     )
-    notice_id = pending_inputs.record(
+    runtime_only_id = pending_inputs.record(
         "conv",
-        [_text_block("[handover notice]")],
+        [_text_block("[runtime notice only]")],
         native_harness="claude-native",
         runtime_notice=True,
+        notice_item=False,
+    )
+    notice_only_id = pending_inputs.record(
+        "conv",
+        [_text_block("[notice item only]")],
+        native_harness="claude-native",
+        runtime_notice=False,
         notice_item=True,
     )
-    assert pending_inputs.claim_runner_input("conv", notice_id, "claim")
-    notice_attempt = str(
-        pending_inputs.delivery_attributes_for("conv", notice_id)["delivery_attempt_id"]
+    for pid in (runtime_only_id, notice_only_id):
+        assert pending_inputs.claim_runner_input("conv", pid, "claim")
+        attempt = str(pending_inputs.delivery_attributes_for("conv", pid)["delivery_attempt_id"])
+        pending_inputs.mark_lifecycle(
+            "conv",
+            pending_id=pid,
+            delivery_attempt_id=attempt,
+            stage="native_turn_completed",
+            input_received=True,
+        )
+    runtime_attempt = str(
+        pending_inputs.delivery_attributes_for("conv", runtime_only_id)["delivery_attempt_id"]
     )
-    pending_inputs.mark_lifecycle(
-        "conv",
-        pending_id=notice_id,
-        delivery_attempt_id=notice_attempt,
-        stage="native_turn_completed",
-        input_received=True,
+    notice_attempt = str(
+        pending_inputs.delivery_attributes_for("conv", notice_only_id)["delivery_attempt_id"]
     )
 
     visible = pending_inputs.snapshot_for("conv")
     assert [entry["pending_id"] for entry in visible] == [followup_id]
-    assert (
-        pending_inputs.plan_queued_edit(
-            "conv", notice_id, "edited", author=None, attempt_id="edit-1"
+    for pid in (runtime_only_id, notice_only_id):
+        assert (
+            pending_inputs.plan_queued_edit(
+                "conv", pid, "edited", author=None, attempt_id="edit-1"
+            )
+            is None
         )
-        is None
-    )
 
     recoverable = pending_inputs.queue_recovery_candidates("conv")
     assert recoverable[pending_inputs.queue_prompt_fingerprint("Run tests")] == (
         followup_id,
         followup_attempt,
     )
-    assert recoverable[pending_inputs.queue_prompt_fingerprint("[handover notice]")] == (
-        notice_id,
+    assert recoverable[pending_inputs.queue_prompt_fingerprint("[runtime notice only]")] == (
+        runtime_only_id,
+        runtime_attempt,
+    )
+    assert recoverable[pending_inputs.queue_prompt_fingerprint("[notice item only]")] == (
+        notice_only_id,
         notice_attempt,
     )

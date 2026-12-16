@@ -5240,24 +5240,31 @@ def register_events_routes(
                 if status == "failed"
                 else None
             )
-            quota_observed = body.data.pop("quota_observed_at", None)
-            if (
-                status == "failed"
-                and quota_observed is not None
-                and _has_bound_runner_authority(request, conv)
-            ):
-                now = time.time()
-                if (
-                    type(quota_observed) not in (int, float)
-                    or not now - 300 <= quota_observed <= now + 1
-                ):
-                    return {"queued": False}
             response_id = body.data.get("response_id")
             if response_id is not None and not isinstance(response_id, str):
                 raise OmnigentError(
                     f"{body.type} data.response_id must be a string",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            quota_observed = body.data.pop("quota_observed_at", None)
+            if (
+                status == "failed"
+                and quota_observed is not None
+                and _has_bound_runner_authority(request, conv)
+            ):
+                active_response = _session_active_response_cache.get(session_id)
+                turn_id = response_id or TurnIdentity.from_data(body.data).turn_id
+                current_turn_verified = (
+                    active_response is not None
+                    and turn_id is not None
+                    and active_response == turn_id
+                )
+                now = time.time()
+                if not current_turn_verified and (
+                    type(quota_observed) not in (int, float)
+                    or not now - 300 <= quota_observed <= now + 1
+                ):
+                    return {"queued": False}
             superseded_response = (
                 status == "idle"
                 and body.data.get("turn_completed") is True
@@ -5746,15 +5753,20 @@ def register_events_routes(
                             and not isinstance(observed, bool)
                             and now - 300 <= observed <= now + 1
                         )
-                        cut = await quota_resumes.record(
-                            request.app,
-                            conv,
-                            harness=harness,
-                            error=status_error,
-                            proof=proof,
-                            turn_id=turn_id,
-                            observed_at=float(observed) if fresh else now,
-                            allow_reset=fresh or (active_response == turn_id and observed is None),
+                        cut = (
+                            await quota_resumes.record(
+                                request.app,
+                                conv,
+                                harness=harness,
+                                error=status_error,
+                                proof=proof,
+                                turn_id=turn_id,
+                                observed_at=float(observed) if fresh else now,
+                                allow_reset=fresh
+                                or (active_response == turn_id and observed is None),
+                            )
+                            if observed is None or fresh
+                            else None
                         )
                         if cut is not None:
                             code, message = cut.notice()

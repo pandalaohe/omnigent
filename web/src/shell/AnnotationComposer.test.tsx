@@ -258,7 +258,8 @@ describe("AnnotationComposer content and keys", () => {
         "aria-keyshortcuts",
         "Enter",
       );
-      const stackBtn = screen.getByRole("button", { name: /Stack/, hidden: true });
+      const stackBtn = screen.getByText(/Stack/).closest("button");
+      expect(stackBtn).toBeTruthy();
       expect(stackBtn).not.toBeVisible();
       expect(stackBtn).not.toHaveAttribute("aria-keyshortcuts");
 

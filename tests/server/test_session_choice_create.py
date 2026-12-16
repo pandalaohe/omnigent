@@ -1983,6 +1983,62 @@ async def test_bound_failed_turn_creates_one_visible_cancellable_quota_wait(
 
 
 @pytest.mark.asyncio
+async def test_quota_unproven_timestamp_on_verified_current_turn_closes_without_scheduling_reset(
+    quota_runner, monkeypatch
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.quota_resume import LABEL, QuotaCut, QuotaResumes
+
+    env = quota_runner
+    resumes = QuotaResumes(env.store)
+    monkeypatch.setattr(env.app.state, "quota_resumes", resumes, raising=False)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._resolve_harness",
+        lambda *args, **kwargs: "antigravity-native",
+    )
+    child = (await create(env)).json()
+    sid = child["id"]
+    binding = "test-quota-unproven-runner"
+    env.store.clear_runner_id(sid)
+    assert env.store.set_runner_id(sid, token_bound_runner_id(binding))
+    try:
+        running = {
+            "type": "external_session_status",
+            "data": {"status": "running", "response_id": "agy-route:turn-1"},
+        }
+        r_run = await env.client.post(
+            f"/v1/sessions/{sid}/events",
+            json=running,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: binding},
+        )
+        assert r_run.status_code == 202, r_run.text
+        snap_run = await env.client.get(f"/v1/sessions/{sid}")
+        assert snap_run.status_code == 200 and snap_run.json()["status"] == "running"
+        failed = {
+            "type": "external_session_status",
+            "data": {
+                "status": "failed",
+                "response_id": "agy-route:turn-1",
+                "output": "Individual quota reached. Resets in 1h",
+                "quota_observed_at": 0.0,
+            },
+        }
+        r_fail = await env.client.post(
+            f"/v1/sessions/{sid}/events",
+            json=failed,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: binding},
+        )
+        assert r_fail.status_code == 202, r_fail.text
+        snap = await env.client.get(f"/v1/sessions/{sid}")
+        assert snap.status_code == 200, snap.text
+        assert snap.json()["status"] == "failed"
+        assert QuotaCut.read(env.store.get_conversation(sid).labels.get(LABEL)) is None
+        assert not resumes.timers
+    finally:
+        await resumes.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "host_owner", "age", "expected_pool"),
     [

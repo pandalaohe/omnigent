@@ -7046,3 +7046,46 @@ async def test_replay_historical_error_uses_native_timestamp_and_never_forges_fr
     ]
     assert len(failed_no_ts) == 1
     assert failed_no_ts[0]["quota_observed_at"] == 0.0
+
+    # Idle-close path via ERROR_MESSAGE step preserves native timestamp when present
+    # and falls back to 0.0 when unproven.
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda port, **_kwargs: {
+            "trajectorySummaries": {_CASCADE_ID: {"status": "CASCADE_RUN_STATUS_IDLE"}}
+        },
+    )
+    for suffix, completed_at, expected in [
+        ("idle_with_ts", "2026-01-01T00:00:00Z", expected_ts),
+        ("idle_without_ts", None, 0.0),
+    ]:
+        err_msg = {
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "sourceTrajectoryStepInfo": {"trajectoryId": "traj-idle", "stepIndex": 2},
+                **({"completedAt": completed_at} if completed_at is not None else {}),
+            },
+            "errorMessage": {
+                "shouldShowUser": True,
+                "error": {"userErrorMessage": "Model quota limit exceeded."},
+            },
+        }
+        sink_idle = _PostSink()
+        dir_idle = tmp_path / suffix
+        dir_idle.mkdir()
+        await _run(
+            bridge_dir=_bridge_dir(dir_idle),
+            sink=sink_idle,
+            steps=_StepScript([[user, err_msg]] * 5),
+            monkeypatch=monkeypatch,
+            iterations=5,
+        )
+        idle_failed = [
+            data
+            for kind, data in sink_idle.posts
+            if kind == "external_session_status" and data.get("status") == "failed"
+        ]
+        assert len(idle_failed) == 1
+        assert idle_failed[0]["quota_observed_at"] == expected
