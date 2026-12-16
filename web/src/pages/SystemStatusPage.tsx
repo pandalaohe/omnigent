@@ -1250,7 +1250,7 @@ const ProcessTree = memo(function ProcessTree({
 const LOAD_LEVEL_LABELS: Record<SystemHostLoadLevel, string> = {
   spare: "Spare capacity",
   normal: "Normal",
-  heavy_hold: "Heavy work waiting",
+  heavy_hold: "Heavy-work advisory",
   new_session_hold: "New sessions waiting",
   unknown: "Incomplete data",
 };
@@ -1498,7 +1498,7 @@ function HostLineEditor({
       />
       <p className="text-xs text-muted-foreground">
         {line === "heavy"
-          ? "At or above it, new heavy work waits on this host."
+          ? "At or above it, agents see an advisory hold for discretionary work (test queues manage test admission separately)."
           : `Must be above Heavy work, at most ${String(maxLine)}. New child sessions wait here.`}
       </p>
       {error !== null && (

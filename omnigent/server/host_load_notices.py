@@ -69,18 +69,29 @@ def hosts_line(
     include_server: bool = True,
     server_entries: list[StatusHookEntry] | None = None,
 ) -> str:
+    notes = {
+        "heavy_hold": "advisory; test queue handles tests",
+        "new_session_hold": "agent children queue if enabled; test queue handles tests",
+    }
     rows = []
     for host in sorted(hosts):
         load = hub.host_load(workspace_id, host, now=now)
+        level = str(load["level"])
+        note = notes.get(level)
+        if note is not None:
+            reason_prefix = f"{load['reason']}; " if load.get("reason") else ""
+            level_text = f"{level} ({reason_prefix}{note})"
+        else:
+            level_text = level
         if load.get("level_basis") == "cpu":
             cpu_pct = load.get("cpu_pct") or {}
             cpu_val = cpu_pct.get("10s") if isinstance(cpu_pct, dict) else None
             reading = f"{cpu_val:.0f}% CPU" if isinstance(cpu_val, (int, float)) else "unknown CPU"
-            row = f"{hub.host_name(workspace_id, host)} {reading} {load['level']}"
+            row = f"{hub.host_name(workspace_id, host)} {reading} {level_text}"
         else:
             value = load["load_per_core"]
             reading = f"{value:.2f}" if value is not None else "unknown"
-            row = f"{hub.host_name(workspace_id, host)} {reading}/core {load['level']}"
+            row = f"{hub.host_name(workspace_id, host)} {reading}/core {level_text}"
         entries = load.get("status_entries") or []
         rows.append(f"{row} [{_status_text(entries)}]" if entries else row)
     if include_server:
@@ -128,17 +139,19 @@ def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any
         else:
             detail = f"current load line {load['lines']['heavy']:g} per core"
         return (
-            prefix + f"is on heavy-work hold ({detail}).{decision} New heavy test runs on "
-            "this host wait. Do not dispatch new heavy work to it until a later notice says it "
-            "is clear."
+            prefix + f"is on advisory heavy-work hold ({detail}).{decision} Use agent "
+            "judgement before dispatching discretionary new work here; test admission is "
+            "managed separately by the test queue."
         )
     if level == "new_session_hold":
         action = (
             "New child sessions created on this host are queued and start automatically "
-            "when it drops below the line; heavy test runs wait."
+            "when it drops below the line; use agent judgement for discretionary work. "
+            "Test admission is managed separately by the test queue."
             if hub.queue_enabled(workspace)
             else "New child-session queuing is disabled. Do not dispatch new child sessions "
-            "or heavy test runs to this host until it is clear."
+            "to this host until it is clear; test admission is managed separately by the "
+            "test queue."
         )
         if load["reason"] == "memory":
             line_desc = _memory_detail(hub, workspace, host, load)
@@ -156,9 +169,13 @@ def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any
             clear_desc = f"current heavy-work CPU line {cpu_heavy:g}%"
         else:
             clear_desc = f"current heavy-work line {load['lines']['heavy']:g} per core"
-        return prefix + f"is clear ({clear_desc}).{decision} Heavy work may resume."
+        return (
+            prefix + f"is clear ({clear_desc}).{decision} New child sessions and "
+            "discretionary work may resume; test admission remains managed by the test queue."
+        )
     return (
-        prefix + "load is unknown. Query sys_host_load for a fresh reading before scheduling work."
+        prefix + "load is unknown. Query sys_host_load for a fresh reading before opening "
+        "new sessions or scheduling work; test admission is managed separately by the test queue."
     )
 
 

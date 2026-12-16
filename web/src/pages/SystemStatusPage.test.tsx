@@ -805,7 +805,7 @@ describe("SystemStatusPage host load", () => {
   it.each([
     ["spare", 0.4, "Spare capacity", "Assign new tasks as usual"],
     ["normal", 2.1, "Normal", "Assign fewer new tasks"],
-    ["heavy_hold", 4.3, "Heavy work waiting", "Defer resource-intensive agent tasks"],
+    ["heavy_hold", 4.3, "Heavy-work advisory", "Defer resource-intensive agent tasks"],
     ["new_session_hold", 6.2, "New sessions waiting", "New agent sessions should wait"],
     ["unknown", null, "Incomplete data", "No agent session status"],
   ] as const)(
@@ -882,7 +882,7 @@ describe("SystemStatusPage host load", () => {
       mem_pct: 92,
     });
     expect(within(row).getByTestId("host-load-level")).toHaveTextContent(
-      "Heavy work waiting (memory 92%)",
+      "Heavy-work advisory (memory 92%)",
     );
   });
 
@@ -951,8 +951,11 @@ describe("SystemStatusPage host load", () => {
 
     const input = screen.getByLabelText("Heavy work (per core)");
     expect(input).toHaveValue(4);
+    const editorForm = screen.getByTestId("host-line-form-heavy");
+    expect(editorForm).toHaveTextContent("advisory hold for discretionary work");
+    expect(editorForm).toHaveTextContent("test queues manage test admission separately");
     fireEvent.change(input, { target: { value: "3" } });
-    fireEvent.submit(screen.getByTestId("host-line-form-heavy"));
+    fireEvent.submit(editorForm);
 
     expect(mocks.update.mutate).toHaveBeenCalledWith(
       { load_lines: { hosts: { host_1: { heavy: 3, new_session: 5 } } } },
@@ -1344,7 +1347,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(loadRow).toHaveTextContent("(24 cores)");
     expect(within(loadRow).queryByTestId("host-load-equiv")).toBeNull();
     expect(within(loadRow).getByTestId("host-load-level")).toHaveTextContent(
-      "Heavy work waiting (CPU)",
+      "Heavy-work advisory (CPU)",
     );
     expect(within(loadRow).getByTestId("host-load-since")).toHaveTextContent("for 3 min");
     expect(within(loadRow).getByTestId("host-load-tick-heavy")).toHaveTextContent("85%");
@@ -1491,7 +1494,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
       load_per_core: 4.4,
     });
     expect(within(posixRow).getByTestId("host-load-level")).toHaveTextContent(
-      "Heavy work waiting (load)",
+      "Heavy-work advisory (load)",
     );
     expect(within(posixRow).getByTestId("host-load-since")).toHaveTextContent("for 4 min");
     cleanup();
@@ -1744,7 +1747,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     });
     expect(row).toHaveTextContent("CPU 60s 82.0%");
     const badge = within(row).getByTestId("host-load-level");
-    expect(badge).toHaveTextContent("Heavy work waiting (CPU)");
+    expect(badge).toHaveTextContent("Heavy-work advisory (CPU)");
     expect(badge).not.toHaveTextContent("Above heavy-work line");
   });
 });

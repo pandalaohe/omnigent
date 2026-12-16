@@ -1220,7 +1220,7 @@
   "overview.rail.cores": "{{count}} cores",
   "overview.rail.level.spare": "Spare",
   "overview.rail.level.normal": "Normal",
-  "overview.rail.level.heavy_hold": "Heavy hold",
+  "overview.rail.level.heavy_hold": "Heavy advisory",
   "overview.rail.level.new_session_hold": "New-session hold",
   "overview.rail.level.unknown": "No reading",
   "overview.rail.level.offline": "Offline",
