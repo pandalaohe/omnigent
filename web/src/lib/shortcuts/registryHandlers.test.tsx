@@ -548,12 +548,8 @@ describe("shortcut registry handlers", () => {
 
   it("leaves only the listed bindings without a handler", () => {
     const unhandled = ALL_BINDINGS.filter(({ handler }) => handler.scope === "unhandled");
-    // The pull request page's keys; nothing mounted binds them yet.
-    expect(unhandled.map(({ id }) => id)).toEqual([
-      "pullRequests.removeSelected",
-      "pullRequestStack.next",
-      "pullRequestStack.previous",
-    ]);
+    // The fork's question form selects highlighted rows, without digit selection.
+    expect(unhandled.map(({ id }) => id)).toEqual(["question.pickOption"]);
   });
 
   it("has a handler case for every window-level binding, and no stale ones", () => {

@@ -2,7 +2,6 @@
 // the search state; this component renders it and maps keys to commands. An
 // editor can add a replace row.
 
-import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { type CSSProperties, useEffect, useId, useRef, type ReactNode } from "react";
 import {
   ChevronDownIcon,
@@ -19,6 +18,7 @@ import {
   MOD_KEY,
   SHIFT_KEY,
   ENTER_KEY,
+  useRegistryShortcutKeys,
 } from "@/components/KeyboardShortcut";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import {
@@ -162,6 +162,7 @@ export function FindBar({
   const statusId = useId();
   const replaceRowId = useId();
   const replaceOpen = replace?.open === true;
+  const replaceKeys = useRegistryShortcutKeys("file.findAndReplace");
 
   useEffect(() => {
     const input =
@@ -243,7 +244,7 @@ export function FindBar({
                 </TooltipTrigger>
                 <KeyboardShortcutTooltipContent
                   label={replaceOpen ? "Hide replace" : "Show replace"}
-                  keys={shortcutKeys("file.findAndReplace") ?? []}
+                  keys={replaceKeys}
                 />
               </Tooltip>
             ) : (

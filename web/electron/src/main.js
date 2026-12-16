@@ -192,6 +192,7 @@ const {
   serverPageOf,
 } = require("./floating_composer_support");
 const {
+  applyMenuShortcuts,
   menuStateChanged,
   registerDesktopCommandStateReset,
   registerPickListMenuYield,
@@ -4708,6 +4709,7 @@ function buildMenu() {
     template.push({ label: "Debug", submenu: debugSubmenu });
   }
 
+  applyMenuShortcuts(template, commandState);
   const menu = Menu.buildFromTemplate(template);
   Menu.setApplicationMenu(menu);
 }

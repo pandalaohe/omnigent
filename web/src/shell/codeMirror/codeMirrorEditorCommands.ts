@@ -22,10 +22,10 @@ import {
 } from "@codemirror/commands";
 import { foldAll, foldCode, unfoldAll, unfoldCode } from "@codemirror/language";
 import { selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { Annotation, EditorSelection, StateField } from "@codemirror/state";
-import type { Command, KeyBinding } from "@codemirror/view";
+import { Annotation, EditorSelection, Prec, StateField } from "@codemirror/state";
+import { EditorView, type Command, type KeyBinding } from "@codemirror/view";
 import { FILE_EDITOR_COMMANDS, type FileEditorCommandId } from "@/components/fileEditorCommands";
-import { codeMirrorKeys, matchesShortcut } from "@/lib/shortcuts/registry";
+import { matchesShortcut } from "@/lib/shortcuts/registry";
 import {
   columnSelectDown,
   columnSelectLeft,
@@ -153,25 +153,18 @@ export const baseEditorKeymap: readonly KeyBinding[] = [
   { key: "Ctrl-m", mac: "Shift-Alt-m", run: toggleTabFocusMode },
 ];
 
-/** Key bindings for the commands that apply to an editable or read-only file. */
-export function editorCommandKeymap(editable: boolean): KeyBinding[] {
+/** The mounted file uses registry matching for both default and recorded physical keys. */
+export function editorCommandShortcuts(editable: boolean) {
   const commands = FILE_EDITOR_COMMANDS.filter((command) => editable || !command.edits);
-  return [
-    ...commands.flatMap((command) =>
-      codeMirrorKeys(command.id).map((key) => ({
-        key,
-        run: EDITOR_COMMAND_RUNS[command.id],
-        preventDefault: true,
-      })),
-    ),
-    {
-      // On macOS ⌥ turns a letter into another character (⇧⌥A types Å), which
-      // CodeMirror's key names don't match, so match those chords by physical key.
-      any: (view, event) => {
-        if (!event.altKey || event.isComposing) return false;
+  return Prec.high(
+    EditorView.domEventHandlers({
+      keydown: (event, view) => {
+        if (event.defaultPrevented || view.composing) return false;
         const command = commands.find((candidate) => matchesShortcut(event, candidate.id));
-        return command ? EDITOR_COMMAND_RUNS[command.id](view) : false;
+        if (!command) return false;
+        EDITOR_COMMAND_RUNS[command.id](view);
+        return true;
       },
-    },
-  ];
+    }),
+  );
 }

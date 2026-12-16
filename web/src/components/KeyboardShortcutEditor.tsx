@@ -20,6 +20,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { menuCanBind } from "@/lib/nativeMenuShortcuts";
 import { interfaceText } from "@/lib/interfaceText";
 import { escapeForDisplay, unescapeFromDisplay } from "@/lib/keySequence";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
@@ -48,10 +49,13 @@ import type { TerminalKeyboardChange } from "@/lib/terminalKeyboardChanges";
 import {
   DEFAULT_SHORTCUT_DEFINITIONS,
   currentShortcutPlatform,
+  defaultShortcutAlternates,
   defaultShortcutBindings,
   deleteShortcutPlatformOverride,
   eventMatchesShortcut,
   findShortcutConflicts,
+  fixedEditorShortcut,
+  hasShortcutBindingOverride,
   isShortcutActionEnabled,
   logicalKeyEvent,
   macWindowsKeyPositionNotes,
@@ -71,6 +75,7 @@ import {
   type ModifierMap,
   type ModifierRole,
   type ShortcutChord,
+  type ShortcutDefaultContext,
   type ShortcutPlatform,
 } from "@/lib/keyboardShortcutPreferences";
 import { USER_PREFERENCES_PATCH_REJECTED_EVENT } from "@/lib/userPreferencesSync";
@@ -226,6 +231,36 @@ function terminalSaveError(result: ReturnType<typeof writeTerminalKeyboardChange
   return "Could not save terminal keyboard settings.";
 }
 
+/** All writes, including restoring a default, must leave a usable shortcut. */
+function shortcutChangeError(
+  action: ShortcutActionId,
+  context: ShortcutDefaultContext,
+  changes: { platform: ShortcutPlatform; bindings: ShortcutChord[]; restoring?: boolean }[],
+  key?: string,
+): string | null {
+  const conflicts = new Set<string>();
+  const scope = DEFAULT_SHORTCUT_DEFINITIONS[action].scope;
+  for (const { platform, bindings, restoring } of changes) {
+    // Preferences sync across clients, even when recorded in a browser.
+    if (bindings.some(({ code }) => !menuCanBind(action, code))) {
+      return "The desktop menu cannot use this key. Choose another shortcut.";
+    }
+    if (scope === "fileEditor" || scope === "global") {
+      for (const binding of bindings) {
+        const fixed = fixedEditorShortcut(binding, platform, key);
+        if (fixed) conflicts.add(fixed);
+      }
+    }
+    for (const other of findShortcutConflicts(action, bindings, platform, context)) {
+      // Contextual stock combinations may intentionally overlap, but restoring
+      // one must never take a key the user has reassigned to another action.
+      if (restoring && !hasShortcutBindingOverride(other, platform)) continue;
+      conflicts.add(DEFAULT_SHORTCUT_DEFINITIONS[other].label);
+    }
+  }
+  return conflicts.size ? `That shortcut is already used by ${[...conflicts].join(", ")}.` : null;
+}
+
 type RecordingTarget =
   | { actionId: ShortcutActionId; platform: ShortcutPlatform | null }
   | { terminalId: TerminalBindingId; platform: ShortcutPlatform };
@@ -305,7 +340,7 @@ export function KeyboardShortcutEditor() {
 
   const pageContext = useShortcutPageContext();
   const pageGroups = useShortcutPageGroups();
-  const mergedGroups = useMemo(() => buildMergedShortcutGroups(pageGroups), [pageGroups]);
+  const mergedGroups = buildMergedShortcutGroups(pageGroups, pageContext);
 
   const [userOpenGroups, setUserOpenGroups] = useState<Record<string, boolean>>({});
   const [searchFoldedGroups, setSearchFoldedGroups] =
@@ -379,13 +414,17 @@ export function KeyboardShortcutEditor() {
   }, []);
 
   const preferences = readKeyboardShortcutPreferences();
-  const defaultContext = useMemo(
-    () => ({
-      submitWithModEnter: pageContext.submitWithModEnter,
-      nativeShell: pageContext.native,
-    }),
-    [pageContext.submitWithModEnter, pageContext.native],
-  );
+  const contextKey = JSON.stringify(pageContext);
+  const defaultContext = useMemo(() => {
+    const page = JSON.parse(contextKey) as typeof pageContext;
+    return {
+      submitWithModEnter: page.submitWithModEnter,
+      nativeShell: page.native,
+      desktopMenu: page.desktopCommands,
+      goMenu: currentShortcutEnvironment().goMenu,
+      page,
+    };
+  }, [contextKey]);
   const defaultsFor = (
     actionId: ShortcutActionId,
     platform: ShortcutPlatform = currentShortcutPlatform(),
@@ -601,7 +640,12 @@ export function KeyboardShortcutEditor() {
     // Replacing one recording target runs the old listener's cleanup first.
     setShortcutRecordingActive(true);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || event.isComposing) return;
+      if (
+        event.repeat ||
+        isImeCompositionKeyEvent({ nativeEvent: event }) ||
+        event.key === "Process"
+      )
+        return;
       if ("terminalId" in recording) {
         const platform = currentShortcutPlatform();
         const current = readTerminalKeyboardPreferences();
@@ -644,13 +688,18 @@ export function KeyboardShortcutEditor() {
         }
         return;
       }
+      if (event.getModifierState("AltGraph")) return;
       const recordedChord = shortcutChordFromEvent(event);
       if (!recordedChord) return;
       const normalizedChord = normalizeRecordedPrimary(recordedChord);
-      if (recording.actionId === "pinnedSession" && !/^Digit[0-9]$/.test(recordedChord.code)) {
+      const usesDigitRange =
+        recording.actionId === "pinnedSession" || recording.actionId === "workspace.tab";
+      if (usesDigitRange && !/^Digit[1-9]$/.test(recordedChord.code)) {
         event.preventDefault();
         event.stopPropagation();
-        setError("Jump to pinned session must use a number key from 1 to 0.");
+        setError(
+          `${DEFAULT_SHORTCUT_DEFINITIONS[recording.actionId].label} must use a number key from 1 to 9.`,
+        );
         setShortcutRecordingActive(false);
         setRecording(null);
         return;
@@ -673,32 +722,33 @@ export function KeyboardShortcutEditor() {
           return;
         }
       }
-      const chord =
-        recording.actionId === "pinnedSession" && /^Digit[0-9]$/.test(recordedChord.code)
-          ? { ...normalizedChord, code: "Digit*" }
-          : normalizedChord;
+      if (
+        (recording.actionId === "session.recent" ||
+          recording.actionId === "session.recentReverse") &&
+        !recordedChord.modifiers.includes("control")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setError("Hold Control while cycling recent sessions.");
+        setShortcutRecordingActive(false);
+        setRecording(null);
+        return;
+      }
+      const chord = usesDigitRange ? { ...normalizedChord, code: "Digit*" } : normalizedChord;
       event.preventDefault();
       event.stopPropagation();
 
       const platforms = recording.platform
         ? [recording.platform]
-        : (["macos", "windows", "linux"] as ShortcutPlatform[]);
-      const conflicts = new Set<ShortcutActionId>();
-      for (const platform of platforms) {
-        for (const conflict of findShortcutConflicts(
-          recording.actionId,
-          [chord],
-          platform,
-          defaultContext,
-        )) {
-          conflicts.add(conflict);
-        }
-      }
-      if (conflicts.size > 0) {
-        const labels = [...conflicts].map(
-          (actionId) => DEFAULT_SHORTCUT_DEFINITIONS[actionId].label,
-        );
-        setError(`That shortcut is already used by ${labels.join(", ")}.`);
+        : SHORTCUT_PLATFORMS.map(({ id }) => id);
+      const refusal = shortcutChangeError(
+        recording.actionId,
+        defaultContext,
+        platforms.map((platform) => ({ platform, bindings: [chord] })),
+        event.key,
+      );
+      if (refusal) {
+        setError(refusal);
         setShortcutRecordingActive(false);
         setRecording(null);
         return;
@@ -739,8 +789,28 @@ export function KeyboardShortcutEditor() {
     setError(null);
   };
 
-  const resetPlatform = (actionId: ShortcutActionId, platform: ShortcutPlatform) => {
+  const restore = (actionId: ShortcutActionId, platform?: ShortcutPlatform, inherit = false) => {
     const current = readKeyboardShortcutPreferences().actions[actionId] ?? {};
+    const changes = (platform ? [platform] : SHORTCUT_PLATFORMS.map(({ id }) => id)).map(
+      (target) => ({
+        platform: target,
+        bindings:
+          inherit && current.common
+            ? current.common
+            : [
+                ...defaultsFor(actionId, target),
+                ...(!platform || inherit
+                  ? defaultShortcutAlternates(actionId, target, defaultContext)
+                  : []),
+              ],
+        restoring: !inherit || !current.common,
+      }),
+    );
+    const refusal = shortcutChangeError(actionId, defaultContext, changes);
+    setError(refusal);
+    if (refusal) return;
+    if (!platform) return resetShortcutPreference(actionId);
+    if (inherit) return deleteShortcutPlatformOverride(actionId, platform);
     writeShortcutPreference(actionId, {
       ...current,
       platformOverrides: {
@@ -748,7 +818,6 @@ export function KeyboardShortcutEditor() {
         [platform]: defaultsFor(actionId, platform),
       },
     });
-    setError(null);
   };
 
   const setEnabled = (actionId: ShortcutActionId, enabled: boolean) => {
@@ -900,18 +969,34 @@ export function KeyboardShortcutEditor() {
                   (platform) => platformOverrides[platform.id] === undefined,
                 );
                 const enabled = isShortcutActionEnabled(definition.id);
+                const saved =
+                  platformOverrides[currentShortcutPlatform()] ?? actionPreference?.common;
+                const unsupportedMenuKey =
+                  enabled &&
+                  pageContext.editableMenuShortcuts &&
+                  saved?.some(({ code }) => !menuCanBind(definition.id, code));
                 const rowClassName =
                   "border-b border-border/60 py-1.5 last:border-b-0 last:pb-0 @[40rem]/settings:py-1 @[40rem]/settings:last:pb-0";
                 const rowContent = (
                   <>
                     <div className="flex flex-wrap items-center gap-2 phone:min-h-11 phone:gap-5">
                       <span className="min-w-32 flex-1">
-                        <span className="block text-ui text-foreground">{definition.label}</span>
+                        <span className="block text-ui text-foreground">
+                          {definition.id === "composer.sendWithQueue" && pageContext.alwaysSteer
+                            ? "Queue message until the agent finishes"
+                            : definition.label}
+                        </span>
                         {definition.note ? (
                           <span className="block text-xs text-muted-foreground">
                             {definition.note}
                           </span>
                         ) : null}
+                        {unsupportedMenuKey && (
+                          <span className="block text-xs text-destructive">
+                            The desktop menu cannot use this saved key. Record a different shortcut
+                            or restore the default.
+                          </span>
+                        )}
                         {!actionPreference?.common && !platformOverrides.macos
                           ? macWindowsKeyPositionNotes(definition.id, defaultContext).map(
                               (note) => (
@@ -959,8 +1044,7 @@ export function KeyboardShortcutEditor() {
                                 disabled={!isChanged(definition.id)}
                                 onClick={() => {
                                   stopRecording();
-                                  resetShortcutPreference(definition.id);
-                                  setError(null);
+                                  restore(definition.id);
                                 }}
                               >
                                 <RotateCcwIcon />
@@ -1046,7 +1130,7 @@ export function KeyboardShortcutEditor() {
                             ),
                           }}
                           aria-label={`Restore ${platform.label} shortcut for ${definition.label}`}
-                          onClick={() => resetPlatform(definition.id, platform.id)}
+                          onClick={() => restore(definition.id, platform.id)}
                         >
                           <RotateCcwIcon />
                         </Button>
@@ -1061,7 +1145,7 @@ export function KeyboardShortcutEditor() {
                             ),
                           }}
                           aria-label={`Delete ${platform.label} override for ${definition.label}`}
-                          onClick={() => deleteShortcutPlatformOverride(definition.id, platform.id)}
+                          onClick={() => restore(definition.id, platform.id, true)}
                         >
                           <Trash2Icon />
                         </Button>

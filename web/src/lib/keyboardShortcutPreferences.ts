@@ -1,6 +1,18 @@
 import { queueUserPreferencePatch } from "./userPreferencesSync";
 import { isNativeShell } from "./nativeBridge";
 import { letterFromPhysicalCode } from "./keySequence";
+import { shortcutBinding, type ShortcutEditorContext } from "./shortcuts/registryDefinitions";
+import {
+  isRegistryPreferenceActionId,
+  REGISTRY_PREFERENCE_ACTIONS,
+  registryDefaultConflictChords,
+  registryDefaultShortcutBindings,
+  registryPreferenceAvailable,
+  registryPreferenceGroup,
+  registryPreferenceLabel,
+  registryPreferenceScope,
+  type RegistryPreferenceActionId,
+} from "./shortcuts/registryPreferences";
 
 export type ShortcutPlatform = "macos" | "windows" | "linux";
 export type ShortcutModifier = "primary" | "control" | "meta" | "alt" | "shift";
@@ -107,11 +119,22 @@ export function shortcutEventFromLogicalKey({ key, code, ctrl, alt, cmd, shift }
 }
 
 export type ShortcutGroupId =
-  "general" | "chats" | "navigation" | "view" | "slash" | "questionCard";
-export type ShortcutScope = "global" | "composer" | "suggestions" | "questionCard" | "annotation";
+  "general" | "chats" | "navigation" | "view" | "slash" | "questionCard" | "workspace" | "files";
+export type ShortcutScope =
+  | "global"
+  | "composer"
+  | "suggestions"
+  | "questionCard"
+  | "annotation"
+  | "approval"
+  | "fileEditor"
+  | "fileFullScreen"
+  | "workspaceRow"
+  | "workspaceTabStrip";
 
-export type ShortcutActionId =
+type ForkShortcutActionId =
   | "newSession"
+  | "newWindow"
   | "commandPalette"
   | "findFile"
   | "openSettings"
@@ -168,6 +191,8 @@ export type ShortcutActionId =
   | "questionCardCancel"
   | "questionCardCancelAndInterrupt";
 
+export type ShortcutActionId = ForkShortcutActionId | RegistryPreferenceActionId;
+
 export interface ShortcutDefinition {
   id: ShortcutActionId;
   label: string;
@@ -186,7 +211,7 @@ const chord = (code: string, modifiers: ShortcutModifier[] = []): ShortcutChord 
 const WORKSPACE_TAB_NOTE =
   "Not set by default. Focusing the workspace tabs and pressing the number also works.";
 
-export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefinition> = {
+const FORK_SHORTCUT_DEFINITIONS: Record<ForkShortcutActionId, ShortcutDefinition> = {
   cycleModel: {
     id: "cycleModel",
     label: "Cycle model",
@@ -249,6 +274,13 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     group: "general",
     scope: "global",
     defaultBindings: [chord("KeyO", ["primary", "shift"])],
+  },
+  newWindow: {
+    id: "newWindow",
+    label: "New window",
+    group: "general",
+    scope: "global",
+    defaultBindings: [chord("KeyN", ["primary", "shift"])],
   },
   commandPalette: {
     id: "commandPalette",
@@ -587,6 +619,22 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
   },
 };
 
+export const DEFAULT_SHORTCUT_DEFINITIONS = {
+  ...FORK_SHORTCUT_DEFINITIONS,
+  ...Object.fromEntries(
+    REGISTRY_PREFERENCE_ACTIONS.map((id) => [
+      id,
+      {
+        id,
+        label: registryPreferenceLabel(id),
+        group: registryPreferenceGroup(shortcutBinding(id)),
+        scope: registryPreferenceScope(id),
+        defaultBindings: [],
+      } satisfies ShortcutDefinition,
+    ]),
+  ),
+} as Record<ShortcutActionId, ShortcutDefinition>;
+
 export const SHORTCUT_ACTION_IDS = Object.keys(DEFAULT_SHORTCUT_DEFINITIONS) as ShortcutActionId[];
 
 export interface ShortcutActionPreference {
@@ -605,14 +653,21 @@ export interface KeyboardShortcutPreferences {
 export interface ShortcutDefaultContext {
   submitWithModEnter?: boolean;
   nativeShell?: boolean;
+  desktopMenu?: boolean;
+  goMenu?: boolean;
+  page?: ShortcutEditorContext;
 }
 
 export const KEYBOARD_SHORTCUTS_STORAGE_KEY = "omnigent:keyboard-shortcut-preferences";
 export const KEYBOARD_SHORTCUTS_CHANGED_EVENT = "omnigent:keyboard-shortcuts-changed";
+export const SHORTCUT_RECORDING_CHANGED_EVENT = "omnigent:shortcut-recording-changed";
 let shortcutRecordingActive = false;
 
 export function setShortcutRecordingActive(active: boolean): void {
+  if (shortcutRecordingActive === active) return;
   shortcutRecordingActive = active;
+  if (typeof window !== "undefined")
+    window.dispatchEvent(new Event(SHORTCUT_RECORDING_CHANGED_EVENT));
 }
 
 export function isShortcutRecordingActive(): boolean {
@@ -622,6 +677,7 @@ export function isShortcutRecordingActive(): boolean {
 function emptyPreferences(): KeyboardShortcutPreferences {
   return { version: 1, actions: {} };
 }
+let lastPreferences: { raw: string; value: KeyboardShortcutPreferences } | undefined;
 const MODIFIER_ORDER: ShortcutModifier[] = ["primary", "control", "meta", "alt", "shift"];
 
 export function currentShortcutPlatform(): ShortcutPlatform {
@@ -648,7 +704,7 @@ function normalizeChord(value: unknown): ShortcutChord | null {
 }
 
 function normalizeBindings(value: unknown): ShortcutChord[] | null {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 4) return null;
+  if (!Array.isArray(value) || value.length > 4) return null;
   const bindings = value.map(normalizeChord);
   return bindings.every((binding): binding is ShortcutChord => binding !== null) ? bindings : null;
 }
@@ -663,7 +719,7 @@ export function normalizeActionPreference(value: unknown): ShortcutActionPrefere
   const preference: ShortcutActionPreference = {};
   if (raw.common !== undefined) {
     const common = normalizeBindings(raw.common);
-    if (!common) return null;
+    if (!common?.length) return null;
     preference.common = common;
   }
   if (raw.enabled !== undefined) {
@@ -676,6 +732,7 @@ export function normalizeActionPreference(value: unknown): ShortcutActionPrefere
     for (const platform of ["macos", "windows", "linux"] as const) {
       const candidate = (raw.platformOverrides as Record<string, unknown>)[platform];
       if (candidate === undefined) continue;
+      // [] explicitly unbinds one platform, missing means inherit the common chord.
       const bindings = normalizeBindings(candidate);
       if (!bindings) return null;
       overrides[platform] = bindings;
@@ -690,6 +747,7 @@ export function readKeyboardShortcutPreferences(): KeyboardShortcutPreferences {
   try {
     const raw = window.localStorage.getItem(KEYBOARD_SHORTCUTS_STORAGE_KEY);
     if (!raw) return emptyPreferences();
+    if (lastPreferences?.raw === raw) return lastPreferences.value;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return emptyPreferences();
     const record = parsed as {
@@ -707,14 +765,22 @@ export function readKeyboardShortcutPreferences(): KeyboardShortcutPreferences {
       const normalized = normalizeActionPreference(candidate);
       if (normalized) actions[actionId] = normalized;
     }
-    return {
+    const value: KeyboardShortcutPreferences = {
       version: 1,
       actions,
       ...(record.macWindowsKeyPositions === true ? { macWindowsKeyPositions: true as const } : {}),
     };
+    lastPreferences = { raw, value };
+    return value;
   } catch {
     return emptyPreferences();
   }
+}
+
+// Writers must not mutate the cached snapshot. The same raw value can return after a reset.
+function editablePreferences(): KeyboardShortcutPreferences {
+  const current = readKeyboardShortcutPreferences();
+  return { ...current, actions: { ...current.actions } };
 }
 
 function persistKeyboardShortcutPreferences(preferences: KeyboardShortcutPreferences): void {
@@ -758,7 +824,7 @@ export function writeShortcutPreference(
   actionId: ShortcutActionId,
   preference: ShortcutActionPreference,
 ): void {
-  const preferences = readKeyboardShortcutPreferences();
+  const preferences = editablePreferences();
   const hasOverrides = Object.keys(preference.platformOverrides ?? {}).length > 0;
   if (preference.common || preference.enabled !== undefined || hasOverrides) {
     preferences.actions[actionId] = preference;
@@ -769,7 +835,7 @@ export function writeShortcutPreference(
 }
 
 export function resetShortcutPreference(actionId: ShortcutActionId): void {
-  const preferences = readKeyboardShortcutPreferences();
+  const preferences = editablePreferences();
   preferences.actions = withoutAction(preferences.actions, actionId);
   persistKeyboardShortcutPreferences(preferences);
 }
@@ -778,7 +844,7 @@ export function deleteShortcutPlatformOverride(
   actionId: ShortcutActionId,
   platform: ShortcutPlatform,
 ): void {
-  const preferences = readKeyboardShortcutPreferences();
+  const preferences = editablePreferences();
   const preference = preferences.actions[actionId];
   if (!preference?.platformOverrides?.[platform]) return;
   const platformOverrides = withoutPlatform(preference.platformOverrides, platform);
@@ -796,7 +862,7 @@ export function readMacWindowsKeyPositions(): boolean {
 }
 
 export function writeMacWindowsKeyPositions(enabled: boolean): void {
-  const preferences = readKeyboardShortcutPreferences();
+  const preferences = editablePreferences();
   if (enabled) {
     preferences.macWindowsKeyPositions = true;
   } else {
@@ -828,7 +894,22 @@ const MAC_WINDOWS_TAKEN_KEYS: Record<string, MacWindowsKeyPositionTakenKey> = {
   Enter: { freeable: false, reason: "⌘↵ is the composer's send-all key" },
 };
 
+// These positions already have a literal Control or Command owner, including native menus.
+const MAC_FIXED_POSITIONS = new Map([
+  ["C:BracketLeft", "Control+[ switches to the previous recent session"],
+  ["C:BracketRight", "Control+] switches to the next recent session"],
+  ["CS:BracketLeft", "Control+Shift+[ folds code"],
+  ["CS:BracketRight", "Control+Shift+] unfolds code"],
+  ["CM:KeyP", "Control+Command+P opens Go to File"],
+  ["CM:KeyF", "Control+Command+F toggles macOS full screen"],
+  ["CS:KeyL", "Control+Shift+L focuses the composer"],
+  ["MS:KeyA", "Command+Shift+A archives the session"],
+]);
+
 function macWindowsKeyPositionChord(binding: ShortcutChord): ShortcutChord {
+  // A literal Control plus Command is already a two-modifier shortcut. Never collapse it.
+  if (binding.modifiers.includes("primary") && binding.modifiers.includes("control"))
+    return binding;
   const mapped: ShortcutModifier[] = binding.modifiers.map((modifier) =>
     modifier === "primary" ? "control" : modifier === "alt" ? "meta" : modifier,
   );
@@ -839,8 +920,17 @@ function macWindowsKeyPositionChord(binding: ShortcutChord): ShortcutChord {
 }
 
 function macWindowsTakenKey(mapped: ShortcutChord): MacWindowsKeyPositionTakenKey | undefined {
+  const reason = MAC_FIXED_POSITIONS.get(chordIdentity(mapped, "macos"));
+  if (reason) return { reason, freeable: false };
   if (mapped.modifiers.length !== 1 || mapped.modifiers[0] !== "meta") return undefined;
   return MAC_WINDOWS_TAKEN_KEYS[mapped.code];
+}
+
+/** Map a default only. Explicit recordings and reserved positions retain their physical keys. */
+export function macWindowsDefaultChord(binding: ShortcutChord): ShortcutChord {
+  const mapped = macWindowsKeyPositionChord(binding);
+  const taken = macWindowsTakenKey(mapped);
+  return taken && !taken.freeable ? binding : mapped;
 }
 
 function rawDefaultShortcutBindings(
@@ -848,6 +938,9 @@ function rawDefaultShortcutBindings(
   context: ShortcutDefaultContext,
   platform = currentShortcutPlatform(),
 ): ShortcutChord[] {
+  if (isRegistryPreferenceActionId(actionId)) {
+    return registryDefaultShortcutBindings(actionId, context, platform);
+  }
   if (platform === "macos" && actionId === "stackComment") {
     return [chord("Enter", ["meta"])];
   }
@@ -882,12 +975,7 @@ export function defaultShortcutBindings(
 ): ShortcutChord[] {
   const defaults = rawDefaultShortcutBindings(actionId, context, platform);
   if (platform !== "macos" || !readMacWindowsKeyPositions()) return defaults;
-  return defaults.map((binding) => {
-    const mapped = macWindowsKeyPositionChord(binding);
-    const taken = macWindowsTakenKey(mapped);
-    // A taken chord macOS will not yield keeps its original binding.
-    return taken && !taken.freeable ? binding : mapped;
-  });
+  return defaults.map(macWindowsDefaultChord);
 }
 
 export function macWindowsKeyPositionNotes(
@@ -899,6 +987,7 @@ export function macWindowsKeyPositionNotes(
   const notes: string[] = [];
   for (const binding of rawDefaultShortcutBindings(actionId, context, platform)) {
     const mapped = macWindowsKeyPositionChord(binding);
+    if (chordIdentity(mapped, "macos") === chordIdentity(binding, "macos")) continue;
     const taken = macWindowsTakenKey(mapped);
     if (!taken) continue;
     notes.push(
@@ -931,6 +1020,16 @@ export function isShortcutActionEnabled(actionId: ShortcutActionId): boolean {
 export function hasCustomShortcutBindings(actionId: ShortcutActionId): boolean {
   const preference = readKeyboardShortcutPreferences().actions[actionId];
   return Boolean(preference?.common || Object.keys(preference?.platformOverrides ?? {}).length > 0);
+}
+
+export function hasShortcutBindingOverride(
+  actionId: ShortcutActionId,
+  platform = currentShortcutPlatform(),
+): boolean {
+  const preference = readKeyboardShortcutPreferences().actions[actionId];
+  return (
+    preference?.common !== undefined || preference?.platformOverrides?.[platform] !== undefined
+  );
 }
 
 function eventCode(event: Pick<KeyboardEvent, "code" | "key">): string {
@@ -1035,7 +1134,16 @@ export function eventMatchesShortcutAction(
   actionId: ShortcutActionId,
   platform = currentShortcutPlatform(),
 ): boolean {
-  if (shortcutRecordingActive) return false;
+  if (
+    shortcutRecordingActive ||
+    ("isComposing" in event && event.isComposing) ||
+    ("keyCode" in event && event.keyCode === 229) ||
+    event.key === "Process" ||
+    ("getModifierState" in event &&
+      typeof event.getModifierState === "function" &&
+      event.getModifierState("AltGraph"))
+  )
+    return false;
   return (
     isShortcutActionEnabled(actionId) &&
     resolveShortcutBindings(actionId, platform).some((binding) =>
@@ -1075,12 +1183,44 @@ export interface ResolvedShortcutChord {
 export function resolvedShortcutChords(
   actionId: ShortcutActionId,
   platform = currentShortcutPlatform(),
+  context: ShortcutDefaultContext = {},
 ): ResolvedShortcutChord[] {
   if (!isShortcutActionEnabled(actionId)) return [];
-  return resolveShortcutBindings(actionId, platform).map((binding) => ({
+  return resolveShortcutBindings(actionId, platform, context).map((binding) => ({
     code: binding.code,
     ...resolvedModifierFlags(binding, platform),
   }));
+}
+
+// CodeMirror's save/history handlers run after the editable registry. These
+// bindings and the platform's clipboard commands cannot be reassigned there.
+const FIXED_EDITOR_KEYS: Record<string, string> = {
+  KeyS: "Save",
+  KeyZ: "Undo",
+  KeyX: "Cut",
+  KeyC: "Copy",
+  KeyV: "Paste",
+  KeyA: "Select all",
+};
+
+export function fixedEditorShortcut(
+  binding: ShortcutChord,
+  platform: ShortcutPlatform,
+  key?: string,
+): string | undefined {
+  const { ctrl, meta, alt, shift } = resolvedModifierFlags(binding, platform);
+  if (!ctrl && !meta && !alt && binding.code === "Tab") return shift ? "Outdent" : "Indent";
+  const primary = platform === "macos" ? meta && !ctrl : ctrl && !meta;
+  if (!primary || alt) return undefined;
+  // CodeMirror also matches logical key names on non-US layouts.
+  const logical = key && /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : binding.code;
+  for (const code of [logical, binding.code]) {
+    if (shift && code === "KeyZ") return "Redo";
+    if (shift) continue;
+    if (code === "KeyY" && platform !== "macos") return "Redo";
+    if (Object.hasOwn(FIXED_EDITOR_KEYS, code)) return FIXED_EDITOR_KEYS[code];
+  }
+  return undefined;
 }
 
 function chordIdentity(binding: ShortcutChord, platform: ShortcutPlatform): string {
@@ -1095,6 +1235,34 @@ function chordIdentity(binding: ShortcutChord, platform: ShortcutPlatform): stri
 function canShareEvent(a: ShortcutActionId, b: ShortcutActionId): boolean {
   const scopeA = DEFAULT_SHORTCUT_DEFINITIONS[a].scope;
   const scopeB = DEFAULT_SHORTCUT_DEFINITIONS[b].scope;
+  const isEditorScope = (scope: ShortcutScope) =>
+    scope === "fileEditor" || scope === "fileFullScreen";
+  if (
+    (isEditorScope(scopeA) &&
+      [
+        "composer",
+        "suggestions",
+        "questionCard",
+        "approval",
+        "workspaceTabStrip",
+        "workspaceRow",
+      ].includes(scopeB)) ||
+    (isEditorScope(scopeB) &&
+      [
+        "composer",
+        "suggestions",
+        "questionCard",
+        "approval",
+        "workspaceTabStrip",
+        "workspaceRow",
+      ].includes(scopeA))
+  )
+    return false;
+  if (
+    (scopeA === "workspaceRow" && scopeB === "workspaceTabStrip") ||
+    (scopeB === "workspaceRow" && scopeA === "workspaceTabStrip")
+  )
+    return false;
   const isLocalInput = (scope: ShortcutScope) => scope === "annotation";
   if (scopeA !== scopeB && scopeA !== "global" && scopeB !== "global") {
     if (isLocalInput(scopeA) || isLocalInput(scopeB)) return false;
@@ -1112,6 +1280,20 @@ function canShareEvent(a: ShortcutActionId, b: ShortcutActionId): boolean {
   return true;
 }
 
+/** Clearing the last override restores both the page and separate desktop accelerators. */
+export function defaultShortcutAlternates(
+  actionId: ShortcutActionId,
+  platform: ShortcutPlatform,
+  context: ShortcutDefaultContext,
+): ShortcutChord[] {
+  const extra = registryDefaultConflictChords(actionId, context, platform);
+  return isRegistryPreferenceActionId(actionId) &&
+    platform === "macos" &&
+    readMacWindowsKeyPositions()
+    ? extra.map(macWindowsDefaultChord)
+    : extra;
+}
+
 export function findShortcutConflicts(
   actionId: ShortcutActionId,
   bindings: ShortcutChord[],
@@ -1120,15 +1302,41 @@ export function findShortcutConflicts(
 ): ShortcutActionId[] {
   const identities = new Set(bindings.map((binding) => chordIdentity(binding, platform)));
   return SHORTCUT_ACTION_IDS.filter((candidate) => {
-    if (candidate === actionId) {
-      return false;
+    if (candidate === actionId) return false;
+    if (context.page) {
+      if (candidate === "newWindow" && !context.page.editableMenuShortcuts) return false;
+      if (
+        isRegistryPreferenceActionId(candidate) &&
+        !registryPreferenceAvailable(candidate, context.page)
+      ) {
+        // A displayed but immutable menu accelerator still reserves its chord.
+        return registryDefaultConflictChords(candidate, context, platform).some((binding) =>
+          identities.has(chordIdentity(binding, platform)),
+        );
+      }
+      if (candidate === "recentSessions" && context.page.quickPick) return false;
     }
     if (!canShareEvent(actionId, candidate)) {
       return false;
     }
-    return resolveShortcutBindings(candidate, platform, context).some((binding) =>
-      identities.has(chordIdentity(binding, platform)),
-    );
+    const candidateBindings = resolveShortcutBindings(candidate, platform, context);
+    const extra = hasShortcutBindingOverride(candidate, platform)
+      ? []
+      : defaultShortcutAlternates(candidate, platform, context);
+    return [...candidateBindings, ...extra].some((binding) => {
+      const identity = chordIdentity(binding, platform);
+      if (identities.has(identity)) return true;
+      const range = /:Digit(?:\*|[0-9])$/;
+      return (
+        range.test(identity) &&
+        [...identities].some(
+          (recorded) =>
+            range.test(recorded) &&
+            (identity.endsWith(":Digit*") || recorded.endsWith(":Digit*")) &&
+            identity.split(":")[0] === recorded.split(":")[0],
+        )
+      );
+    });
   });
 }
 

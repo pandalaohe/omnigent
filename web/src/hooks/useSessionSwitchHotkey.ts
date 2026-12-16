@@ -14,8 +14,11 @@ import { useEffect, useRef } from "react";
 import { hasCommandModifier, isMacPlatform } from "@/lib/hotkeys";
 import { useNavigate } from "@/lib/routing";
 import {
+  currentShortcutPlatform,
   eventMatchesShortcutAction,
-  hasCustomShortcutBindings,
+  hasShortcutBindingOverride,
+  isShortcutActionEnabled,
+  ownsShortcutKey,
 } from "@/lib/keyboardShortcutPreferences";
 
 /** Surfaces that keep bracket chords or must not navigate behind an overlay. */
@@ -40,14 +43,23 @@ export function useSessionSwitchHotkey(
   useEffect(() => {
     const handler = (e: globalThis.KeyboardEvent): void => {
       // Ignore auto-repeat: holding the chord would race through sessions.
-      if (e.repeat) return;
+      if (e.repeat || !ownsShortcutKey(e) || e.getModifierState("AltGraph")) return;
       const defaultChord = hasCommandModifier(e, isMac) && !e.altKey && !e.shiftKey;
-      const previous = hasCustomShortcutBindings("previousSession")
-        ? eventMatchesShortcutAction(e, "previousSession")
-        : defaultChord && e.code === "BracketLeft";
-      const next = hasCustomShortcutBindings("nextSession")
-        ? eventMatchesShortcutAction(e, "nextSession")
-        : defaultChord && e.code === "BracketRight";
+      const platform = isMac
+        ? "macos"
+        : currentShortcutPlatform() === "linux"
+          ? "linux"
+          : "windows";
+      const previous =
+        isShortcutActionEnabled("previousSession") &&
+        (hasShortcutBindingOverride("previousSession", platform)
+          ? eventMatchesShortcutAction(e, "previousSession", platform)
+          : defaultChord && e.code === "BracketLeft");
+      const next =
+        isShortcutActionEnabled("nextSession") &&
+        (hasShortcutBindingOverride("nextSession", platform)
+          ? eventMatchesShortcutAction(e, "nextSession", platform)
+          : defaultChord && e.code === "BracketRight");
       if (!previous && !next) return;
 
       // Yield when a focused widget claimed the chord before this window listener.

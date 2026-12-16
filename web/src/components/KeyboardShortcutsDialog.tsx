@@ -28,8 +28,13 @@ import {
   isNativeShell,
   supportsBrowser,
   supportsDesktopCommands,
+  supportsEditableMenuShortcuts,
 } from "@/lib/nativeBridge";
-import { matchesShortcut } from "@/lib/shortcuts/registry";
+import {
+  currentShortcutEnvironment,
+  matchesShortcut,
+  type ShortcutEditorContext,
+} from "@/lib/shortcuts/registry";
 import { shortcutGroupsFor } from "@/lib/shortcutCatalog";
 import {
   type ShortcutPageContext,
@@ -37,6 +42,7 @@ import {
   shortcutPageGroups,
 } from "@/lib/shortcuts/shortcutPage";
 import { ShortcutSettingsRow } from "@/pages/settings/search/ShortcutSettingsRow";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 
 // Custom event the dialog listens for, so non-adjacent surfaces (e.g. the
 // account menu) can open it without threading state through the tree.
@@ -49,13 +55,14 @@ export function openKeyboardShortcuts(): void {
 }
 
 /** What the Keyboard shortcuts page lists here, computed at render so tests can vary the runtime. */
-export function useShortcutPageContext(): ShortcutPageContext {
+export function useShortcutPageContext(): ShortcutEditorContext {
   useKeyboardShortcutsVersion();
   // Feature-based, stable per session; computed at render so tests can vary it.
   const isMobileViewport = useIsMobileViewport();
   const preventsKeyboardSubmit = isMobileViewport;
   const serverInfo = useServerInfo();
   const alwaysSteer = useAlwaysSteer();
+  const workspaceTabs = useTabsSidebar();
   return {
     native: isNativeShell(),
     electron: isElectronShell(),
@@ -67,6 +74,10 @@ export function useShortcutPageContext(): ShortcutPageContext {
     grids: !isMobileViewport && isFeatureEnabled(serverInfo, "grid_sessions_display_ui"),
     splitTerminal: !isMobileViewport && isFeatureEnabled(serverInfo, "splittable_terminal_view_ui"),
     desktopCommands: supportsDesktopCommands(),
+    editableMenuShortcuts: supportsEditableMenuShortcuts(),
+    workspaceTabs,
+    pullRequestsV2: isFeatureEnabled(serverInfo, "pull_requests_v2"),
+    mac: currentShortcutEnvironment().mac,
     siblingSessions: serverInfo !== "loading" && serverInfo.sibling_sessions === true,
     quickPick: isFeatureEnabled(serverInfo, "quick_pick_palette"),
   };
@@ -74,12 +85,13 @@ export function useShortcutPageContext(): ShortcutPageContext {
 
 /** The Keyboard shortcuts page's groups here, rebuilt only when a field of the context changes. */
 export function useShortcutPageGroups(): ShortcutPageGroup[] {
+  const shortcutsVersion = useKeyboardShortcutsVersion();
   // A string, since every render makes a new context object.
   const contextKey = JSON.stringify(useShortcutPageContext());
-  return useMemo(
-    () => shortcutPageGroups(JSON.parse(contextKey) as ShortcutPageContext),
-    [contextKey],
-  );
+  return useMemo(() => {
+    void shortcutsVersion;
+    return shortcutPageGroups(JSON.parse(contextKey) as ShortcutPageContext);
+  }, [contextKey, shortcutsVersion]);
 }
 
 /**

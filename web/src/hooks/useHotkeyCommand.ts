@@ -3,6 +3,7 @@
 
 import { useId, useMemo, useRef } from "react";
 import type { LucideIcon } from "lucide-react";
+import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
 
 import type { Chord } from "@/lib/shortcuts/chord";
 import {
@@ -49,6 +50,7 @@ export function useHotkeyCommand(
   shortcut: WorkspaceSidebarShortcutId,
   options: HotkeyCommandOptions,
 ): void {
+  useKeyboardShortcutsVersion();
   // The latest closure runs, so a host re-rendering doesn't rebuild the command.
   const latest = useRef(options);
   latest.current = options;

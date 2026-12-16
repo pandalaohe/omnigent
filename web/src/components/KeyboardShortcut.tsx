@@ -6,6 +6,7 @@ import {
   KEYBOARD_SHORTCUTS_CHANGED_EVENT,
   currentShortcutPlatform,
   hasCustomShortcutBindings,
+  hasShortcutBindingOverride,
   isShortcutActionEnabled,
   resolveShortcutBindings,
   shortcutAriaKeys,
@@ -15,7 +16,12 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { isNativeShell, supportsDesktopCommands } from "@/lib/nativeBridge";
-import { shortcutKeys as registryShortcutKeys } from "@/lib/shortcuts/registry";
+import {
+  currentShortcutEnvironment,
+  shortcutKeys as registryShortcutKeys,
+  shortcutShownKeys,
+  type ShortcutId,
+} from "@/lib/shortcuts/registry";
 import type { TerminalSplitAxis } from "@/lib/terminalSplitLayout";
 import { cn } from "@/lib/utils";
 
@@ -91,6 +97,12 @@ export function useKeyboardShortcutsVersion(): number {
     };
   }, []);
   return version;
+}
+
+/** Use the chord that reaches the app here, whether the page or desktop menu owns it. */
+export function useRegistryShortcutKeys(id: ShortcutId): string[] {
+  useKeyboardShortcutsVersion();
+  return shortcutShownKeys(id, currentShortcutEnvironment());
 }
 
 /**
@@ -179,6 +191,10 @@ export function composerSendShortcutKeys(submitWithModEnter: boolean): string[] 
 }
 
 export function composerSteerAllShortcutKeys(submitWithModEnter: boolean): string[] {
+  if (!isShortcutActionEnabled("composer.sendWithQueue")) return [];
+  if (hasShortcutBindingOverride("composer.sendWithQueue")) {
+    return shortcutKeys("composer.sendWithQueue");
+  }
   return submitWithModEnter ? [MOD_KEY, SHIFT_KEY, ENTER_KEY] : [MOD_KEY, ENTER_KEY];
 }
 

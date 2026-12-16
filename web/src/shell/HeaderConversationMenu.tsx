@@ -32,14 +32,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import {
-  ARIA_MOD_KEY,
-  ARCHIVE_SESSION_KEYS,
-  FORK_SESSION_KEYS,
-  MOD_KEY,
-  CompactShortcutKeys,
-  PIN_SESSION_KEYS,
-} from "@/components/KeyboardShortcut";
+import { CompactShortcutKeys, useRegistryShortcutKeys } from "@/components/KeyboardShortcut";
+import { shortcutAriaKeys } from "@/lib/shortcuts/registry";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import {
   Dialog,
@@ -453,6 +447,11 @@ export function HeaderConversationMenu({
   useDesktopCommand("archive-session", archiveConversation, { active: isArchived });
   useDesktopCommand("fork-session", canFork && !forkDisabledReason ? onFork : null);
   const desktopShortcuts = supportsDesktopCommands();
+  const addSiblingKeys = useRegistryShortcutKeys("session.addSibling");
+  const pinKeys = useRegistryShortcutKeys("session.pin");
+  const forkKeys = useRegistryShortcutKeys("session.fork");
+  const archiveKeys = useRegistryShortcutKeys("session.archive");
+  const findKeys = useRegistryShortcutKeys("find.open");
   const runOpenSessionCommand = (id: OpenSessionCommandId) => {
     switch (id) {
       case "add-nested-agent":
@@ -524,7 +523,9 @@ export function HeaderConversationMenu({
               <DropdownMenuItem
                 data-testid="add-sibling-session"
                 className={itemClass}
-                aria-keyshortcuts={`${ARIA_MOD_KEY}+Alt+A`}
+                aria-keyshortcuts={
+                  addSiblingKeys.length ? shortcutAriaKeys("session.addSibling") : undefined
+                }
                 onSelect={() => navigate(addAgentPath)}
               >
                 <PlusIcon className="size-3.5" />
@@ -548,9 +549,7 @@ export function HeaderConversationMenu({
             >
               {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
               {isPinned ? "Unpin" : "Pin"}
-              {desktopShortcuts && (
-                <CompactShortcutKeys keys={PIN_SESSION_KEYS} className="ml-auto pl-4" />
-              )}
+              {desktopShortcuts && <CompactShortcutKeys keys={pinKeys} className="ml-auto pl-4" />}
             </DropdownMenuItem>
           )),
         ]
@@ -589,9 +588,7 @@ export function HeaderConversationMenu({
             >
               <GitForkIcon className="size-3.5" />
               Fork
-              {desktopShortcuts && (
-                <CompactShortcutKeys keys={FORK_SESSION_KEYS} className="ml-auto pl-4" />
-              )}
+              {desktopShortcuts && <CompactShortcutKeys keys={forkKeys} className="ml-auto pl-4" />}
             </SessionActionMenuItem>
           )),
         ]
@@ -602,7 +599,7 @@ export function HeaderConversationMenu({
             <DropdownMenuItem
               data-testid="header-find-in-chat"
               className={itemClass}
-              aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
+              aria-keyshortcuts={shortcutAriaKeys("find.open")}
               onSelect={() => {
                 pendingFindInChatRef.current = true;
                 trackClick("chat.header.find", "button");
@@ -611,7 +608,7 @@ export function HeaderConversationMenu({
             >
               <SearchIcon className="size-3.5" />
               Find in chat
-              {!isMobile && <CompactShortcutKeys keys={[MOD_KEY, "F"]} className="ml-auto pl-4" />}
+              {!isMobile && <CompactShortcutKeys keys={findKeys} className="ml-auto pl-4" />}
             </DropdownMenuItem>
           )),
         ]
@@ -906,9 +903,7 @@ export function HeaderConversationMenu({
           <ArchiveIcon className="size-3.5" />
         )}
         {isArchived ? "Unarchive" : "Archive"}
-        {desktopShortcuts && (
-          <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
-        )}
+        {desktopShortcuts && <CompactShortcutKeys keys={archiveKeys} className="ml-auto pl-4" />}
       </DropdownMenuItem>
       <DropdownMenuItem
         data-testid="header-delete-conversation"

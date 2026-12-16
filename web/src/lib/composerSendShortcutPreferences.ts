@@ -2,13 +2,19 @@ import {
   eventMatchesShortcut,
   eventMatchesShortcutAction,
   hasCustomShortcutBindings,
+  hasShortcutBindingOverride,
   isShortcutActionEnabled,
+  isShortcutRecordingActive,
   resolveShortcutBindings,
 } from "./keyboardShortcutPreferences";
 
-export const COMPOSER_SEND_SHORTCUT_STORAGE_KEY = "omnigent:composer-submit-with-mod-enter";
-
-export const DEFAULT_SUBMIT_WITH_MOD_ENTER = false;
+export {
+  COMPOSER_SEND_SHORTCUT_STORAGE_KEY,
+  DEFAULT_SUBMIT_WITH_MOD_ENTER,
+  parseSubmitWithModEnter,
+  readSubmitWithModEnter,
+  writeSubmitWithModEnter,
+} from "./composerSubmitMode";
 
 interface ComposerSendKeyEvent {
   key: string;
@@ -18,32 +24,8 @@ interface ComposerSendKeyEvent {
   ctrlKey?: boolean;
   altKey?: boolean;
   isComposing?: boolean;
-}
-
-export function parseSubmitWithModEnter(value: unknown): boolean {
-  return value === "true";
-}
-
-export function readSubmitWithModEnter(): boolean {
-  if (typeof window === "undefined") return DEFAULT_SUBMIT_WITH_MOD_ENTER;
-  try {
-    return parseSubmitWithModEnter(window.localStorage.getItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY));
-  } catch {
-    return DEFAULT_SUBMIT_WITH_MOD_ENTER;
-  }
-}
-
-export function writeSubmitWithModEnter(value: boolean): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (value === DEFAULT_SUBMIT_WITH_MOD_ENTER) {
-      window.localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "true");
-    }
-  } catch {
-    // A storage failure must not make the composer unusable.
-  }
+  keyCode?: number;
+  getModifierState?: (modifier: "AltGraph") => boolean;
 }
 
 export function isComposerSendKey(
@@ -140,7 +122,30 @@ export function isComposerSteerAllKey(
   submitWithModEnter: boolean,
   isMobile: boolean,
 ): boolean {
-  if (isMobile || event.key !== "Enter" || event.isComposing || event.altKey) return false;
+  if (
+    isMobile ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.getModifierState?.("AltGraph") ||
+    isShortcutRecordingActive() ||
+    !isShortcutActionEnabled("composer.sendWithQueue")
+  ) {
+    return false;
+  }
+  if (hasShortcutBindingOverride("composer.sendWithQueue")) {
+    return eventMatchesShortcutAction(
+      {
+        key: event.key,
+        code: event.code ?? "",
+        ctrlKey: event.ctrlKey ?? false,
+        metaKey: event.metaKey ?? false,
+        altKey: event.altKey ?? false,
+        shiftKey: event.shiftKey ?? false,
+      },
+      "composer.sendWithQueue",
+    );
+  }
+  if (event.key !== "Enter" || event.altKey) return false;
   const hasMod = event.metaKey === true || event.ctrlKey === true;
   if (!hasMod) return false;
   return submitWithModEnter ? event.shiftKey === true : event.shiftKey !== true;

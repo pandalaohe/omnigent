@@ -1,7 +1,10 @@
 import { useMemo } from "react";
 
 import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
-import { useShortcutPageGroups } from "@/components/KeyboardShortcutsDialog";
+import {
+  useShortcutPageContext,
+  useShortcutPageGroups,
+} from "@/components/KeyboardShortcutsDialog";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
@@ -51,6 +54,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
   const mobile = useIsMobileViewport();
   const availability = useSettingsAvailability();
   const shortcutGroups = useShortcutPageGroups();
+  const shortcutContext = JSON.stringify(useShortcutPageContext());
   // A string, so the results rebuild only when a field of the environment changes.
   const environment = currentShortcutEnvironment();
   const mac = environment.mac;
@@ -71,12 +75,13 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
       return harness === undefined || !curatedOut.has(harness);
     });
     const resolvedEnvironment = { mac, native, desktopMenu, goMenu, submitWithModEnter };
-    const defaultContext = { submitWithModEnter, nativeShell: native };
+    const page = JSON.parse(shortcutContext) as ReturnType<typeof useShortcutPageContext>;
+    const defaultContext = { submitWithModEnter, nativeShell: native, desktopMenu, goMenu, page };
     const mergedPageGroups = effectiveShortcutPageGroups(shortcutGroups, {
       environment: resolvedEnvironment,
       defaultContext,
     });
-    const forkOnlyEntries = buildMergedShortcutGroups(shortcutGroups).flatMap((group) =>
+    const forkOnlyEntries = buildMergedShortcutGroups(shortcutGroups, page).flatMap((group) =>
       group.items.flatMap((item) =>
         item.kind === "editable" && item.shortcutId === undefined
           ? [editableShortcutSettingsEntry(item.actionId, group.label)]
@@ -103,6 +108,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
     mobile,
     availability,
     shortcutGroups,
+    shortcutContext,
     mac,
     native,
     desktopMenu,

@@ -10,12 +10,8 @@ import {
 
 import { memo } from "react";
 
-import {
-  useShortcutHint,
-  ARIA_MOD_KEY,
-  BACK_KEYS,
-  FORWARD_KEYS,
-} from "@/components/KeyboardShortcut";
+import { useShortcutHint, useRegistryShortcutKeys } from "@/components/KeyboardShortcut";
+import { shortcutAriaKeys } from "@/lib/shortcuts/registry";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -91,6 +87,8 @@ export const SidebarHeaderActions = memo(function SidebarHeaderActions({
   showMobileToggle?: boolean;
 }) {
   const toggleShortcut = useShortcutHint("toggleConversationsSidebar");
+  const backKeys = useRegistryShortcutKeys("history.back");
+  const forwardKeys = useRegistryShortcutKeys("history.forward");
   const { canGoBack, canGoForward } = useHistoryNavigationAvailability();
   const hasNavigationHistory = canGoBack || canGoForward;
 
@@ -161,7 +159,7 @@ export const SidebarHeaderActions = memo(function SidebarHeaderActions({
               variant="ghost"
               size="icon-xs"
               aria-label="Back"
-              aria-keyshortcuts={`${ARIA_MOD_KEY}+[`}
+              aria-keyshortcuts={shortcutAriaKeys("history.back")}
               disabled={!canGoBack}
               className="size-6 text-muted-foreground hover:text-foreground"
               onClick={() => requestHistoryNavigation(-1)}
@@ -169,7 +167,7 @@ export const SidebarHeaderActions = memo(function SidebarHeaderActions({
               <ArrowLeftIcon className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom" shortcut={BACK_KEYS}>
+          <TooltipContent side="bottom" shortcut={backKeys}>
             <span>Back</span>
           </TooltipContent>
         </Tooltip>
@@ -180,7 +178,7 @@ export const SidebarHeaderActions = memo(function SidebarHeaderActions({
               variant="ghost"
               size="icon-xs"
               aria-label="Forward"
-              aria-keyshortcuts={`${ARIA_MOD_KEY}+]`}
+              aria-keyshortcuts={shortcutAriaKeys("history.forward")}
               disabled={!canGoForward}
               className="size-6 text-muted-foreground hover:text-foreground"
               onClick={() => requestHistoryNavigation(1)}
@@ -188,7 +186,7 @@ export const SidebarHeaderActions = memo(function SidebarHeaderActions({
               <ArrowRightIcon className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom" shortcut={FORWARD_KEYS}>
+          <TooltipContent side="bottom" shortcut={forwardKeys}>
             <span>Forward</span>
           </TooltipContent>
         </Tooltip>

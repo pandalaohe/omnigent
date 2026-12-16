@@ -472,6 +472,7 @@ function capitalized(word) {
 
 module.exports = {
   GLOBAL_SHORTCUTS,
+  acceleratorKeyName,
   acceleratorLabel,
   chordKey,
   createGlobalShortcuts,

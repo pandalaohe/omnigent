@@ -26,7 +26,7 @@ import {
 } from "@/store/paletteCommands";
 import { rawDocumentOf, setRawDocument } from "./rawOffsets";
 import { documentRefresh } from "./documentRefresh";
-import { editorCommandKeymap } from "./codeMirrorEditorCommands";
+import { editorCommandShortcuts } from "./codeMirrorEditorCommands";
 import { languageEditing } from "./codeMirrorLanguageEditing";
 
 export interface CodeMirrorEditingCallbacks {
@@ -66,11 +66,12 @@ export function editability(
   callbacks: () => CodeMirrorEditingCallbacks | undefined,
   path: string,
 ): Extension {
-  if (!editable) return [EditorState.readOnly.of(true), keymap.of(editorCommandKeymap(false))];
+  if (!editable) return [EditorState.readOnly.of(true), editorCommandShortcuts(false)];
   return [
     undoHistory.of(history()),
     closeBrackets(),
     languageEditing(path),
+    editorCommandShortcuts(true),
     keymap.of([
       {
         key: "Mod-s",
@@ -80,7 +81,6 @@ export function editability(
           return true;
         },
       },
-      ...editorCommandKeymap(true),
       ...closeBracketsKeymap,
       ...documentHistoryKeymap,
       indentWithTab,

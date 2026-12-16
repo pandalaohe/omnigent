@@ -191,8 +191,8 @@ export function useApproveHotkey(isMac = isMacPlatform()): void {
       // Embedded, keys from the host page around the app aren't the app's.
       const embedRoot = getEmbedRoot();
       if (isEmbedded && (!embedRoot || !e.composedPath().includes(embedRoot))) return;
-      if (e.key === "Escape") {
-        if (e.repeat || e.isComposing || !matchesShortcut(e, "approval.decline")) return;
+      if (matchesShortcut(e, "approval.decline", { mac: isMac })) {
+        if (e.repeat || e.isComposing) return;
         if (escapeBelongsElsewhere(e.target)) return;
         const { blocks } = useChatStore.getState();
         const target = approveHotkeyTarget(blocks);

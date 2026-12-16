@@ -26,6 +26,10 @@ import {
   type ShortcutPlatform,
 } from "./keyboardShortcutPreferences";
 import { queueUserPreferencePatch } from "./userPreferencesSync";
+import {
+  isRegistryPreferenceActionId,
+  registryDefaultShortcutBindings,
+} from "./shortcuts/registryPreferences";
 
 vi.mock("./userPreferencesSync", () => ({ queueUserPreferencePatch: vi.fn() }));
 
@@ -45,6 +49,15 @@ describe("keyboardShortcutPreferences", () => {
   beforeEach(() => {
     localStorage.clear();
     vi.mocked(queueUserPreferencePatch).mockReset();
+  });
+
+  it("keeps the cached read stable when the same chord is recorded again after reset", () => {
+    writeShortcutPreference("session.addSibling", { common: [ctrlN] });
+    const before = readKeyboardShortcutPreferences();
+    resetShortcutPreference("session.addSibling");
+    expect(before.actions["session.addSibling"]?.common).toEqual([ctrlN]);
+    writeShortcutPreference("session.addSibling", { common: [ctrlN] });
+    expect(resolveShortcutBindings("session.addSibling")).toEqual([ctrlN]);
   });
 
   it("falls back to the action default when no preference exists", () => {
@@ -333,6 +346,18 @@ describe("keyboardShortcutPreferences", () => {
     ).toContain("questionCardPreviousOption");
   });
 
+  it("retains an explicitly unbound platform without discarding the common key", () => {
+    writeShortcutPreference("file.foldAll", {
+      common: [ctrlN],
+      platformOverrides: { macos: [], windows: [altN] },
+    });
+    expect(resolveShortcutBindings("file.foldAll", "macos")).toEqual([]);
+    expect(resolveShortcutBindings("file.foldAll", "windows")).toEqual([altN]);
+    expect(resolveShortcutBindings("file.foldAll", "linux")).toEqual([ctrlN]);
+    deleteShortcutPlatformOverride("file.foldAll", "macos");
+    expect(resolveShortcutBindings("file.foldAll", "macos")).toEqual([ctrlN]);
+  });
+
   it("keeps an action with an empty default safe to resolve and conflict-check", () => {
     expect(resolveShortcutBindings("selectWorkspaceTab1", "macos")).toEqual([]);
     expect(findShortcutConflicts("selectWorkspaceTab1", [], "macos")).toEqual([]);
@@ -375,6 +400,12 @@ describe("keyboardShortcutPreferences", () => {
   });
 
   describe("Windows key positions on macOS", () => {
+    // Registry defaults depend on the platform and the available UI, unlike static fork rows.
+    const originalBindings = (actionId: ShortcutActionId, platform: ShortcutPlatform) =>
+      isRegistryPreferenceActionId(actionId)
+        ? registryDefaultShortcutBindings(actionId, {}, platform)
+        : DEFAULT_SHORTCUT_DEFINITIONS[actionId].defaultBindings;
+
     it("leaves every default unchanged while the switch is off", () => {
       const macDefaults: Partial<Record<ShortcutActionId, ShortcutChord[]>> = {
         focusQuestionCard: [{ code: "KeyG", modifiers: ["meta", "shift"] }],
@@ -383,8 +414,7 @@ describe("keyboardShortcutPreferences", () => {
       for (const actionId of SHORTCUT_ACTION_IDS) {
         for (const platform of ALL_PLATFORMS) {
           expect(resolveShortcutBindings(actionId, platform)).toEqual(
-            (platform === "macos" && macDefaults[actionId]) ||
-              DEFAULT_SHORTCUT_DEFINITIONS[actionId].defaultBindings,
+            (platform === "macos" && macDefaults[actionId]) || originalBindings(actionId, platform),
           );
         }
       }
@@ -451,7 +481,7 @@ describe("keyboardShortcutPreferences", () => {
       for (const actionId of SHORTCUT_ACTION_IDS) {
         for (const platform of ["windows", "linux"] as const) {
           expect(resolveShortcutBindings(actionId, platform)).toEqual(
-            DEFAULT_SHORTCUT_DEFINITIONS[actionId].defaultBindings,
+            originalBindings(actionId, platform),
           );
         }
       }
@@ -487,6 +517,7 @@ describe("keyboardShortcutPreferences", () => {
       for (const actionId of SHORTCUT_ACTION_IDS) {
         expect(
           findShortcutConflicts(actionId, resolveShortcutBindings(actionId, "macos"), "macos"),
+          actionId,
         ).toEqual(conflictsWhileOff.get(actionId));
       }
     });

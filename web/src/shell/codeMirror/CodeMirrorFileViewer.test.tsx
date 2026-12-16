@@ -17,6 +17,10 @@ import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { getHighlighter } from "@/components/ai-elements/code-block";
 import type { Comment } from "@/hooks/useComments";
 import { FILE_EDITOR_COMMANDS, fileEditorCommandLabel } from "@/components/fileEditorCommands";
+import {
+  resetShortcutPreference,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 import { CodeMirrorFileViewer, type CodeMirrorFileViewerProps } from "./CodeMirrorFileViewer";
 import { getSavedScrollTop } from "../useScrollRestore";
 import { setCommentLayer } from "./commentHighlighting";
@@ -1079,6 +1083,34 @@ function collectWindowErrors(): string[] {
 
 describe("CodeMirrorFileViewer go to line", () => {
   const LONG = Array.from({ length: 80 }, (_unused, index) => `line ${index + 1}`).join("\n");
+
+  it("uses live file shortcuts without remounting the editor", () => {
+    const { container } = renderViewer({ content: LONG });
+    const view = editorViewOf(container);
+    view.contentDOM.focus();
+    try {
+      act(() =>
+        writeShortcutPreference("file.goToLine", {
+          common: [{ code: "KeyY", modifiers: ["control", "shift"] }],
+        }),
+      );
+      fireEvent.keyDown(view.contentDOM, { key: "g", code: "KeyG", ctrlKey: true });
+      expect(screen.queryByRole("textbox", { name: "Go to line" })).toBeNull();
+      fireEvent.keyDown(view.contentDOM, {
+        key: "Y",
+        code: "KeyY",
+        ctrlKey: true,
+        shiftKey: true,
+        isComposing: true,
+      });
+      expect(screen.queryByRole("textbox", { name: "Go to line" })).toBeNull();
+      fireEvent.keyDown(view.contentDOM, { key: "Y", code: "KeyY", ctrlKey: true, shiftKey: true });
+      expect(screen.getByRole("textbox", { name: "Go to line" })).toBeInTheDocument();
+      expect(editorViewOf(container)).toBe(view);
+    } finally {
+      act(() => resetShortcutPreference("file.goToLine"));
+    }
+  });
 
   function openGoToLine(cursorLine = 1) {
     const rendered = renderViewer({ content: LONG });

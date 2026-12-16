@@ -30,12 +30,7 @@ import {
 import { QueryClientContext } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import {
-  ADDRESS_BAR_KEYS,
-  MOD_KEY,
-  RELOAD_KEYS,
-  shortcutText,
-} from "@/components/KeyboardShortcut";
+import { MOD_KEY, shortcutText, useRegistryShortcutKeys } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -295,6 +290,8 @@ export function BrowserPane({
   const addressBarRef = useRef<HTMLInputElement | null>(null);
   const lastBoundsRef = useRef<Bounds | null>(null);
   const browserSupported = supportsBrowser();
+  const reloadKeys = useRegistryShortcutKeys("browser.reload");
+  const addressBarKeys = useRegistryShortcutKeys("browser.focusAddressBar");
   // A detached view still exists; only `active` controls its attachment.
   const [hasView, setHasView] = useState(false);
 
@@ -943,7 +940,7 @@ export function BrowserPane({
           onClick={handleReload}
           disabled={!hasView && !currentUrl.trim()}
           aria-label="Reload"
-          title={chord("Reload", RELOAD_KEYS)}
+          title={reloadKeys.length ? chord("Reload", reloadKeys) : "Reload"}
           className="flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
         >
           <RotateCwIcon className="size-4" />
@@ -960,7 +957,7 @@ export function BrowserPane({
           autoCapitalize="off"
           placeholder="Enter a URL"
           aria-label="Address bar"
-          title={chord("Address bar", ADDRESS_BAR_KEYS)}
+          title={addressBarKeys.length ? chord("Address bar", addressBarKeys) : "Address bar"}
           onChange={(e) => {
             urlEditsRef.current++;
             setCurrentUrl(e.target.value);
