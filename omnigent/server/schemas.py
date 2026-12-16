@@ -3548,10 +3548,15 @@ class SessionSuccessionRequest(BaseModel):
         the caller can edit.
     :param allow_empty: Complete succession and archive the old session even
         when it has no live children. Default preserves ordinary rotation.
+    :param extractive_handover: When ``True`` and the caller session has no
+        explicit ``omnigent.handover_item``, synthesize a deterministic
+        zero-LLM summary from session metadata and recent messages so the
+        successor wakes with context.
     """
 
     target_session_id: str = Field(min_length=1)
     allow_empty: bool = False
+    extractive_handover: bool = False
 
 
 class SessionHandoverRequest(BaseModel):

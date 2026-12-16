@@ -327,3 +327,44 @@ async def test_old_server_disable_is_retried_after_server_reconnect() -> None:
     await _settle()
 
     assert server.posts == [(_URL, _event(True)), (_URL, _event(True))]
+
+
+@pytest.mark.asyncio
+async def test_pending_work_user_terminals_fallback_clear_and_resync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(background_work_reports, "_RETRY_INITIAL_S", 0.0)
+    payloads: list[dict[str, Any]] = []
+    reject_once = True
+
+    async def post(_path: str, *, json: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
+        del headers
+        data = dict(json["data"])
+        payloads.append(data)
+        nonlocal reject_once
+        if reject_once and "user_terminals" in data:
+            reject_once = False
+            return _response(422, "extra inputs not permitted")
+        return _response(202)
+
+    reporter = PendingWorkReporter(post, "term-binding")
+    # 422 with user_terminals falls back once omitting the field; reconnect resets capability.
+    reporter.observe_user_terminals("conv_1", 2)
+    await _settle()
+    assert "user_terminals" in payloads[0] and payloads[0]["user_terminals"] == 2
+    assert "user_terminals" not in payloads[1]
+
+    # After reconnect, capability resets, user_terminals returns, and 0/forget clears it.
+    reporter.resume()
+    await _settle()
+    assert payloads[2]["user_terminals"] == 2
+
+    reporter.observe_user_terminals("conv_1", 0)
+    await _settle()
+    assert payloads[3]["user_terminals"] == 0
+
+    reporter.observe_user_terminals("conv_1", 1)
+    await _settle()
+    reporter.forget("conv_1")
+    await _settle()
+    assert payloads[-1]["user_terminals"] == 0

@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
+import { isMovingState, isStoppedState } from "./taskBoardLiveness";
 import { sessionIdForPanel, TaskBoardSessionDetail, TaskBoardSessions } from "./TaskBoardSessions";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { TaskBoardDetail } from "./TaskBoardDetail";
@@ -1075,4 +1076,26 @@ it("excludes running sessions without liveness on offline hosts from move scope"
   });
   expect(view.counts.move).toBe(1);
   expect(view.families.map((family) => family.root.session.id)).toEqual(["sess-online-host"]);
+});
+
+it("renders keep_warm native sessions without crashing and outside moving/stopped groups", () => {
+  expect(isMovingState("keep_warm")).toBe(false);
+  expect(isStoppedState("keep_warm")).toBe(false);
+  const native: BoardSession[] = [
+    {
+      id: "sess-warm",
+      title: "Warm session",
+      status: "idle",
+      liveness: "keep_warm",
+      host_online: true,
+      updated_at: now / 1000 - 10,
+    },
+  ];
+  mount([], native);
+  const region = screen.getByRole("region", { name: "Sessions" });
+  expect(within(region).queryByText("Warm session")).toBeNull();
+  const scopeGroup = within(region).getByRole("group", { name: "Session scope" });
+  fireEvent.click(within(scopeGroup).getByRole("button", { name: /All/ }));
+  expect(within(region).getByText("Warm session")).toBeTruthy();
+  expect(within(region).getByText("Kept warm")).toBeTruthy();
 });

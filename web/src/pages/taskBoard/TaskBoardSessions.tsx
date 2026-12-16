@@ -106,6 +106,7 @@ type VisualSessionState =
   | "settling"
   | "timer"
   | "background"
+  | "keep_warm"
   | "children"
   | "parent_wait";
 
@@ -144,6 +145,7 @@ const sessionIcons = {
   settling: PlayIcon,
   children: PlayIcon,
   background: SettingsIcon,
+  keep_warm: PauseIcon,
   timer: ClockIcon,
   parent_wait: MessageSquareIcon,
   stopped: SquareIcon,
@@ -184,7 +186,12 @@ function activityText(row: SessionRow, state: VisualSessionState, asOf: string):
   }
   if (state === "disconnected") return t("sessions.activity.disconnected");
   if (state === "running") return t("sessions.activity.running");
-  if (state === "settling" || state === "waiting" || state === "parent_wait")
+  if (
+    state === "settling" ||
+    state === "waiting" ||
+    state === "parent_wait" ||
+    state === "keep_warm"
+  )
     return t(`sessions.state.${state}`);
   if (state === "children") return t("sessions.state.children");
   if (state === "background")

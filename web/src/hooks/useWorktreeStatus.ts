@@ -39,6 +39,7 @@ export interface WorktreeBlocker {
   title: string;
   state: WorktreeState;
   reason: string | null;
+  active?: boolean;
 }
 
 export interface SessionWorktreeStatus {
@@ -109,7 +110,8 @@ function parseStatus(value: unknown): SessionWorktreeStatus {
         typeof blocker.session_id === "string" &&
         typeof blocker.title === "string" &&
         state(blocker.state) &&
-        nullableString(blocker.reason),
+        nullableString(blocker.reason) &&
+        (blocker.active === undefined || typeof blocker.active === "boolean"),
     ) ||
     !Number.isSafeInteger(session_count) ||
     typeof session_count !== "number" ||

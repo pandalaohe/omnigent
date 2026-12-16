@@ -258,4 +258,41 @@ describe("useWorktreeStatus", () => {
     expect(live.result.current.isError).toBe(false);
     expect(live.result.current.data?.aggregate.state).toBe("clean");
   });
+
+  it("validates optional boolean blocker.active field in parseStatus", async () => {
+    fetchMock.mockResolvedValueOnce(
+      response({
+        ...status,
+        blockers: [
+          {
+            session_id: "child-1",
+            title: "Child",
+            state: "dirty",
+            reason: "source",
+            active: true,
+          },
+        ],
+      }),
+    );
+    const ok = await fetchSessionWorktreeStatus("one");
+    expect(ok.blockers[0]?.active).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(
+      response({
+        ...status,
+        blockers: [
+          {
+            session_id: "child-1",
+            title: "Child",
+            state: "dirty",
+            reason: "source",
+            active: "yes",
+          },
+        ],
+      }),
+    );
+    await expect(fetchSessionWorktreeStatus("one")).rejects.toThrow(
+      "Invalid worktree status response",
+    );
+  });
 });

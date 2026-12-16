@@ -2620,22 +2620,29 @@ def register_core_routes(
         from omnigent.host.frames import CAP_WORKTREE_ARCHIVE_CONTENT, CAP_WORKTREE_SAFE_ARCHIVE
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
-            list_worktrees_on_host,
+            WORKTREE_STATUS_CACHE_TTL_S,
+            cached_worktrees_for_repo,
             recorded_worktree_root,
             worktree_root_fingerprint,
         )
+        from omnigent.server.routes._sessions.helpers import _session_status_from_cache
         from omnigent.server.routes._sessions.orchestration import (
             _collect_descendant_conversation_ids,
         )
         from omnigent.server.routes._workspace_validation import _is_subpath_of
         from omnigent.server.user_preferences_store import read_worktree_archive_preference
+        from omnigent.session_liveness import (
+            KEEP_WARM_LABEL_KEY,
+            MOVING_LIVENESS,
+            derive_liveness,
+            is_keep_warm_label_active,
+        )
         from omnigent.stores.conversation_store import (
             ARCHIVE_KEEP_WORKTREE_LABEL_KEY,
             ARCHIVE_REMOVED_WORKTREE_LABEL_KEY,
         )
         from omnigent.worktree_archive import file_kind, worktree_state
 
-        del refresh  # Every request reads the host afresh; no stale state cache.
         user_id = _require_user(request, auth_provider)
         await _require_access(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
@@ -2767,14 +2774,17 @@ def register_core_routes(
                 )
                 return result
             assert registry is not None
+            assert conv.host_id is not None
             try:
                 async with semaphore:
-                    trees = await list_worktrees_on_host(
+                    trees = await cached_worktrees_for_repo(
                         host_registry=registry,
                         host_conn=conn,
+                        host_id=conv.host_id,
                         repo_path=cleanup_root,
-                        for_cleanup=True,
-                        for_status=True,
+                        ttl_s=WORKTREE_STATUS_CACHE_TTL_S,
+                        refresh=refresh,
+                        for_all_status=not refresh,
                     )
             except Exception:
                 result.update(state="unknown", reason="host Git state unavailable")
@@ -2847,7 +2857,51 @@ def register_core_routes(
                         "files": [],
                     }
 
-        states = await asyncio.gather(*(limited_one(row) for row in rows))
+        status_now = time.time()
+        online_hosts = await asyncio.to_thread(
+            session_live_state.online_liveness_hosts,
+            getattr(request.app.state, "host_store", None),
+        )
+
+        def blocker_is_active(row: Conversation) -> bool:
+            if row.archived:
+                return False
+            live = _session_status_from_cache(row.id, row.live_status)
+            if (
+                live in ("running", "waiting")
+                or row.background_work_running
+                or (row.task_board_shell_count or 0) > 0
+                or pending_elicitations.count_for(row.id) > 0
+                or (row.pending_elicitation_count or 0) > 0
+            ):
+                return True
+            if live == "failed":
+                return False
+            if row.task_board_liveness is not None:
+                derived = derive_liveness(
+                    row.task_board_liveness,
+                    now=status_now,
+                    online=row.host_id is None or row.host_id in online_hosts,
+                )
+                if derived == "failed":
+                    return False
+                if derived in MOVING_LIVENESS or derived == "keep_warm":
+                    return True
+            return is_keep_warm_label_active(row.labels.get(KEEP_WARM_LABEL_KEY))
+
+        if refresh or len(rows) <= 1:
+            states = list(await asyncio.gather(*(limited_one(row) for row in rows)))
+        else:
+            states = [{} for _ in rows]
+            grouped_rows: dict[tuple[str | None, str | None], list[tuple[int, Conversation]]] = {}
+            for idx, row in enumerate(rows):
+                grouped_rows.setdefault((row.host_id, row.project_id), []).append((idx, row))
+
+            async def _eval_group(entries: list[tuple[int, Conversation]]) -> None:
+                for idx, item in entries:
+                    states[idx] = await limited_one(item)
+
+            await asyncio.gather(*(_eval_group(entries) for entries in grouped_rows.values()))
         blockers = [
             {
                 "session_id": row.id,
@@ -2858,6 +2912,11 @@ def register_core_routes(
                 ),
                 "state": state["state"],
                 "reason": state["reason"],
+                "active": (
+                    False
+                    if state["reason"] == "descendant access unavailable"
+                    else blocker_is_active(row)
+                ),
             }
             for row, state in zip(rows, states, strict=True)
             if state["state"] in {"dirty", "local", "unknown", "protected", "shared"}
@@ -6997,6 +7056,7 @@ def register_core_routes(
         liveness: Literal["stopped"],
         cursor: str | None = Query(default=None, max_length=96),
         limit: int = Query(default=50, ge=1, le=50),
+        top_level_only: bool = Query(default=False),
     ) -> dict[str, Any]:
         """List the caller's stopped sessions, including failed sessions and children."""
         user_id = _require_user(request, auth_provider)
@@ -7027,6 +7087,7 @@ def register_core_routes(
             now=now,
             limit=limit + 1,
             cursor=boundary,
+            top_level_only=top_level_only,
         )
         ids = [session_id for session_id, _ in rows[:limit]]
 

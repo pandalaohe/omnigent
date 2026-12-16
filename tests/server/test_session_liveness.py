@@ -25,7 +25,18 @@ from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.server import session_live_state
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.task_board.models import utc_text
-from omnigent.session_liveness import Liveness, derive_liveness, stored_state
+from omnigent.session_liveness import (
+    MOVING_LIVENESS,
+    Liveness,
+    derive_liveness,
+    stored_state,
+)
+from omnigent.stores.conversation_store import (
+    OPEN_USER_TERMINALS_GEN_LABEL_KEY,
+    OPEN_USER_TERMINALS_LABEL_KEY,
+    QUOTA_STOPPED_AT_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.terminals.registry import TerminalRegistry
@@ -155,11 +166,15 @@ async def test_application_startup_precedes_session_liveness_seed(
         ({"turn": "failed", "child_active": True, "background": True}, "children"),
         ({"turn": "failed", "background": True}, "failed"),
         ({"background": True}, "background"),
+        ({"background": True, "keep_warm": True}, "background"),
+        ({"turn": "failed", "keep_warm": True}, "failed"),
+        ({"keep_warm": True}, "keep_warm"),
         ({}, "idle"),
     ],
 )
 def test_stored_signal_priority(signals, expected):
     assert stored_state(**signals) == expected
+    assert "keep_warm" not in MOVING_LIVENESS
 
 
 @pytest.mark.parametrize(
@@ -176,6 +191,8 @@ def test_stored_signal_priority(signals, expected):
         (Liveness("failed", child_idle_until=NOW + 1), True, "children"),
         (Liveness("failed", child_idle_until=NOW), True, "failed"),
         (Liveness("idle", child_next_wake_at=NOW + 86_400), True, "children"),
+        (Liveness("keep_warm", idle_since=NOW - 10_000), True, "keep_warm"),
+        (Liveness("keep_warm"), False, "offline"),
     ],
 )
 def test_read_time_rules(snapshot, online, expected):
@@ -424,3 +441,324 @@ async def test_pi_session_lists_background_coverage_as_unknown(client, db_uri):
     assert response.status_code == 200, response.text
     row = next(row for row in response.json()["data"] if row["id"] == sid)
     assert row["background"]["unknown"] is True
+
+
+async def test_me_sessions_stopped_top_level_only_filters_children(client, app, db_uri):
+    now = time.time()
+    host = uuid4().hex
+    top_sid, child_sid = uuid4().hex, uuid4().hex
+    app.state.host_store = HostStore(db_uri)
+    with Session(get_or_create_engine(db_uri)) as db, db.begin():
+        db.add(
+            SqlHost(
+                host_id=host,
+                user_id="local",
+                name="Online host",
+                status=encode_host_status("online"),
+                created_at=int(now),
+                updated_at=int(now),
+            )
+        )
+        for sid, parent in ((top_sid, None), (child_sid, top_sid)):
+            db.add(
+                SqlConversation(
+                    id=sid,
+                    root_conversation_id=top_sid,
+                    parent_conversation_id=parent,
+                    title=f"session-{sid[:6]}",
+                    agent_id=uuid4().hex,
+                    created_at=int(now) - 600,
+                    updated_at=int(now) - 200,
+                )
+            )
+            db.add(
+                SqlConversationMetadata(
+                    id=sid,
+                    liveness_owner_id="local",
+                    host_id=host,
+                    workspace="/opt/work/repo",
+                    liveness_root_id=top_sid,
+                    liveness_state="idle",
+                    idle_since=now - 150,
+                    liveness_last_activity=int(now) - 200,
+                )
+            )
+
+    all_rows = await client.get("/v1/me/sessions", params={"liveness": "stopped"})
+    assert all_rows.status_code == 200, all_rows.text
+    assert {item["id"] for item in all_rows.json()["items"]} == {top_sid, child_sid}
+
+    top_only = await client.get(
+        "/v1/me/sessions", params={"liveness": "stopped", "top_level_only": "true"}
+    )
+    assert top_only.status_code == 200, top_only.text
+    assert [item["id"] for item in top_only.json()["items"]] == [top_sid]
+
+
+async def test_interruption_quota_and_user_terminal_signal_lifecycle(app, client, monkeypatch):
+    from omnigent.server.routes._sessions.helpers import _persist_session_status_error_labels
+    from omnigent.server.schemas import ErrorDetail
+
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+    conversations = app.state.conversation_store
+    runner = token_bound_runner_id("signal-runner")
+    assert conversations.set_runner_id(sid, runner)
+
+    # Disconnection error code stamps run_interrupted_at; passive recovery keeps it.
+    await _persist_session_status_error_labels(
+        sid,
+        ErrorDetail(code="runner_disconnected", message="lost tunnel"),
+        conversations,
+    )
+    assert conversations.get_conversation(sid).labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+    await _persist_session_status_error_labels(
+        sid, None, conversations, keep_run_interruption=True
+    )
+    assert conversations.get_conversation(sid).labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+
+    conversations.set_labels(sid, {QUOTA_STOPPED_AT_LABEL_KEY: "1700000000"})
+
+    # Non-resuming assistant messages keep both markers intact.
+    conversations.append(
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp-meta",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    is_meta=True,
+                    content=[{"type": "output_text", "text": "meta"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp-interrupted",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    interrupted=True,
+                    content=[{"type": "output_text", "text": "partial"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp-handover",
+                data=MessageData(
+                    role="assistant",
+                    agent="system",
+                    is_handover_note=True,
+                    content=[{"type": "output_text", "text": "summary"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp-system",
+                data=MessageData(
+                    role="assistant",
+                    agent="system",
+                    content=[{"type": "output_text", "text": "Stopped: quota"}],
+                ),
+            ),
+        ],
+    )
+    labels = conversations.get_conversation(sid).labels
+    assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+    assert labels.get(QUOTA_STOPPED_AT_LABEL_KEY) == "1700000000"
+
+    # Genuine assistant output clears both via CAS.
+    conversations.append(
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp-real",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    content=[{"type": "output_text", "text": "Resumed answer."}],
+                ),
+            )
+        ],
+    )
+    labels = conversations.get_conversation(sid).labels
+    assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) == ""
+    assert labels.get(QUOTA_STOPPED_AT_LABEL_KEY) == ""
+
+    # Running transition clears quota_stopped_at; stop_session clears both.
+    conversations.set_labels(sid, {QUOTA_STOPPED_AT_LABEL_KEY: "1700000001"})
+    session_live_state.persist_live_status(sid, "running")
+    session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    assert conversations.get_conversation(sid).labels.get(QUOTA_STOPPED_AT_LABEL_KEY) == ""
+
+    conversations.set_labels(
+        sid,
+        {
+            RUN_INTERRUPTED_AT_LABEL_KEY: "1700000002",
+            QUOTA_STOPPED_AT_LABEL_KEY: "1700000003",
+        },
+    )
+    stopped = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "stop_session", "data": {}},
+    )
+    assert stopped.status_code == 202, stopped.text
+    labels = conversations.get_conversation(sid).labels
+    assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) == ""
+    assert labels.get(QUOTA_STOPPED_AT_LABEL_KEY) == ""
+
+    # pending_work user_terminals: 0 writes nothing on first report, >0 writes, disconnect clears.
+    if conversations.get_conversation(sid).runner_id != runner:
+        assert conversations.set_runner_id(sid, runner)
+    set_labels_calls: list[dict[str, str]] = []
+    real_mutate_label_group = conversations.mutate_label_group
+
+    def spy_mutate_label_group(cid, prefix, change):
+        def tracked_change(current):
+            res = change(current)
+            if prefix == OPEN_USER_TERMINALS_LABEL_KEY and (res.upserts or res.deletes):
+                set_labels_calls.append(dict(res.upserts))
+            return res
+
+        return real_mutate_label_group(cid, prefix, tracked_change)
+
+    monkeypatch.setattr(conversations, "mutate_label_group", spy_mutate_label_group)
+
+    async def post_pending(reported_at: int, user_terminals: int):
+        return await client.post(
+            f"/v1/sessions/{sid}/events",
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: "signal-runner"},
+            json={
+                "type": "pending_work",
+                "data": {
+                    "session_id": sid,
+                    "runner_id": runner,
+                    "handoffs": 0,
+                    "reported_at": reported_at,
+                    "async_calls": 0,
+                    "sub_agents": 0,
+                    "queued_inputs": 0,
+                    "next_timer_at": None,
+                    "user_terminals": user_terminals,
+                },
+            },
+        )
+
+    assert (await post_pending(10, 0)).status_code == 202
+    assert set_labels_calls == []
+    assert (await post_pending(11, 2)).status_code == 202
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "2"
+
+    # Failed label write rejects report (503) without caching, allowing same reported_at retry.
+    fail_once = [True]
+
+    def flaky_mutate_label_group(cid, prefix, change):
+        if prefix == OPEN_USER_TERMINALS_LABEL_KEY and fail_once[0]:
+            fail_once[0] = False
+            raise OperationalError("SELECT 1", {}, Exception("transient"))
+        return spy_mutate_label_group(cid, prefix, change)
+
+    monkeypatch.setattr(conversations, "mutate_label_group", flaky_mutate_label_group)
+    assert (await post_pending(12, 3)).status_code == 503
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "2"
+    assert (await post_pending(12, 3)).status_code == 202
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "3"
+
+    # R2-5: cross-generation fence protects replacement connection even for same runner_id.
+    from omnigent.stores.session_liveness_store import sync_user_terminals_label
+
+    assert (
+        session_live_state.report_pending_work(
+            sid,
+            runner,
+            reported_at=20,
+            handoffs=session_live_state.handoff_count(sid),
+            connection_at=100.0,
+            work=session_live_state.PendingWork(0, 0, 0, None, user_terminals=2),
+        ).result(timeout=10)
+        is True
+    )
+    assert (
+        session_live_state.report_pending_work(
+            sid,
+            runner,
+            reported_at=1,
+            handoffs=session_live_state.handoff_count(sid),
+            connection_at=200.0,
+            work=session_live_state.PendingWork(0, 0, 0, None, user_terminals=4),
+        ).result(timeout=10)
+        is True
+    )
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "4"
+    # Delayed disconnect cleanup or late retry from connection 100 must not clobber 200.
+    session_live_state.clear_pending_work(runner, connection_at=100.0, reconnect=False)
+    session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    sync_user_terminals_label(
+        conversations,
+        sid,
+        runner_id=runner,
+        connection_at=100.0,
+        reported_at=999,
+        user_terminals=1,
+    )
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "4"
+
+    # R2-6: terminal-only report sets liveness_pending_active and cleans up after retry.
+    db_engine = conversations._engine
+    with Session(db_engine) as db:
+        meta = db.get(SqlConversationMetadata, (0, sid))
+        assert meta is not None and meta.liveness_pending_active is True
+
+    with session_live_state._pending_work_lock:
+        session_live_state._pending_work.clear()
+        session_live_state._last_user_terminals.clear()
+    fail_clear = [True]
+
+    def flaky_clear_mutate(cid, prefix, change):
+        if prefix == OPEN_USER_TERMINALS_LABEL_KEY and fail_clear[0]:
+            fail_clear[0] = False
+            raise OperationalError("SELECT 1", {}, Exception("clear_failed"))
+        return real_mutate_label_group(cid, prefix, change)
+
+    monkeypatch.setattr(conversations, "mutate_label_group", flaky_clear_mutate)
+    session_live_state.clear_pending_work(runner, connection_at=200.0, reconnect=False)
+    session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == "4"
+    with Session(db_engine) as db:
+        meta = db.get(SqlConversationMetadata, (0, sid))
+        assert meta is not None and meta.liveness_pending_active is True
+
+    monkeypatch.setattr(conversations, "mutate_label_group", real_mutate_label_group)
+    session_live_state.clear_pending_work(runner, connection_at=200.0, reconnect=False)
+    session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == ""
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_GEN_LABEL_KEY) != ""
+    with Session(db_engine) as db:
+        meta = db.get(SqlConversationMetadata, (0, sid))
+        assert meta is not None and meta.liveness_pending_active is False
+
+    # stop_session without a live runner also clears OPEN_USER_TERMINALS_LABEL_KEY,
+    # and runner_process_crash preserves RUN_INTERRUPTED_AT_LABEL_KEY.
+    conversations.set_labels(
+        sid,
+        {
+            OPEN_USER_TERMINALS_LABEL_KEY: "1",
+            OPEN_USER_TERMINALS_GEN_LABEL_KEY: f"{runner}|300.0|1",
+        },
+    )
+    stop_res = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "stop_session", "data": {}},
+    )
+    assert stop_res.status_code == 202
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_LABEL_KEY) == ""
+    assert conversations.get_conversation(sid).labels.get(OPEN_USER_TERMINALS_GEN_LABEL_KEY) == ""
+
+    await _persist_session_status_error_labels(
+        sid,
+        ErrorDetail(code="runner_process_crash", message="Runner exited cleanly=false"),
+        conversations,
+    )
+    assert conversations.get_conversation(sid).labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) != ""

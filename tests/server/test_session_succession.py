@@ -58,6 +58,7 @@ from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStor
 from omnigent.stores.conversation_store import (
     ARCHIVE_DELETE_WORKTREE_LABEL_KEY,
     ARCHIVE_REMOVED_WORKTREE_LABEL_KEY,
+    EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
     HANDOVER_ITEM_LABEL_KEY,
     ROTATE_REQUESTED_LABEL_KEY,
     ROTATION_SUCCESSOR_LABEL_KEY,
@@ -3010,3 +3011,275 @@ async def test_successor_refusal_exposes_store_reason(
     assert response.json()["error"]["code"] == "conflict"
     assert response.json()["error"]["reason"] == "archived"
     assert f"session={source.id} reason=archived" in caplog.text
+
+
+async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_note(
+    client: httpx.AsyncClient,
+    succession_app: FastAPI,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+) -> None:
+    del runner
+    agent_id = "a" * 32
+    old = store.create_conversation(
+        title="Stopped auth refactor",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        workspace="/opt/work/omnigent/fork/wt-auth",
+        git_branch="feature/auth-retry",
+        harness_override="claude-native",
+    )
+    store.set_session_todos(
+        old.id,
+        [
+            {"content": "Fix refresh race", "status": "in_progress", "activeForm": "Fixing"},
+            {"content": "Done step", "status": "completed", "activeForm": "Done"},
+        ],
+    )
+    store.append(
+        old.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="u1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Debug the token refresh loop."}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="a1",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    content=[{"type": "output_text", "text": "Found lock ordering bug in cache."}],
+                ),
+            ),
+        ],
+    )
+    target = store.create_conversation(
+        title="Successor",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        workspace="/opt/work/omnigent/fork/wt-auth",
+        harness_override="claude-native",
+    )
+
+    resp = await client.post(
+        f"/v1/sessions/{old.id}/succession",
+        json={
+            "target_session_id": target.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    updated_old = store.get_conversation(old.id)
+    assert updated_old is not None and updated_old.labels.get(HANDOVER_ITEM_LABEL_KEY)
+    assert wake.await_count == 1
+    opening = wake.await_args.kwargs.get("text") or wake.await_args.args[-1]
+    assert "Stopped auth refactor" in opening
+    assert "Fix refresh race" in opening
+    assert "Done step" not in opening
+    assert "Found lock ordering bug in cache." in opening
+
+    # Explicit handover item already present must not be overwritten.
+    old_explicit = store.create_conversation(
+        title="Explicit handover session",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    explicit_items = store.append(
+        old_explicit.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="h-explicit",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    is_handover_note=True,
+                    content=[{"type": "output_text", "text": "EXPLICIT_KEEP_TEXT"}],
+                ),
+            )
+        ],
+    )
+    store.set_labels(old_explicit.id, {HANDOVER_ITEM_LABEL_KEY: explicit_items[0].id})
+    target_2 = store.create_conversation(
+        title="Successor 2",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    wake.reset_mock()
+    resp_2 = await client.post(
+        f"/v1/sessions/{old_explicit.id}/succession",
+        json={
+            "target_session_id": target_2.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert resp_2.status_code == 200, resp_2.text
+    preserved = store.get_conversation(old_explicit.id)
+    assert preserved is not None
+    assert preserved.labels.get(HANDOVER_ITEM_LABEL_KEY) == explicit_items[0].id
+    assert wake.await_count == 1
+    opening_2 = wake.await_args.kwargs.get("text") or wake.await_args.args[-1]
+    assert "EXPLICIT_KEEP_TEXT" in opening_2
+
+    # Refused succession (already_succeeded -> 409) and noop child move must not mutate transcript.
+    third = store.create_conversation(
+        title="Successor 3",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    unhandover = store.create_conversation(
+        title="Unmoved root",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    # Mark already succeeded by pointing unhandover -> target_2.
+    res_ok = await client.post(
+        f"/v1/sessions/{unhandover.id}/succession",
+        json={"target_session_id": target_2.id, "allow_empty": True},
+    )
+    assert res_ok.status_code == 200
+    before_items = len(store.list_items(unhandover.id, limit=50).data)
+    res_409 = await client.post(
+        f"/v1/sessions/{unhandover.id}/succession",
+        json={
+            "target_session_id": third.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert res_409.status_code == 409
+    assert len(store.list_items(unhandover.id, limit=50).data) == before_items
+    assert not (store.get_conversation(unhandover.id).labels or {}).get(HANDOVER_ITEM_LABEL_KEY)
+
+    child_noop = store.create_conversation(
+        title="Child noop",
+        agent_id=agent_id,
+        parent_conversation_id=old.id,
+        harness_override="claude-native",
+    )
+    res_noop = await client.post(
+        f"/v1/sessions/{child_noop.id}/succession",
+        json={
+            "target_session_id": third.id,
+            "allow_empty": True,
+            "extractive_handover": True,
+        },
+    )
+    assert res_noop.status_code == 200
+    assert res_noop.json()["status"] == "noop"
+    assert store.list_items(child_noop.id, limit=50).data == []
+
+    # Concurrent explicit handover winning during digest generation is preserved by atomic claim.
+    race_old = store.create_conversation(
+        title="Race handover",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    race_target = store.create_conversation(
+        title="Race successor",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    from omnigent.server import session_succession as ss_mod
+
+    real_digest = ss_mod.build_extractive_handover_digest
+    winner_id = ["explicit-winner-id"]
+
+    def racing_digest(conv_store, conv):
+        out = real_digest(conv_store, conv)
+        if conv.id == race_old.id:
+            conv_store.insert_label_if_absent(race_old.id, HANDOVER_ITEM_LABEL_KEY, winner_id[0])
+        return out
+
+    with patch.object(ss_mod, "build_extractive_handover_digest", racing_digest):
+        res_race = await client.post(
+            f"/v1/sessions/{race_old.id}/succession",
+            json={
+                "target_session_id": race_target.id,
+                "allow_empty": True,
+                "extractive_handover": True,
+            },
+        )
+    assert res_race.status_code == 200, res_race.text
+    raced = store.get_conversation(race_old.id)
+    assert raced is not None
+    assert raced.labels.get(HANDOVER_ITEM_LABEL_KEY) == winner_id[0]
+    assert [
+        item
+        for item in store.list_items(race_old.id, limit=50).data
+        if getattr(item.data, "is_handover_note", False)
+    ] == []
+
+    # R2-7b: crash between commit_succession_move and HTTP ensure_extractive_handover_item
+    # still generates the extractive handover in _phase_open upon receipt resume.
+    crash_old = store.create_conversation(
+        title="Crash recovery old",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    store.append(
+        crash_old.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp-u1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Inspect the recovery marker."}],
+                ),
+            )
+        ],
+    )
+    crash_target = store.create_conversation(
+        title="Crash recovery target",
+        agent_id=agent_id,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+    )
+    crash_receipt_id = uuid4().hex
+    await ss_mod.commit_succession_move(
+        store,
+        crash_old.id,
+        crash_target.id,
+        crash_receipt_id,
+        reverse_of=False,
+        allow_empty=True,
+        extractive_handover=True,
+    )
+    committed_old = store.get_conversation(crash_old.id)
+    assert committed_old is not None
+    assert committed_old.labels.get(EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY) == crash_receipt_id
+    assert not committed_old.labels.get(HANDOVER_ITEM_LABEL_KEY)
+
+    wake.reset_mock()
+    resumed = await ss_mod.advance_succession(
+        crash_receipt_id,
+        conversation_store=store,
+        runner_router=succession_app.state.runner_router,
+        peer_message_store=succession_app.state.peer_message_store,
+    )
+    assert resumed.phase == "done"
+    after_resume_old = store.get_conversation(crash_old.id)
+    assert after_resume_old is not None
+    assert after_resume_old.labels.get(HANDOVER_ITEM_LABEL_KEY)
+    opening_items = store.list_items(crash_target.id, limit=50).data
+    assert any(
+        "Inspect the recovery marker." in getattr(item.data, "message", "")
+        for item in opening_items
+    )
+    assert wake.await_count == 1

@@ -16,9 +16,11 @@ from typing import Any
 
 import pytest
 
+from omnigent.entities import Conversation
 from omnigent.host.frames import (
     CAP_WORKTREE_ARCHIVE_CONTENT,
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_SAFE_ARCHIVE,
     HostCreateWorktreeFrame,
     HostHelloFrame,
     HostListWorktreesFrame,
@@ -27,9 +29,13 @@ from omnigent.host.frames import (
 )
 from omnigent.host.git_worktree import WORKTREE_CREATE_BUDGET_S
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import _host_worktree as host_worktree_mod
 from omnigent.server.routes._host_worktree import (
     WorktreeHostUnavailableError,
     WorktreeProxyError,
+    batch_worktree_states_for_sessions,
+    cached_worktrees_for_repo,
+    clear_worktree_status_cache,
     create_worktree_on_host,
     existing_linked_worktree,
     folder_facts_on_host,
@@ -646,3 +652,186 @@ async def test_folder_facts_deregister_fails_parked_future() -> None:
     assert time.monotonic() - started < 1.0
     assert "connection lost" in exc.value.message
     assert conn.pending_folder_facts == {}
+
+
+async def test_batch_worktree_states_batches_sibling_worktrees_and_caches_with_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two sibling linked worktrees share one host RPC and reuse cached trees until TTL expiry."""
+    clear_worktree_status_cache()
+    registry = HostRegistry()
+    registry.register(
+        host_id=_HOST_ID,
+        ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
+        hello=_hello_frame([CAP_WORKTREE_SAFE_ARCHIVE, CAP_WORKTREE_ARCHIVE_CONTENT]),
+        owner=None,
+    )
+    calls: list[str] = []
+
+    async def fake_list_worktrees(**kwargs: Any) -> list[dict[str, object]]:
+        calls.append(str(kwargs["repo_path"]))
+        return [
+            {
+                "path": "/opt/work/repo",
+                "branch": "main",
+                "is_main": True,
+                "detached": False,
+                "files": [],
+            },
+            {
+                "path": "/opt/work/repo/.worktrees/wt-a",
+                "branch": "feature/a",
+                "is_main": False,
+                "detached": False,
+                "files": [{"path": "src/app.py", "status": " M"}],
+            },
+            {
+                "path": "/opt/work/repo/.worktrees/wt-b",
+                "branch": "feature/b",
+                "is_main": False,
+                "detached": False,
+                "files": [{"path": "tmp/cache.log", "status": "!!"}],
+            },
+        ]
+
+    monkeypatch.setattr(host_worktree_mod, "list_worktrees_on_host", fake_list_worktrees)
+
+    now = [100.0]
+    convs = [
+        Conversation(
+            id="s_dirty",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id="s_dirty",
+            host_id=_HOST_ID,
+            workspace="/opt/work/project-entry",
+            worktree="/opt/work/repo/.worktrees/wt-a",
+            git_branch="feature/a",
+        ),
+        Conversation(
+            id="s_clean",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id="s_clean",
+            host_id=_HOST_ID,
+            workspace="/opt/work/repo/.worktrees/wt-b",
+            git_branch="feature/b",
+        ),
+        Conversation(
+            id="s_nobranch",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id="s_nobranch",
+            host_id=_HOST_ID,
+            workspace="/opt/work/repo/.worktrees/wt-a",
+            git_branch=None,
+        ),
+    ]
+    try:
+        first = await batch_worktree_states_for_sessions(
+            convs, host_registry=registry, ttl_s=45.0, now_fn=lambda: now[0]
+        )
+        assert first == {"s_dirty": "dirty", "s_clean": "clean", "s_nobranch": "protected"}
+        assert len(calls) == 1
+
+        now[0] = 120.0
+        second = await batch_worktree_states_for_sessions(
+            convs, host_registry=registry, ttl_s=45.0, now_fn=lambda: now[0]
+        )
+        assert second == first
+        assert len(calls) == 1
+
+        now[0] = 146.0
+        third = await batch_worktree_states_for_sessions(
+            convs, host_registry=registry, ttl_s=45.0, now_fn=lambda: now[0]
+        )
+        assert third == first
+        assert len(calls) == 2
+
+        # Older host omitting sibling files must not poison sibling lookup to unknown.
+        clear_worktree_status_cache()
+        legacy_calls: list[str] = []
+
+        async def legacy_host_list(**kwargs: Any) -> list[dict[str, object]]:
+            requested = str(kwargs["repo_path"])
+            legacy_calls.append(requested)
+            return [
+                {"path": "/opt/work/repo", "branch": "main", "is_main": True, "detached": False},
+                {
+                    "path": "/opt/work/repo/.worktrees/wt-a",
+                    "branch": "feature/a",
+                    "is_main": False,
+                    "detached": False,
+                    **(
+                        {"files": [{"path": "src/app.py", "status": " M"}]}
+                        if requested.endswith("/wt-a")
+                        else {}
+                    ),
+                },
+                {
+                    "path": "/opt/work/repo/.worktrees/wt-b",
+                    "branch": "feature/b",
+                    "is_main": False,
+                    "detached": False,
+                    **({"files": []} if requested.endswith("/wt-b") else {}),
+                },
+            ]
+
+        monkeypatch.setattr(host_worktree_mod, "list_worktrees_on_host", legacy_host_list)
+        legacy_states = await batch_worktree_states_for_sessions(
+            convs[:2], host_registry=registry, ttl_s=45.0, now_fn=lambda: now[0]
+        )
+        assert legacy_states == {"s_dirty": "dirty", "s_clean": "clean"}
+        assert legacy_calls == [
+            "/opt/work/repo/.worktrees/wt-a",
+            "/opt/work/repo/.worktrees/wt-b",
+        ]
+
+        # Cancelling leader waiter must not strand a concurrent coalesced waiter.
+        clear_worktree_status_cache()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_list(**kwargs: Any) -> list[dict[str, object]]:
+            started.set()
+            await release.wait()
+            return [
+                {
+                    "path": str(kwargs["repo_path"]),
+                    "branch": "feature/a",
+                    "is_main": False,
+                    "detached": False,
+                    "files": [],
+                }
+            ]
+
+        monkeypatch.setattr(host_worktree_mod, "list_worktrees_on_host", slow_list)
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        leader = asyncio.create_task(
+            cached_worktrees_for_repo(
+                host_registry=registry,
+                host_conn=conn,
+                host_id=_HOST_ID,
+                repo_path="/opt/work/repo/.worktrees/wt-a",
+                for_all_status=True,
+            )
+        )
+        waiter = asyncio.create_task(
+            cached_worktrees_for_repo(
+                host_registry=registry,
+                host_conn=conn,
+                host_id=_HOST_ID,
+                repo_path="/opt/work/repo/.worktrees/wt-a",
+                for_all_status=True,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        release.set()
+        trees = await asyncio.wait_for(waiter, timeout=2.0)
+        assert len(trees) == 1
+    finally:
+        clear_worktree_status_cache()

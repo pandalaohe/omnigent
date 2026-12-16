@@ -1639,6 +1639,155 @@ async def test_worktree_status_distinguishes_ignored_local_and_source(
     assert response.json()["own"]["files"][0]["kind"] == "local"
 
 
+async def test_worktree_status_marks_blocker_active_for_running_keep_warm_and_stopped_children(
+    app, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    parent = await create_test_session(client, name="status-blocker-active")
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = "0123456789abcdef0123456789abcdef"
+    running_child = store.create_conversation(
+        kind="sub_agent",
+        title="running child",
+        parent_conversation_id=parent["id"],
+        host_id=host_id,
+        workspace="/opt/work/sample-app/running-child",
+        git_branch="feature/running-child",
+    )
+    warm_child = store.create_conversation(
+        kind="sub_agent",
+        title="warm child",
+        parent_conversation_id=parent["id"],
+        host_id=host_id,
+        workspace="/opt/work/sample-app/warm-child",
+        git_branch="feature/warm-child",
+    )
+    stopped_child = store.create_conversation(
+        kind="sub_agent",
+        title="stopped child",
+        parent_conversation_id=parent["id"],
+        host_id=host_id,
+        workspace="/opt/work/sample-app/stopped-child",
+        git_branch="feature/stopped-child",
+    )
+    failed_child = store.create_conversation(
+        kind="sub_agent",
+        title="failed child",
+        parent_conversation_id=parent["id"],
+        host_id=host_id,
+        workspace="/opt/work/sample-app/failed-child",
+        git_branch="feature/failed-child",
+    )
+    store.set_session_live_status(running_child.id, "running")
+    store.set_labels(warm_child.id, {"omnigent.keep_warm": '{"s":"w","v":1}'})
+    store.set_session_live_status(stopped_child.id, "idle")
+    store.set_session_live_status(failed_child.id, "failed")
+
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=["worktree_safe_archive_v1", "worktree_archive_content_v1"]
+        )
+    )
+    app.state.host_registry = SimpleNamespace(get=lambda _host_id: conn)
+
+    async def list_dirty(**kwargs):
+        repo = kwargs["repo_path"]
+        name = repo.rsplit("/", 1)[-1]
+        return [
+            {
+                "path": repo,
+                "branch": f"feature/{name}",
+                "is_main": False,
+                "detached": False,
+                "files": [{"path": "draft.txt", "status": "??"}],
+            }
+        ]
+
+    with patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", list_dirty):
+        response = await client.get(f"/v1/sessions/{parent['id']}/worktree-status")
+    assert response.status_code == 200
+    by_id = {item["session_id"]: item["active"] for item in response.json()["blockers"]}
+    assert by_id == {
+        running_child.id: True,
+        warm_child.id: True,
+        stopped_child.id: False,
+        failed_child.id: False,
+    }
+
+
+async def test_worktree_status_route_batches_siblings_caches_and_honors_refresh(
+    app, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    parent = await create_test_session(client, name="status-batched-parent")
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = "0123456789abcdef0123456789abcdef"
+    parent_wt = "/opt/work/sample-app/.worktrees/parent"
+    child_wt = "/opt/work/sample-app/.worktrees/child"
+    store.set_host_id(parent["id"], host_id, workspace=parent_wt, git_branch="feature/parent")
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="batched child",
+        parent_conversation_id=parent["id"],
+        host_id=host_id,
+        workspace=child_wt,
+        git_branch="feature/child",
+    )
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=["worktree_safe_archive_v1", "worktree_archive_content_v1"]
+        )
+    )
+    app.state.host_registry = SimpleNamespace(get=lambda _host_id: conn)
+
+    rpc_calls: list[dict[str, object]] = []
+
+    async def list_batched(**kwargs: object) -> list[dict[str, object]]:
+        rpc_calls.append(dict(kwargs))
+        return [
+            {
+                "path": "/opt/work/sample-app",
+                "branch": "main",
+                "is_main": True,
+                "detached": False,
+            },
+            {
+                "path": parent_wt,
+                "branch": "feature/parent",
+                "is_main": False,
+                "detached": False,
+                "files": [],
+            },
+            {
+                "path": child_wt,
+                "branch": "feature/child",
+                "is_main": False,
+                "detached": False,
+                "files": [{"path": "src/main.py", "status": " M"}],
+            },
+        ]
+
+    with patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", list_batched):
+        res1 = await client.get(f"/v1/sessions/{parent['id']}/worktree-status")
+        assert res1.status_code == 200
+        assert res1.json()["own"]["state"] == "clean"
+        assert res1.json()["blockers"][0]["session_id"] == child.id
+        assert res1.json()["blockers"][0]["state"] == "dirty"
+        assert len(rpc_calls) == 1
+        assert rpc_calls[0].get("for_all_status") is True
+
+        # Second default read hits TTL cache with 0 additional host RPCs.
+        res2 = await client.get(f"/v1/sessions/{parent['id']}/worktree-status")
+        assert res2.status_code == 200
+        assert res2.json()["blockers"][0]["state"] == "dirty"
+        assert len(rpc_calls) == 1
+
+        # refresh=true bypasses cache for fresh host reads.
+        res3 = await client.get(
+            f"/v1/sessions/{parent['id']}/worktree-status", params={"refresh": "true"}
+        )
+        assert res3.status_code == 200
+        assert len(rpc_calls) > 1
+
+
 async def test_worktree_status_protects_sibling_project_entry_under_recorded_root(
     app, client: httpx.AsyncClient, db_uri: str
 ) -> None:

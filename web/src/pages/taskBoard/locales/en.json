@@ -1323,6 +1323,7 @@
   "sessions.state.children": "Child sessions moving",
   "sessions.state.parent_wait": "Waiting on parent",
   "sessions.state.disconnected": "Host unavailable",
+  "sessions.state.keep_warm": "Kept warm",
   "sessions.activity.background": "{{count}} in background",
   "sessions.activity.wake": "Wakes at {{time}}",
   "sessions.signals.title": "What determines this status",

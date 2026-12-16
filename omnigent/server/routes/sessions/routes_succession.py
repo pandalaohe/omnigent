@@ -89,7 +89,11 @@ from omnigent.server.schemas import (
     SessionHandoverRequest,
     SessionSuccessionRequest,
 )
-from omnigent.server.session_succession import advance_succession, commit_succession_move
+from omnigent.server.session_succession import (
+    advance_succession,
+    commit_succession_move,
+    ensure_extractive_handover_item,
+)
 from omnigent.stores import AgentStore
 from omnigent.stores.conversation_store import (
     HANDOVER_ITEM_LABEL_KEY,
@@ -764,6 +768,7 @@ def register_succession_routes(
                         body.allow_empty
                         or target_conversation.labels.get(SUCCEEDS_LABEL_KEY) == session_id
                     ),
+                    extractive_handover=body.extractive_handover,
                 )
             except SuccessionRefusedError as exc:
                 if exc.code == "already_succeeded":
@@ -787,6 +792,9 @@ def register_succession_routes(
             if receipt is None:
                 return {"status": "noop"}
         receipt_id = receipt.id
+
+        if body.extractive_handover and not reverse_of:
+            await ensure_extractive_handover_item(conversation_store, old_conversation)
 
         receipt = await advance_succession(
             receipt_id,

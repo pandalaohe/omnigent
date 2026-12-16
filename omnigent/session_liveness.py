@@ -1,10 +1,19 @@
 """Session activity rules shared by task-board reads and the live-state writer."""
 
+import json
 from dataclasses import dataclass
 from typing import Literal
 
 StoredState = Literal[
-    "archived", "inbox", "parent_wait", "running", "children", "failed", "background", "idle"
+    "archived",
+    "inbox",
+    "parent_wait",
+    "running",
+    "children",
+    "failed",
+    "background",
+    "keep_warm",
+    "idle",
 ]
 SessionLiveness = Literal[
     "archived",
@@ -14,6 +23,7 @@ SessionLiveness = Literal[
     "children",
     "failed",
     "background",
+    "keep_warm",
     "timer",
     "settling",
     "stopped",
@@ -25,6 +35,18 @@ STUCK_SECONDS = 20 * 60
 MOVING_LIVENESS = frozenset(
     {"parent_wait", "running", "children", "background", "timer", "settling"}
 )
+KEEP_WARM_LABEL_KEY = "omnigent.keep_warm"
+
+
+def is_keep_warm_label_active(raw: str | None) -> bool:
+    """Return whether a raw keep-warm label encodes an active (``s == "w"``) episode."""
+    if not raw:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("s") == "w"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +67,7 @@ class RunnerLivenessEdge:
     clear: bool = False
     connection_at: float = 0.0
     stale_before: int | None = None
+    has_user_terminals: bool = False
 
 
 def stored_state(
@@ -55,6 +78,7 @@ def stored_state(
     turn: str | None = None,
     child_active: bool = False,
     background: bool = False,
+    keep_warm: bool = False,
 ) -> StoredState:
     if archived:
         return "archived"
@@ -70,6 +94,8 @@ def stored_state(
         return "failed"
     if background:
         return "background"
+    if keep_warm:
+        return "keep_warm"
     return "idle"
 
 

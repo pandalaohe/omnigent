@@ -636,6 +636,7 @@ async def enforce_stop_lines(app):
     from omnigent.server.peer_sweeper import PeerSweeper
     from omnigent.server.routes._sessions.helpers import _publish_external_conversation_item
     from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import QUOTA_STOPPED_AT_LABEL_KEY
 
     prefs = app.state.user_preferences_store
     if prefs is None:
@@ -674,6 +675,11 @@ async def enforce_stop_lines(app):
                     _logger.warning("Quota stop did not stop session %s", sid)
                     return
                 day = datetime.now(UTC).strftime("%Y%m%d")
+                await asyncio.to_thread(
+                    app.state.conversation_store.set_labels,
+                    sid,
+                    {QUOTA_STOPPED_AT_LABEL_KEY: str(int(time.time()))},
+                )
                 items = await asyncio.to_thread(
                     app.state.conversation_store.append,
                     sid,

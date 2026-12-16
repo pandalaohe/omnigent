@@ -86,7 +86,9 @@ export function WorktreeStatusMark({
       ),
   );
   const visibleBlockers =
-    variant === "sidebar" ? blockers.filter((blocker) => blocker.state === "dirty") : blockers;
+    variant === "sidebar"
+      ? blockers.filter((blocker) => blocker.state === "dirty" && blocker.active !== true)
+      : blockers;
   if (variant === "sidebar") {
     if (state !== "dirty" && visibleBlockers.length === 0) return null;
   } else if (state === "none" && blockers.length === 0) {

@@ -1373,12 +1373,15 @@ class HostListWorktreesFrame:
     :param for_cleanup: Avoid replacement symlinks in a stored canonical workspace.
     :param for_status: Include filename-only status and merge information
         for the exact requested linked worktree.
+    :param for_all_status: When ``for_status`` is set, also include status
+        for sibling linked worktrees in the same repository.
     """
 
     request_id: str
     repo_path: str
     for_cleanup: bool = False
     for_status: bool = False
+    for_all_status: bool = False
 
 
 @dataclass
@@ -2893,15 +2896,16 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostListWorktreesFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.LIST_WORKTREES.value,
-                "request_id": frame.request_id,
-                "repo_path": frame.repo_path,
-                "for_cleanup": frame.for_cleanup,
-                "for_status": frame.for_status,
-            }
-        )
+        worktree_payload: dict[str, object] = {
+            "kind": HostFrameKind.LIST_WORKTREES.value,
+            "request_id": frame.request_id,
+            "repo_path": frame.repo_path,
+            "for_cleanup": frame.for_cleanup,
+            "for_status": frame.for_status,
+        }
+        if frame.for_all_status:
+            worktree_payload["for_all_status"] = True
+        return _encode_payload(worktree_payload)
     if isinstance(frame, HostListWorktreesResultFrame):
         return _encode_payload(
             {
@@ -4820,6 +4824,7 @@ def _decode_list_worktrees(msg: _JsonObject) -> HostListWorktreesFrame:
         repo_path=_required_str(msg, "repo_path"),
         for_cleanup=msg.get("for_cleanup") is True,
         for_status=msg.get("for_status") is True,
+        for_all_status=msg.get("for_all_status") is True,
     )
 
 
