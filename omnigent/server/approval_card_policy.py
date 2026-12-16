@@ -52,6 +52,7 @@ from omnigent.permission_tiers.pi_light import (
     _system_reason,
     _too_long,
 )
+from omnigent.runtime.policies.builder import MANDATORY_GOVERNANCE_POLICY_NAMES
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -91,15 +92,24 @@ USER_ONLY_TOOLS: frozenset[str] = frozenset(
         "request_user_input",
         "sys_host_restart",
         "sys_terminal_access",
+        "sys_terminal_request_access",
         "sys_add_policy",
         "sys_standing_approval",
         "sys_standing_pass",
         "sys_update_instructions",
+        "sys_instruction_layer_update",
         "sys_update_project_settings",
+        "sys_project_settings_update",
         "sys_update_session_choice",
+        "sys_session_choice_update",
+        "sys_keep_warm_update",
+        "sys_quota_floor",
+        "sys_model_overrides_clear",
+        "sys_calling_defaults_update",
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
+        "sys_reminder_set",
         "sys_mcp_service_upsert",
         "sys_mcp_service_delete",
     }
@@ -107,6 +117,7 @@ USER_ONLY_TOOLS: frozenset[str] = frozenset(
 
 _GOVERNANCE_POLICY_NAMES: frozenset[str] = frozenset(
     {
+        *MANDATORY_GOVERNANCE_POLICY_NAMES,
         "instruction_update",
         "project_settings_update",
         "session_choice_update",
@@ -904,6 +915,7 @@ def classify_approval_class(
         stripped_mcp_tool in USER_ONLY_TOOLS
         or base_tool in USER_ONLY_TOOLS
         or policy_name in _GOVERNANCE_POLICY_NAMES
+        or policy_name.startswith("__ask_on_")
         or raw_params.get("terminal_access_owner") is not None
         or raw_params.get("host_restart") is not None
     ):

@@ -28,7 +28,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.approval_advice import (
     is_agent_http_request,
-    redact_blind_elicitation_event,
+    project_elicitation_for_caller,
 )
 from omnigent.server.approval_card_policy import (
     APPROVAL_CARD_MODE_LABEL_KEY,
@@ -199,6 +199,13 @@ def register_elicitations_routes(
                 _resolve_harness, conv, agent_store=agent_store, agent_cache=None
             ),
         )
+        if _has_runner_tunnel_authority(
+            request, conv, runner_tunnel_tokens
+        ) or is_agent_http_request(request):
+            raise OmnigentError(
+                "Only a human user may resolve this approval card.",
+                code=ErrorCode.FORBIDDEN,
+            )
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
         from omnigent.server.host_restart_approval import authorize_restart_resolution
 
@@ -301,20 +308,26 @@ def register_elicitations_routes(
         if params.get("target_session_id") not in (None, session_id):
             return {"status": "resolved"}
 
-        if is_agent_http_request(request) and params.get("approval_blind") is True:
-            redacted = redact_blind_elicitation_event(event).get("params", {})
-            return {
-                "status": "pending",
-                "message": redacted.get("message", "Approval pending (user-only)."),
-                "phase": params.get("phase", ""),
-                "policy_name": "",
-                "content_preview": "",
-                **{
-                    key: params[key]
-                    for key in ("approval_class", "approval_expiry", "approval_blind")
-                    if key in params
-                },
-            }
+        if is_agent_http_request(request):
+            projected_event = project_elicitation_for_caller(event, is_agent=True)
+            projected_params_raw = projected_event.get("params")
+            projected_params = (
+                projected_params_raw if isinstance(projected_params_raw, dict) else {}
+            )
+            if params.get("approval_blind") is True:
+                return {
+                    "status": "pending",
+                    "message": projected_params.get("message", "Approval pending (user-only)."),
+                    "phase": params.get("phase", ""),
+                    "policy_name": "",
+                    "content_preview": "",
+                    **{
+                        key: params[key]
+                        for key in ("approval_class", "approval_expiry", "approval_blind")
+                        if key in params
+                    },
+                }
+            params = projected_params
         return {
             "status": "pending",
             "message": params.get("message", "Approval required"),

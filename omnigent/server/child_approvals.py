@@ -3010,6 +3010,10 @@ async def answer(
         if caller.id == target_id:
             if body.decision != "pass_to_user":
                 return refused("not_answerer")
+            if (body.reason or "").strip() != "self-explanation":
+                return refused("invalid_reason")
+            if not (body.note or "").strip():
+                return refused("missing_note")
             caller_now = await asyncio.to_thread(store.get_conversation, caller.id)
             if (
                 caller_now is None

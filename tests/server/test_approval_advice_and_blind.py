@@ -415,14 +415,14 @@ async def test_mother_first_note_only_delivery_and_disable_toggle(
     pending_elicitations.reset_for_tests()
     store = SqlAlchemyConversationStore(db_uri)
     root = store.create_conversation(
-        conversation_id=f"conv_{uuid.uuid4().hex}",
+        conversation_id=uuid.uuid4().hex,
         title="Mother",
         host_id=None,
         workspace="/opt/work/project",
     )
     StandingApprovalService(store).change(root, "grant", ["answer-child-approvals"], source="test")
     child = store.create_conversation(
-        conversation_id=f"conv_{uuid.uuid4().hex}",
+        conversation_id=uuid.uuid4().hex,
         title="Child",
         host_id=None,
         workspace="/opt/work/project",
@@ -553,14 +553,14 @@ async def test_c4_redaction_and_all_four_blind_channels(
 
     store = SqlAlchemyConversationStore(db_uri)
     root = store.create_conversation(
-        conversation_id=f"conv_{uuid.uuid4().hex}",
+        conversation_id=uuid.uuid4().hex,
         title="Mother",
         host_id=None,
         workspace="/opt/work/project",
     )
     StandingApprovalService(store).change(root, "grant", ["answer-child-approvals"], source="test")
     child = store.create_conversation(
-        conversation_id=f"conv_{uuid.uuid4().hex}",
+        conversation_id=uuid.uuid4().hex,
         title="Child",
         host_id=None,
         workspace="/opt/work/project",
@@ -678,3 +678,300 @@ def AsyncMockReturn(value: Any) -> Any:
         return value
 
     return _fn
+
+
+async def test_sse_advice_update_preserves_top_level_marker(
+    client: httpx.AsyncClient,
+) -> None:
+    """SSE validator and live stream preserve advice_update=True only when present."""
+    from contextlib import aclosing
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions.common import _SERVER_STREAM_EVENT_ADAPTER
+    from omnigent.server.routes._sessions.helpers import _stream_live_events
+
+    agent = await create_test_agent(client, "sse-advice-agent")
+    session_id = await create_session_for_agent(client, agent["id"])
+    update_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_sse_1",
+        "advice_update": True,
+        "params": {
+            "mode": "form",
+            "message": "Run tests",
+            "phase": "pre_tool_use",
+            "policy_name": "claude_native_permission",
+            "approval_advice": {
+                "source": "self",
+                "status": "ready",
+                "recommendation": "approve",
+                "explanation": "Verify unit suite.",
+            },
+        },
+    }
+    plain_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_sse_2",
+        "params": {
+            "mode": "form",
+            "message": "Run tests",
+            "phase": "pre_tool_use",
+            "policy_name": "claude_native_permission",
+        },
+    }
+    validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(update_event)
+    assert validated.model_dump().get("advice_update") is True
+
+    class _ConnectedReq:
+        headers: dict[str, str] = {}
+        state = SimpleNamespace()
+
+        async def is_disconnected(self) -> bool:
+            return False
+
+    pending_elicitations.reset_for_tests()
+    async with aclosing(_stream_live_events(_ConnectedReq(), session_id)) as events:  # type: ignore[arg-type]
+        heartbeat = await anext(events)
+        assert heartbeat.startswith("event: session.heartbeat\n")
+        session_stream.publish(session_id, update_event)
+        frame1 = await anext(events)
+        data1 = next(ln for ln in frame1.splitlines() if ln.startswith("data: "))
+        payload1 = json.loads(data1.removeprefix("data: "))
+        assert payload1.get("advice_update") is True
+        assert payload1["params"]["approval_advice"]["status"] == "ready"
+        session_stream.publish(session_id, plain_event)
+        frame2 = await anext(events)
+        data2 = next(ln for ln in frame2.splitlines() if ln.startswith("data: "))
+        payload2 = json.loads(data2.removeprefix("data: "))
+        assert "advice_update" not in payload2
+
+
+async def test_mandatory_governance_policies_force_c5_even_with_c1_timeout_approve(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All mandatory __ask_on_* policies classify as C5 and cannot timeout-approve under C1."""
+    from fastapi import Request
+
+    from omnigent.policies.types import Phase, PolicyAction, PolicyResult
+    from omnigent.runtime.policies.builder import MANDATORY_GOVERNANCE_POLICY_NAMES
+    from omnigent.server.approval_card_policy import classify_approval_class
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    _patch_approval_prefs(
+        monkeypatch,
+        {
+            "mode": "advanced",
+            "timeout_minutes": 30,
+            "classes": {
+                "C1": {"degree": "auto", "advice_source": "inherit", "timeout_action": "approve"},
+                "C5": {"degree": "advise", "advice_source": "inherit", "timeout_action": "deny"},
+            },
+        },
+    )
+    agent = await create_test_agent(client, "mandatory-c5-agent")
+    session_id = await create_session_for_agent(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    for policy_name in sorted(MANDATORY_GOVERNANCE_POLICY_NAMES):
+        params = ElicitationRequestParams(
+            mode="form",
+            message=f"Approve governance change ({policy_name})?",
+            requestedSchema={},
+            phase=Phase.TOOL_CALL.value,
+            policy_name=policy_name,
+            content_preview="{}",
+        )
+        assert classify_approval_class(params) == "C5", policy_name
+        dummy_req = Request({"type": "http", "headers": [], "app": client._transport.app})  # type: ignore[attr-defined]
+        timeout_s, timeout_policy = orchestration._resolve_policy_ask_timeout_and_class(
+            dummy_req,
+            session_id=session_id,
+            params=params,
+            conversation_store=store,
+            engine=None,
+            result=PolicyResult(
+                action=PolicyAction.ASK,
+                reason="governance",
+                deciding_policies=[policy_name],
+            ),
+        )
+        assert timeout_s == 1800.0
+        assert timeout_policy is not None
+        assert timeout_policy.approval_class == "C5"
+        assert timeout_policy.timeout_action == "deny"
+
+
+async def test_agent_http_boundaries_block_mode_mutation_generic_resolve_and_blind_c4_leaks(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Agent/runner credentials cannot mutate mode, resolve generic cards, or read blind/C4 raw."""
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.approval_card_policy import APPROVAL_CARD_MODE_LABEL_KEY
+    from omnigent.server.routes._sessions.helpers import _stream_live_events
+
+    pending_elicitations.reset_for_tests()
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", AsyncMockReturn(True))
+
+    agent = await create_test_agent(client, "boundary-agent")
+    session_id = await create_session_for_agent(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Mother",
+        host_id=None,
+        workspace="/opt/work/project",
+    )
+    StandingApprovalService(store).change(root, "grant", ["answer-child-approvals"], source="test")
+    child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Child",
+        host_id=None,
+        workspace="/opt/work/project",
+        parent_conversation_id=root.id,
+    )
+
+    secret_val = "synthetic_token_xyz_7788"
+    c4_eid = f"elicit_{uuid.uuid4().hex}"
+    c4_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": c4_eid,
+        "params": {
+            "mode": "form",
+            "message": f"Run curl --token {secret_val}",
+            "phase": "pre_tool_use",
+            "policy_name": "claude_native_permission",
+            "content_preview": f"API_KEY={secret_val}",
+            "approval_class": {"code": "C4", "key": "secrets"},
+            "approval_advice": {
+                "source": "self",
+                "status": "awaiting_self",
+                "c4_redacted": True,
+            },
+            "approval_blind": False,
+        },
+    }
+    session_stream.publish(session_id, c4_event)
+    blind_eid = f"elicit_{uuid.uuid4().hex}"
+    blind_child_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": blind_eid,
+        "params": {
+            "mode": "form",
+            "message": f"Secret child PASSWORD={secret_val}",
+            "phase": "pre_tool_use",
+            "policy_name": "claude_native_permission",
+            "content_preview": f"PASSWORD={secret_val}",
+            "approval_class": {"code": "C4", "key": "secrets"},
+            "approval_advice": {"source": "blind", "status": "blind"},
+            "approval_blind": True,
+        },
+    }
+
+    try:
+        # 1. Generic PATCH /sessions/{id} cannot set or clear omnigent.approval_card_mode
+        reserved_patch = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"labels": {APPROVAL_CARD_MODE_LABEL_KEY: "inherit"}},
+        )
+        assert reserved_patch.status_code == 400
+
+        # 2. ORCHESTRATION_SOURCE_HEADER blocked on /approval-card-mode, /resolve, /events approval
+        orch_headers = {ORCHESTRATION_SOURCE_HEADER: root.id}
+        mode_orch = await client.patch(
+            f"/v1/sessions/{session_id}/approval-card-mode",
+            headers=orch_headers,
+            json={"mode": "advise_only"},
+        )
+        assert mode_orch.status_code == 403
+
+        resolve_orch = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{c4_eid}/resolve",
+            headers=orch_headers,
+            json={"action": "accept"},
+        )
+        assert resolve_orch.status_code == 403
+
+        event_orch = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            headers=orch_headers,
+            json={"type": "approval", "elicitation_id": c4_eid, "action": "accept"},
+        )
+        assert event_orch.status_code == 403
+
+        resolve_tunnel = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{c4_eid}/resolve",
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: "tok_runner"},
+            json={"action": "accept"},
+        )
+        assert resolve_tunnel.status_code == 403
+
+        # 3. C4 raw secret stays redacted for agent callers across REST and project_for_peek
+        agent_c4_get = await client.get(
+            f"/v1/sessions/{session_id}/elicitations/{c4_eid}",
+            headers=orch_headers,
+        )
+        assert agent_c4_get.status_code == 200
+        assert secret_val not in agent_c4_get.json()["message"]
+        assert secret_val not in agent_c4_get.json()["content_preview"]
+
+        agent_c4_snap = await client.get(f"/v1/sessions/{session_id}", headers=orch_headers)
+        assert agent_c4_snap.status_code == 200
+        snap_c4 = agent_c4_snap.json()["pending_elicitations"][0]["params"]
+        assert secret_val not in snap_c4["message"]
+        assert secret_val not in snap_c4["content_preview"]
+
+        c4_peek = pending_elicitations.project_for_peek(c4_event)
+        assert secret_val not in (c4_peek["prompt"] or "")
+
+        # 4. Self-explanation refuses non-'self-explanation' reason
+        session_conv = store.get_conversation(session_id)
+        assert session_conv is not None
+        wrong_reason = await child_approvals.answer(
+            session_conv,
+            session_id,
+            c4_eid,
+            ApprovalAnswer(
+                decision="pass_to_user",
+                reason="custom-bypass-reason",
+                note="Need check.",
+                recommend="approve",
+            ),
+            store,
+        )
+        assert wrong_reason == {"status": "refused", "code": "invalid_reason"}
+
+        # 5. Agent SSE stream redacts mirrored child blind card while human stream keeps details
+        from contextlib import aclosing
+        from types import SimpleNamespace
+
+        class _RunnerReq:
+            headers: dict[str, str] = {}
+            state = SimpleNamespace(auth_purpose="runner")
+
+            async def is_disconnected(self) -> bool:
+                return False
+
+        async with aclosing(_stream_live_events(_RunnerReq(), root.id)) as agent_events:  # type: ignore[arg-type]
+            hb = await anext(agent_events)
+            assert hb.startswith("event: session.heartbeat\n")
+            pending_elicitations.record_publish(child.id, blind_child_event)
+            await child_approvals._mirror_to_ancestors(
+                store,
+                child.id,
+                blind_child_event,
+            )
+            async with asyncio.timeout(budget(3.0)):
+                frame = await anext(agent_events)
+            data_line = next(ln for ln in frame.splitlines() if ln.startswith("data: "))
+            payload = json.loads(data_line.removeprefix("data: "))
+            assert secret_val not in payload["params"]["message"]
+            assert payload["params"].get("content_preview") is None
+            assert payload["params"]["approval_blind"] is True
+    finally:
+        pending_elicitations.resolve(session_id, c4_eid)
+        pending_elicitations.resolve(child.id, blind_eid)
+        pending_elicitations.resolve(root.id, blind_eid)

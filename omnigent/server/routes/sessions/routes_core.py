@@ -6193,12 +6193,13 @@ def register_core_routes(
             )
         from omnigent.server.approval_advice import (
             is_agent_http_request,
-            redact_blind_elicitation_event,
+            project_elicitation_for_caller,
         )
 
         if is_agent_http_request(request) and snapshot.pending_elicitations:
             snapshot.pending_elicitations = [
-                redact_blind_elicitation_event(event) for event in snapshot.pending_elicitations
+                project_elicitation_for_caller(event, is_agent=True)
+                for event in snapshot.pending_elicitations
             ]
             snapshot.pending_elicitation_key = pending_elicitations.snapshot_revision_key(
                 snapshot.pending_elicitations

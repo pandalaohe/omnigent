@@ -329,6 +329,7 @@ from omnigent.server.schemas import (
     ChildSessionSummary,
     CompletedEvent,
     CreatedSessionResponse,
+    ElicitationRequestEvent,
     ErrorDetail,
     ErrorEvent,
     McpServerStartup,
@@ -13364,6 +13365,12 @@ async def _stream_live_events(
     # fans out to ALREADY-subscribed co-viewers, while this stream
     # learns the full list (self included) from the snapshot-on-connect
     # presence event — full-state events make that ordering race benign.
+    from omnigent.server.approval_advice import (
+        is_agent_http_request,
+        project_elicitation_for_caller,
+    )
+
+    caller_is_agent = is_agent_http_request(request)
     presence_token: str | None = None
     if viewer_user_id is not None:
         if presence_root_id is None:
@@ -13396,6 +13403,8 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
+                if caller_is_agent and event_type == "response.elicitation_request":
+                    event = project_elicitation_for_caller(event, is_agent=True)
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
                 if event_type == "session.child_session.updated":
                     try:
@@ -13405,6 +13414,8 @@ async def _stream_live_events(
                             continue
                         raise
                 payload = validated.model_dump()
+                if isinstance(validated, ElicitationRequestEvent) and "advice_update" not in event:
+                    payload.pop("advice_update", None)
                 if isinstance(validated, SessionCodexApprovalModeEvent):
                     # The typed model re-materializes absent optional fields as null;
                     # only the published keys decide presence on the wire.
@@ -14959,12 +14970,14 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    from omnigent.server.approval_card_policy import APPROVAL_CARD_MODE_LABEL_KEY
     from omnigent.server.restart_resume import RESTART_RESUME_LABEL
     from omnigent.stores.conversation_store import ACP_SESSION_ID_HISTORY_LABEL_KEY
 
     for reserved in (
         ACP_SESSION_ID_LABEL_KEY,
         ACP_SESSION_ID_HISTORY_LABEL_KEY,
+        APPROVAL_CARD_MODE_LABEL_KEY,
         AUTO_TITLE_DISABLED_LABEL_KEY,
         RESTART_RESUME_LABEL,
     ):

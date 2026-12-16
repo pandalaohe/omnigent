@@ -6460,6 +6460,7 @@ class ElicitationRequestEvent(_SSEEventBase):
     # different method literal will fail validation loudly.
     method: Literal["elicitation/create"] = "elicitation/create"
     params: ElicitationRequestParams
+    advice_update: bool | None = None
 
 
 class UiOpenFileEvent(_SSEEventBase):

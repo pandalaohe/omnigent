@@ -689,6 +689,8 @@ def _resolve_policy_ask_timeout_and_class(
     conversation_store: ConversationStore,
     engine: PolicyEngine | None = None,
     result: PolicyResult | None = None,
+    tool_name: str | None = None,
+    tool_input: Mapping[str, Any] | None = None,
 ) -> tuple[float, HarnessTimeoutPolicy | None]:
     """Resolve session/project/account timeout policy for an ASK gate."""
     from omnigent.server.approval_card_policy import (
@@ -699,7 +701,7 @@ def _resolve_policy_ask_timeout_and_class(
     )
     from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
 
-    approval_class = classify_approval_class(params)
+    approval_class = classify_approval_class(params, tool_name=tool_name, tool_input=tool_input)
     if engine is not None and result is not None:
         base_timeout_s = float(resolve_ask_timeout(engine, result))
         deciding_spec = (
@@ -6198,6 +6200,8 @@ async def _hold_native_ask_gate_impl(
         conversation_store=conversation_store,
         engine=engine,
         result=result,
+        tool_name=tool_name if isinstance(tool_name, str) else None,
+        tool_input=preview_tool_input if isinstance(preview_tool_input, dict) else None,
     )
     # Use the caller-supplied id when present (hook retries re-attach to
     # the same elicitation); otherwise mint a fresh one so we can surface

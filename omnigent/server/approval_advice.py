@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import Request
 
 from omnigent.entities import MessageData
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.server.approval_card_policy import (
     ResolvedClassDecision,
@@ -551,10 +551,14 @@ def start_advice_background_task(
 
 
 def is_agent_http_request(request: Request | None) -> bool:
-    """Return whether an HTTP request comes from a runner/agent tunnel rather than browser UI."""
+    """Return whether an HTTP request comes from a runner/agent caller rather than human UI."""
     if request is None:
         return False
     if (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip():
+        return True
+    if ORCHESTRATION_SOURCE_HEADER in request.headers:
+        return True
+    if getattr(getattr(request, "state", None), "auth_purpose", None) == "runner":
         return True
     return bool((request.headers.get(AGENT_CONVERSATION_HEADER) or "").strip())
 
@@ -575,3 +579,50 @@ def redact_blind_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
     cloned = copy.deepcopy(event)
     cloned["params"] = redacted_params
     return cloned
+
+
+def _is_c4_event_params(params: Mapping[str, Any]) -> bool:
+    cls_meta = params.get("approval_class")
+    if isinstance(cls_meta, Mapping) and cls_meta.get("code") == "C4":
+        return True
+    advice = params.get("approval_advice")
+    return isinstance(advice, Mapping) and advice.get("c4_redacted") is True
+
+
+def redact_c4_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Scrub likely secrets from C4 approval prompts/previews before returning to agents."""
+    params = event.get("params")
+    if not isinstance(params, Mapping) or not _is_c4_event_params(params):
+        return event
+    cloned = copy.deepcopy(event)
+    cparams = cloned["params"]
+    for key in ("message", "content_preview", "command"):
+        val = cparams.get(key)
+        if isinstance(val, str) and val:
+            cparams[key] = redact_for_c4_advice(val)
+    file_edit = cparams.get("file_edit")
+    if isinstance(file_edit, dict):
+        for key in ("before", "after", "diff", "content", "snippet"):
+            val = file_edit.get(key)
+            if isinstance(val, str) and val:
+                file_edit[key] = redact_for_c4_advice(val)
+    tool_input = cparams.get("tool_input")
+    if isinstance(tool_input, dict):
+        for k, v in list(tool_input.items()):
+            if isinstance(v, str) and v:
+                tool_input[k] = redact_for_c4_advice(v)
+    return cloned
+
+
+def project_elicitation_for_caller(event: dict[str, Any], *, is_agent: bool) -> dict[str, Any]:
+    """Apply blind isolation and C4 secret redaction for agent/runner HTTP/SSE callers."""
+    if not is_agent:
+        return event
+    params = event.get("params")
+    if not isinstance(params, Mapping):
+        return event
+    if params.get("approval_blind") is True:
+        return redact_blind_elicitation_event(event)
+    if _is_c4_event_params(params):
+        return redact_c4_elicitation_event(event)
+    return event
