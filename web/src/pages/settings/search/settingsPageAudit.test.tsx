@@ -1930,6 +1930,8 @@ const UNEXERCISED_AGENT_PARTS = new Set([
 ]);
 const UNEXERCISED_GENERAL_PARTS: Readonly<Record<string, ReadonlySet<string>>> = {
   "context-usage": new Set(["refreshModelCatalog"]),
+  // McpServiceForm's existing inputs aren't catalog-owned yet, so the Add service dialog isn't opened here.
+  "mcp-services": new Set(["pasteCommand", "applyCommand"]),
   "session-choice": new Set(["refreshModel"]),
 };
 /** An entry as coverage sees it: rows without dialog/conditional parts no scenario opens yet. */

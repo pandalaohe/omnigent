@@ -3017,6 +3017,23 @@ def test_settings_layout(
     if section == "mcp":
         main.get_by_role("button", name="Add service").click()
         dialog = page.get_by_role("dialog")
+        paste_box = dialog.get_by_role("textbox", name="Paste install command")
+        expect(paste_box).to_be_visible()
+        paste_box.fill(
+            'claude mcp add --transport http docs-mcp -H "Authorization: Bearer fake-tok" https://docs.example.test/mcp'
+        )
+        dialog.get_by_role("button", name="Fill fields", exact=True).click()
+        expect(dialog.get_by_label("Name", exact=True)).to_have_value("docs-mcp")
+        expect(dialog.get_by_label("URL", exact=True)).to_have_value(
+            "https://docs.example.test/mcp"
+        )
+        expect(dialog.get_by_label("Key / token", exact=True)).to_have_attribute(
+            "type", "password"
+        )
+        expect(paste_box).to_have_value("")
+        expect(dialog.get_by_role("status")).to_contain_text("Authorization (secret masked)")
+        assert_layout(dialog, f"mcp-add-paste-{width}", Path(output_path))
+        page.screenshot(path=str(Path(output_path) / f"mcp-add-paste-{width}.png"))
         dialog.get_by_role("button", name="OAuth", exact=True).click()
         hint = dialog.get_by_text("Save the service and connect your account before testing.")
         hint.scroll_into_view_if_needed()

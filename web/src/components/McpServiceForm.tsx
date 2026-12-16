@@ -17,7 +17,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { interfaceText } from "@/lib/interfaceText";
+import {
+  containsSecretMask,
+  parseMcpAddCommand,
+  redactMcpCommandSecrets,
+} from "@/lib/mcpAddCommandPaste";
 import {
   discoverAdminMcpOAuth,
   listAdminMcpEnvNames,
@@ -30,6 +36,7 @@ import {
 } from "@/lib/mcpRegistryAdmin";
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 
 interface McpServiceFormProps {
@@ -155,6 +162,10 @@ export function McpServiceForm({
   const [saving, setSaving] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
+  const [pasteInput, setPasteInput] = useState("");
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+  const [pasteWarning, setPasteWarning] = useState<string | null>(null);
+  const [pasteError, setPasteError] = useState<string | null>(null);
 
   const savedOAuth = isEdit && initial?.auth === "oauth" ? initial.oauth : null;
   const oauthTestHint =
@@ -238,6 +249,158 @@ export function McpServiceForm({
       if (!(key in prev)) return prev;
       return Object.fromEntries(Object.entries(prev).filter(([entryKey]) => entryKey !== key));
     });
+  }
+
+  function applyPastedCommand(
+    source: string,
+    origin: "paste-box" | "apply-button" | "form-paste",
+  ): boolean {
+    const result = parseMcpAddCommand(source);
+    if (!result.ok) {
+      if (result.reason === "not-command") {
+        if (origin === "form-paste") return false;
+        setPasteNotice(null);
+        setPasteWarning(null);
+        setPasteInput(redactMcpCommandSecrets(source));
+        setPasteError(interfaceText("mcpPasteNotCommand"));
+        return true;
+      }
+      setPasteNotice(null);
+      setPasteWarning(null);
+      setPasteInput(redactMcpCommandSecrets(source));
+      if (result.reason === "unsupported") {
+        setPasteError(
+          interfaceText("mcpPasteUnsupportedFlags", { items: result.items.join(", ") }),
+        );
+      } else if (result.reason === "shell-variable") {
+        setPasteError(interfaceText("mcpPasteShellVariable"));
+      } else {
+        setPasteError(interfaceText("mcpPasteInvalid"));
+      }
+      return true;
+    }
+
+    const { server } = result;
+    if (server.transport === "stdio") {
+      const items: string[] = [];
+      if (server.command) items.push(interfaceText("mcpPasteItemCommand"));
+      if (server.args?.length) items.push(interfaceText("mcpPasteItemArgs"));
+      if (server.env) items.push(...Object.keys(server.env));
+      setPasteNotice(null);
+      setPasteWarning(null);
+      setPasteInput(redactMcpCommandSecrets(source));
+      setPasteError(
+        interfaceText("mcpPasteStdioUnsupported", {
+          items: items.join(", ") || interfaceText("mcpPasteItemCommand"),
+        }),
+      );
+      return true;
+    }
+
+    if (server.transport === "sse") {
+      setPasteNotice(null);
+      setPasteWarning(null);
+      setPasteInput(redactMcpCommandSecrets(source));
+      setPasteError(interfaceText("mcpPasteSseUnsupported"));
+      return true;
+    }
+
+    const headerEntries = Object.entries(server.headers ?? {});
+    if (headerEntries.length > 0 && !capabilities.cipher_configured) {
+      setPasteNotice(null);
+      setPasteWarning(null);
+      setPasteInput(redactMcpCommandSecrets(source));
+      setPasteError(
+        interfaceText("mcpPasteHeaderCipherRequired", {
+          headers: headerEntries.map(([k]) => k).join(", "),
+        }),
+      );
+      return true;
+    }
+
+    setPasteError(null);
+    setTitle(server.name);
+    clearFieldError("title");
+    setId(slugifyId(server.name));
+    setIdTouched(false);
+    clearFieldError("id");
+    setUrl(server.url ?? "");
+    clearFieldError("url");
+
+    // Reset endpoint-dependent discovery/tool selections when overwriting an untested/tested draft.
+    testReqRef.current += 1;
+    hasDiscoveredOnceRef.current = false;
+    setDiscoveredTools(null);
+    setSelectedTools([]);
+    setManualToolsText("");
+    setTestNotice(null);
+    setTestError(null);
+    clearFieldError("tools");
+
+    const filledFields = [interfaceText("mcpPasteFieldName"), interfaceText("mcpPasteFieldUrl")];
+    const warnings: string[] = [];
+
+    if (server.bearerTokenEnvVar) {
+      setAuth("env");
+      setTokenEnv(server.bearerTokenEnvVar);
+      setEnvQuery(server.bearerTokenEnvVar);
+      setHeader("Authorization");
+      setHeaderFormat("bearer");
+      setSecretInput("");
+      setReplacingSecret(true);
+      setClearSecret(false);
+      clearFieldError("auth");
+      clearFieldError("token_env");
+      filledFields.push(interfaceText("mcpPasteFieldEnv", { name: server.bearerTokenEnvVar }));
+      if (!/^OMNIGENT_MCP_[A-Z0-9_]{1,51}$/.test(server.bearerTokenEnvVar)) {
+        warnings.push(interfaceText("mcpPasteEnvPrefixHint", { name: server.bearerTokenEnvVar }));
+      }
+    } else if (headerEntries.length > 0) {
+      const authIdx = headerEntries.findIndex(([k]) => k.toLowerCase() === "authorization");
+      const primaryIdx = authIdx >= 0 ? authIdx : 0;
+      const [primaryKey, primaryVal] = headerEntries[primaryIdx]!;
+      const skippedHeaders = headerEntries.filter((_, idx) => idx !== primaryIdx).map(([k]) => k);
+      const bearerMatch = /^Bearer\s+(.*)$/i.exec(primaryVal);
+      const extractedSecret = bearerMatch ? bearerMatch[1]! : primaryVal;
+      const isMaskedPlaceholder = containsSecretMask(extractedSecret);
+      setAuth("api_key");
+      setHeader(primaryKey);
+      setHeaderFormat(bearerMatch ? "bearer" : "raw");
+      setSecretInput(isMaskedPlaceholder ? "" : extractedSecret);
+      setReplacingSecret(true);
+      setClearSecret(false);
+      setTokenEnv("");
+      setEnvQuery("");
+      clearFieldError("auth");
+      clearFieldError("header");
+      clearFieldError("secret");
+      if (isMaskedPlaceholder) {
+        warnings.push(interfaceText("mcpPasteMaskedSecretSkipped"));
+      } else {
+        filledFields.push(interfaceText("mcpPasteFilledSecretHint", { header: primaryKey }));
+      }
+      if (skippedHeaders.length > 0) {
+        warnings.push(
+          interfaceText("mcpPasteSkippedHeaders", { headers: skippedHeaders.join(", ") }),
+        );
+      }
+    } else {
+      setAuth("none");
+      setHeader("Authorization");
+      setHeaderFormat("bearer");
+      setSecretInput("");
+      setReplacingSecret(true);
+      setClearSecret(false);
+      setTokenEnv("");
+      setEnvQuery("");
+      clearFieldError("auth");
+    }
+
+    // Clear the paste box on apply so secret values only live in the password field.
+    setPasteInput("");
+    setPasteNotice(interfaceText("mcpPasteFilled", { fields: filledFields.join(", ") }));
+    setPasteWarning(warnings.length > 0 ? warnings.join(" ") : null);
+    return true;
   }
 
   function describedByFor(key: string): string | undefined {
@@ -479,11 +642,11 @@ export function McpServiceForm({
       <DialogContent
         {...settingsOverlayProps(MCP_SERVICES_ENTRY, "add")}
         className={cn(
-          "flex max-h-[92vh] w-full flex-col gap-0 overflow-hidden p-0",
+          "flex max-h-[92vh] w-full flex-col gap-0 overflow-clip p-0",
           "max-sm:fixed max-sm:inset-x-0 max-sm:left-0 max-sm:right-0 max-sm:top-auto max-sm:bottom-0 max-sm:max-w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-2xl sm:max-w-[620px]",
         )}
       >
-        <DialogHeader className="border-b border-border px-5 py-4">
+        <DialogHeader className="shrink-0 border-b border-border px-5 py-4">
           <DialogTitle>
             {isEdit
               ? interfaceText("mcpFormEditTitle", { title: initial?.title || id })
@@ -494,7 +657,18 @@ export function McpServiceForm({
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="flex min-h-0 flex-1 flex-col">
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          onPaste={(e) => {
+            if (isEdit) return;
+            const pasted = e.clipboardData?.getData("text");
+            if (!pasted) return;
+            if (applyPastedCommand(pasted, "form-paste")) {
+              e.preventDefault();
+            }
+          }}
+          className="flex min-h-0 flex-1 flex-col"
+        >
           <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
             {formError && (
               <p
@@ -503,6 +677,81 @@ export function McpServiceForm({
               >
                 {formError}
               </p>
+            )}
+
+            {!isEdit && (
+              <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="mcp-f-paste" className="text-xs font-medium text-foreground">
+                    {interfaceText("mcpPasteCommandLabel")}
+                  </label>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    claude / codex mcp add
+                  </span>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
+                  <Textarea
+                    id="mcp-f-paste"
+                    {...settingsControlProps(MCP_SERVICES_ENTRY, "pasteCommand")}
+                    aria-label={undefined}
+                    rows={2}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className="min-h-[52px] flex-1 resize-y font-mono text-xs"
+                    value={pasteInput}
+                    placeholder={interfaceText("mcpPasteCommandPlaceholder")}
+                    onChange={(e) => {
+                      setPasteInput(e.target.value);
+                      setPasteNotice(null);
+                      setPasteWarning(null);
+                      setPasteError(null);
+                    }}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData?.getData("text");
+                      if (!pasted) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      applyPastedCommand(pasted, "paste-box");
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0 sm:mt-0.5"
+                    disabled={!pasteInput.trim()}
+                    {...settingsControlProps(MCP_SERVICES_ENTRY, "applyCommand")}
+                    aria-label={undefined}
+                    onClick={() => applyPastedCommand(pasteInput, "apply-button")}
+                  >
+                    {interfaceText("mcpPasteCommandApply")}
+                  </Button>
+                </div>
+                {pasteNotice && (
+                  <p
+                    role="status"
+                    className="flex items-start gap-1 text-xs text-emerald-700 dark:text-emerald-400"
+                  >
+                    <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{pasteNotice}</span>
+                  </p>
+                )}
+                {pasteWarning && (
+                  <p
+                    role="status"
+                    className="flex items-start gap-1 text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{pasteWarning}</span>
+                  </p>
+                )}
+                {pasteError && (
+                  <p role="alert" className="flex items-start gap-1 text-xs text-destructive">
+                    <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{pasteError}</span>
+                  </p>
+                )}
+              </div>
             )}
 
             {/* Name */}

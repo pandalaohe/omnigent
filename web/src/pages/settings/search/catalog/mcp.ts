@@ -17,12 +17,20 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
     "accounts",
     "api key",
     "add service",
+    "paste",
+    "command",
+    "claude",
+    "codex",
   ],
   parts: {
     add: "Add service",
+    pasteCommand: "Paste install command",
+    applyCommand: "Fill fields",
   },
   presence: {
     add: { states: ["admin"] },
+    pasteCommand: { overlay: "add", states: ["admin"] },
+    applyCommand: { overlay: "add", states: ["admin"] },
   },
   overlays: {
     add: { dialogActions: ["Cancel", "Add service", "Save changes"], captured: true },

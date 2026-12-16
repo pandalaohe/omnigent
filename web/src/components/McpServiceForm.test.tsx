@@ -622,4 +622,276 @@ describe("McpServiceForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "OAuth" }));
     expect(screen.getByText(/http:\/\/127\.0\.0\.1:<port>/i)).toBeVisible();
   });
+
+  it("fills fields from pasted claude mcp add http command, masks secret in password input, and hides paste control on edit", () => {
+    const { rerender } = render(
+      <McpServiceForm
+        open
+        mode="add"
+        initial={null}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const pasteBox = screen.getByLabelText("Paste install command");
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          'claude mcp add --transport http -s user docs-mcp -H "Authorization: Bearer fake-secret-tok-1" https://docs.example.test/mcp',
+      },
+    });
+
+    expect(screen.getByLabelText("Name")).toHaveValue("docs-mcp");
+    expect(screen.getByLabelText("ID")).toHaveValue("docs_mcp");
+    expect(screen.getByLabelText("URL")).toHaveValue("https://docs.example.test/mcp");
+    expect(screen.getByRole("button", { name: "API key / token" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByLabelText("Header")).toHaveValue("Authorization");
+    expect(screen.getByRole("button", { name: "Bearer" })).toHaveAttribute("aria-pressed", "true");
+    const secretField = screen.getByLabelText("Key / token");
+    expect(secretField).toHaveAttribute("type", "password");
+    expect(secretField).toHaveValue("fake-secret-tok-1");
+    expect(pasteBox).toHaveValue("");
+    expect(screen.getByText(/Filled from command:.*Authorization \(secret masked\)/)).toBeVisible();
+    expect(screen.queryByText(/fake-secret-tok-1/)).toBeNull();
+
+    rerender(
+      <McpServiceForm
+        open
+        mode="edit"
+        initial={MANAGED_API_KEY}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText("Paste install command")).toBeNull();
+  });
+
+  it("fills raw header from claude mcp add-json, warns on extra headers without leaking values, and fills codex --bearer-token-env-var", async () => {
+    vi.mocked(listAdminMcpEnvNames).mockResolvedValue({
+      names: ["OMNIGENT_MCP_DOCS_TOKEN"],
+    });
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        initial={null}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const pasteBox = screen.getByLabelText("Paste install command");
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          'claude mcp add-json multi-hdr \'{"type":"http","url":"https://multi.example.test/mcp","headers":{"X-API-Key":"fake-raw-secret","X-Tenant":"acme-secret"}}\'',
+      },
+    });
+
+    expect(screen.getByLabelText("Header")).toHaveValue("X-API-Key");
+    expect(screen.getByRole("button", { name: "Raw" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Key / token")).toHaveValue("fake-raw-secret");
+    expect(screen.getByText(/not filled: X-Tenant/)).toBeVisible();
+    expect(screen.queryByText(/acme-secret/)).toBeNull();
+
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          "codex mcp add codex-docs --url https://codex.example.test/mcp --bearer-token-env-var OMNIGENT_MCP_DOCS_TOKEN",
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("codex-docs");
+    expect(screen.getByLabelText("URL")).toHaveValue("https://codex.example.test/mcp");
+    expect(screen.getByRole("button", { name: "Server env" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(await screen.findByRole("combobox")).toHaveValue("OMNIGENT_MCP_DOCS_TOKEN");
+  });
+
+  it("leaves form unchanged for stdio, unknown flags, and shell variables while masking secret-looking env values", () => {
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        initial={null}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Existing" } });
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://existing.example.test/mcp" },
+    });
+
+    const pasteBox = screen.getByLabelText("Paste install command");
+
+    // Stdio command: form stays unchanged, secret env value masked in paste box, names only in alert.
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          "claude mcp add local-srv -e API_KEY=fake_stdio_secret -- npx -y @example/srv",
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("Existing");
+    expect(screen.getByLabelText("URL")).toHaveValue("https://existing.example.test/mcp");
+    expect((pasteBox as HTMLTextAreaElement).value).not.toContain("fake_stdio_secret");
+    expect((pasteBox as HTMLTextAreaElement).value).toContain(
+      "API_KEY=\u2022\u2022\u2022\u2022\u2022\u2022",
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Only remote HTTP\(S\) MCP services/);
+    expect(screen.getByRole("alert")).toHaveTextContent(/API_KEY/);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/fake_stdio_secret/);
+
+    // Unknown flag: form stays unchanged, shows flag name only.
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          "claude mcp add -t http remote-srv --client-id secret-cid https://remote.example.test/mcp",
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("Existing");
+    expect(screen.getByRole("alert")).toHaveTextContent("--client-id");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("secret-cid");
+
+    // Shell variable: form stays unchanged and refuses expansion.
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          'claude mcp add -t http remote-srv -H "Authorization: Bearer $MY_SECRET" https://remote.example.test/mcp',
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("Existing");
+    expect(screen.getByRole("alert")).toHaveTextContent(/Shell variables/);
+
+    // Pasting a command onto another field triggers auto-fill; plain text paste does not.
+    fireEvent.paste(screen.getByLabelText("URL"), {
+      clipboardData: {
+        getData: () => "https://plain-paste.example.test/mcp",
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("Existing");
+    fireEvent.paste(screen.getByLabelText("Name"), {
+      clipboardData: {
+        getData: () => "claude mcp add -t http pasted-on-name https://pasted.example.test/mcp",
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("pasted-on-name");
+    expect(screen.getByLabelText("URL")).toHaveValue("https://pasted.example.test/mcp");
+
+    // Env-prefixed paste onto Name is intercepted so secrets are never inserted in plaintext.
+    fireEvent.paste(screen.getByLabelText("Name"), {
+      clipboardData: {
+        getData: () =>
+          "API_KEY=fake_inline_secret claude mcp add -t http next-svc https://next.example.test/mcp",
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("pasted-on-name");
+    expect((pasteBox as HTMLTextAreaElement).value).not.toContain("fake_inline_secret");
+    expect(screen.getByRole("alert")).toHaveTextContent(/Could not parse this mcp add command/);
+  });
+
+  it("rejects sse commands, never imports masked placeholders on retry, clears stale tested tools, and exposes localized settings ownership", async () => {
+    vi.mocked(testAdminMcpService).mockResolvedValue({ tools: ["tool_a"] });
+    vi.mocked(saveAdminMcpService).mockResolvedValue({
+      service: {
+        ...MANAGED_API_KEY,
+        id: "service_b",
+        title: "service-b",
+        url: "https://b.example.test/mcp",
+        auth: "none",
+        secret_set: false,
+        tools: [],
+      },
+      capabilities: CAPS_FULL,
+    });
+
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        initial={null}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const pasteBox = screen.getByLabelText("Paste install command") as HTMLTextAreaElement;
+    const applyButton = screen.getByRole("button", { name: "Fill fields" });
+    expect(pasteBox).toHaveAttribute("data-settings-control", "mcp-services:pasteCommand");
+    expect(pasteBox).not.toHaveAttribute("aria-label");
+    expect(applyButton).toHaveAttribute("data-settings-control", "mcp-services:applyCommand");
+    expect(applyButton).not.toHaveAttribute("aria-label");
+
+    // SSE transport is rejected without touching form state or leaving secrets unmasked.
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          'claude mcp add --transport sse sse-svc -H "Authorization: Bearer fake_sse_tok" https://sse.example.test/sse',
+      },
+    });
+    expect(screen.getByLabelText("Name")).toHaveValue("");
+    expect(pasteBox.value).not.toContain("fake_sse_tok");
+    expect(pasteBox.value).toContain("Bearer \u2022\u2022\u2022\u2022\u2022\u2022");
+    expect(screen.getByRole("alert")).toHaveTextContent(/SSE transport/);
+
+    // Rejected command masks unquoted -H value; retrying Fill fields must not import the mask.
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () =>
+          "claude mcp add -t http -x=bad-opt retry-svc -H X-API-Key:fake_unquoted_sec https://retry.example.test/mcp",
+      },
+    });
+    expect(pasteBox.value).not.toContain("fake_unquoted_sec");
+    expect(pasteBox.value).toContain("X-API-Key:\u2022\u2022\u2022\u2022\u2022\u2022");
+    expect(screen.getByRole("alert")).toHaveTextContent("-x");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("bad-opt");
+
+    fireEvent.change(pasteBox, {
+      target: {
+        value: pasteBox.value.replace(" -x=bad-opt", ""),
+      },
+    });
+    fireEvent.click(applyButton);
+    expect(screen.getByLabelText("Name")).toHaveValue("retry-svc");
+    expect(screen.getByLabelText("Header")).toHaveValue("X-API-Key");
+    expect(screen.getByLabelText("Key / token")).toHaveValue("");
+    expect(screen.getByText(/Masked secret placeholder was not imported/)).toBeVisible();
+
+    // Test service A -> paste service B -> A's discovered tool must not be submitted for B.
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () => "claude mcp add -t http service-a https://a.example.test/mcp",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(await screen.findByText("tool_a")).toBeVisible();
+
+    fireEvent.paste(pasteBox, {
+      clipboardData: {
+        getData: () => "claude mcp add -t http service-b https://b.example.test/mcp",
+      },
+    });
+    expect(screen.queryByText("tool_a")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add service" }));
+    await waitFor(() => expect(saveAdminMcpService).toHaveBeenCalledTimes(1));
+    expect(saveAdminMcpService).toHaveBeenCalledWith(
+      "service_b",
+      expect.objectContaining({
+        title: "service-b",
+        url: "https://b.example.test/mcp",
+        tools: [],
+      }),
+    );
+  });
 });
