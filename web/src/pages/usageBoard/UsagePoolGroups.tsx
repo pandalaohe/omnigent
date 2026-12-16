@@ -126,6 +126,9 @@ function GroupHeader({
 
 export function UsagePoolGroups({
   accounts,
+  quietAccounts,
+  arranging,
+  setArranging,
   board,
   amounts,
   attention,
@@ -133,20 +136,23 @@ export function UsagePoolGroups({
   onOpen,
 }: {
   accounts: UsageAccountView[];
+  quietAccounts: UsageAccountView[];
+  arranging: boolean;
+  setArranging: (arranging: boolean) => void;
   board: UsageBoardPreferences;
   amounts: Map<string, UsageAmount>;
   attention: Map<string, UsageAttention>;
   selected: string | null;
   onOpen: (account: string, group?: string) => void;
 }) {
-  const [arranging, setArranging] = useState(false);
   const [disabledOpen, setDisabledOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [saveError, setSaveError] = useState(false);
   const [movement, setMovement] = useState<{ id: string; direction: -1 | 1; message: string }>();
   const boardContainer = useRef<HTMLDivElement>(null);
-  const bands = boardBands(board, accounts, disabledOpen);
+  const arrangementAccounts = arranging ? [...accounts, ...quietAccounts] : accounts;
+  const bands = boardBands(board, arrangementAccounts, disabledOpen);
   const editableCount = bands.filter((band) => !band.automatic).length;
   const sensor = useSensor(PointerSensor, { activationConstraint: { distance: 5 } });
 
@@ -165,9 +171,20 @@ export function UsagePoolGroups({
   function update(
     change: (bands: UsageBoardBand[], current: UsageBoardPreferences) => UsageBoardBand[],
     moved?: { account: UsageAccountView; direction: -1 | 1 },
+    movedId = moved?.account.id,
   ) {
     setSaveError(false);
-    void editUsageBoardArrangement((current) => change(seedBands(current, accounts), current))
+    void editUsageBoardArrangement((current) => {
+      const updated = change(seedBands(current, arrangementAccounts), current);
+      const placed = new Set(current.bands.flatMap((band) => band.accounts));
+      const stillQuiet = new Set(
+        quietAccounts.map(({ id }) => id).filter((id) => id !== movedId && !placed.has(id)),
+      );
+      return updated.map((band) => ({
+        ...band,
+        accounts: band.accounts.filter((id) => !stillQuiet.has(id)),
+      }));
+    })
       .then((saved) => {
         if (!moved) return;
         const destination = saved.find((band) => band.accounts.includes(moved.account.id));
@@ -202,7 +219,11 @@ export function UsagePoolGroups({
     if (!source || !target) return;
     const account = source.accountId;
     if (account !== undefined) {
-      update((stored) => placePool(stored, account, target.bandId, target.accountId));
+      update(
+        (stored) => placePool(stored, account, target.bandId, target.accountId),
+        undefined,
+        account,
+      );
     } else {
       moveGroup(source.bandId, target.bandId);
     }
@@ -369,7 +390,7 @@ export function UsagePoolGroups({
                     onMove={(direction) =>
                       update(
                         (stored, current) =>
-                          moveTile(stored, accounts, current, account.id, direction),
+                          moveTile(stored, arrangementAccounts, current, account.id, direction),
                         { account, direction },
                       )
                     }

@@ -112,7 +112,14 @@ def test_usage_overview_geometry_and_navigation(
         "freshness": "none",
     }
     browser_contract.json(
-        "/v1/me/usage", {"generated_at": now, "accounts": [*accounts, quiet_account]}
+        "/v1/me/usage",
+        {
+            "generated_at": now,
+            "accounts": [*accounts, quiet_account],
+            "attention": [
+                {"account_id": "unused-source", "severity": "critical", "reasons": ["rejected"]}
+            ],
+        },
     )
     browser_contract.json(
         "/v1/me/usage/projects",
@@ -223,7 +230,7 @@ def test_usage_overview_geometry_and_navigation(
     def analysis_response(request):
         params = parse_qs(urlparse(request.url).query, keep_blank_values=True)
         is_hours = urlparse(request.url).path.endswith("/hours")
-        if is_hours or params.get("include") == ["previous"]:
+        if "group" in params:
             data = analysis_payload(params, int(now))
             sample_hour = {
                 **data["totals"],
@@ -364,6 +371,17 @@ def test_usage_overview_geometry_and_navigation(
     quiet_sources.click()
     expect(page.get_by_role("button", name="Unused source")).to_be_visible()
     quiet_sources.click()
+    source_attention = page.get_by_text("Needs attention · 1", exact=True)
+    source_attention.click()
+    expect(
+        page.get_by_role("button", name=re.compile("Unused source.*Report or quota rejected"))
+    ).to_be_visible()
+    source_attention.click()
+    overview.get_by_role("button", name="Arrange pools").click()
+    expect(quiet_sources).to_have_count(0)
+    expect(overview.get_by_role("button", name="Move Unused source back")).to_be_enabled()
+    overview.get_by_role("button", name="Done arranging").click()
+    expect(quiet_sources).to_be_visible()
 
     codex = overview.get_by_role("button", name="Example plan 0", exact=True)
     codex.press("Enter")
@@ -458,7 +476,11 @@ def test_usage_overview_geometry_and_navigation(
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     if not prefix:
         page.screenshot(path=str(output / f"usage-projects-{width}.png"), full_page=False)
-    page.get_by_role("link", name="Requests", exact=True).click()
+    with page.expect_request(
+        lambda req: urlparse(req.url).path == "/v1/me/usage/analysis"
+    ) as request_read:
+        page.get_by_role("link", name="Requests", exact=True).click()
+    assert "include" not in parse_qs(urlparse(request_read.value.url).query)
     expect(page.get_by_role("link", name="Requests", exact=True)).to_have_attribute(
         "aria-current", "page"
     )

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
@@ -25,6 +26,7 @@ export function UsageBoardPage() {
   const rawAccounts = overview.data?.accounts ?? [];
   const visibleAccounts = onBoardAccounts(board, rawAccounts);
   const hasPools = visibleAccounts.length > 0;
+  const [arranging, setArranging] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
   const pool = search.get("settings") === "1" ? null : search.get("pool") || null;
@@ -41,10 +43,10 @@ export function UsageBoardPage() {
     overview.data?.generated_at ?? 0,
     period.isPending || !!period.error,
   );
-  const activeIds = new Set(main.map(({ id }) => id));
+  const visibleIds = new Set(visibleAccounts.map(({ id }) => id));
   const attention = new Map(
     overview.data?.attention
-      ?.filter((item) => activeIds.has(item.account_id))
+      ?.filter((item) => visibleIds.has(item.account_id))
       .map((item) => [item.account_id, item]),
   );
 
@@ -95,8 +97,8 @@ export function UsageBoardPage() {
       {hasPools ? (
         <div className="usage-pools flex min-w-0 flex-col gap-3">
           <UsagePoolSignals
-            accounts={main}
-            spend={<UsagePoolSpend accountIds={visibleAccounts.map(({ id }) => id)} />}
+            accounts={visibleAccounts}
+            spend={<UsagePoolSpend accountIds={[...visibleIds]} />}
             attention={attention}
             onAttention={(item) =>
               openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
@@ -105,13 +107,16 @@ export function UsageBoardPage() {
           />
           <UsagePoolGroups
             accounts={main}
+            quietAccounts={quiet}
+            arranging={arranging}
+            setArranging={setArranging}
             board={board}
             amounts={amounts}
             attention={attention}
             selected={pool}
             onOpen={openPool}
           />
-          {quiet.length > 0 ? (
+          {!arranging && quiet.length > 0 ? (
             <details className="usage-card">
               <summary className="cursor-pointer text-sm font-medium">
                 {t("quietSources", { count: quiet.length })}

@@ -60,7 +60,10 @@ export function UsageCostPage({ requestsOnly = false }: { requestsOnly?: boolean
   const overviewAccounts = overview.data?.accounts ?? [];
   const accountKeys = overviewAccounts.map(({ id }) => id);
   const accounts = new Map(overviewAccounts.map(({ id, display_name }) => [id, display_name]));
-  const reading = useUsageAnalysisV2(filter, { keepResults: !requestsOnly });
+  const reading = useUsageAnalysisV2(filter, {
+    previous: !requestsOnly,
+    keepResults: !requestsOnly,
+  });
   const outdated = reading.error instanceof AnalysisFilterMismatch;
   const data = outdated ? undefined : reading.data;
   const updating = !!data && reading.isPlaceholderData;
