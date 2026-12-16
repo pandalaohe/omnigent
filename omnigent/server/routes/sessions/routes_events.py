@@ -5748,10 +5748,12 @@ def register_events_routes(
                     if isinstance(proof, str) and proof:
                         now = time.time()
                         observed = quota_observed
-                        fresh = (
-                            isinstance(observed, (int, float))
+                        fresh_observed = (
+                            float(observed)
+                            if isinstance(observed, (int, float))
                             and not isinstance(observed, bool)
                             and now - 300 <= observed <= now + 1
+                            else None
                         )
                         cut = (
                             await quota_resumes.record(
@@ -5761,11 +5763,11 @@ def register_events_routes(
                                 error=status_error,
                                 proof=proof,
                                 turn_id=turn_id,
-                                observed_at=float(observed) if fresh else now,
-                                allow_reset=fresh
+                                observed_at=fresh_observed if fresh_observed is not None else now,
+                                allow_reset=fresh_observed is not None
                                 or (active_response == turn_id and observed is None),
                             )
-                            if observed is None or fresh
+                            if observed is None or fresh_observed is not None
                             else None
                         )
                         if cut is not None:
