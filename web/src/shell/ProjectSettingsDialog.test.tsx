@@ -1244,6 +1244,39 @@ describe("ProjectSettingsDialog", () => {
     expect(await screen.findByText(/default branch \(release\)/)).toBeInTheDocument();
   });
 
+  it("adds, validates, and removes a worktree setup step from Code", async () => {
+    const stored = { worktree_setup: [{ marker: ".venv/pyvenv.cfg", command: "uv sync" }] };
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: stored });
+    renderDialog();
+    const save = screen.getByTestId("project-settings-save");
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Code" }), { button: 0 });
+    expect(screen.getByDisplayValue("uv sync")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add setup step" }));
+    fireEvent.change(screen.getAllByLabelText("Dependency marker")[1]!, {
+      target: { value: "../node_modules" },
+    });
+    fireEvent.change(screen.getAllByLabelText("Setup command")[1]!, {
+      target: { value: "pnpm install" },
+    });
+    fireEvent.click(save);
+    expect(await screen.findByText(/Enter a path relative to the worktree/)).toBeInTheDocument();
+    expect(updateMock).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getAllByLabelText("Dependency marker")[1]!, {
+      target: { value: "web/node_modules" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "Remove setup step" })[0]!);
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { worktree_setup: [{ marker: "web/node_modules", command: "pnpm install" }] },
+        stored,
+      ),
+    );
+  });
+
   it.each(["pointer", "keyboard"] as const)(
     "keeps the selected tab and visible panel aligned when switching to Code by %s",
     async (input) => {

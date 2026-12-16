@@ -256,6 +256,11 @@ vi.mock("@/hooks/useComposerGitStatus", () => ({
     return composerGitStatusSnapshot;
   },
 }));
+vi.mock("@/components/composer/WorktreeSetupNotice", () => ({
+  WorktreeSetupNotice: ({ projectId }: { projectId: string }) => (
+    <div data-testid="worktree-setup-project">{projectId}</div>
+  ),
+}));
 vi.mock("@/shell/FileViewerContext", async (importOriginal) => ({
   ...(await importOriginal<typeof FileViewerContextModule>()),
   useOpenGithubTab: () => openGithubTabMock,
@@ -5018,6 +5023,35 @@ describe("Composer shared visible controls", () => {
         workspace: null,
       }),
     );
+  });
+
+  it("scopes the setup prompt to the current project and a linked worktree", () => {
+    const savedGit = { ...composerGitStatusSnapshot };
+    const savedSession = { ...composerSessionSnapshot };
+    const worktree = "/opt/work/feature";
+    useChatStore.setState({ conversationId: "conv_setup" });
+    Object.assign(composerSessionSnapshot, { hostId: "host", workspace: worktree });
+    Object.assign(composerGitStatusSnapshot, { isWorktree: true, worktreePath: worktree });
+    const view = (projectId: string | null) => (
+      <TooltipProvider>
+        <Composer {...composerProps({ sessionProjectId: projectId, permissionLevel: 4 })} />
+      </TooltipProvider>
+    );
+    try {
+      const { rerender } = render(view("project-a"));
+      expect(screen.getByTestId("worktree-setup-project")).toHaveTextContent("project-a");
+      rerender(view("project-b"));
+      expect(screen.getByTestId("worktree-setup-project")).toHaveTextContent("project-b");
+      rerender(view(null));
+      expect(screen.queryByTestId("worktree-setup-project")).toBeNull();
+
+      composerGitStatusSnapshot.isWorktree = false;
+      rerender(view("project-b"));
+      expect(screen.queryByTestId("worktree-setup-project")).toBeNull();
+    } finally {
+      Object.assign(composerGitStatusSnapshot, savedGit);
+      Object.assign(composerSessionSnapshot, savedSession);
+    }
   });
 
   it("prefers the session worktree over the source workspace stored in composer labels", () => {

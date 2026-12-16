@@ -118,8 +118,10 @@ import { ApiError } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
+import { readWorktreeSetup } from "@/lib/worktreeSetup";
 import { AgentHarnessPicker } from "./NewChatDialog";
 import { ProjectCodeSection } from "./ProjectCodeSection";
+import { type WorktreeSetupDraft, WorktreeSetupFields } from "./WorktreeSetupFields";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
@@ -712,6 +714,7 @@ function ProjectSettingsForm({
   // through to the user-global default in Settings › Git). Only meaningful
   // alongside the worktree default, but kept independent so it survives toggling.
   const [baseBranch, setBaseBranch] = useState("");
+  const [worktreeSetup, setWorktreeSetup] = useState<WorktreeSetupDraft[]>([]);
   // Legacy "All hosts" defaults (`config.agent_id` / `config.model`), shown in
   // the All hosts row's detail.
   const [agentId, setAgentId] = useState<string | null>(null);
@@ -889,6 +892,7 @@ function ProjectSettingsForm({
     setSavedEntries(new Map(entries.map((entry) => [entry.host_id, entry.workspace])));
     setWorktreeOverride(c.use_worktree);
     setBaseBranch(c.base_branch ?? "");
+    setWorktreeSetup(readWorktreeSetup(c.worktree_setup).map((step, key) => ({ ...step, key })));
     setAgentId(c.agent_id ?? null);
     setModel(c.model ?? NONE);
     setOpenRow(null);
@@ -1036,6 +1040,13 @@ function ProjectSettingsForm({
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
     if (loadFailed || entriesLoadFailed || saving) return;
+    const normalizedSetup = readWorktreeSetup(worktreeSetup);
+    if (normalizedSetup.length !== worktreeSetup.length) {
+      setActiveTab("code");
+      setSaveError(interfaceText("worktreeSetupInvalid"));
+      setSaveSucceeded(false);
+      return;
+    }
     // Preserve config keys owned by other dialogs, then replace only the fields
     // this form edits.
     const idBeforeSave = projectId ?? promotedProjectIdRef.current;
@@ -1065,6 +1076,8 @@ function ProjectSettingsForm({
     const base = useWorktree ? trimOrUndef(baseBranch) : undefined;
     if (base) config.base_branch = base;
     else delete config.base_branch;
+    if (normalizedSetup.length) config.worktree_setup = normalizedSetup;
+    else delete config.worktree_setup;
     // A model default is only meaningful for an agent whose harness takes a
     // model override — drop it otherwise so a stale alias can't linger after
     // the default agent changes to one without a model choice. While the
@@ -2902,6 +2915,11 @@ function ProjectSettingsForm({
             <div className="flex flex-col gap-6">
               <ProjectCodeSection projectId={projectId} />
               {worktreeFields}
+              <WorktreeSetupFields
+                value={worktreeSetup}
+                onChange={setWorktreeSetup}
+                disabled={isLoading || loadFailed || saving}
+              />
             </div>
           </div>
         )}

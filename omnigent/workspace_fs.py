@@ -353,6 +353,21 @@ class WorkspaceReader:
         """
         return self._resolve(path)
 
+    def check_worktree_markers(self, markers: list[str]) -> _WorkspacePayload:
+        """Report missing dependency markers without reading files or Git history."""
+        missing = []
+        unconfirmed = False
+        for marker in markers:
+            try:
+                if not marker:
+                    raise ValueError("marker must name a path inside the worktree")
+                self._resolve(marker).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                missing.append(marker)
+            except (OSError, RuntimeError, ValueError, WorkspaceReaderError):
+                unconfirmed = True
+        return {"missing": missing, "unconfirmed": unconfirmed}
+
     # ── Directory listing / file content ──────────────────────────
 
     def list_or_read(

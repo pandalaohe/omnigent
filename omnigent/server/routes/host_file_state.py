@@ -9,7 +9,7 @@ Owner-scoped like the host filesystem browse routes.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -44,6 +44,45 @@ def create_host_file_state_router(
     """
     router = APIRouter()
 
+    async def read_on_host(
+        request: Request,
+        host_id: str,
+        *,
+        op: str,
+        workspace: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        user_id = require_user(request, auth_provider)
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail="host not found")
+        if user_id is not None and host.user_id != user_id:
+            raise HTTPException(status_code=403, detail="not your host")
+        if "\x00" in params.get("path", workspace):
+            raise HTTPException(status_code=400, detail="path must not contain NUL bytes")
+        conn = host_registry.get(host.host_id)
+        if conn is None:
+            raise host_absent_error(host)
+        try:
+            return await read_workspace_from_host(
+                host_registry=host_registry,
+                host_conn=conn,
+                op=op,
+                workspace=workspace,
+                session_id="",
+                params=params,
+            )
+        except HostFsUnavailableError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except HostFsError as exc:
+            if exc.status == 400 and exc.code == _UNKNOWN_OP_CODE:
+                raise HTTPException(
+                    status_code=409,
+                    detail="host_update_required: this host's omnigent cannot check files yet",
+                ) from exc
+            status = exc.status if exc.status in {400, 404} else 502
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
     @router.get("/hosts/{host_id}/file-state")
     async def get_host_file_state(
         request: Request,
@@ -61,36 +100,29 @@ def create_host_file_state_router(
         :raises HTTPException: 404 host missing, 403 not the owner, 400 bad path,
             409 host offline or too old to answer, 504 no answer in time.
         """
-        user_id = require_user(request, auth_provider)
-        host = await asyncio.to_thread(host_store.get_host, host_id)
-        if host is None:
-            raise HTTPException(status_code=404, detail="host not found")
-        if user_id is not None and host.user_id != user_id:
-            raise HTTPException(status_code=403, detail="not your host")
-        if "\x00" in path:
-            raise HTTPException(status_code=400, detail="path must not contain NUL bytes")
-        conn = host_registry.get(host.host_id)
-        if conn is None:
-            raise host_absent_error(host)
-        try:
-            payload = await read_workspace_from_host(
-                host_registry=host_registry,
-                host_conn=conn,
-                op=FILE_STATE_OP,
-                workspace="~",
-                session_id="",
-                params={"path": path, "content": content},
-            )
-        except HostFsUnavailableError as exc:
-            raise HTTPException(status_code=504, detail=str(exc)) from exc
-        except HostFsError as exc:
-            if exc.status == 400 and exc.code == _UNKNOWN_OP_CODE:
-                raise HTTPException(
-                    status_code=409,
-                    detail="host_update_required: this host's omnigent cannot check files yet",
-                ) from exc
-            status = exc.status if exc.status in {400, 404} else 502
-            raise HTTPException(status_code=status, detail=exc.message) from exc
+        payload = await read_on_host(
+            request,
+            host_id,
+            op=FILE_STATE_OP,
+            workspace="~",
+            params={"path": path, "content": content},
+        )
         return {"object": "host.file_state", **payload}
+
+    @router.get("/hosts/{host_id}/worktree-markers")
+    async def get_worktree_markers(
+        request: Request,
+        host_id: str,
+        worktree: Annotated[str, Query(min_length=1)],
+        marker: Annotated[list[str], Query(min_length=1)],
+    ) -> dict[str, Any]:
+        """Check relative dependency markers on the owning host in one read."""
+        return await read_on_host(
+            request,
+            host_id,
+            op="worktree_markers",
+            workspace=worktree,
+            params={"markers": marker},
+        )
 
     return router

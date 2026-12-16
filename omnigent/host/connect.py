@@ -4578,7 +4578,11 @@ class HostProcess:
         from pathlib import Path
 
         from omnigent.host.file_state import FILE_STATE_OP, handle_file_state_request
-        from omnigent.workspace_fs import WorkspaceReaderError, read_repository_branches
+        from omnigent.workspace_fs import (
+            WorkspaceReader,
+            WorkspaceReaderError,
+            read_repository_branches,
+        )
 
         if frame.op == FILE_STATE_OP:
             return handle_file_state_request(frame)
@@ -4593,6 +4597,14 @@ class HostProcess:
                 error=f"workspace path expansion failed: {exc}",
             )
         params = frame.params or {}
+        if frame.op == "worktree_markers" and not os.path.isabs(expanded):
+            return HostFsResultFrame(
+                request_id=frame.request_id,
+                status="error",
+                error_status=400,
+                error_code="invalid_workspace",
+                error="worktree path must be absolute",
+            )
         # An absolute file target: root the reader at its parent and read the file by name.
         if frame.op == "list_or_read" and not params.get("path") and os.path.isfile(expanded):
             params = {**params, "path": os.path.basename(expanded)}
@@ -4609,7 +4621,13 @@ class HostProcess:
         from omnigent.runner import pr_resource
 
         try:
-            if frame.op == "repository_branches":
+            if frame.op == "worktree_markers":
+                # The cached reader discovers the Git directory on each request.
+                # Marker checks only need the confined working directory.
+                payload = WorkspaceReader(Path(expanded)).check_worktree_markers(
+                    cast("list[str]", params["markers"])
+                )
+            elif frame.op == "repository_branches":
                 payload = read_repository_branches(
                     Path(expanded), cast("list[dict[str, str]]", params["repositories"])
                 )

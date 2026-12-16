@@ -12,6 +12,7 @@
 
 import { authenticatedFetch } from "./identity";
 import { apiErrorFromResponse } from "./sessionsApi";
+import type { WorktreeSetupStep } from "./worktreeSetup";
 
 /** One harness's model / effort override under a host's calling defaults. */
 export interface ProjectCallingDefaultsHarness {
@@ -73,6 +74,8 @@ export interface ProjectConfig {
    * is never stored (treated the same as unset).
    */
   base_branch?: string;
+  /** Owner-declared commands to show when a marker is absent from a linked worktree. */
+  worktree_setup?: WorktreeSetupStep[];
   /**
    * Default model for new sessions when the default agent is a native coding
    * harness with a model choice (e.g. Claude Code's version-agnostic "opus"

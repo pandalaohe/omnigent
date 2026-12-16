@@ -221,6 +221,32 @@ def rework_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
 
 
 @pytest.mark.asyncio
+async def test_worktree_setup_can_only_be_written_by_the_owner(rework_app: FastAPI) -> None:
+    headers = {ORCHESTRATION_SOURCE_HEADER: "sess_caller"}
+    config = {"worktree_setup": [{"marker": ".venv/pyvenv.cfg", "command": "uv sync"}]}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=rework_app), base_url="http://test"
+    ) as client:
+        create = {"name": "Worktree project", "config": config}
+        assert (await client.post("/v1/projects", json=create, headers=headers)).status_code == 403
+        project = await client.post("/v1/projects", json=create)
+        assert project.status_code == 200
+        url = f"/v1/projects/{project.json()['id']}"
+        for changed in ({}, {"worktree_setup": [{"marker": "deps", "command": "make deps"}]}):
+            denied = await client.patch(url, json={"config": changed}, headers=headers)
+            assert denied.status_code == 403
+        ordinary_update = {**config, "icon": "rocket"}
+        kept = await client.patch(url, json={"config": ordinary_update}, headers=headers)
+        assert kept.status_code == 200
+        assert kept.json()["config"] == ordinary_update
+        removed = await client.patch(url, json={"config": {}})
+        assert removed.status_code == 200
+        assert removed.json()["config"] == {}
+        added = await client.patch(url, json={"config": config}, headers=headers)
+        assert added.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_patch_project_validation_d5_d1_and_agent_tool_guard(rework_app: FastAPI) -> None:
     """Scenarios 10, 11, 14, 31: PATCH validates blocked_agents, D5, orchestration, agent guard."""
     async with httpx.AsyncClient(
