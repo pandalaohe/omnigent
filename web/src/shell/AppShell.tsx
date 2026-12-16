@@ -1336,6 +1336,10 @@ function AppShellImpl() {
     desktop: DesktopViewBeforeFile | null;
     mobile: MobileWorkspaceView | null;
   }>({ conversationId: undefined, desktop: null, mobile: null });
+  const mobileFileStackRef = useRef<{
+    conversationId: string | undefined;
+    paths: string[];
+  }>({ conversationId: undefined, paths: [] });
   const getMobileWorkspaceView = useCallback((): MobileWorkspaceView | null => {
     const current = railSelectionRef.current;
     return current.filesPanelOpen
@@ -1379,6 +1383,7 @@ function AppShellImpl() {
   useEffect(() => {
     if (selectedFilePath === null) {
       viewBeforeFileRef.current = { conversationId, desktop: null, mobile: null };
+      mobileFileStackRef.current = { conversationId, paths: [] };
     }
   }, [conversationId, selectedFilePath]);
   const railBeforeShellCreateRef = useRef<typeof railSelection | null>(null);
@@ -2074,6 +2079,10 @@ function AppShellImpl() {
       desktop: restoredWorkspace?.desktopBeforeFile ?? null,
       mobile: null,
     };
+    mobileFileStackRef.current = {
+      conversationId,
+      paths: selectedFilePathRef.current ? [selectedFilePathRef.current] : [],
+    };
     cancelRightPanelVisibilityMotion();
     if (restoredWorkspace?.exitedMaximized) restoreSidebarAfterMaximize();
   }, [restoredWorkspace]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2148,7 +2157,16 @@ function AppShellImpl() {
     guardedFileLinkRef.current = null;
     const applyIncomingLink = () => {
       if (conversationId && urlFilePath) {
+        const wasViewingFile = selectedFilePathRef.current !== null;
         captureViewBeforeFile();
+        const priorMobileStack =
+          mobileFileStackRef.current.conversationId === conversationId
+            ? mobileFileStackRef.current.paths
+            : [];
+        mobileFileStackRef.current = {
+          conversationId,
+          paths: pushMobileFileStack(priorMobileStack, urlFilePath, !wasViewingFile),
+        };
         const nextFiles = openFilesRef.current.includes(urlFilePath)
           ? openFilesRef.current
           : [...openFilesRef.current, urlFilePath];
@@ -2357,7 +2375,16 @@ function AppShellImpl() {
         return;
       }
       const position = citedFilePosition(options);
+      const wasViewingFile = selectedFilePathRef.current !== null;
       captureViewBeforeFile();
+      const priorMobileStack =
+        mobileFileStackRef.current.conversationId === conversationId
+          ? mobileFileStackRef.current.paths
+          : [];
+      mobileFileStackRef.current = {
+        conversationId,
+        paths: pushMobileFileStack(priorMobileStack, path, !wasViewingFile),
+      };
       const nextFiles = openFilesRef.current.includes(path)
         ? openFilesRef.current
         : [...openFilesRef.current, path];
@@ -2941,40 +2968,45 @@ function AppShellImpl() {
     else setSideChatsPanelOpen(true);
   }, []);
 
-  // Mobile back button: close the open file. When other files are open, switch
-  // to the neighbour file; when closing the last file, return to the prior
-  // mobile drawer or fall back to the Files tree.
+  // Mobile back button: close the open file. When other files were opened in
+  // this mobile viewing chain, step back to the previous one; when closing the
+  // last file, return to the prior mobile drawer or straight to chat when no
+  // drawer was open.
   function closeFileViewer() {
     const activePath = selectedFilePathRef.current;
     const saved = viewBeforeFileRef.current;
     const mobileBefore = saved.conversationId === conversationId ? saved.mobile : null;
     if (activePath !== null) {
-      const transition = closeFileTabTransition(openFilesRef.current, activePath, activePath);
-      if (transition.changed) {
-        openFilesRef.current = transition.openFiles;
-        selectedFilePathRef.current = transition.selectedFilePath;
-        setOpenFiles(transition.openFiles);
-        setSelectedFilePath(transition.selectedFilePath);
-        if (transition.switchedNeighbor !== null) {
-          selectNeighborFileUrl(transition.switchedNeighbor);
-          return;
-        }
-      } else {
-        selectedFilePathRef.current = null;
-        setSelectedFilePath(null);
+      const stack =
+        mobileFileStackRef.current.conversationId === conversationId
+          ? mobileFileStackRef.current.paths
+          : [];
+      const transition = closeMobileFileTransition(openFilesRef.current, stack, activePath);
+      openFilesRef.current = transition.openFiles;
+      mobileFileStackRef.current = { conversationId, paths: transition.mobileStack };
+      selectedFilePathRef.current = transition.selectedFilePath;
+      setOpenFiles(transition.openFiles);
+      setSelectedFilePath(transition.selectedFilePath);
+      if (transition.switchedNeighbor !== null) {
+        selectNeighborFileUrl(transition.switchedNeighbor);
+        return;
       }
     }
+    viewBeforeFileRef.current = { conversationId, desktop: null, mobile: null };
+    mobileFileStackRef.current = { conversationId, paths: [] };
     setFileViewerCommentsOpen(false);
     clearFileViewerUrl();
     if (rightPanelMaximized) {
       setRightPanelMaximized(false);
       restoreSidebarAfterMaximize();
     }
-    showMobileWorkspaceView(
+    const mobileTarget =
       contentSearchFileRef.current === `${conversationId}\n${activePath}`
         ? "content-search"
-        : (mobileBefore ?? "files"),
-    );
+        : mobileBefore;
+    if (mobileTarget !== null) {
+      showMobileWorkspaceView(mobileTarget);
+    }
     contentSearchFileRef.current = null;
   }
 
@@ -5127,5 +5159,35 @@ function closeFileTabTransition(
     selectedFilePath: neighbor,
     closedLastActive: false,
     switchedNeighbor: neighbor,
+  };
+}
+
+/** Track files opened during the active mobile viewing chain without leaking hidden desktop tabs. */
+function pushMobileFileStack(stack: readonly string[], path: string, reset: boolean): string[] {
+  if (reset) return [path];
+  return [...stack.filter((entry) => entry !== path), path];
+}
+
+/** Pure next-state calculation for closing the active file on mobile. */
+function closeMobileFileTransition(
+  openFiles: readonly string[],
+  mobileStack: readonly string[],
+  activeFile: string,
+): {
+  openFiles: string[];
+  mobileStack: string[];
+  selectedFilePath: string | null;
+  switchedNeighbor: string | null;
+} {
+  const nextOpenFiles = openFiles.filter((path) => path !== activeFile);
+  const remainingStack = mobileStack.filter(
+    (path) => path !== activeFile && nextOpenFiles.includes(path),
+  );
+  const switchedNeighbor = remainingStack.at(-1) ?? null;
+  return {
+    openFiles: nextOpenFiles,
+    mobileStack: remainingStack,
+    selectedFilePath: switchedNeighbor,
+    switchedNeighbor,
   };
 }
