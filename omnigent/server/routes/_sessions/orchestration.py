@@ -17385,6 +17385,25 @@ async def _relay_runner_stream_once(
                                     _raw_cls: Any = raw_cls,
                                     _app_state: Any = relay_app_state,
                                 ) -> tuple[Any, Any, str | None]:
+                                    from pydantic import ValidationError as _ValidationError
+
+                                    probe_fields = {
+                                        k: v
+                                        for k, v in _event_params.items()
+                                        if k in ElicitationRequestParams.model_fields
+                                        and not (k == "mode" and v not in ("form", "url"))
+                                    }
+                                    try:
+                                        probe = ElicitationRequestParams.model_validate(
+                                            probe_fields
+                                        )
+                                    except _ValidationError:
+                                        _logger.debug(
+                                            "Skipping card policy stamp on "
+                                            "non-standard relayed elicitation frame",
+                                            exc_info=True,
+                                        )
+                                        return None, None, None
                                     policy, session_mode, owner_id = (
                                         resolve_session_approval_policy(
                                             session_id,
@@ -17405,13 +17424,6 @@ async def _relay_runner_stream_once(
                                     )
                                     cls_dec = resolve_class_decision(
                                         policy, _raw_cls, session_mode=session_mode
-                                    )
-                                    probe = ElicitationRequestParams.model_validate(
-                                        {
-                                            k: v
-                                            for k, v in _event_params.items()
-                                            if k in ElicitationRequestParams.model_fields
-                                        }
                                     )
                                     raw_tool_input = _event_params.get("tool_input")
                                     t_input = (

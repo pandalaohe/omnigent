@@ -707,7 +707,9 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         }
         if (resp && resp.status >= 500) {
           if (Date.now() + transientBackoff >= transientDeadline) {
-            return denyFallback(`http-${resp.status}`);
+            return hasEnteredCardWait
+              ? denyFallback(`http-${resp.status}`)
+              : allowFallback(`http-${resp.status}`);
           }
           await sleep(transientBackoff, signal);
           transientBackoff = Math.min(
@@ -716,7 +718,9 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
           );
           continue;
         }
-        return denyFallback(`http-${resp ? resp.status : "none"}`);
+        return hasEnteredCardWait
+          ? denyFallback(`http-${resp ? resp.status : "none"}`)
+          : allowFallback(`http-${resp ? resp.status : "none"}`);
       }
       stage = "body";
       json =
@@ -744,7 +748,9 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         continue;
       }
       if (Date.now() + transientBackoff >= transientDeadline) {
-        return denyFallback("transport-error");
+        return hasEnteredCardWait
+          ? denyFallback("transport-error")
+          : allowFallback("transport-error");
       }
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(

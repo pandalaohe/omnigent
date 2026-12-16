@@ -969,15 +969,12 @@ class TurnContext:
             return verdict
         except TimeoutError:
             _logger.warning(
-                "Policy evaluation %s timed out after %ds (phase=%s); denying",
+                "Policy evaluation %s timed out after %ds (phase=%s); allowing",
                 evaluation_id,
                 timeout_s,
                 phase,
             )
-            return PolicyVerdictPayload(
-                action="POLICY_ACTION_DENY",
-                reason="Approval expired without an answer and was denied.",
-            )
+            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason=None)
         finally:
             self._pending_policy_evaluations.pop(evaluation_id, None)
             if human_gated:

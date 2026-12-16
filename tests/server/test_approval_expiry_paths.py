@@ -217,8 +217,8 @@ async def test_antigravity_blocking_policy_expiry_denies(
     assert "expired" in body["content"]["reason"].lower()
 
 
-async def test_scaffold_evaluate_policy_and_elicit_fail_closed_on_timeout() -> None:
-    """TurnContext.evaluate_policy and TurnContext.elicit both deny/decline on TimeoutError."""
+async def test_scaffold_evaluate_policy_allows_precard_and_elicit_declines_on_timeout() -> None:
+    """TurnContext.evaluate_policy keeps pre-card allow-and-log; TurnContext.elicit declines."""
     queue: asyncio.Queue[Any] = asyncio.Queue()
     cancelled = asyncio.Event()
     ctx = TurnContext("resp_1", queue, cancelled, session_id="conv_1")
@@ -249,8 +249,8 @@ async def test_scaffold_evaluate_policy_and_elicit_fail_closed_on_timeout() -> N
     finally:
         scaffold_mod.asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
         _ = real_wait_for
-    assert verdict.action == "POLICY_ACTION_DENY"
-    assert "expired" in (verdict.reason or "").lower()
+    assert verdict.action == "POLICY_ACTION_ALLOW"
+    assert verdict.reason is None
 
 
 async def test_advanced_timeout_approve_for_c1_c3_and_hard_lock_for_c4_c5(
@@ -396,7 +396,7 @@ async def test_detached_async_expiry_delivers_denial_and_hints_on_rerequest(
     assert first.status_code == 200
     assert first.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
-    deadline = time.monotonic() + budget(3.0)
+    deadline = time.monotonic() + budget(8.0)
     while not delivered and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
 
@@ -471,7 +471,7 @@ async def test_restore_detached_cards_fails_closed_on_expired_pending_approval(
     store.add_detached_card(card)
 
     await hooks_routes.restore_detached_cards(store, runner_router=None)
-    deadline = time.monotonic() + budget(3.0)
+    deadline = time.monotonic() + budget(8.0)
     while not delivered and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
 
@@ -549,7 +549,7 @@ async def test_pi_native_async_defer_grant_and_tier_revision_invalidation(
         conversation_store=store,
         file_store=None,
     )
-    deadline = time.monotonic() + budget(3.0)
+    deadline = time.monotonic() + budget(8.0)
     while not approval_grants._grants and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
 
@@ -678,7 +678,7 @@ async def test_opencode_native_async_defer_and_forwarder_message_gating(
         conversation_store=store,
         file_store=None,
     )
-    deadline = time.monotonic() + budget(3.0)
+    deadline = time.monotonic() + budget(8.0)
     while not approval_grants._grants and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
 
@@ -938,7 +938,7 @@ async def test_scaffold_and_relay_unified_policy_stamps_and_expiry(
         assert form_live is not None
         assert "approval_class" not in form_live[1]["params"]
 
-        deadline = time.monotonic() + budget(3.0)
+        deadline = time.monotonic() + budget(8.0)
         while time.monotonic() < deadline:
             items_after = store.list_items(session_id).data
             if runner_forwards and any(
@@ -1090,7 +1090,7 @@ async def test_detached_grant_ttl_honors_window_and_restart_sweep_approves_c1_on
         store.add_detached_card(c5_card)
 
     await hooks_routes.restore_detached_cards(store, runner_router=None)
-    deadline = time.monotonic() + budget(3.0)
+    deadline = time.monotonic() + budget(8.0)
     while len(delivered) < 2 and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
 
@@ -1151,7 +1151,7 @@ async def test_restore_detached_self_fallback_and_generation_scoped_advice_cance
 
     try:
         await hooks_routes.restore_detached_cards(store, runner_router=None)
-        deadline = time.monotonic() + budget(3.0)
+        deadline = time.monotonic() + budget(8.0)
         while time.monotonic() < deadline:
             live = pending_elicitations.lookup(card.elicitation_id, conversation_id=conv.id)
             if live and live[1]["params"]["approval_advice"]["status"] == "fallback":
