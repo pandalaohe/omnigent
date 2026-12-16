@@ -37,6 +37,8 @@ vi.mock("@/lib/nativeBridge", () => ({
   isElectronShell: () => isElectronShell(),
   supportsBrowser: () => supportsBrowser(),
   supportsDesktopCommands: () => supportsDesktopCommands(),
+  supportsEditableMenuShortcuts: () => false,
+  isAndroidShell: () => false,
   shellRoutesDesktopCommands: () => false,
   // DialogContent (rendered here) reads isIOSShell to size modals for the iOS
   // keyboard; this suite exercises the browser path, so it's always false.
@@ -387,7 +389,7 @@ describe("KeyboardShortcutsDialog", () => {
     expect(keysFor("Toggle Chat / Terminal view")).toEqual(["Ctrl", "Alt", "\\"]);
     expect(screen.getByText("Toggle conversations sidebar")).toBeTruthy();
     expect(screen.getByText("Focus or close workspace sidebar")).toBeTruthy();
-    expect(keysFor("Toggle annotation mode")).toEqual(["Ctrl", "⇧", "."]);
+    expect(keysFor("Toggle annotation mode")).toEqual(["Alt", "⇧", "V"]);
     expect(screen.queryByText("Open a new browser tab")).toBeNull();
     expect(screen.getByText("Open a new shell")).toBeTruthy();
     expect(keysFor("Toggle conversations sidebar")).toEqual(["Ctrl", "Alt", "["]);

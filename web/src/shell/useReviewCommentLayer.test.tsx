@@ -1,4 +1,4 @@
-import { act, render, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import type * as CommentsModule from "@/hooks/useComments";
@@ -97,6 +97,24 @@ beforeEach(() => {
 afterEach(() => useChatStore.setState({ sessionHarness: null }));
 
 describe("useReviewCommentLayer", () => {
+  it("uses the reported diff range after scrolling only while it remains live", () => {
+    const { send, onSetActiveSelection } = setup();
+    const { container: surface } = render(<div />);
+    const isCurrent = vi.fn(() => false);
+    send({ ...selection, owner: { surface, isCurrent } });
+    send({ kind: "scroll" });
+    const chord = { key: "Ç", code: "KeyC", altKey: true, shiftKey: true };
+    expect(fireEvent.keyDown(surface, chord)).toBe(true);
+    expect(onSetActiveSelection).not.toHaveBeenCalled();
+    isCurrent.mockReturnValue(true);
+    expect(fireEvent.keyDown(surface, chord)).toBe(false);
+    fireEvent.keyUp(surface, { code: "KeyC" });
+    expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith("a.ts", {
+      start_index: 6,
+      end_index: 7,
+      anchor_content: "a",
+    });
+  });
   it("highlights comments in every file", () => {
     const { result } = setup();
     expect(result.current.highlights).toEqual([

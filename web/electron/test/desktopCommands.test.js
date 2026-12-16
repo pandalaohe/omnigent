@@ -3,11 +3,80 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 
 const {
+  applyMenuShortcuts,
   menuStateChanged,
   registerDesktopCommandStateReset,
   registerPickListMenuYield,
   sanitizeDesktopCommandState,
 } = require("../src/desktopCommands");
+
+describe("window menu shortcuts", () => {
+  it("rebinds and disables only supported menu items, leaving older pages untouched", () => {
+    const template = () => [
+      {
+        submenu: [
+          { id: "close", accelerator: "CmdOrCtrl+W" },
+          { id: "new_window", accelerator: "CmdOrCtrl+Shift+N" },
+          { id: "change_server" },
+          { role: "copy" },
+        ],
+      },
+    ];
+    const old = template();
+    applyMenuShortcuts(old, sanitizeDesktopCommandState({ commands: ["close"] }));
+    assert.deepEqual(old, template());
+    const shortcut = { code: "KeyJ", ctrl: true, alt: true, meta: false, shift: false };
+    const state = sanitizeDesktopCommandState({
+      menuShortcuts: { close: shortcut, new_window: null, change_server: shortcut },
+    });
+    const menu = template();
+    applyMenuShortcuts(menu, state);
+    assert.deepEqual(menu[0].submenu, [
+      { id: "close", accelerator: "Ctrl+Alt+J" },
+      { id: "new_window" },
+      { id: "change_server" },
+      { role: "copy" },
+    ]);
+    assert.ok(menuStateChanged(state, sanitizeDesktopCommandState({})));
+    assert.ok(
+      !menuStateChanged(
+        state,
+        sanitizeDesktopCommandState({
+          menuShortcuts: { new_window: null, close: shortcut },
+        }),
+      ),
+    );
+  });
+
+  it("updates the quit warning hint without changing the confirmation behavior", () => {
+    const click = () => {};
+    const items = [
+      { id: "confirm_before_quit", label: "Warn Before Quitting (Ctrl+Q)", checked: true },
+      { id: "quit", accelerator: "CmdOrCtrl+Q", click },
+    ];
+    const quit = { code: "ArrowUp", ctrl: true, alt: false, meta: false, shift: true };
+    applyMenuShortcuts(items, sanitizeDesktopCommandState({ menuShortcuts: { quit } }));
+    assert.equal(items[1].accelerator, "Ctrl+Shift+Up");
+    assert.equal(
+      items[0].label,
+      process.platform === "darwin"
+        ? "Warn Before Quitting (⌃⇧Up)"
+        : "Warn Before Quitting (Ctrl+Shift+Up)",
+    );
+    applyMenuShortcuts(items, sanitizeDesktopCommandState({ menuShortcuts: { quit: null } }));
+    assert.equal(items[0].label, "Warn Before Quitting");
+    assert.equal(items[0].checked, true);
+    assert.equal(items[1].accelerator, undefined);
+    assert.equal(items[1].click, click);
+  });
+
+  it("keeps native defaults for invalid renderer input", () => {
+    const state = sanitizeDesktopCommandState({
+      menuShortcuts: { close: { code: "KeyJ+Q" }, quit: "Alt+F4", find: { code: "KeyA", ctrl: 1 } },
+    });
+    assert.deepEqual(state.menuShortcuts, {});
+  });
+});
 
 describe("sanitizeDesktopCommandState", () => {
   it("keeps known commands and strict booleans", () => {

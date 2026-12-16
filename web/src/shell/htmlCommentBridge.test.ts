@@ -980,6 +980,30 @@ describe("parseBridgeMessage", () => {
     expect(parse("true")).toMatchObject({ reflow: false });
   });
 
+  it("requires a physical shortcut key and current-style revision on a shortcut selection", () => {
+    const parse = (shortcut: unknown, reflow = false) =>
+      parseBridgeMessage(
+        {
+          ...base,
+          type: BRIDGE_MSG.selection,
+          text: "entry",
+          occ: 0,
+          prefix: "",
+          suffix: "",
+          rect: { left: 0, top: 0, right: 10, bottom: 10 },
+          shortcut,
+          reflow,
+        },
+        NONCE,
+      );
+    expect(parse({ code: "KeyC", revision: 3 })).toMatchObject({
+      shortcut: { code: "KeyC", revision: 3 },
+    });
+    expect(parse({ code: "Ç", revision: 3 })).toBeNull();
+    expect(parse({ code: "KeyC", revision: -1 })).toBeNull();
+    expect(parse({ code: "KeyC", revision: 3 }, true)).toBeNull();
+  });
+
   it("rejects a selection message missing disambiguating context", () => {
     const msg = parseBridgeMessage(
       {

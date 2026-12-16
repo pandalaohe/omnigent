@@ -3,6 +3,11 @@
 
 import { useEffect } from "react";
 
+import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
+import {
+  isShortcutRecordingActive,
+  SHORTCUT_RECORDING_CHANGED_EVENT,
+} from "@/lib/keyboardShortcutPreferences";
 import { isMacPlatform } from "@/lib/hotkeys";
 import {
   type BrowserForwardedChord,
@@ -47,7 +52,7 @@ export function physicalChord(chord: Chord, mac: boolean): BrowserForwardedChord
   if (chord.code === undefined && chord.key === undefined) return null;
   return {
     ...(chord.code !== undefined ? { code: chord.code } : { key: chord.key }),
-    metaKey: mac && !!chord.mod,
+    metaKey: !!chord.meta || (mac && !!chord.mod),
     ctrlKey: !!chord.ctrl || (!mac && !!chord.mod),
     altKey: !!chord.alt,
     shiftKey: !!chord.shift,
@@ -110,14 +115,20 @@ export function useBrowserForwardedChords(
   mac: boolean = isMacPlatform(),
 ): void {
   const key = ids.join("\n");
+  const version = useKeyboardShortcutsVersion();
   useEffect(() => {
     if (!key || !browserForwardsChords()) return;
-    const chords = forwardedChordsFor(key.split("\n") as ShortcutId[], mac);
+    const sync = () =>
+      void setBrowserForwardedChords(
+        isShortcutRecordingActive() ? [] : forwardedChordsFor(key.split("\n") as ShortcutId[], mac),
+      );
     const unsubscribe = onBrowserForwardedInput(replayForwardedKeydown);
-    void setBrowserForwardedChords(chords);
+    sync();
+    window.addEventListener(SHORTCUT_RECORDING_CHANGED_EVENT, sync);
     return () => {
       unsubscribe();
+      window.removeEventListener(SHORTCUT_RECORDING_CHANGED_EVENT, sync);
       void setBrowserForwardedChords([]);
     };
-  }, [key, mac]);
+  }, [key, mac, version]);
 }

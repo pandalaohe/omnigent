@@ -20,6 +20,7 @@
 //   * This module never throws: a broken/old shell must not take down
 //     notifications in the browser path.
 
+import type { ResolvedShortcutChord } from "./keyboardShortcutPreferences";
 import type { CodeHostDesktopApi, CodeHostDesktopFeatures } from "./nativeBridgeCodeHost";
 
 /**
@@ -445,6 +446,8 @@ interface ElectronDesktopApi extends NativeShellApi, BrowserSettingsBridge, Code
   ) => () => void;
   /** Report which menu commands this page can run now (fire-and-forget). */
   setDesktopCommandState?: (state: DesktopCommandState) => void;
+  /** The shell accepts menu shortcuts as part of the focused page's command state. */
+  editableMenuShortcuts?: boolean;
   /** The menu commands this shell routes to the page; absent on shells from before the list. */
   desktopCommands?: readonly string[];
   /** Report the conversation this page has loaded, or null for none (fire-and-forget). */
@@ -602,6 +605,7 @@ export interface DesktopCommandEvent {
 
 /** What the page tells the shell so it can enable and label its menu items. */
 export interface DesktopCommandState {
+  menuShortcuts?: Record<string, ResolvedShortcutChord | null>;
   commands: DesktopCommand[];
   sessionPinned: boolean;
   sessionArchived: boolean;
@@ -1187,6 +1191,10 @@ export function supportsDesktopCommands(): boolean {
     typeof electron?.onDesktopCommand === "function" &&
     typeof electron.setDesktopCommandState === "function"
   );
+}
+
+export function supportsEditableMenuShortcuts(): boolean {
+  return supportsDesktopCommands() && electronApi()?.editableMenuShortcuts === true;
 }
 
 /**

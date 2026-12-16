@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 
 import {
   eventMatchesShortcutAction,
+  ownsShortcutKey,
   type ShortcutActionId,
 } from "@/lib/keyboardShortcutPreferences";
 
@@ -38,6 +39,7 @@ export function useWorkspaceTabHotkeys(
     if (!enabled) return;
     let held: string | null = null;
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (!ownsShortcutKey(event)) return;
       if (event.repeat) {
         if (held === event.code) {
           event.preventDefault();

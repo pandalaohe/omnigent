@@ -13,7 +13,10 @@
 import { useFileViewer, type FilePosition } from "./FileViewerContext";
 import { isFilePositionPending } from "./filePositionState";
 import { createPortal } from "react-dom";
-import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { ADD_COMMENT_BUTTON_CLASS_NAME, commentControlPosition } from "./addCommentButtonStyles";
+import { AddCommentShortcutKeys } from "./CommentSelectionActions";
+import { liveCommentSelection, useAddCommentShortcut } from "./useAddCommentShortcut";
+import { useShortcutHint } from "@/components/KeyboardShortcut";
 import {
   createContext,
   isValidElement,
@@ -867,6 +870,7 @@ export function CodeViewer({
   contentFitBaselineOffsetPx = 0,
 }: CodeViewerProps) {
   const canEdit = useCanEdit(conversationId);
+  const addCommentShortcut = useShortcutHint("addComment");
   const activeCommentId = activeSelection?.comment_id;
   const previewComments = useMemo(
     () => [...comments, ...addressedComments.filter((c) => c.id === activeCommentId)],
@@ -1158,6 +1162,25 @@ export function CodeViewer({
   // widget's ✕) so the toolbar toggle stays in sync with the visible widget.
   const handleSearchHandled = useCallback(() => setSearchOpen(false), [setSearchOpen]);
 
+  const addComment = (selection: ActiveSelection) => {
+    if (!canEdit) return false;
+    onSetActiveSelection(selection);
+    setSelectionAnchor(null);
+    window.getSelection()?.removeAllRanges();
+    return true;
+  };
+  useAddCommentShortcut({
+    enabled: canEdit && panelOpen,
+    surface: () => codeContainerRef.current,
+    onAddComment: () => {
+      const container = codeContainerRef.current;
+      const selection = liveCommentSelection(container);
+      if (!selection || !container) return false;
+      const offsets = getSelectionOffsets(selection.range, container, rawLines);
+      return !!offsets && addComment({ ...offsets, anchor_content: selection.text });
+    },
+  });
+
   // Show "Add Comment" button after the user finishes a text selection
   // within the code container. A plain click (collapsed selection) clears
   // the active comment highlight unless the user clicked a comment gutter icon.
@@ -1195,9 +1218,8 @@ export function CodeViewer({
 
       // Non-collapsed selection — show the "Add Comment" button.
       if (!canEditRef.current) return;
-      if (!container.contains(range.commonAncestorContainer)) return;
-      const anchor_content = sel.toString();
-      if (!anchor_content.trim()) return;
+      const selection = liveCommentSelection(container, sel);
+      if (!selection) return;
       const offsets = getSelectionOffsets(range, container, rawLines);
       if (!offsets) return;
       // Use the first client rect so multi-line selections anchor to the
@@ -1209,7 +1231,7 @@ export function CodeViewer({
         x: Math.max(firstRect.left, containerLeft + GUTTER_WIDTH),
         y: firstRect.top - 6,
         ...offsets,
-        anchor_content,
+        anchor_content: selection.text,
       });
     };
     container.addEventListener("mouseup", handleMouseUp);
@@ -1963,38 +1985,25 @@ export function CodeViewer({
       {/* Floating selection actions — rendered into document.body so that
           CSS transforms on ancestor elements don't break fixed positioning. */}
       {selectionAnchor &&
+        canEdit &&
         createPortal(
           <div
             className="fixed z-50 flex items-center gap-1"
-            style={{
-              // Clamp so the (one- or two-) button group can't clip off the
-              // right edge near the viewport boundary. Width is an estimate of
-              // the rendered buttons ("Add comment" ≈ 130px, + "Attach to
-              // agent" ≈ 150px).
-              left: Math.min(
-                selectionAnchor.x,
-                Math.max(8, window.innerWidth - (canAttachToAgent ? 288 : 138)),
-              ),
-              top: selectionAnchor.y,
-              transform: "translateY(-100%)",
-            }}
+            style={commentControlPosition(selectionAnchor.x, selectionAnchor.y)}
           >
             <button
               data-add-comment-btn
               type="button"
+              aria-keyshortcuts={addCommentShortcut.aria}
               className={ADD_COMMENT_BUTTON_CLASS_NAME}
               onClick={() => {
-                onSetActiveSelection({
-                  start_index: selectionAnchor.start_index,
-                  end_index: selectionAnchor.end_index,
-                  anchor_content: selectionAnchor.anchor_content,
-                });
-                setSelectionAnchor(null);
-                window.getSelection()?.removeAllRanges();
+                const { start_index, end_index, anchor_content } = selectionAnchor;
+                addComment({ start_index, end_index, anchor_content });
               }}
             >
               <MessageSquarePlusIcon className="size-3.5" />
               Add comment
+              <AddCommentShortcutKeys keys={addCommentShortcut.keys} />
             </button>
             {canAttachToAgent && (
               <button

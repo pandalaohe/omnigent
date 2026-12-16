@@ -153,6 +153,21 @@ describe("isComposerAltNewlineKey", () => {
 });
 
 describe("isComposerSteerAllKey", () => {
+  it("uses the recorded key, leaving AltGr to the keyboard layout", () => {
+    const recorded = { key: "j", code: "KeyJ", ctrlKey: true, altKey: true };
+    writeShortcutPreference("composer.sendWithQueue", {
+      common: [{ code: "KeyJ", modifiers: ["control", "alt"] }],
+    });
+    expect(isComposerSteerAllKey(recorded, false, false)).toBe(true);
+    expect(isComposerSteerAllKey({ key: "Enter", ctrlKey: true }, false, false)).toBe(false);
+    expect(isComposerSteerAllKey({ ...recorded, getModifierState: () => true }, false, false)).toBe(
+      false,
+    );
+    writeShortcutPreference("composer.sendWithQueue", { enabled: false });
+    expect(isComposerSteerAllKey(recorded, false, false)).toBe(false);
+    expect(isComposerSteerAllKey({ key: "Enter", ctrlKey: true }, false, false)).toBe(false);
+  });
+
   it("is Command/Ctrl+Enter in default mode", () => {
     expect(isComposerSteerAllKey({ key: "Enter" }, false, false)).toBe(false);
     expect(isComposerSteerAllKey({ key: "Enter", metaKey: true }, false, false)).toBe(true);

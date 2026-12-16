@@ -62,6 +62,7 @@ import {
 import {
   eventMatchesShortcutAction,
   isShortcutActionEnabled,
+  ownsShortcutKey,
   resolveShortcutBindings,
   shortcutAriaKeys,
   type ShortcutActionId,
@@ -2087,15 +2088,25 @@ function WorkspacePanelImpl({
       !event.currentTarget.contains(event.target as Node) ||
       pending ||
       event.repeat ||
-      event.shiftKey ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.altKey ||
-      !/^[1-9]$/.test(event.key)
+      !ownsShortcutKey(event.nativeEvent)
     ) {
       return;
     }
-    const tab = visiblePermanentTabs[Number(event.key) - 1];
+    // A saved platform default is the same logical digit range as an implicit default.
+    const [binding] = resolveShortcutBindings("workspace.tab");
+    const recorded = binding?.code !== "Digit*" || binding.modifiers.length !== 0;
+    if (recorded) {
+      if (!eventMatchesShortcutAction(event.nativeEvent, "workspace.tab")) return;
+    } else if (
+      !isShortcutActionEnabled("workspace.tab") ||
+      event.shiftKey ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey
+    )
+      return;
+    const digit = recorded ? (event.code.match(/^Digit([1-9])$/)?.[1] ?? event.key) : event.key;
+    const tab = /^[1-9]$/.test(digit) ? visiblePermanentTabs[Number(digit) - 1] : undefined;
     if (!tab) return;
     event.preventDefault();
     event.stopPropagation();

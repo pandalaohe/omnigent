@@ -12,7 +12,7 @@ import {
   searchKeymap,
   searchPanelOpen,
 } from "@codemirror/search";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, Prec } from "@codemirror/state";
 import {
   drawSelection,
   EditorView,
@@ -30,7 +30,8 @@ import { createPortal } from "react-dom";
 import { FindBar } from "@/components/FindBar";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { GO_TO_LINE_LABEL, GoToLineBar } from "@/components/GoToLineBar";
-import { codeMirrorKeys, shortcutKeys } from "@/lib/shortcuts/registry";
+import { matchesShortcut, shortcutKeys } from "@/lib/shortcuts/registry";
+import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
 import { readCodeFont, subscribeCodeFont } from "@/lib/codeFontPreferences";
 import {
   type PaletteCommand,
@@ -200,6 +201,7 @@ export function CodeMirrorFileViewer({
   banner,
 }: CodeMirrorFileViewerProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  useKeyboardShortcutsVersion();
   const viewRef = useRef<EditorView | null>(null);
   const [editorView, setEditorView] = useState<EditorView | null>(null);
   const [lineWrapping] = useState(() => new Compartment());
@@ -394,23 +396,21 @@ export function CodeMirrorFileViewer({
           EditorView.clickAddsSelectionRange.of((event) => event.altKey),
           columnSelection,
           matchingBrackets,
+          // Match the current registry before CodeMirror's built-in search keymap.
+          Prec.highest(
+            EditorView.domEventHandlers({
+              keydown: (event, target) => {
+                if (event.defaultPrevented || target.composing) return false;
+                if (matchesShortcut(event, "file.goToLine")) return openGoToLineRef.current(target);
+                if (matchesShortcut(event, "file.findAndReplace"))
+                  return openFindAndReplaceRef.current(target);
+                if (matchesShortcut(event, "file.findInSelection"))
+                  return findInSelectionRef.current(target);
+                return false;
+              },
+            }),
+          ),
           keymap.of([
-            // Control+G is Go to line everywhere; on Windows and Linux it wins over find next.
-            ...codeMirrorKeys("file.goToLine").map((key) => ({
-              key,
-              run: (target: EditorView) => openGoToLineRef.current(target),
-              preventDefault: true,
-            })),
-            ...codeMirrorKeys("file.findAndReplace").map((key) => ({
-              key,
-              run: (target: EditorView) => openFindAndReplaceRef.current(target),
-              preventDefault: true,
-            })),
-            ...codeMirrorKeys("file.findInSelection").map((key) => ({
-              key,
-              run: (target: EditorView) => findInSelectionRef.current(target),
-              preventDefault: true,
-            })),
             { key: "Mod-g", run: step(1), shift: step(-1), preventDefault: true },
             { key: "F3", run: step(1), shift: step(-1), preventDefault: true },
             ...VIEWER_SEARCH_KEYMAP,

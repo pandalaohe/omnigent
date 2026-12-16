@@ -13,7 +13,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { useShortcutHint } from "@/components/KeyboardShortcut";
+import { ADD_COMMENT_BUTTON_CLASS_NAME, commentControlPosition } from "./addCommentButtonStyles";
+import { AddCommentShortcutKeys } from "./CommentSelectionActions";
+import { useAddCommentShortcut } from "./useAddCommentShortcut";
 import { MessageSquarePlusIcon } from "lucide-react";
 import type { Editor } from "@tiptap/react";
 import type { ReactElement, RefObject } from "react";
@@ -77,6 +80,7 @@ export function MarkdownCommentPlugin({
     contentRef.current = content;
   }, [content]);
   const [buttonPos, setButtonPos] = useState<{ top: number; left: number } | null>(null);
+  const shortcut = useShortcutHint("addComment");
 
   useEffect(() => {
     if (!editor || !onOrphansChange) return;
@@ -242,10 +246,11 @@ export function MarkdownCommentPlugin({
 
   // --- Button click: create pending decoration and call parent ---
   const handleAddComment = useCallback(() => {
-    if (!editor) return;
+    if (!editor || !canEdit || isDirty) return false;
     const { state } = editor;
     const { selection } = state;
-    if (selection.empty) return;
+    if (selection.empty || !state.doc.textBetween(selection.from, selection.to, "\n").trim())
+      return false;
 
     const data = computeSelectionData(
       selection.from,
@@ -254,7 +259,7 @@ export function MarkdownCommentPlugin({
       contentRef.current,
       editor.markdown,
     );
-    if (!data) return;
+    if (!data) return false;
 
     const newRange = { from: selection.from, to: selection.to };
     pendingRangeRef.current = newRange;
@@ -265,7 +270,14 @@ export function MarkdownCommentPlugin({
 
     onSetActiveSelectionRef.current(data);
     setButtonPos(null);
-  }, [editor, contentRef, commentStateRef]);
+    return true;
+  }, [editor, canEdit, isDirty, contentRef, commentStateRef]);
+  useAddCommentShortcut({
+    enabled: buttonPos !== null && canEdit && !isDirty,
+    surface: () => editor?.view.dom,
+    editorFocused: () => editor?.view.hasFocus() === true,
+    onAddComment: handleAddComment,
+  });
 
   if (!buttonPos) return null;
 
@@ -273,6 +285,7 @@ export function MarkdownCommentPlugin({
     <button
       type="button"
       data-add-comment-btn
+      aria-keyshortcuts={shortcut.aria}
       // onMouseDown + e.preventDefault() keeps the editor focused so the
       // PM selection is still live when handleAddComment reads it.
       onMouseDown={(e) => {
@@ -280,10 +293,11 @@ export function MarkdownCommentPlugin({
         handleAddComment();
       }}
       className={`fixed z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
-      style={{ left: buttonPos.left, top: buttonPos.top, transform: "translateY(-100%)" }}
+      style={commentControlPosition(buttonPos.left, buttonPos.top)}
     >
       <MessageSquarePlusIcon className="size-3.5" />
       Add comment
+      <AddCommentShortcutKeys keys={shortcut.keys} />
     </button>,
     getEmbedRoot() ?? document.body,
   );

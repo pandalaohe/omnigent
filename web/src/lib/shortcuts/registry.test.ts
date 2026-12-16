@@ -1,4 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  findShortcutConflicts,
+  resetShortcutPreference,
+  resolveShortcutBindings,
+  writeMacWindowsKeyPositions,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 
 import { chordKeys, type KeyChordInput } from "./chord";
 import {
@@ -36,6 +43,79 @@ afterEach(() => {
 });
 
 describe("shortcut registry", () => {
+  it("keeps Mac positions distinct and matches the shortcut shown in settings", () => {
+    writeMacWindowsKeyPositions(true);
+    try {
+      const find = press({ key: "p", code: "KeyP", ctrlKey: true });
+      expect(matchesShortcut(find, "palette.files", mac)).toBe(false);
+      expect(matchesShortcut({ ...find, metaKey: true }, "palette.files", mac)).toBe(true);
+      expect(matchesShortcut({ ...find, metaKey: true }, "session.pin", mac)).toBe(false);
+      expect(resolveShortcutBindings("palette.files", "macos")).toEqual([
+        { code: "KeyP", modifiers: ["primary", "control"] },
+      ]);
+      const add = press({ key: "a", code: "KeyA", ctrlKey: true, metaKey: true });
+      expect(matchesShortcut(add, "session.addSibling", mac)).toBe(true);
+      expect(
+        matchesShortcut({ ...add, ctrlKey: false, altKey: true }, "session.addSibling", mac),
+      ).toBe(false);
+      expect(resolveShortcutBindings("session.addSibling", "macos")).toEqual([
+        { code: "KeyA", modifiers: ["control", "meta"] },
+      ]);
+      writeShortcutPreference("session.addSibling", {
+        common: [{ code: "KeyA", modifiers: ["alt"] }],
+      });
+      expect(matchesShortcut(add, "session.addSibling", mac)).toBe(false);
+      expect(
+        matchesShortcut(press({ key: "å", code: "KeyA", altKey: true }), "session.addSibling", mac),
+      ).toBe(true);
+    } finally {
+      resetShortcutPreference("session.addSibling");
+      writeMacWindowsKeyPositions(false);
+    }
+  });
+
+  it("changes the sibling-session shortcut live and reports it by action", () => {
+    const oldKey = press({ key: "å", code: "KeyA", metaKey: true, altKey: true });
+    const newKey = press({ key: "k", code: "KeyK", metaKey: true, altKey: true });
+    try {
+      expect(matchesShortcut(oldKey, "session.addSibling", mac)).toBe(true);
+      writeShortcutPreference("session.addSibling", {
+        common: [{ code: "KeyK", modifiers: ["primary", "alt"] }],
+      });
+      expect(matchesShortcut(oldKey, "session.addSibling", mac)).toBe(false);
+      expect(matchesShortcut(newKey, "session.addSibling", mac)).toBe(true);
+      expect(shortcutKeys("session.addSibling", mac)).toEqual(["⌘", "⌥", "K"]);
+      expect(
+        findShortcutConflicts(
+          "cycleModel",
+          [{ code: "KeyK", modifiers: ["primary", "alt"] }],
+          "macos",
+        ),
+      ).toContain("session.addSibling");
+      writeShortcutPreference("session.addSibling", { enabled: false });
+      expect(matchesShortcut(newKey, "session.addSibling", mac)).toBe(false);
+      expect(shortcutKeys("session.addSibling", mac)).toEqual([]);
+    } finally {
+      resetShortcutPreference("session.addSibling");
+    }
+    expect(matchesShortcut(oldKey, "session.addSibling", mac)).toBe(true);
+  });
+
+  it("binds an originally unassigned file command without stealing AltGr or IME input", () => {
+    const key = press({ key: "f", code: "KeyF", ctrlKey: true, altKey: true });
+    try {
+      expect(matchesShortcut(key, "file.foldAll", other)).toBe(false);
+      writeShortcutPreference("file.foldAll", {
+        common: [{ code: "KeyF", modifiers: ["control", "alt"] }],
+      });
+      expect(matchesShortcut(key, "file.foldAll", other)).toBe(true);
+      expect(matchesShortcut({ ...key, altGraph: true }, "file.foldAll", other)).toBe(false);
+      expect(matchesShortcut({ ...key, isComposing: true }, "file.foldAll", other)).toBe(false);
+    } finally {
+      resetShortcutPreference("file.foldAll");
+    }
+  });
+
   it("looks up each binding by its id", () => {
     expect(SHORTCUT_BINDINGS.map((binding) => binding.id)).toEqual([
       "session.new",

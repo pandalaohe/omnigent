@@ -29,6 +29,8 @@ export interface ShortcutPageRow {
   desktopOnly?: boolean;
   /** The registry binding behind the row, which gives its label and keys. */
   shortcutId: ShortcutId;
+  /** Settings can annotate an older shell's immutable menu shortcut. */
+  editable?: boolean;
 }
 
 export interface ShortcutPageGroup {

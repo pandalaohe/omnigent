@@ -6,7 +6,10 @@ import {
   DEFAULT_SHORTCUT_DEFINITIONS,
   type ShortcutActionId,
 } from "@/lib/keyboardShortcutPreferences";
-import { ACTION_TO_SHORTCUT_ID } from "@/pages/settings/mergedShortcuts";
+import {
+  ACTION_TO_SHORTCUT_ID,
+  registryPreferenceAction,
+} from "@/lib/shortcuts/registryPreferences";
 
 import type { ShortcutPageGroup, ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
 
@@ -27,12 +30,10 @@ export function shortcutSettingsEntry(
   group: Pick<ShortcutPageGroup, "title">,
 ): SettingsEntry {
   const id = shortcutSettingsEntryId(row);
-  const cacheKey = `${id}\u0000${row.label}\u0000${group.title}`;
+  const cacheKey = `${id}\u0000${row.label}\u0000${group.title}\u0000${row.editable ?? ""}`;
   const cached = entryCache.get(cacheKey);
   if (cached) return cached;
-  const action = (Object.keys(ACTION_TO_SHORTCUT_ID) as ShortcutActionId[]).find(
-    (key) => ACTION_TO_SHORTCUT_ID[key] === row.shortcutId,
-  );
+  const action = row.editable === false ? undefined : registryPreferenceAction(row.shortcutId);
   const entry: SettingsEntry = {
     id,
     section: "shortcuts",

@@ -199,6 +199,7 @@ function Providers({ children }: { children: ReactNode }) {
 }
 
 interface RenderViewerOpts {
+  onSetActiveSelection?: CodeViewerProps["onSetActiveSelection"];
   conversationId?: string;
   markdownSourceFallback?: boolean;
   mediaActive?: boolean;
@@ -240,7 +241,7 @@ function viewerElement(
         fileQuery={makeFileQuery(content, opts.truncated, opts.encoding)}
         comments={[]}
         activeSelection={null}
-        onSetActiveSelection={() => {}}
+        onSetActiveSelection={opts.onSetActiveSelection ?? (() => {})}
         panelOpen={panelOpen}
         searchOpen={opts.searchOpen ?? false}
         setSearchOpen={opts.setSearchOpen ?? (() => {})}
@@ -453,6 +454,46 @@ describe("CodeViewer find-in-file shortcut", () => {
 });
 
 describe("CodeViewer Cmd+A select-all and copy interception", () => {
+  it("keeps line breaks from the fallback source viewer's native selection", () => {
+    const onSetActiveSelection = vi.fn();
+    renderViewer("first line\nsecond line", true, "notes.md", { onSetActiveSelection });
+    const range = document.createRange();
+    range.setStart(screen.getByText("first line").firstChild!, 6);
+    range.setEnd(screen.getByText("second line").firstChild!, 6);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    // jsdom does not serialize rendered line breaks in its native selection.
+    vi.spyOn(selection, "toString").mockReturnValue("line\nsecond");
+    const chord = { key: "Ç", code: "KeyC", altKey: true, shiftKey: true };
+    expect(fireEvent.keyDown(document.body, chord)).toBe(false);
+    expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith({
+      start_index: 6,
+      end_index: 17,
+      anchor_content: "line\nsecond",
+    });
+    expect(fireEvent.keyDown(document.body, chord)).toBe(true);
+  });
+
+  it("blocks held-key repeats in the newly focused comment input until the key is released", () => {
+    const { getByRole } = render(<textarea aria-label="Comment draft" />);
+    const draft = getByRole("textbox", { name: "Comment draft" });
+    renderViewer("selected", true, "notes.md", { onSetActiveSelection: () => draft.focus() });
+    const range = document.createRange();
+    const text = screen.getByText("selected").firstChild!;
+    range.setStart(text, 0);
+    range.setEnd(text, 8);
+    document.getSelection()!.addRange(range);
+    expect(
+      fireEvent.keyDown(document.body, { key: "Ç", code: "KeyC", altKey: true, shiftKey: true }),
+    ).toBe(false);
+    expect(draft).toHaveFocus();
+    expect(fireEvent.keyDown(draft, { key: "x", code: "KeyX", repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(draft, { key: "c", code: "KeyC", repeat: true })).toBe(false);
+    fireEvent.keyUp(draft, { key: "c", code: "KeyC" });
+    expect(fireEvent.keyDown(draft, { key: "c", code: "KeyC", repeat: true })).toBe(true);
+  });
+
   it("copy after Cmd+A writes raw file content to clipboardData", () => {
     const content = "const x = 1;\nconst y = 2;\nconst z = 3;";
     renderViewer(content);

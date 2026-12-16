@@ -1,20 +1,40 @@
 import { foldedRanges } from "@codemirror/language";
 import { EditorSelection, EditorState, type Extension } from "@codemirror/state";
-import { EditorView, keymap, runScopeHandlers } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import { codeMirrorKeys } from "@/lib/shortcuts/registry";
+import {
+  writeShortcutPreference,
+  resetShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { editability } from "./codeMirrorEditing";
 import { FILE_EDITOR_COMMANDS, fileEditorCommandLabel } from "@/components/fileEditorCommands";
-import {
-  baseEditorKeymap,
-  cursorHistory,
-  EDITOR_COMMAND_RUNS,
-  editorCommandKeymap,
-} from "./codeMirrorEditorCommands";
+import { baseEditorKeymap, cursorHistory, EDITOR_COMMAND_RUNS } from "./codeMirrorEditorCommands";
 import { indentationFolding } from "./codeMirrorFolding";
 import { detectedIndentation } from "./codeMirrorIndentation";
 
 const views: EditorView[] = [];
+
+it("keeps document editing keys safe after syncing an overlapping physical chord", () => {
+  try {
+    const view = editor("keep|\nnext");
+    writeShortcutPreference("file.deleteLines", {
+      common: [{ code: "Semicolon", modifiers: ["control"] }],
+    });
+    view.contentDOM.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        code: "Semicolon",
+        key: "s",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(view.state.doc.toString()).toBe("keep\nnext");
+  } finally {
+    resetShortcutPreference("file.deleteLines");
+  }
+});
 const originalClientRects = Range.prototype.getClientRects;
 const originalBoundingRect = Range.prototype.getBoundingClientRect;
 
@@ -67,7 +87,9 @@ function run(view: EditorView, id: string): boolean {
 }
 
 function press(view: EditorView, key: string, init: KeyboardEventInit = {}): boolean {
-  return runScopeHandlers(view, new KeyboardEvent("keydown", { key, ...init }), "editor");
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+  view.contentDOM.dispatchEvent(event);
+  return event.defaultPrevented;
 }
 
 describe("editor commands", () => {
@@ -223,18 +245,9 @@ describe("editor commands", () => {
     run(view, "file.moveLinesUp");
     run(view, "file.deleteLines");
     expect(view.state.doc.toString()).toBe("one\ntwo\nthree");
-    expect(editorCommandKeymap(false).map((binding) => binding.key)).not.toContain("Shift-Mod-k");
-    expect(editorCommandKeymap(false).map((binding) => binding.key)).toContain("Mod-d");
-  });
-});
-
-describe("editorCommandKeymap", () => {
-  it("binds the registry's chords in CodeMirror's key names", () => {
-    const keys = editorCommandKeymap(true).flatMap((binding) => (binding.key ? [binding.key] : []));
-    expect(keys).toEqual(
-      expect.arrayContaining(["Mod-/", "Alt-Shift-a", "Mod-]", "Mod-Shift-k", "Ctrl-Shift-["]),
-    );
-    expect(keys).toEqual(FILE_EDITOR_COMMANDS.flatMap((command) => codeMirrorKeys(command.id)));
+    const command = navigator.platform.includes("Mac") ? { metaKey: true } : { ctrlKey: true };
+    expect(press(view, "K", { ...command, shiftKey: true })).toBe(false);
+    expect(press(view, "d", command)).toBe(true);
   });
 });
 

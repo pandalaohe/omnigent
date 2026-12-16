@@ -9,6 +9,12 @@ import {
   useDesktopCommand,
 } from "./desktopCommands";
 import { PICK_LIST_INPUT_ATTRIBUTE } from "./listNavigationKeys";
+import {
+  resetShortcutPreference,
+  setShortcutRecordingActive,
+  writeMacWindowsKeyPositions,
+  writeShortcutPreference,
+} from "./keyboardShortcutPreferences";
 import type { DesktopCommandState } from "./nativeBridge";
 
 type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
@@ -52,6 +58,76 @@ async function settledPickListFocused(): Promise<boolean | undefined> {
 beforeEach(() => {
   listener = null;
   installShell();
+});
+
+it("maps the Mac menu with the page while keeping both tab-step chords distinct from folding", async () => {
+  Object.assign(Reflect.get(window, "omnigentDesktop"), { editableMenuShortcuts: true });
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  try {
+    renderHook(() => useDesktopCommand("close", () => true));
+    writeMacWindowsKeyPositions(true);
+    await flushReports();
+    const menu = setDesktopCommandState.mock.lastCall?.[0].menuShortcuts;
+    expect(menu?.close).toMatchObject({ code: "KeyW", ctrl: true, meta: false });
+    expect(menu?.previous_tab).toMatchObject({
+      code: "BracketLeft",
+      meta: true,
+      shift: true,
+      ctrl: false,
+    });
+    expect(menu?.next_tab).toMatchObject({
+      code: "BracketRight",
+      meta: true,
+      shift: true,
+      ctrl: false,
+    });
+  } finally {
+    writeMacWindowsKeyPositions(false);
+    platform.mockRestore();
+  }
+});
+
+it("releases the former native key when an older client has synced an unsupported chord", async () => {
+  Object.assign(Reflect.get(window, "omnigentDesktop"), { editableMenuShortcuts: true });
+  renderHook(() => useDesktopCommand("close", () => true));
+  try {
+    writeShortcutPreference("find.open", { common: [{ code: "Numpad1", modifiers: ["control"] }] });
+    await flushReports();
+    expect(setDesktopCommandState.mock.lastCall?.[0].menuShortcuts?.find).toBeNull();
+  } finally {
+    resetShortcutPreference("find.open");
+  }
+});
+
+it("publishes menu overrides, yields the recorder and restores the shell default", async () => {
+  Object.assign(Reflect.get(window, "omnigentDesktop"), { editableMenuShortcuts: true });
+  renderHook(() => useDesktopCommand("close", () => true));
+  await flushReports();
+  const menu = () => setDesktopCommandState.mock.lastCall?.[0].menuShortcuts;
+  expect(menu()).toEqual({});
+  try {
+    writeShortcutPreference("openSettings", { common: [{ code: "KeyJ", modifiers: ["alt"] }] });
+    await flushReports();
+    expect(menu()?.open_settings).toEqual({
+      code: "KeyJ",
+      alt: true,
+      ctrl: false,
+      meta: false,
+      shift: false,
+    });
+    setShortcutRecordingActive(true);
+    await flushReports();
+    expect(menu()?.close).toBeNull();
+    setShortcutRecordingActive(false);
+    writeShortcutPreference("openSettings", { enabled: false });
+    await flushReports();
+    expect(menu()).toEqual({ open_settings: null });
+  } finally {
+    setShortcutRecordingActive(false);
+    resetShortcutPreference("openSettings");
+  }
+  await flushReports();
+  expect(menu()).toEqual({});
 });
 
 afterEach(() => {

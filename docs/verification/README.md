@@ -37,3 +37,4 @@ temporary directories the run created.
 - [Task source snapshots](features/task-source-snapshots.md): staged publication, pinned reads,
   source details and warm/cold client behavior.
 - [Board frames](features/board-frames.md): mount URLs, same-site authentication and ancestor policy.
+- [Comment shortcuts](features/comment-hotkeys.md): selection, draft focus and annotation keys.

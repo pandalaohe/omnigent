@@ -27,6 +27,8 @@ export type ReviewTextEvent =
       end: number;
       /** Viewport position of the selection's start. */
       position: { left: number; top: number } | undefined;
+      /** Re-read the current shadow DOM selection before consuming a keyboard action. */
+      owner?: { surface: HTMLElement; isCurrent: () => boolean };
     }
   /** A click without a selection; `offset` is absent off the current-version text. */
   | { kind: "click"; path?: string; offset?: number }
@@ -155,7 +157,7 @@ export function useReviewTextLayer<A>({
       const lines = latest.current.linesByPath.get(path);
       const start = lines && offsetAt(lines, selection.start);
       const end = lines && offsetAt(lines, selection.end);
-      if (start === undefined || end === undefined) {
+      if (!lines || start === undefined || end === undefined) {
         selecting.current = false;
         emit({ kind: "click", path });
         return;
@@ -173,6 +175,19 @@ export function useReviewTextLayer<A>({
         start: Math.min(start, end),
         end: Math.max(start, end),
         position: rect ? { left: rect.left, top: rect.top } : undefined,
+        owner: {
+          surface: shell,
+          isCurrent: () => {
+            const current = readRenderedSelection(renderedRoots());
+            return (
+              !!current &&
+              !current.collapsed &&
+              current.itemId === selection.itemId &&
+              offsetAt(lines, current.start) === start &&
+              offsetAt(lines, current.end) === end
+            );
+          },
+        },
       });
     };
     const inCode = (event: Event) =>

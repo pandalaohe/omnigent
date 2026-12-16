@@ -13,7 +13,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { useShortcutHint } from "@/components/KeyboardShortcut";
+import { ADD_COMMENT_BUTTON_CLASS_NAME, commentControlPosition } from "./addCommentButtonStyles";
+import { AddCommentShortcutKeys } from "./CommentSelectionActions";
+import { useAddCommentShortcut } from "./useAddCommentShortcut";
 import { AtSignIcon, MessageSquarePlusIcon } from "lucide-react";
 import type { OnMount } from "@monaco-editor/react";
 import type { Comment } from "@/hooks/useComments";
@@ -128,6 +131,7 @@ export function useMonacoCommentLayer({
   attachToAgent = false,
 }: UseMonacoCommentLayerOptions): React.ReactNode {
   const canAttachToAgent = !!path && attachToAgent;
+  const shortcut = useShortcutHint("addComment");
   const decorationsRef = useRef<DecorationsCollection | null>(null);
   // Floating "Add comment" button position in viewport coords, or null.
   const [buttonPos, setButtonPos] = useState<{ left: number; top: number } | null>(null);
@@ -267,23 +271,32 @@ export function useMonacoCommentLayer({
   const handleAddComment = useCallback(() => {
     const ed = editorRef.current;
     const model = ed?.getModel();
-    if (!ed || !model) return;
+    if (!ed || !model) return false;
     // Re-check: commenting may have become unavailable (permission / dirty /
     // truncation) between the button appearing and this click — don't anchor a
     // comment to offsets that no longer match the saved server content.
     if (!canCommentRef.current) {
       setButtonPos(null);
-      return;
+      return false;
     }
     const sel = ed.getSelection();
-    if (!sel || sel.isEmpty()) return;
+    if (!sel || sel.isEmpty()) return false;
+    const text = model.getValueInRange(sel);
+    if (!text.trim()) return false;
     onSetActiveSelectionRef.current({
       start_index: model.getOffsetAt(sel.getStartPosition()),
       end_index: model.getOffsetAt(sel.getEndPosition()),
-      anchor_content: model.getValueInRange(sel),
+      anchor_content: text,
     });
     setButtonPos(null);
+    return true;
   }, [editorRef]);
+  useAddCommentShortcut({
+    enabled: mounted && canComment,
+    surface: () => editorRef.current?.getDomNode(),
+    editorFocused: () => editorRef.current?.hasTextFocus() === true,
+    onAddComment: handleAddComment,
+  });
 
   // Tag the selected line span into the chat composer. Monaco gives line
   // numbers directly; a selection ending at column 1 of a line means the last
@@ -310,20 +323,12 @@ export function useMonacoCommentLayer({
   return createPortal(
     <div
       className="fixed z-50 flex items-center gap-1"
-      style={{
-        // Clamp so the (one- or two-) button group can't clip off the right
-        // edge near the viewport boundary (mirrors CodeViewer's clamp).
-        left: Math.min(
-          buttonPos.left,
-          Math.max(8, window.innerWidth - (canAttachToAgent ? 288 : 138)),
-        ),
-        top: buttonPos.top,
-        transform: "translateY(-100%)",
-      }}
+      style={commentControlPosition(buttonPos.left, buttonPos.top)}
     >
       <button
         data-add-comment-btn
         type="button"
+        aria-keyshortcuts={shortcut.aria}
         // preventDefault on mousedown keeps the editor selection live so
         // handleAddComment can read it.
         onMouseDown={(e) => {
@@ -334,6 +339,7 @@ export function useMonacoCommentLayer({
       >
         <MessageSquarePlusIcon className="size-3.5" />
         Add comment
+        <AddCommentShortcutKeys keys={shortcut.keys} />
       </button>
       {canAttachToAgent && (
         <button

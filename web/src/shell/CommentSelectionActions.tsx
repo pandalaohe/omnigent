@@ -5,11 +5,12 @@
 import { AtSignIcon, MessageSquarePlusIcon } from "lucide-react";
 import { useId, useMemo, type FocusEvent, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { CompactShortcutKeys, useShortcutHint } from "@/components/KeyboardShortcut";
 import { getEmbedRoot } from "@/lib/host";
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import { useChatStore } from "@/store/chatStore";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
-import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { ADD_COMMENT_BUTTON_CLASS_NAME, commentControlPosition } from "./addCommentButtonStyles";
 
 /** Viewport coordinates of the selection start the toolbar sits above. */
 export interface SelectionActionsPosition {
@@ -79,6 +80,12 @@ export function useSelectionActionCommands({
   usePaletteCommands(source, "Selection", commands);
 }
 
+/** Keep the button's accessible name stable while showing the live key combination. */
+export function AddCommentShortcutKeys({ keys }: { keys: readonly string[] }) {
+  if (keys.length === 0) return null;
+  return <CompactShortcutKeys keys={keys} className="shrink-0 opacity-90" />;
+}
+
 interface CommentSelectionActionsProps extends SelectionActionHandlers {
   position: SelectionActionsPosition;
   canAttachToAgent: boolean;
@@ -96,6 +103,7 @@ export function CommentSelectionActions({
   onFocusLeave,
   onReturnFocus,
 }: CommentSelectionActionsProps) {
+  const addCommentShortcut = useShortcutHint("addComment");
   const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
     const next = event.relatedTarget instanceof Element ? event.relatedTarget : null;
     if (!next || !event.currentTarget.contains(next)) onFocusLeave(next);
@@ -127,30 +135,27 @@ export function CommentSelectionActions({
       onBlur={handleBlur}
       onKeyDown={handleKeyDown}
       className="fixed z-50 flex items-center gap-1"
-      style={{
-        // Keep the one- or two-button group from clipping off the right edge.
-        left: Math.min(
-          position.left,
-          Math.max(8, window.innerWidth - (canAttachToAgent ? 288 : 138)),
-        ),
-        top: position.top,
-        transform: "translateY(-100%)",
-      }}
+      style={commentControlPosition(position.left, position.top)}
     >
-      {actions.map(({ label, icon: Icon, testAttribute, run }) => (
-        <button
-          key={label}
-          {...testAttribute}
-          type="button"
-          // A mouse press keeps the editor focused, so its selection stays live.
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={run}
-          className={ADD_COMMENT_BUTTON_CLASS_NAME}
-        >
-          <Icon className="size-3.5" />
-          {label}
-        </button>
-      ))}
+      {actions.map(({ label, icon: Icon, testAttribute, run }) => {
+        const isAddComment = label === ADD_COMMENT.label;
+        return (
+          <button
+            key={label}
+            {...testAttribute}
+            type="button"
+            aria-keyshortcuts={isAddComment ? addCommentShortcut.aria : undefined}
+            // A mouse press keeps the editor focused, so its selection stays live.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={run}
+            className={ADD_COMMENT_BUTTON_CLASS_NAME}
+          >
+            <Icon className="size-3.5" />
+            {label}
+            {isAddComment && <AddCommentShortcutKeys keys={addCommentShortcut.keys} />}
+          </button>
+        );
+      })}
     </div>,
     getEmbedRoot() ?? document.body,
   );

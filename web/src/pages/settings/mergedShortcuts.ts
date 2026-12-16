@@ -7,7 +7,7 @@ import {
   SHORTCUT_ACTION_IDS,
   currentShortcutPlatform,
   eventMatchesShortcut,
-  hasCustomShortcutBindings,
+  hasShortcutBindingOverride,
   isShortcutActionEnabled,
   readMacWindowsKeyPositions,
   resolveShortcutBindings,
@@ -26,7 +26,14 @@ import {
   type ShortcutEnvironment,
   type ShortcutGroupId as RegistryGroupId,
   type ShortcutId,
+  type ShortcutEditorContext,
 } from "@/lib/shortcuts/registry";
+import {
+  ACTION_TO_SHORTCUT_ID,
+  isRegistryPreferenceActionId,
+  registryPreferenceAction,
+  registryPreferenceAvailable,
+} from "@/lib/shortcuts/registryPreferences";
 import type { ShortcutPageGroup, ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
 
 import { BARE_KEY_TIER, CHORD_TIER, parseChordQuery, rowsForChord } from "./search/chordQuery";
@@ -50,6 +57,8 @@ export const SHORTCUT_EDITOR_GROUPS: readonly ShortcutEditorGroupMeta[] = [
   { id: "view", label: "View" },
   { id: "slash", label: "Slash commands", note: "while the suggestions menu is open" },
   { id: "questionCard", label: "Question cards", note: "while a question card has focus" },
+  { id: "workspace", label: "Workspace sidebar" },
+  { id: "files", label: "In files" },
 ];
 
 /** Common everyday groups open by default; specialized groups (Slash commands, Question cards, Terminal) start folded. */
@@ -66,53 +75,7 @@ export const SHORTCUT_PLATFORMS: readonly { id: ShortcutPlatform; label: string 
   { id: "linux", label: "Linux" },
 ];
 
-/** Maps each editable action to the upstream registry row it supersedes, so no shortcut appears twice. */
-export const ACTION_TO_SHORTCUT_ID: Readonly<Partial<Record<ShortcutActionId, ShortcutId>>> = {
-  newSession: "session.new",
-  commandPalette: "palette.commands",
-  findSession: "palette.sessions",
-  renameSession: "session.rename",
-  openSettings: "settings.open",
-  showShortcuts: "shortcuts.show",
-  sendMessage: "composer.send",
-  newLine: "composer.newLine",
-  recallPreviousPrompt: "composer.previousPrompt",
-  recallNextPrompt: "composer.nextPrompt",
-  approvePrompt: "approval.accept",
-  openModelPicker: "model.picker",
-  cycleModel: "model.cycle",
-  cycleEffort: "effort.cycle",
-  cyclePermissionMode: "composer.cyclePermissionMode",
-  focusComposer: "composer.focus",
-  voiceDictation: "dictation.toggle",
-  stopResponse: "response.stop",
-  recentSessions: "sessions.recent",
-  archiveSession: "session.archive",
-  pinnedSession: "session.number",
-  toggleViewMode: "view.mode",
-  toggleConversationsSidebar: "sidebar.left",
-  toggleWorkspaceSidebar: "sidebar.right",
-  searchWorkspaceContents: "workspace.searchContents",
-  newBrowserTab: "browser.newTab",
-  newShell: "terminal.new",
-  previousPane: "pane.previous",
-  nextPane: "pane.next",
-  splitTerminalColumns: "terminal.splitRight",
-  splitTerminalRows: "terminal.splitDown",
-  previousSuggestion: "slash.previous",
-  nextSuggestion: "slash.next",
-  applySuggestion: "slash.apply",
-  dismissSuggestions: "slash.dismiss",
-  questionCardNextOrSubmit: "question.next",
-  questionCardCancel: "question.cancel",
-};
-
-const SHORTCUT_ID_TO_ACTION = new Map<ShortcutId, ShortcutActionId>(
-  Object.entries(ACTION_TO_SHORTCUT_ID).map(([actionId, shortcutId]) => [
-    shortcutId,
-    actionId as ShortcutActionId,
-  ]),
-);
+export { ACTION_TO_SHORTCUT_ID } from "@/lib/shortcuts/registryPreferences";
 
 /** Editable actions whose default binding or row split differs from upstream's registry chord. */
 const DIVERGENT_DEFAULT_ACTIONS: ReadonlySet<ShortcutActionId> = new Set([
@@ -122,6 +85,7 @@ const DIVERGENT_DEFAULT_ACTIONS: ReadonlySet<ShortcutActionId> = new Set([
   "nextSuggestion",
   "questionCardNextOrSubmit",
   "questionCardCancel",
+  "workspace.tab",
 ]);
 
 /** Maps upstream registry group ids (locale-independent) to editor group ids when merging read-only rows. */
@@ -133,10 +97,9 @@ const REGISTRY_GROUP_TO_EDITOR_GROUP: Readonly<Partial<Record<RegistryGroupId, S
     view: "view",
     panes: "view",
     slash: "slash",
+    workspace: "workspace",
+    files: "files",
   };
-
-/** Upstream read-only shortcuts that belong under Question cards alongside our editable card controls. */
-const QUESTION_CARD_READONLY_IDS: ReadonlySet<ShortcutId> = new Set(["question.pickOption"]);
 
 export type EditableKeyEvent = Pick<
   KeyboardEvent,
@@ -200,7 +163,7 @@ function actionOverridesRegistryChord(
   const useMacWinPositions = platform === "macos" && readMacWindowsKeyPositions();
   return (
     !isShortcutActionEnabled(actionId) ||
-    hasCustomShortcutBindings(actionId) ||
+    hasShortcutBindingOverride(actionId, platform) ||
     useMacWinPositions ||
     DIVERGENT_DEFAULT_ACTIONS.has(actionId) ||
     (actionId === "newSession" && defaultContext.nativeShell === true)
@@ -229,17 +192,22 @@ export function effectiveShortcutPageRow(
     platform?: ShortcutPlatform;
   },
 ): ShortcutPageRow {
-  const actionId = SHORTCUT_ID_TO_ACTION.get(row.shortcutId);
+  const actionId = registryPreferenceAction(row.shortcutId);
   if (!actionId) return row;
   const platform = platformForEnvironment(options.environment, options.platform);
-  if (!actionOverridesRegistryChord(actionId, platform, options.defaultContext)) {
+  if (
+    row.editable !== true &&
+    !actionOverridesRegistryChord(actionId, platform, options.defaultContext)
+  ) {
     return row;
   }
   const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
   const label =
     actionId === "previousSuggestion" || actionId === "nextSuggestion"
       ? definition.label
-      : row.label;
+      : actionId === "workspace.tab"
+        ? definition.label
+        : row.label;
   if (!isShortcutActionEnabled(actionId)) {
     return { ...row, label, keys: [], alternateKeys: undefined };
   }
@@ -267,13 +235,13 @@ export function effectiveShortcutPageGroups(
     platform?: ShortcutPlatform;
   },
 ): ShortcutPageGroup[] {
-  return buildMergedShortcutGroups(pageGroups).flatMap((group) => {
+  return buildMergedShortcutGroups(pageGroups, options.defaultContext.page).flatMap((group) => {
     const items: ShortcutPageRow[] = [];
     for (const item of group.items) {
       if (item.kind === "readonly") {
-        items.push(item.row);
+        items.push({ ...item.row, editable: false });
       } else if (item.anchorRow) {
-        items.push(effectiveShortcutPageRow(item.anchorRow, options));
+        items.push({ ...effectiveShortcutPageRow(item.anchorRow, options), editable: true });
       }
     }
     if (items.length === 0) return [];
@@ -310,7 +278,7 @@ export function mergedChordMatcher(
     const rows = rowsForChord(input, environment, listedRows);
     const keyEvent = toEditableKeyEvent(input);
     for (const shortcutId of listedRows) {
-      const actionId = SHORTCUT_ID_TO_ACTION.get(shortcutId);
+      const actionId = registryPreferenceAction(shortcutId);
       if (!actionId) continue;
       if (!actionOverridesRegistryChord(actionId, resolvedPlatform, defaultContext)) continue;
       rows.delete(shortcutId);
@@ -320,7 +288,10 @@ export function mergedChordMatcher(
         resolveShortcutBindings(actionId, resolvedPlatform, defaultContext).some((binding) =>
           eventMatchesShortcut(keyEvent, binding, resolvedPlatform),
         );
-      if (matchesEdited || matchesMenuAccelerator(shortcutId, input, environment)) {
+      const immutableMenu =
+        !defaultContext.page?.editableMenuShortcuts &&
+        matchesMenuAccelerator(shortcutId, input, environment);
+      if (matchesEdited || immutableMenu) {
         rows.add(shortcutId);
       }
     }
@@ -344,6 +315,7 @@ export function mergedChordMatcher(
  */
 export function buildMergedShortcutGroups(
   pageGroups: readonly ShortcutPageGroup[],
+  context?: ShortcutEditorContext,
 ): MergedShortcutGroup[] {
   const upstreamById = new Map<
     ShortcutId,
@@ -365,6 +337,11 @@ export function buildMergedShortcutGroups(
   const placedActions = new Set<ShortcutActionId>();
   const extraGroups: MergedShortcutGroup[] = [];
   const extraGroupMap = new Map<string, MergedShortcutGroup>();
+  const canEdit = (actionId: ShortcutActionId): boolean => {
+    if (actionId === "newWindow") return context?.editableMenuShortcuts === true;
+    if (!isRegistryPreferenceActionId(actionId)) return true;
+    return context !== undefined && registryPreferenceAvailable(actionId, context);
+  };
 
   const makeEditableItem = (actionId: ShortcutActionId): MergedShortcutItem => {
     const shortcutId = ACTION_TO_SHORTCUT_ID[actionId];
@@ -377,7 +354,7 @@ export function buildMergedShortcutGroups(
       shortcutId,
       anchorRow:
         shortcutId !== undefined
-          ? (upstream?.row ?? { label: definition.label, keys: [], shortcutId })
+          ? (upstream?.row ?? { label: definition.label, keys: [], shortcutId, editable: true })
           : undefined,
       ...(upstream
         ? {
@@ -390,8 +367,8 @@ export function buildMergedShortcutGroups(
 
   for (const upstreamGroup of pageGroups) {
     for (const row of upstreamGroup.items) {
-      const mappedAction = SHORTCUT_ID_TO_ACTION.get(row.shortcutId);
-      if (mappedAction !== undefined) {
+      const mappedAction = registryPreferenceAction(row.shortcutId);
+      if (mappedAction !== undefined && canEdit(mappedAction)) {
         const targetGroupId = DEFAULT_SHORTCUT_DEFINITIONS[mappedAction].group;
         if (!placedActions.has(mappedAction)) {
           placedActions.add(mappedAction);
@@ -399,6 +376,9 @@ export function buildMergedShortcutGroups(
         }
         continue;
       }
+      if (mappedAction === "workspace.tab" && context?.workspaceTabs) continue;
+      // The fork's question card has its own Select option action and no digit binding.
+      if (context && row.shortcutId === "question.pickOption") continue;
 
       const readonlyItem: MergedShortcutItem = {
         kind: "readonly",
@@ -408,11 +388,12 @@ export function buildMergedShortcutGroups(
         ...(upstreamGroup.note ? { upstreamGroupNote: upstreamGroup.note } : {}),
       };
       const registryGroup = shortcutBinding(row.shortcutId)?.group;
-      const targetGroupId = QUESTION_CARD_READONLY_IDS.has(row.shortcutId)
-        ? "questionCard"
-        : registryGroup !== undefined
-          ? REGISTRY_GROUP_TO_EDITOR_GROUP[registryGroup]
-          : undefined;
+      const targetGroupId =
+        row.shortcutId === "question.pickOption"
+          ? "questionCard"
+          : registryGroup !== undefined
+            ? REGISTRY_GROUP_TO_EDITOR_GROUP[registryGroup]
+            : undefined;
       if (targetGroupId !== undefined) {
         itemsByGroup.get(targetGroupId)?.push(readonlyItem);
       } else {
@@ -433,7 +414,26 @@ export function buildMergedShortcutGroups(
     }
   }
 
+  // Find belongs to the workspace registry, outside the app reference page.
+  // Older desktop menus still own its fixed accelerator in an embedded browser.
+  if (
+    context?.desktopCommands &&
+    !context.editableMenuShortcuts &&
+    !upstreamById.has("find.open")
+  ) {
+    itemsByGroup.get("workspace")?.push({
+      kind: "readonly",
+      key: "readonly:find.open",
+      row: {
+        label: shortcutBinding("find.open").label,
+        keys: [context.mac ? "⌘" : "Ctrl", "F"],
+        shortcutId: "find.open",
+      },
+    });
+  }
+
   for (const actionId of SHORTCUT_ACTION_IDS) {
+    if (!canEdit(actionId)) continue;
     if (placedActions.has(actionId)) continue;
     placedActions.add(actionId);
     const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
@@ -457,7 +457,7 @@ export function buildMergedShortcutGroups(
     bucket.push(makeEditableItem(actionId));
   }
 
-  // Order Question cards in the editor's logical flow (with upstream's number-pick row beside Select option).
+  // Order Question cards in the editor's logical flow.
   const questionItems = itemsByGroup.get("questionCard");
   if (questionItems && questionItems.length > 0) {
     const editableByAction = new Map<ShortcutActionId, MergedShortcutItem>();

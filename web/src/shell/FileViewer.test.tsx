@@ -842,7 +842,7 @@ describe("FileViewer annotate toolbar button", () => {
       renderViewer({ open: true, path: "page.html" });
       fireEvent.click(screen.getByRole("button", { name: "report annotate off" }));
       const toggle = screen.getByRole("button", { name: "Annotate" });
-      expect(toggle).toHaveAttribute("aria-keyshortcuts", "Alt+Shift+.");
+      expect(toggle).toHaveAttribute("aria-keyshortcuts", "Alt+Shift+V");
       act(() =>
         writeShortcutPreference("toggleAnnotationMode", {
           common: [{ code: "KeyJ", modifiers: ["control"] }],

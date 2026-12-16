@@ -13,7 +13,9 @@
 // top of the rendered pages — nothing is written into the PDF bytes.
 
 import { createPortal } from "react-dom";
-import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { ADD_COMMENT_BUTTON_CLASS_NAME, commentControlPosition } from "./addCommentButtonStyles";
+import { AddCommentShortcutKeys } from "./CommentSelectionActions";
+import { liveCommentSelection, useAddCommentShortcut } from "./useAddCommentShortcut";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { PDFDocumentProxy, PDFWorker } from "pdfjs-dist";
@@ -27,7 +29,7 @@ import { fileContentToBlob, type FileContentResponse } from "@/hooks/useFileCont
 import type { Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { DEFAULT_FIND_OPTIONS, FindBar, type FindOptions } from "@/components/FindBar";
-import { shortcutText } from "@/components/KeyboardShortcut";
+import { shortcutText, useShortcutHint } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getEmbedRoot } from "@/lib/host";
@@ -420,6 +422,7 @@ export function PdfViewer({
   onAnnotationStacked,
 }: PdfViewerProps) {
   const canEdit = useCanEdit(conversationId);
+  const addCommentShortcut = useShortcutHint("addComment");
   const annotatePreviewRef = useRef<HTMLDivElement>(null);
   const truncated = data?.truncated ?? false;
   const sourceIdentity: unknown = truncated ? null : (pdfRange ?? blob ?? data ?? null);
@@ -1531,6 +1534,38 @@ export function PdfViewer({
     if (sel && !sel.isCollapsed) sel.removeAllRanges();
   }, [activeSelection]);
 
+  const resolveCommentSelection = useCallback(
+    (range: Range, text: string, container: HTMLElement) => {
+      const pageEl = findPageElement(range.commonAncestorContainer, container);
+      if (!pageEl) return null;
+      const rects = getSelectionNormalizedRects(range, pageEl);
+      if (rects.length === 0) return null;
+      return encodePdfAnchor(getPageNumber(pageEl), rects, text);
+    },
+    [],
+  );
+  const addComment = (selection: ActiveSelection) => {
+    if (!canEdit || !onSetActiveSelection) return false;
+    onSetActiveSelection(selection);
+    setFloating(null);
+    return true;
+  };
+  useAddCommentShortcut({
+    enabled: canEdit && !!onSetActiveSelection,
+    surface: () => containerRef.current,
+    onAddComment: () => {
+      const container = containerRef.current;
+      const nativeSelection = liveCommentSelection(container);
+      if (!nativeSelection || !container) return false;
+      const selection = resolveCommentSelection(
+        nativeSelection.range,
+        nativeSelection.text,
+        container,
+      );
+      return !!selection && addComment(selection);
+    },
+  });
+
   // Capture text-layer selections and show the floating "Add comment" button.
   useEffect(() => {
     const container = containerRef.current;
@@ -1551,17 +1586,14 @@ export function PdfViewer({
       }
 
       if (!canEdit) return;
-      if (!container.contains(range.commonAncestorContainer)) return;
-      const text = sel.toString();
-      if (!text.trim()) return;
-
-      const pageEl = findPageElement(range.commonAncestorContainer, container);
-      if (!pageEl) return;
-      const rects = getSelectionNormalizedRects(range, pageEl);
-      if (rects.length === 0) return;
-
-      const page = getPageNumber(pageEl);
-      const selection = encodePdfAnchor(page, rects, text);
+      const nativeSelection = liveCommentSelection(container, sel);
+      if (!nativeSelection) return;
+      const selection = resolveCommentSelection(
+        nativeSelection.range,
+        nativeSelection.text,
+        container,
+      );
+      if (!selection) return;
 
       const existing = commentsRef.current.find(
         (c) => c.status === "draft" && commentsMatchOffsets(selection, c),
@@ -1587,7 +1619,7 @@ export function PdfViewer({
 
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [canEdit, onSetActiveSelection]);
+  }, [canEdit, onSetActiveSelection, resolveCommentSelection]);
 
   // Dismiss the floating button on mousedown outside or scroll.
   useEffect(() => {
@@ -1776,16 +1808,15 @@ export function PdfViewer({
           <button
             data-add-comment-btn
             type="button"
+            aria-keyshortcuts={addCommentShortcut.aria}
             className={`fixed z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
-            style={{ left: floating.x, top: floating.y, transform: "translateY(-100%)" }}
+            style={commentControlPosition(floating.x, floating.y)}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              onSetActiveSelection(floating.selection);
-              setFloating(null);
-            }}
+            onClick={() => addComment(floating.selection)}
           >
             <MessageSquarePlusIcon className="size-3.5" />
             Add comment
+            <AddCommentShortcutKeys keys={addCommentShortcut.keys} />
           </button>,
           getEmbedRoot() ?? document.body,
         )}

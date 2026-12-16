@@ -17,6 +17,10 @@ import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { getHighlighter } from "@/components/ai-elements/code-block";
 import type { Comment } from "@/hooks/useComments";
 import { FILE_EDITOR_COMMANDS, fileEditorCommandLabel } from "@/components/fileEditorCommands";
+import {
+  resetShortcutPreference,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 import { CodeMirrorFileViewer, type CodeMirrorFileViewerProps } from "./CodeMirrorFileViewer";
 import { getSavedScrollTop } from "../useScrollRestore";
 import { setCommentLayer } from "./commentHighlighting";
@@ -466,6 +470,26 @@ describe("CodeMirrorFileViewer comments", () => {
     expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
     // Saved comments still show.
     expect(container.querySelector(".cm-comment")).not.toBeNull();
+  });
+
+  it("adds a comment with Option+Shift+C only in the focused editor", () => {
+    const onSetActiveSelection = vi.fn();
+    const { container } = renderViewer(commentProps({ onSetActiveSelection }));
+    const view = editorView(container);
+    const chord = { key: "Ç", code: "KeyC", altKey: true, shiftKey: true };
+    act(() => {
+      view.dispatch({ selection: { anchor: 0, head: 7 } });
+    });
+    expect(fireEvent.keyDown(document.body, chord)).toBe(true);
+    expect(onSetActiveSelection).not.toHaveBeenCalled();
+    act(() => view.focus());
+    expect(fireEvent.keyDown(view.contentDOM, { ...chord, repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(view.contentDOM, chord)).toBe(false);
+    expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith({
+      start_index: 0,
+      end_index: 7,
+      anchor_content: CRLF_NOTES.slice(0, 7),
+    });
   });
 
   it("copies with the file's CRLF breaks and follows a refresh that changes only line breaks", () => {
@@ -1059,6 +1083,34 @@ function collectWindowErrors(): string[] {
 
 describe("CodeMirrorFileViewer go to line", () => {
   const LONG = Array.from({ length: 80 }, (_unused, index) => `line ${index + 1}`).join("\n");
+
+  it("uses live file shortcuts without remounting the editor", () => {
+    const { container } = renderViewer({ content: LONG });
+    const view = editorViewOf(container);
+    view.contentDOM.focus();
+    try {
+      act(() =>
+        writeShortcutPreference("file.goToLine", {
+          common: [{ code: "KeyY", modifiers: ["control", "shift"] }],
+        }),
+      );
+      fireEvent.keyDown(view.contentDOM, { key: "g", code: "KeyG", ctrlKey: true });
+      expect(screen.queryByRole("textbox", { name: "Go to line" })).toBeNull();
+      fireEvent.keyDown(view.contentDOM, {
+        key: "Y",
+        code: "KeyY",
+        ctrlKey: true,
+        shiftKey: true,
+        isComposing: true,
+      });
+      expect(screen.queryByRole("textbox", { name: "Go to line" })).toBeNull();
+      fireEvent.keyDown(view.contentDOM, { key: "Y", code: "KeyY", ctrlKey: true, shiftKey: true });
+      expect(screen.getByRole("textbox", { name: "Go to line" })).toBeInTheDocument();
+      expect(editorViewOf(container)).toBe(view);
+    } finally {
+      act(() => resetShortcutPreference("file.goToLine"));
+    }
+  });
 
   function openGoToLine(cursorLine = 1) {
     const rendered = renderViewer({ content: LONG });

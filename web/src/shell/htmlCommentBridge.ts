@@ -53,6 +53,8 @@ export const BRIDGE_MSG = {
   setComments: "omni:setComments",
   /** parent → iframe: the currently-active comment/selection (or null). */
   setActive: "omni:setActive",
+  /** parent → iframe: the currently enabled physical Add comment bindings. */
+  setAddCommentShortcut: "omni:setAddCommentShortcut",
   /** iframe → parent: the user made a non-empty text selection. */
   selection: "omni:selection",
   /** iframe → parent: the user clicked inside an existing comment range. */
@@ -92,6 +94,8 @@ export interface BridgeSelection {
   rect: BridgeRect;
   /** The frame resized and re-reported an unchanged selection at its new position. */
   reflow: boolean;
+  /** Identifies the physical key and the binding set that handled it. */
+  shortcut?: { code: string; revision: number };
 }
 
 export interface BridgeCommentClick {
@@ -201,7 +205,22 @@ export function parseBridgeMessage(data: unknown, nonce: string): InboundBridgeM
       }
       return ready;
     }
-    case BRIDGE_MSG.selection:
+    case BRIDGE_MSG.selection: {
+      const shortcut = d.shortcut;
+      let shortcutInfo: BridgeSelection["shortcut"];
+      if (shortcut !== undefined) {
+        if (typeof shortcut !== "object" || shortcut === null || d.reflow === true) return null;
+        const { code, revision } = shortcut as Record<string, unknown>;
+        if (
+          typeof code !== "string" ||
+          !/^[A-Za-z][A-Za-z0-9]{0,31}$/.test(code) ||
+          typeof revision !== "number" ||
+          !Number.isSafeInteger(revision) ||
+          revision <= 0
+        )
+          return null;
+        shortcutInfo = { code, revision };
+      }
       if (
         typeof d.text === "string" &&
         !!d.text.trim() &&
@@ -225,9 +244,11 @@ export function parseBridgeMessage(data: unknown, nonce: string): InboundBridgeM
           ...(d.selector ? { selector: d.selector } : {}),
           rect: d.rect,
           reflow: d.reflow === true,
+          ...(shortcutInfo ? { shortcut: shortcutInfo } : {}),
         };
       }
       return null;
+    }
     case BRIDGE_MSG.commentClick:
       if (typeof d.id === "string" && d.id !== "") {
         return { type: BRIDGE_MSG.commentClick, id: d.id };

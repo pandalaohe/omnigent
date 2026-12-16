@@ -17,6 +17,7 @@
     ready: "omni:ready",
     setComments: "omni:setComments",
     setActive: "omni:setActive",
+    setAddCommentShortcut: "omni:setAddCommentShortcut",
     selection: "omni:selection",
     commentClick: "omni:commentClick",
     selectionCleared: "omni:selectionCleared",
@@ -40,6 +41,8 @@
   // in place, unlike the panel's own link routing.
   var VISIT = false;
   var comments = [];
+  var addCommentBindings = [];
+  var shortcutRevision = 0;
   var active = null;
   var activeSynced = false;
   var activeRanges = []; // ranges matching the active comment (for scroll-into-view)
@@ -598,22 +601,37 @@
     return { range: sel.getRangeAt(0), text: text };
   }
 
-  function emitSelection(reflow) {
+  function emitSelection(reflow, shortcutCode) {
     var s = currentSelection();
     if (s) {
       var anchor = selectionAnchor(s.range, s.text);
-      if (!anchor) return;
-      send({
+      if (!anchor) return false;
+      var rect = rectOf(s.range);
+      if (
+        shortcutCode &&
+        (rect.right <= 0 ||
+          rect.bottom <= 0 ||
+          rect.left >= window.innerWidth ||
+          rect.top >= window.innerHeight ||
+          rect.top === rect.bottom ||
+          rect.left === rect.right)
+      )
+        return false;
+      var message = {
         type: T.selection,
         text: anchor.text,
         occ: anchor.occ,
         prefix: anchor.prefix,
         suffix: anchor.suffix,
         selector: anchor.selector,
-        rect: rectOf(s.range),
+        rect: rect,
         reflow: reflow,
-      });
+      };
+      if (shortcutCode) message.shortcut = { code: shortcutCode, revision: shortcutRevision };
+      send(message);
+      return true;
     }
+    return false;
   }
 
   // Drop the native selection once it's covered by a saved comment, so the
@@ -767,6 +785,36 @@
     scheduleSelection(true);
   });
 
+  function onAddCommentKey(e) {
+    if (
+      !e.isTrusted ||
+      e.defaultPrevented ||
+      e.repeat ||
+      e.isComposing ||
+      e.keyCode === 229 ||
+      e.key === "Process" ||
+      e.getModifierState("AltGraph") ||
+      isEditableTarget(e.target) ||
+      isEditableTarget(document.activeElement)
+    )
+      return;
+    var matched = addCommentBindings.some(function (binding) {
+      return (
+        (e.code === binding.code || (binding.code === "Digit*" && /^Digit[0-9]$/.test(e.code))) &&
+        e.ctrlKey === binding.ctrl &&
+        e.metaKey === binding.meta &&
+        e.altKey === binding.alt &&
+        e.shiftKey === binding.shift
+      );
+    });
+    if (!matched || !emitSelection(false, e.code)) return;
+    clearTimeout(selTimer);
+    selTimer = null;
+    reflowOnly = true;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+
   function zoomAction(e) {
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return null;
     if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") return "in";
@@ -848,12 +896,28 @@
     if (d.type === T.init && e.ports && e.ports[0]) {
       VISIT = d.visit === true;
       port = e.ports[0];
-      if (!VISIT) window.addEventListener("keydown", onZoomKey);
+      addCommentBindings = [];
+      shortcutRevision = 0;
+      if (!VISIT) {
+        window.addEventListener("keydown", onZoomKey);
+        window.addEventListener("keydown", onAddCommentKey, true);
+      }
       port.onmessage = function (ev) {
         var m = ev.data;
         if (!m) return;
         if (m.type === T.restoreScroll) {
           startScrollRestore(m.restoreScroll);
+        } else if (m.type === T.setAddCommentShortcut) {
+          if (
+            VISIT ||
+            m.source !== SRC ||
+            m.nonce !== NONCE ||
+            !Number.isSafeInteger(m.revision) ||
+            m.revision <= 0
+          )
+            return;
+          addCommentBindings = Array.isArray(m.bindings) ? m.bindings : [];
+          shortcutRevision = m.revision;
         } else if (m.type === T.setComments) {
           comments = Array.isArray(m.comments) ? m.comments : [];
           // If a newly-arrived comment covers the still-active native selection

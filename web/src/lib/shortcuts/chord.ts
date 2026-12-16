@@ -10,10 +10,13 @@ import { isMacPlatform } from "@/lib/hotkeys";
 export interface Chord {
   mod?: boolean;
   ctrl?: boolean;
+  meta?: boolean;
   alt?: boolean;
   shift?: boolean;
   /** Matched against `KeyboardEvent.code`, for keys whose character Alt or Shift rewrites. */
   code?: string;
+  /** Match a recorded physical chord, including key-only forwarded events. */
+  recorded?: boolean;
   /** Matched against `KeyboardEvent.key`, ignoring case, for keys that follow the layout. */
   key?: string;
   /** Compare `key` exactly, case included, for chords that always compared it exactly. */
@@ -34,6 +37,8 @@ export interface KeyChordInput {
   shiftKey: boolean;
   /** AltGr, which reports as Ctrl+Alt on some layouts; only a chord that opts in matches it. */
   altGraph?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
 }
 
 /** The matchable fields of a DOM keydown. */
@@ -46,13 +51,15 @@ export function keyChordInput(event: globalThis.KeyboardEvent): KeyChordInput {
     altKey: event.altKey,
     shiftKey: event.shiftKey,
     altGraph: typeof event.getModifierState === "function" && event.getModifierState("AltGraph"),
+    isComposing: event.isComposing,
+    keyCode: event.keyCode,
   };
 }
 
 /** The modifier keys a chord presses on a platform: `mod` is Meta on macOS, Control elsewhere. */
 function physicalModifiers(chord: Chord, mac: boolean) {
   return {
-    meta: mac && !!chord.mod,
+    meta: !!chord.meta || (mac && !!chord.mod),
     ctrl: !!chord.ctrl || (!mac && !!chord.mod),
     alt: !!chord.alt,
     shift: !!chord.shift,
@@ -102,6 +109,21 @@ const CODE_LABELS: Record<string, string> = {
   Slash: "/",
 };
 
+const RECORDED_LABELS: Record<string, string> = {
+  Semicolon: ";",
+  Period: ".",
+  Quote: "'",
+  Equal: "=",
+  Space: "Space",
+  Enter: "↵",
+  Backspace: "⌫",
+  Escape: "Esc",
+  ArrowUp: "↑",
+  ArrowDown: "↓",
+  ArrowLeft: "←",
+  ArrowRight: "→",
+};
+
 const KEY_LABELS: Record<string, string> = {
   enter: "↵",
   backspace: "⌫",
@@ -117,6 +139,8 @@ const KEY_LABELS: Record<string, string> = {
 /** The key cap for a chord's key, without modifiers. */
 export function chordKeyLabel(chord: Chord): string {
   if (chord.code !== undefined) {
+    if (chord.recorded && Object.hasOwn(RECORDED_LABELS, chord.code))
+      return RECORDED_LABELS[chord.code]!;
     if (Object.hasOwn(CODE_LABELS, chord.code)) return CODE_LABELS[chord.code]!;
     const match = /^(?:Key|Digit)(.+)$/.exec(chord.code);
     return match ? match[1]! : chord.code;
@@ -132,6 +156,7 @@ export function chordKeys(chord: Chord, mac: boolean = isMacPlatform()): string[
   const glyphs = modifierGlyphs(mac);
   const keys: string[] = [];
   if (chord.mod) keys.push(glyphs.mod);
+  if (chord.meta && !(chord.mod && mac)) keys.push(mac ? glyphs.mod : "Meta");
   // Off macOS the command modifier already is Control.
   if (chord.ctrl && !(chord.mod && !mac)) keys.push(glyphs.ctrl);
   if (chord.alt) keys.push(glyphs.alt);

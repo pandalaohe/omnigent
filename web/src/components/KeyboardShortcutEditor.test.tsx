@@ -59,6 +59,22 @@ function renderExpandedEditor(category = "general") {
   return view;
 }
 
+const tabsInfo = { ...FALLBACK_SERVER_INFO, features: { workspace_sidebar_v2: true } };
+
+function renderFileShortcut(label: string) {
+  render(
+    <CapabilitiesContext.Provider value={tabsInfo}>
+      <MemoryRouter initialEntries={["/settings/shortcuts"]}>
+        <KeyboardShortcutEditor />
+      </MemoryRouter>
+    </CapabilitiesContext.Provider>,
+  );
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search shortcuts" }), {
+    target: { value: label },
+  });
+  return within(actionRow(label));
+}
+
 describe("KeyboardShortcutEditor", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -89,7 +105,7 @@ describe("KeyboardShortcutEditor", () => {
     expect(tabs.getByRole("tab", { name: /^General \d+$/, selected: true })).toBeVisible();
     expect(screen.getByRole("tabpanel")).toHaveTextContent("Start a new session");
     expect(screen.getByTestId("shortcut-editor-row-pollSessions")).not.toBeVisible();
-    expect(groups).toHaveLength(7);
+    expect(groups).toHaveLength(8);
     const openSummaries = groups
       .filter((group) => group.open)
       .map((group) => group.querySelector("summary")?.textContent);
@@ -100,6 +116,7 @@ describe("KeyboardShortcutEditor", () => {
     expect(closedSummaries).toEqual([
       "Slash commands· while the suggestions menu is open",
       "Question cards· while a question card has focus",
+      "Workspace sidebar",
       "Terminal",
     ]);
     groups.forEach((group) => {
@@ -147,6 +164,130 @@ describe("KeyboardShortcutEditor", () => {
     expect(screen.getByRole("heading", { name: "All results" })).toBeVisible();
     fireEvent.click(screen.getByRole("switch", { name: "Changed only" }));
     expect(screen.getByRole("tab", { name: /^In chats \d+$/, selected: true })).toBeVisible();
+  });
+
+  it("records, disables, and resets a registry action and names conflicts", () => {
+    const label = "Mark current session unread or read";
+    renderEditor();
+    const row = actionRow(label);
+    const record = () =>
+      fireEvent.click(
+        within(row).getByRole("button", { name: `Record common shortcut for ${label}` }),
+      );
+    record();
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", ctrlKey: true });
+    expect(screen.getByRole("alert")).toHaveTextContent("Open command palette");
+    record();
+    fireEvent.keyDown(window, { key: "F8", code: "F8" });
+    expect(readKeyboardShortcutPreferences().actions["session.toggleUnread"]?.common).toEqual([
+      { code: "F8", modifiers: [] },
+    ]);
+    fireEvent.click(within(row).getByRole("switch", { name: `Disable ${label} shortcut` }));
+    expect(readKeyboardShortcutPreferences().actions["session.toggleUnread"]?.enabled).toBe(false);
+    fireEvent.click(
+      within(row).getByRole("button", { name: `Restore default shortcut for ${label}` }),
+    );
+    expect(readKeyboardShortcutPreferences().actions["session.toggleUnread"]).toBeUndefined();
+  });
+
+  it.each([
+    ["Save", { key: "s", code: "KeyS", ctrlKey: true }],
+    ["Save", { key: "s", code: "Semicolon", ctrlKey: true }],
+    ["Indent", { key: "Tab", code: "Tab" }],
+  ] as const)("protects the file editor %s key from Delete lines (%o)", (label, key) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    const row = renderFileShortcut("Delete lines");
+    fireEvent.click(row.getByRole("button", { name: "Record common shortcut for Delete lines" }));
+    fireEvent.keyDown(window, key);
+    expect(screen.getByRole("alert")).toHaveTextContent(label);
+    expect(readKeyboardShortcutPreferences().actions["file.deleteLines"]).toBeUndefined();
+  });
+
+  it("refuses a restore that would take another file command's shortcut", () => {
+    writeShortcutPreference("file.goToLine", {
+      common: [{ code: "F9", modifiers: [] }],
+      platformOverrides: { linux: [{ code: "F10", modifiers: [] }] },
+    });
+    writeShortcutPreference("file.foldAll", { common: [{ code: "KeyG", modifiers: ["control"] }] });
+    const row = renderFileShortcut("Go to line");
+    for (const target of ["Linux", "default"]) {
+      fireEvent.click(
+        row.getByRole("button", { name: `Restore ${target} shortcut for Go to line` }),
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent("Fold all");
+      expect(resolveShortcutBindings("file.goToLine", "linux")[0]?.code).toBe("F10");
+      expect(resolveShortcutBindings("file.goToLine", "windows")[0]?.code).toBe("F9");
+    }
+  });
+
+  it("refuses unsupported desktop keys and preserves the previous menu binding", () => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      editableMenuShortcuts: true,
+      onDesktopCommand: vi.fn(),
+      setDesktopCommandState: vi.fn(),
+    });
+    try {
+      writeShortcutPreference("window.close", { common: [{ code: "F9", modifiers: [] }] });
+      renderEditor();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Record common shortcut for Close window" }),
+      );
+      fireEvent.keyDown(window, { code: "Numpad1", key: "1", ctrlKey: true });
+      expect(screen.getByRole("alert")).toHaveTextContent(/desktop menu/i);
+      expect(resolveShortcutBindings("window.close")[0]?.code).toBe("F9");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("prevents recording a key that cannot sync to the native Find menu", () => {
+    const row = renderFileShortcut("Find in file");
+    fireEvent.click(row.getByRole("button", { name: "Record common shortcut for Find in file" }));
+    fireEvent.keyDown(window, { key: "1", code: "Numpad1", ctrlKey: true });
+    expect(screen.getByRole("alert")).toHaveTextContent(/desktop menu/i);
+    expect(readKeyboardShortcutPreferences().actions["find.open"]).toBeUndefined();
+  });
+
+  it("checks the distinct native accelerator when restoring New session", () => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      editableMenuShortcuts: true,
+      onDesktopCommand: vi.fn(),
+      setDesktopCommandState: vi.fn(),
+    });
+    try {
+      writeShortcutPreference("newSession", { common: [{ code: "F9", modifiers: [] }] });
+      writeShortcutPreference("newWindow", {
+        platformOverrides: { macos: [{ code: "KeyN", modifiers: ["primary"] }] },
+      });
+      renderEditor();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Restore default shortcut for Start a new session" }),
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent("New window");
+      expect(resolveShortcutBindings("newSession", "macos")[0]?.code).toBe("F9");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps native Find read-only in an older desktop shell", () => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: vi.fn(),
+      setDesktopCommandState: vi.fn(),
+    });
+    try {
+      renderEditor();
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search shortcuts" }), {
+        target: { value: "Find in file" },
+      });
+      expect(screen.getByText("Find in file")).toBeVisible();
+      expect(screen.queryByTestId("shortcut-editor-row-find.open")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("clears both filters, opens and focuses a View shortcut, and restores filters on Back", async () => {
@@ -334,7 +475,7 @@ describe("KeyboardShortcutEditor", () => {
     const { container } = renderEditor();
     const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
 
-    // Upstream read-only rows are merged once alongside editable rows.
+    // Registry and fork actions share the same list.
     expect(screen.getAllByText("Open command palette")).toHaveLength(1);
     expect(
       document.querySelector('[data-settings-item="shortcut.session.toggleUnread"]'),

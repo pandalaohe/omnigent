@@ -19,7 +19,8 @@ import {
 import { useMemo, useRef } from "react";
 
 import type { Chord } from "@/lib/shortcuts/chord";
-import { OPEN_SESSION_CHORDS, type ShortcutId } from "@/lib/shortcuts/registry";
+import { menuShortcutChords, type ShortcutId } from "@/lib/shortcuts/registry";
+import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import {
   AVAILABLE,
@@ -94,7 +95,8 @@ function offeredUnless(offered: boolean, disabledReason?: string): CommandAvaila
 
 /** The open session's commands in the header menu's order; hidden ones stay out of ⌘K. */
 export function openSessionCommands(facts: OpenSessionFacts): OpenSessionCommand[] {
-  const shortcut = (chord: Chord) => (facts.desktopShortcuts ? chord : undefined);
+  const shortcut = (id: ShortcutId) =>
+    facts.desktopShortcuts ? menuShortcutChords(id, { desktopMenu: true })[0] : undefined;
   const commands: OpenSessionCommand[] = [
     {
       id: "add-nested-agent",
@@ -109,7 +111,7 @@ export function openSessionCommands(facts: OpenSessionFacts): OpenSessionCommand
       keywords: ["pin", "session"],
       icon: facts.pinned ? PinOffIcon : PinIcon,
       availability: offeredUnless(facts.pinnable, facts.pinSaving ? PIN_SAVING_REASON : undefined),
-      nativeShortcut: shortcut(OPEN_SESSION_CHORDS.pin),
+      nativeShortcut: shortcut("session.pin"),
     },
     {
       id: "share",
@@ -124,7 +126,7 @@ export function openSessionCommands(facts: OpenSessionFacts): OpenSessionCommand
       keywords: ["fork", "copy", "branch"],
       icon: GitForkIcon,
       availability: offeredUnless(facts.canFork, facts.forkDisabledReason),
-      nativeShortcut: shortcut(OPEN_SESSION_CHORDS.fork),
+      nativeShortcut: shortcut("session.fork"),
     },
     {
       id: "export",
@@ -160,7 +162,7 @@ export function openSessionCommands(facts: OpenSessionFacts): OpenSessionCommand
       keywords: ["archive", "session"],
       icon: facts.archived ? ArchiveRestoreIcon : ArchiveIcon,
       availability: AVAILABLE,
-      nativeShortcut: shortcut(OPEN_SESSION_CHORDS.archive),
+      nativeShortcut: shortcut("session.archive"),
     },
     {
       id: "delete",
@@ -184,6 +186,7 @@ export function useOpenSessionPaletteCommands({
   facts: OpenSessionFacts;
   onRun: (id: OpenSessionCommandId) => void;
 }): void {
+  useKeyboardShortcutsVersion();
   // The desktop menu shows its own chords; the browser's wait for QuickPick.
   const browserShortcuts = useQuickPickPaletteEnabled() && !facts.desktopShortcuts;
   const runRef = useRef(onRun);

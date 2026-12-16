@@ -280,8 +280,59 @@ describe("PdfViewer virtualization and range streaming", () => {
 
   afterEach(() => {
     cleanup();
+    document.getSelection()?.removeAllRanges();
     globalThis.ResizeObserver = originalResizeObserver;
   });
+
+  it.each(["keyboard", "mouse"])(
+    "preserves selected PDF lines and geometry via %s",
+    async (input) => {
+      const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+      const onSetActiveSelection = vi.fn();
+      const { container } = render(
+        <PdfViewer
+          blob={blob}
+          conversationId="conv_1"
+          onSetActiveSelection={onSetActiveSelection}
+        />,
+      );
+      const scroller = container.querySelector<HTMLElement>(".pdf-viewer")!;
+      mockScrollContainerMetrics(scroller);
+      fireEvent.scroll(scroller);
+      const page = await screen.findByTestId("pdf-page-1");
+      page.getBoundingClientRect = () => new DOMRect(0, 0, 400, 800);
+      const range = document.createRange();
+      const textLayer = page.querySelector(".textLayer")!;
+      textLayer.innerHTML = "<span>Page 1</span><br><span>Caption</span>";
+      range.selectNodeContents(textLayer);
+      range.getClientRects = () => [new DOMRect(100, 200, 100, 200)] as unknown as DOMRectList;
+      const selection = document.getSelection()!;
+      selection.addRange(range);
+      // jsdom does not include rendered line breaks in native selections.
+      const nativeText = vi.spyOn(selection, "toString").mockReturnValue("Page 1\nCaption");
+      try {
+        if (input === "keyboard") {
+          expect(
+            fireEvent.keyDown(document.body, {
+              key: "Ç",
+              code: "KeyC",
+              altKey: true,
+              shiftKey: true,
+            }),
+          ).toBe(false);
+          fireEvent.keyUp(document.body, { code: "KeyC" });
+        } else {
+          fireEvent.mouseUp(textLayer);
+          fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+        }
+        expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith(
+          encodePdfAnchor(1, [{ x: 0.25, y: 0.25, w: 0.25, h: 0.25 }], "Page 1\nCaption"),
+        );
+      } finally {
+        nativeText.mockRestore();
+      }
+    },
+  );
 
   it("mounts only visible pages plus overscan for a 200-page PDF and updates on scroll", async () => {
     const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });

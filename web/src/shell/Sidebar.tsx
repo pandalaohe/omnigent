@@ -536,13 +536,12 @@ import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
   useShortcutHint,
-  ARCHIVE_SESSION_KEYS,
   CompactShortcutKeys,
-  FORK_SESSION_KEYS,
-  PIN_SESSION_KEYS,
+  useKeyboardShortcutsVersion,
   sessionNumberAriaShortcut,
   sessionNumberShortcutKeys,
 } from "@/components/KeyboardShortcut";
+import { currentShortcutEnvironment, shortcutShownKeys } from "@/lib/shortcuts/registry";
 
 // Positioning for a row's trailing session-state badge. Anchored at the row's
 // trailing icon edge in every viewport: on desktop it fades on hover so the pin
@@ -8049,6 +8048,20 @@ const contextBundle: MenuComponents = {
 // The row menu of a session that isn't open lists no Session chords.
 const NO_DESKTOP_COMMANDS: ReadonlySet<DesktopCommand> = new Set();
 
+/** Only the active row has menu shortcuts. Keep other rows free of preference listeners. */
+function SessionMenuShortcut({
+  id,
+  children,
+}: {
+  id: "session.pin" | "session.archive" | "session.fork";
+  children?: ReactNode;
+}) {
+  useKeyboardShortcutsVersion();
+  const keys = shortcutShownKeys(id, currentShortcutEnvironment({ desktopMenu: true }));
+  if (children !== undefined) return <TooltipContent shortcut={keys}>{children}</TooltipContent>;
+  return keys.length > 0 ? <CompactShortcutKeys keys={keys} className="ml-auto pl-4" /> : null;
+}
+
 /**
  * The conversation row's action menu body — authored once and rendered under
  * both the kebab {@link DropdownMenu} and the row's right-click {@link ContextMenu}
@@ -8378,9 +8391,7 @@ export function ConversationMenuItems({
       >
         <GitForkIcon className="size-3.5" />
         Fork
-        {sessionShortcuts.has("fork-session") && (
-          <CompactShortcutKeys keys={FORK_SESSION_KEYS} className="ml-auto pl-4" />
-        )}
+        {sessionShortcuts.has("fork-session") && <SessionMenuShortcut id="session.fork" />}
       </SessionActionMenuItem>
       {!kanbanCard && (
         <C.Item
@@ -8620,9 +8631,7 @@ export function ConversationMenuItems({
             <ArchiveIcon className="size-3.5" />
           )}
           {isArchived ? "Unarchive" : "Archive"}
-          {sessionShortcuts.has("archive-session") && (
-            <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
-          )}
+          {sessionShortcuts.has("archive-session") && <SessionMenuShortcut id="session.archive" />}
         </C.Item>
       ) : (
         <Tooltip>
@@ -10322,13 +10331,11 @@ function ConversationRowImpl({
                 !familyIndented &&
                 !isIndentedSibling(conversation) && (
                   <Tooltip disableHoverableContent>
-                    <TooltipContent
-                      shortcut={
-                        sessionShortcuts.has("toggle-pin-session") ? PIN_SESSION_KEYS : undefined
-                      }
-                    >
-                      {pinTooltip}
-                    </TooltipContent>
+                    {sessionShortcuts.has("toggle-pin-session") ? (
+                      <SessionMenuShortcut id="session.pin">{pinTooltip}</SessionMenuShortcut>
+                    ) : (
+                      <TooltipContent>{pinTooltip}</TooltipContent>
+                    )}
                     <TooltipTrigger asChild>
                       <Button
                         type="button"
@@ -10378,13 +10385,13 @@ function ConversationRowImpl({
               with an explanation. */}
               {showQuickActions && isOwner && (
                 <Tooltip disableHoverableContent>
-                  <TooltipContent
-                    shortcut={
-                      sessionShortcuts.has("archive-session") ? ARCHIVE_SESSION_KEYS : undefined
-                    }
-                  >
-                    {isArchived ? "Unarchive" : "Archive"}
-                  </TooltipContent>
+                  {sessionShortcuts.has("archive-session") ? (
+                    <SessionMenuShortcut id="session.archive">
+                      {isArchived ? "Unarchive" : "Archive"}
+                    </SessionMenuShortcut>
+                  ) : (
+                    <TooltipContent>{isArchived ? "Unarchive" : "Archive"}</TooltipContent>
+                  )}
                   <TooltipTrigger asChild>
                     <Button
                       type="button"

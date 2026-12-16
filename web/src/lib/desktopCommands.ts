@@ -9,6 +9,11 @@ import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react"
 
 import { isFocusInDialogOrMenu } from "@/lib/hotkeys";
 import {
+  KEYBOARD_SHORTCUTS_CHANGED_EVENT,
+  SHORTCUT_RECORDING_CHANGED_EVENT,
+} from "./keyboardShortcutPreferences";
+import { nativeMenuShortcuts } from "./nativeMenuShortcuts";
+import {
   isPickListTarget,
   PICK_LIST_INPUT_ATTRIBUTE,
   readlineListStep,
@@ -19,6 +24,7 @@ import {
   onDesktopCommand,
   setDesktopCommandState,
   supportsDesktopCommands,
+  supportsEditableMenuShortcuts,
 } from "@/lib/nativeBridge";
 
 export type { DesktopCommand, DesktopCommandEvent };
@@ -39,6 +45,7 @@ let unsubscribeBridge: (() => void) | null = null;
 let stopWatchingPickListFocus: (() => void) | null = null;
 let reportQueued = false;
 let lastReported: string | null = null;
+let menuShortcuts: ReturnType<typeof nativeMenuShortcuts> | undefined;
 // The commands some mounted surface handles, for hints that advertise their chords.
 let availableCommands: ReadonlySet<DesktopCommand> = new Set();
 const availabilityListeners = new Set<() => void>();
@@ -72,6 +79,7 @@ function reportState(): void {
     sessionPinned: isActive("toggle-pin-session"),
     sessionArchived: isActive("archive-session"),
     pickListFocused: isPickListTarget(document.activeElement),
+    ...(menuShortcuts && { menuShortcuts }),
   };
   const serialized = JSON.stringify(state);
   if (serialized === lastReported) return;
@@ -110,6 +118,15 @@ function queueReport(): void {
  * no focus event, so a Ctrl-N or Ctrl-P press checks again.
  */
 function watchPickListFocus(): () => void {
+  const menuEvents = supportsEditableMenuShortcuts()
+    ? [KEYBOARD_SHORTCUTS_CHANGED_EVENT, SHORTCUT_RECORDING_CHANGED_EVENT, "storage"]
+    : [];
+  const updateMenu = () => {
+    menuShortcuts = nativeMenuShortcuts();
+    queueReport();
+  };
+  if (menuEvents.length) updateMenu();
+  for (const event of menuEvents) window.addEventListener(event, updateMenu);
   const onKeyDown = (event: KeyboardEvent) => {
     if (readlineListStep(event) !== null) queueReport();
   };
@@ -126,6 +143,8 @@ function watchPickListFocus(): () => void {
     document.removeEventListener("focusout", queueReport);
     document.removeEventListener("keydown", onKeyDown, true);
     observer.disconnect();
+    for (const event of menuEvents) window.removeEventListener(event, updateMenu);
+    menuShortcuts = undefined;
   };
 }
 

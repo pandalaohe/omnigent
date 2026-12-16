@@ -1296,6 +1296,33 @@ describe("WorkspacePanel surface presentation", () => {
     expect(onReveal).toHaveBeenCalledTimes(calls);
   });
 
+  it("keeps logical keypad digits in the focused strip until a physical override is recorded", () => {
+    writeDefaultWorkspaceTab("changes");
+    const { onRightRailTabChange } = renderWorkspace({ rightRailTab: "changes" });
+    const changes = screen.getByRole("tab", { name: "Changes" });
+    fireEvent.keyDown(changes, { key: "2", code: "Numpad2" });
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+    writeShortcutPreference("workspace.tab", {
+      common: [{ code: "Digit*", modifiers: ["shift"] }],
+    });
+    onRightRailTabChange.mockClear();
+    fireEvent.keyDown(changes, { key: "2", code: "Numpad2" });
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(changes, { key: "@", code: "Digit2", shiftKey: true });
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+    writeShortcutPreference("workspace.tab", {
+      common: [{ code: "Digit*", modifiers: ["shift"] }],
+      platformOverrides: {
+        macos: [{ code: "Digit*", modifiers: [] }],
+        windows: [{ code: "Digit*", modifiers: [] }],
+        linux: [{ code: "Digit*", modifiers: [] }],
+      },
+    });
+    onRightRailTabChange.mockClear();
+    fireEvent.keyDown(changes, { key: "2", code: "Numpad2" });
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+  });
+
   it("compresses numeric positions around unavailable permanent tabs", () => {
     bindWorkspaceTabNumbers();
     writeDefaultWorkspaceTab("github");

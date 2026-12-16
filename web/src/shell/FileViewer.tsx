@@ -101,6 +101,7 @@ import {
   useShortcutHint,
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { matchesShortcut } from "@/lib/shortcuts/registry";
 import { eventMatchesShortcutAction, ownsShortcutKey } from "@/lib/keyboardShortcutPreferences";
 import { ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE } from "./AnnotationComposer";
 import {
@@ -1335,7 +1336,12 @@ function FileViewerBody({
     const handler = (e: KeyboardEvent) => {
       // Full screen hides the chat, so the viewer keeps Escape wherever the user clicked last.
       if (!syncUrl && !viewerIsActiveSurfaceRef.current && !onExitFullScreen) return;
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (!ownsShortcutKey(e)) return;
+      if (
+        onExitFullScreen ? !matchesShortcut(e, "fileViewer.exitFullScreen") : e.key !== "Escape"
+      ) {
+        return;
+      }
       if (searchOpen) return;
       const target = e.target;
       if (

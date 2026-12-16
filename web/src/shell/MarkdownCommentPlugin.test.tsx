@@ -16,7 +16,7 @@
 // A real headless TipTap Editor is used so the decoration extension exercises
 // real ProseMirror behaviour.
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
@@ -47,7 +47,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  editor?.view.dom.remove();
   editor?.destroy();
+  document.getSelection()?.removeAllRanges();
   editor = null;
 });
 
@@ -115,6 +117,42 @@ function renderPlugin(opts: RenderOpts = {}) {
 // ---------------------------------------------------------------------------
 
 describe("MarkdownCommentPlugin render", () => {
+  it("opens a comment for the focused editor's live ProseMirror selection", () => {
+    const richEditor = makeEditor();
+    editor = richEditor;
+    document.body.append(richEditor.view.dom);
+    const { onSetActiveSelection } = renderPlugin();
+    richEditor.view.dom.focus();
+    const range = document.createRange();
+    range.selectNodeContents(richEditor.view.dom);
+    range.getClientRects = () => [new DOMRect(370, 40, 20, 15)] as unknown as DOMRectList;
+    range.getBoundingClientRect = () => new DOMRect(370, 40, 20, 15);
+    const nativeSelection = document.getSelection()!;
+    nativeSelection.removeAllRanges();
+    nativeSelection.addRange(range);
+    const getSelectionRange = vi.spyOn(nativeSelection, "getRangeAt").mockReturnValue(range);
+    try {
+      act(() => {
+        richEditor.commands.setTextSelection({ from: 5, to: 10 });
+      });
+    } finally {
+      getSelectionRange.mockRestore();
+    }
+    const button = screen.getByRole("button", { name: "Add comment" });
+    expect(button).toHaveAttribute("aria-keyshortcuts", "Alt+Shift+C");
+    expect(
+      fireEvent.keyDown(richEditor.view.dom, {
+        key: "Ç",
+        code: "KeyC",
+        altKey: true,
+        shiftKey: true,
+      }),
+    ).toBe(false);
+    fireEvent.keyUp(richEditor.view.dom, { code: "KeyC" });
+    expect(onSetActiveSelection).toHaveBeenCalledExactlyOnceWith(
+      computeSelectionData(5, 10, richEditor.state.doc, CONTENT, richEditor.markdown),
+    );
+  });
   // WHY: with no editor and no selection the plugin renders nothing (returns null).
   it("renders no button when editor is null", () => {
     editor = null;
