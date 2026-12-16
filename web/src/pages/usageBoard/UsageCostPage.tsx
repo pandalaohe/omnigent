@@ -41,7 +41,7 @@ import {
 import { formatRingPercent, formatUsageValue } from "./usageBoardFormat";
 import "./usageAnalysis.css";
 
-export function UsageCostPage() {
+export function UsageCostPage({ requestsOnly = false }: { requestsOnly?: boolean }) {
   const boardPath = useBoardPath();
 
   const [search, setSearch] = useSearchParams();
@@ -60,7 +60,7 @@ export function UsageCostPage() {
   const overviewAccounts = overview.data?.accounts ?? [];
   const accountKeys = overviewAccounts.map(({ id }) => id);
   const accounts = new Map(overviewAccounts.map(({ id, display_name }) => [id, display_name]));
-  const reading = useUsageAnalysisV2(filter, { keepResults: true });
+  const reading = useUsageAnalysisV2(filter, { keepResults: !requestsOnly });
   const outdated = reading.error instanceof AnalysisFilterMismatch;
   const data = outdated ? undefined : reading.data;
   const updating = !!data && reading.isPlaceholderData;
@@ -108,7 +108,7 @@ export function UsageCostPage() {
         accounts={accountKeys}
         label={name}
         onChange={change}
-        showSections={!!data}
+        showSections={!!data && !requestsOnly}
       />
       {outdated ? (
         <p className="ua-v2-status" role="alert">
@@ -131,7 +131,27 @@ export function UsageCostPage() {
         </p>
       ) : null}
       <AnalysisSectionState>
-        {data ? (
+        {data && requestsOnly ? (
+          data.requests_configured === false ? (
+            <p className="ua-v2-status" role="status">
+              {t("requestsSourceUnavailable")}
+            </p>
+          ) : (
+            <>
+              {!data.complete ? (
+                <p className="ua-v2-status" role="status">
+                  {t("overviewIncomplete")}
+                </p>
+              ) : null}
+              <V2Records
+                data={data}
+                filter={filter}
+                label={name}
+                onSelectDay={(day) => change({ ...filter, day })}
+              />
+            </>
+          )
+        ) : data ? (
           <div className="ua-v2-results" data-testid="analysis-results" aria-busy={updating}>
             {!data.complete ? (
               <p className="ua-v2-status" role="status">

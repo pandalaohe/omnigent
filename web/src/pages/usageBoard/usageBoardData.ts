@@ -79,6 +79,7 @@ export interface UsageAccountView {
   balances?: UsageBalance[];
   balance_read_at?: number | null;
   balance_freshness?: "fresh" | "old" | "none";
+  last_activity_at?: number | null;
   source_type?: string | null;
   source?: string | null;
   source_at?: number | null;

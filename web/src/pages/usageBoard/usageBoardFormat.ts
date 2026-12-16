@@ -305,6 +305,23 @@ export function windowName(window: UsageWindowView): string {
   return window.label ?? window.id;
 }
 
+export function windowExplanation(id: string): string | undefined {
+  switch (id) {
+    case "5h":
+      return t("windowExplainShort");
+    case "7d":
+      return t("windowExplainWeekly");
+    case "month":
+      return t("windowExplainMonthly");
+    case "card":
+      return t("windowExplainCard");
+    case "whole-card":
+      return t("windowExplainWholeCard");
+    default:
+      return undefined;
+  }
+}
+
 export function isPercentWindow(window: UsageWindowView): boolean {
   return window.percent_used !== null;
 }

@@ -15,7 +15,7 @@ import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
 import { UsagePoolSpend } from "./UsagePoolSpend";
-import { onBoardAccounts } from "./usageBoardLayout";
+import { onBoardAccounts, splitBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
 export function UsageBoardPage() {
@@ -25,12 +25,6 @@ export function UsageBoardPage() {
   const rawAccounts = overview.data?.accounts ?? [];
   const visibleAccounts = onBoardAccounts(board, rawAccounts);
   const hasPools = visibleAccounts.length > 0;
-  const visibleIds = new Set(visibleAccounts.map(({ id }) => id));
-  const attention = new Map(
-    overview.data?.attention
-      ?.filter((item) => visibleIds.has(item.account_id))
-      .map((item) => [item.account_id, item]),
-  );
   const location = useLocation();
   const navigate = useNavigate();
   const pool = search.get("settings") === "1" ? null : search.get("pool") || null;
@@ -40,6 +34,19 @@ export function UsageBoardPage() {
   const selectedAccount = rawAccounts.find((item) => item.id === pool);
   const period = useUsageActivity(undefined, hasPools, { key: "period" });
   const amounts = new Map(period.data?.accounts.map((amount) => [amount.account, amount]));
+  const { main, quiet } = splitBoardAccounts(
+    board,
+    visibleAccounts,
+    amounts,
+    overview.data?.generated_at ?? 0,
+    period.isPending || !!period.error,
+  );
+  const activeIds = new Set(main.map(({ id }) => id));
+  const attention = new Map(
+    overview.data?.attention
+      ?.filter((item) => activeIds.has(item.account_id))
+      .map((item) => [item.account_id, item]),
+  );
 
   function poolSearch(accountId?: string, group?: string) {
     const next = clearUsagePool(search);
@@ -88,8 +95,8 @@ export function UsageBoardPage() {
       {hasPools ? (
         <div className="usage-pools flex min-w-0 flex-col gap-3">
           <UsagePoolSignals
-            accounts={visibleAccounts}
-            spend={<UsagePoolSpend accountIds={[...visibleIds]} />}
+            accounts={main}
+            spend={<UsagePoolSpend accountIds={visibleAccounts.map(({ id }) => id)} />}
             attention={attention}
             onAttention={(item) =>
               openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
@@ -97,13 +104,35 @@ export function UsageBoardPage() {
             onHost={(accountId, hostId) => openPool(accountId, undefined, { hostId })}
           />
           <UsagePoolGroups
-            accounts={rawAccounts}
+            accounts={main}
             board={board}
             amounts={amounts}
             attention={attention}
             selected={pool}
             onOpen={openPool}
           />
+          {quiet.length > 0 ? (
+            <details className="usage-card">
+              <summary className="cursor-pointer text-sm font-medium">
+                {t("quietSources", { count: quiet.length })}
+              </summary>
+              <ul className="mt-2 grid gap-1">
+                {quiet.map((account) => (
+                  <li key={account.id}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="max-w-full truncate"
+                      onClick={() => openPool(account.id)}
+                    >
+                      {account.display_name}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
         </div>
       ) : rawAccounts.length === 0 && !overview.error ? (
         <section

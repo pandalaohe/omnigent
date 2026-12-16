@@ -24,7 +24,7 @@ import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsagePricingPanel } from "./UsagePricingPanel";
 import { UsageTile } from "./UsageTile";
 import { deleteUsageAccount, useUsageOverview, type UsageAccountView } from "./usageBoardData";
-import { formatFullDate, isPercentWindow, windowName } from "./usageBoardFormat";
+import { formatFullDate, isPercentWindow, windowExplanation, windowName } from "./usageBoardFormat";
 import { AUTO_WINDOW, fromDateInput, pickWindow, renewalOf, toDateInput } from "./usageBoardSelect";
 import { UsageSourceConnect } from "./UsageSourceConnect";
 import { QuotaFloorControl } from "@/pages/settings/sessionChoice/QuotaFloorControl";
@@ -322,7 +322,7 @@ function WindowRow({
     },
     ...timed.map((window) => ({
       id: window.id,
-      label: windowName(window),
+      label: window.id === "card" || window.id === "whole-card" ? window.id : windowName(window),
       detail:
         window.percent_used !== null
           ? t("percentUsed", { percent: Math.round(window.percent_used) })
@@ -333,7 +333,22 @@ function WindowRow({
     <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2 first:border-t-0">
       <span className="flex items-center gap-1.5 text-sm font-normal">
         {t("windowLabel")}
-        <HelpTip label={t("windowAbout")}>{t("windowAboutHelp")}</HelpTip>
+        <HelpTip label={t("windowAbout")}>
+          <p>{t("windowAboutHelp")}</p>
+          <dl className="mt-2 space-y-1.5">
+            {timed.flatMap((window) => {
+              const explanation = windowExplanation(window.id);
+              return explanation
+                ? [
+                    <div key={window.id}>
+                      <dt className="font-semibold">{window.id}</dt>
+                      <dd>{explanation}</dd>
+                    </div>,
+                  ]
+                : [];
+            })}
+          </dl>
+        </HelpTip>
       </span>
       <Segmented
         label={t("windowLabel")}
@@ -342,7 +357,10 @@ function WindowRow({
         onChange={onPick}
         options={options.map((option) => ({
           value: option.id,
-          title: option.label,
+          title:
+            option.id === "card" || option.id === "whole-card"
+              ? windowExplanation(option.id)
+              : option.label,
           label: <UsageName>{option.label}</UsageName>,
         }))}
       />

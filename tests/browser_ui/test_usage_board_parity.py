@@ -2,6 +2,7 @@
 
 import re
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -17,7 +18,7 @@ from tests.browser_ui.usage_geometry import assert_usage_geometry
 
 @pytest.fixture
 def browser_context_args(browser_context_args):
-    return {**browser_context_args, "has_touch": True}
+    return {**browser_context_args, "has_touch": True, "timezone_id": "UTC"}
 
 
 @pytest.mark.parametrize("width", [1280, 390])
@@ -88,6 +89,8 @@ def test_usage_overview_geometry_and_navigation(
     accounts[1]["windows"] = [
         {**window, "id": "short", "group": None, "state": "low", "percent_used": 96},
         {**window, "id": "month", "group": None, "state": "ok", "percent_used": 1.09},
+        {**window, "id": "card", "label": None, "group": None, "percent_used": 5},
+        {**window, "id": "whole-card", "label": None, "group": None, "percent_used": 3},
     ]
     browser_contract.json(
         "/v1/info",
@@ -99,7 +102,36 @@ def test_usage_overview_geometry_and_navigation(
         },
     )
     browser_contract.json("/v1/model-connections", [])
-    browser_contract.json("/v1/me/usage", {"generated_at": now, "accounts": accounts})
+    quiet_account = {
+        **account,
+        "id": "unused-source",
+        "display_name": "Unused source",
+        "windows": [],
+        "read_at": None,
+        "state": "unknown",
+        "freshness": "none",
+    }
+    browser_contract.json(
+        "/v1/me/usage", {"generated_at": now, "accounts": [*accounts, quiet_account]}
+    )
+    browser_contract.json(
+        "/v1/me/usage/projects",
+        {
+            "days": [
+                {
+                    "day": "2026-12-16",
+                    "project_id": "sample-project",
+                    "total_tokens": 2400,
+                    "sessions": 2,
+                    "cost_usd": 0.12,
+                }
+            ],
+            "truncated": False,
+        },
+    )
+    browser_contract.json(
+        "/v1/sessions/projects", [{"id": "sample-project", "name": "Sample project"}]
+    )
     ranges = []
     totals = {
         "cost_usd": 12.34,
@@ -185,10 +217,37 @@ def test_usage_overview_geometry_and_navigation(
         },
     )
 
+    hour_start = int(now // 3600) * 3600
+    day = datetime.fromtimestamp(hour_start, UTC).date().isoformat()
+
     def analysis_response(request):
         params = parse_qs(urlparse(request.url).query, keep_blank_values=True)
-        if params.get("include") == ["previous"]:
-            return analysis_payload(params, int(now))
+        is_hours = urlparse(request.url).path.endswith("/hours")
+        if is_hours or params.get("include") == ["previous"]:
+            data = analysis_payload(params, int(now))
+            sample_hour = {
+                **data["totals"],
+                "start": hour_start,
+                "label": "14:00",
+                "totals": data["totals"],
+                "top_host": "example-host",
+                "top_agent": "codex",
+                "top_model": "Example model",
+            }
+            if is_hours:
+                return {**data, "hours": [sample_hour], "requests_configured": True}
+            return {
+                **data,
+                "days": [
+                    {
+                        **data["totals"],
+                        "day": day,
+                        "hours": [sample_hour],
+                        "classes": data["classes"],
+                    }
+                ],
+                "requests_configured": True,
+            }
         return {
             "generated_at": now,
             "complete": True,
@@ -206,6 +265,31 @@ def test_usage_overview_geometry_and_navigation(
         }
 
     browser_contract.json("/v1/me/usage/analysis", analysis_response)
+    browser_contract.json("/v1/me/usage/analysis/hours", analysis_response)
+    browser_contract.json(
+        "/v1/me/usage/requests",
+        {
+            "hour": hour_start,
+            "tz": "UTC",
+            "state": "ok",
+            "next_cursor": None,
+            "sections": None,
+            "retained_from": None,
+            "rows": [
+                {
+                    "id": "sample-request",
+                    "source": "example",
+                    "at": datetime.fromtimestamp(now, UTC).isoformat(),
+                    "host": "example-host",
+                    "agent": "codex",
+                    "model": "Example model",
+                    "tokens": {"input": 120, "output": 80},
+                    "total_tokens": 200,
+                    "status": "ok",
+                }
+            ],
+        },
+    )
     browser_contract.json(
         "/v1/me/usage/pricing-baseline",
         {
@@ -274,6 +358,12 @@ def test_usage_overview_geometry_and_navigation(
         {".usage-tiles": 1, '[data-testid="usage-tile"]': 50},
     )
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    quiet_sources = page.get_by_text("Other sources · 1", exact=True)
+    expect(quiet_sources).to_be_visible()
+    expect(page.get_by_role("button", name="Unused source")).to_be_hidden()
+    quiet_sources.click()
+    expect(page.get_by_role("button", name="Unused source")).to_be_visible()
+    quiet_sources.click()
 
     codex = overview.get_by_role("button", name="Example plan 0", exact=True)
     codex.press("Enter")
@@ -352,10 +442,36 @@ def test_usage_overview_geometry_and_navigation(
     drawer.get_by_role("button", name="Close settings").click()
     expect(drawer).to_have_count(0)
     expect(page).to_have_url(overview_url + "/analysis?theme=dark")
+    page.goto(overview_url + "?theme=light")
+    expect(page.get_by_test_id("usage-overview")).to_be_visible()
     if not prefix:
-        page.goto(overview_url + "?theme=light")
-        expect(page.get_by_test_id("usage-overview")).to_be_visible()
         page.screenshot(path=str(output / f"s1a-overview-light-{width}.png"), full_page=False)
+    page.goto(overview_url + "?pool=plan-1&poolView=settings&theme=light")
+    window_help = page.get_by_role("button", name="About the window", exact=True)
+    expect(window_help).to_be_visible()
+    window_help.click()
+    expect(page.get_by_text("Allowance over the card's full term.", exact=False)).to_be_visible()
+    page.keyboard.press("Escape")
+    page.goto(overview_url + "/analysis?range=d7&group=model&theme=light")
+    page.get_by_role("link", name="Projects", exact=True).click()
+    expect(page.get_by_role("row", name=re.compile("Sample project"))).to_contain_text("2,400")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    if not prefix:
+        page.screenshot(path=str(output / f"usage-projects-{width}.png"), full_page=False)
+    page.get_by_role("link", name="Requests", exact=True).click()
+    expect(page.get_by_role("link", name="Requests", exact=True)).to_have_attribute(
+        "aria-current", "page"
+    )
+    assert parse_qs(urlparse(page.url).query).get("group") == ["model"]
+    assert parse_qs(urlparse(page.url).query).get("range") == ["d7"]
+    expect(page.get_by_role("region", name="Usage records")).to_be_visible()
+    page.get_by_role("button", name=f"Expand {day}").click()
+    page.get_by_role("button", name="Per request", exact=True).click()
+    request_row = page.locator('[data-request-id="sample-request"]')
+    expect(request_row).to_contain_text("Example model")
+    if not prefix:
+        request_row.scroll_into_view_if_needed()
+        page.screenshot(path=str(output / f"usage-requests-{width}.png"), full_page=False)
 
 
 @pytest.mark.parametrize("width", [1440, 390])

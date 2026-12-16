@@ -18,6 +18,7 @@ from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStor
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
 from omnigent.usage.contract import UsageReport, UsageReportV2
 from tests.server.integration.test_global_instructions_routes import (
@@ -2131,6 +2132,72 @@ def test_usage_request_openapi_references_resolve(request):
                 check(value)
 
     check(schema)
+
+
+async def test_project_usage_days_group_models_and_scope_by_owner(request, db_uri):
+    app = request.getfixturevalue("auth_app")
+    app.state.agent_quota_service.usage_enabled = True
+    other = "other@example.test"
+    for owner in (OWNER, other):
+        _make_user(db_uri, owner, is_admin=False)
+    store = UsageProjectRollupStore(db_uri)
+    for owner, model, tokens in ((OWNER, "a", 12), (OWNER, "b", 20), (other, "a", 80)):
+        store.add_turn(
+            owner,
+            "project-a",
+            "2026-12-01",
+            model,
+            "session-a",
+            input_tokens=tokens,
+            cached_tokens=0,
+            cache_write_tokens=0,
+            output_tokens=0,
+            total_tokens=tokens,
+            cost_usd=0.125,
+        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        route = "/v1/me/usage/projects"
+        params = {"from": "2026-12-01", "to": "2026-12-07", "project": "project-a"}
+        response = await client.get(route, headers=_headers(OWNER), params=params)
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "days": [
+                {
+                    "day": "2026-12-01",
+                    "project_id": "project-a",
+                    "total_tokens": 32,
+                    "cost_usd": 0.25,
+                    "sessions": 1,
+                }
+            ],
+            "truncated": False,
+        }
+        assert (await client.get(route, headers=_headers(other), params=params)).json()["days"][0][
+            "total_tokens"
+        ] == 80
+        assert (
+            await client.get(
+                route,
+                headers=_headers(OWNER),
+                params={
+                    **params,
+                    "to": "2026-12-01",
+                    "from": "2026-11-01",
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.get(
+                route,
+                headers=_headers(OWNER),
+                params={
+                    **params,
+                    "to": "2027-01-01",
+                },
+            )
+        ).status_code == 422
 
 
 @pytest.mark.parametrize("mode", ["structured", "binary"])

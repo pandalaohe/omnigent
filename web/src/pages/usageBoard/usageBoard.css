@@ -1109,6 +1109,9 @@ main[data-shell-header="visible"] .usage-scroll {
   .usage-tabs > a {
     flex: 1;
     height: 34px;
+    min-width: 0;
+    padding-inline: 5px;
+    text-align: center;
   }
   .usage-data-age {
     order: 4;

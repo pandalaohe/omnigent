@@ -4161,6 +4161,7 @@ class AgentQuotaService:
             display_name=(report.display_name if report else None) or account_id,
             extra_last_windows=extra_retained or None,
         )
+        view.last_activity_at = record.get("last_activity_read_at")
         if raw_windows is not windows:
             # The last aggregate has no usable reserve clock if all card reports are missing.
             view._retained_windows.pop("card", None)

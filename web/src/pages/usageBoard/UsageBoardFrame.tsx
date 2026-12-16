@@ -49,12 +49,27 @@ export function UsageBoardFrame({
   const location = useLocation();
   const [search, setSearch] = useSearchParams();
   const analysis = location.pathname.endsWith(analysisPath);
+  const view = search.get("view");
+  const active =
+    analysis && (view === "projects" || view === "requests")
+      ? view
+      : analysis
+        ? "analysis"
+        : "overview";
   const theme = usageBoardTheme(search);
   const themeScope = useUsageThemeScope(theme);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const settingsOpen = search.get("settings") === "1";
   const overview = boardPath("/usage/board");
   const tabSearch = stripSettingsParam(search);
+  const analysisSearch = new URLSearchParams(tabSearch);
+  analysisSearch.delete("view");
+  const requestsSearch = new URLSearchParams(analysisSearch);
+  requestsSearch.set("view", "requests");
+  const projectSearch = new URLSearchParams(analysisSearch);
+  projectSearch.set("view", "projects");
+  const tabLink = (query: URLSearchParams) =>
+    boardPath(query.size ? `${analysisPath}?${query}` : analysisPath);
 
   function setSettingsOpen(open: boolean) {
     const next = clearUsagePool(search);
@@ -83,16 +98,26 @@ export function UsageBoardFrame({
               )}
             </h1>
             <nav className="usage-tabs" aria-label={t("usagePages")}>
-              <Link to={overview} aria-current={!analysis ? "page" : undefined}>
+              <Link to={overview} aria-current={active === "overview" ? "page" : undefined}>
                 {t("usageTab")}
               </Link>
               <Link
-                to={
-                  analysis ? { search: tabSearch.toString() } : boardPath(analysisLink(tabSearch))
-                }
-                aria-current={analysis ? "page" : undefined}
+                to={analysis ? tabLink(analysisSearch) : boardPath(analysisLink(tabSearch))}
+                aria-current={active === "analysis" ? "page" : undefined}
               >
                 {t("analysisTab")}
+              </Link>
+              <Link
+                to={tabLink(projectSearch)}
+                aria-current={active === "projects" ? "page" : undefined}
+              >
+                {t("projectsTab")}
+              </Link>
+              <Link
+                to={tabLink(requestsSearch)}
+                aria-current={active === "requests" ? "page" : undefined}
+              >
+                {t("requestsTab")}
               </Link>
             </nav>
             {generatedAt != null ? (
