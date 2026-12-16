@@ -52,6 +52,7 @@ from omnigent.entities.session_journal import (
     JOURNAL_MAX_ENTRIES,
     JOURNAL_PAGE_MAX,
     LINKED_SESSIONS_MAX,
+    DroppedPlanStep,
     InvalidJournalEntryError,
     JournalAppend,
     JournalEntry,
@@ -487,6 +488,45 @@ class SessionJournalStore:
             if isinstance((sid := entry.content.get("session_id")), str) and sid
         ]
 
+    def _dropped_unfinished_steps(
+        self,
+        session: Session,
+        conversation_id: str,
+        *,
+        previous_content: Mapping[str, Any] | None,
+        new_steps: Sequence[Mapping[str, Any]],
+        boundary_position: int | None,
+        end_position: int | None = None,
+    ) -> tuple[DroppedPlanStep, ...]:
+        """Steps from *previous_content* omitted by *new_steps* whose status isn't ``done``."""
+        if previous_content is None or is_cleared_plan(previous_content):
+            return ()
+        kept = {step["id"] for step in new_steps}
+        removed = [step for step in previous_content.get("steps", []) if step["id"] not in kept]
+        if not removed:
+            return ()
+        rows = [
+            self._newest_status_row(
+                session,
+                conversation_id,
+                step["id"],
+                start_position=boundary_position,
+                end_position=end_position,
+            )
+            for step in removed
+        ]
+        decoded = iter(self._entries([row for row in rows if row is not None]))
+        dropped: list[DroppedPlanStep] = []
+        for step, row in zip(removed, rows, strict=True):
+            status = (
+                "not_started"
+                if row is None
+                else str(next(decoded).content.get("status") or "not_started")
+            )
+            if status != "done":
+                dropped.append(DroppedPlanStep(id=step["id"], name=step["name"], status=status))
+        return tuple(dropped)
+
     def _require_current_recheck_wait(
         self,
         session: Session,
@@ -585,7 +625,13 @@ class SessionJournalStore:
 
         def write(
             session: Session,
-        ) -> tuple[SqlSessionJournalEntry, bool, dict[str, Any] | None, bool]:
+        ) -> tuple[
+            SqlSessionJournalEntry,
+            bool,
+            dict[str, Any] | None,
+            bool,
+            tuple[DroppedPlanStep, ...],
+        ]:
             position = self._lock_head(session, conversation_id)
             if not self._session_exists(session, conversation_id):
                 raise JournalSessionNotFoundError(f"session {conversation_id!r} not found")
@@ -623,7 +669,53 @@ class SessionJournalStore:
                         raise InvalidJournalEntryError(
                             "recheck_of names a wait that is no longer current"
                         )
-                return earlier, False, None, False
+                if kind == "plan":
+                    saved = self._entries([earlier])[0]
+                    if not is_cleared_plan(saved.content):
+                        prev_row = self._newest_kind_row(
+                            session,
+                            conversation_id,
+                            _PLAN_KIND,
+                            before_position=earlier.position,
+                        )
+                        prev_content = (
+                            self._entries([prev_row])[0].content if prev_row is not None else None
+                        )
+                        prev_boundary = self._newest_kind_row(
+                            session,
+                            conversation_id,
+                            _PLAN_STATUS_KIND,
+                            before_position=earlier.position,
+                        )
+                        # A plan write that started a run inserted its own plan_status row
+                        # directly before earlier (a fork remaps earlier.id without rewriting
+                        # the run marker's idempotency_key).
+                        if (
+                            prev_boundary is not None
+                            and prev_boundary.position == earlier.position - 1
+                            and prev_boundary.idempotency_key is not None
+                            and prev_boundary.idempotency_key.startswith("run:")
+                            and earlier.idempotency_key
+                            != f"plan:{prev_boundary.idempotency_key[4:]}"
+                        ):
+                            prev_boundary = self._newest_kind_row(
+                                session,
+                                conversation_id,
+                                _PLAN_STATUS_KIND,
+                                before_position=prev_boundary.position,
+                            )
+                        dropped = self._dropped_unfinished_steps(
+                            session,
+                            conversation_id,
+                            previous_content=prev_content,
+                            new_steps=saved.content.get("steps", []),
+                            boundary_position=(
+                                prev_boundary.position if prev_boundary is not None else None
+                            ),
+                            end_position=earlier.position,
+                        )
+                        return earlier, False, saved.content, False, dropped
+                return earlier, False, None, False, ()
             entry_text, entry_content = stored, fields
             run_started_text = None
             copied_plan_text = None
@@ -690,7 +782,16 @@ class SessionJournalStore:
                 if has_active_plan and previous_content is not None
                 else None
             )
+            dropped_steps: tuple[DroppedPlanStep, ...] = ()
             if kind == "plan":
+                if not clearing and has_active_plan:
+                    dropped_steps = self._dropped_unfinished_steps(
+                        session,
+                        conversation_id,
+                        previous_content=previous_content,
+                        new_steps=fields["steps"],
+                        boundary_position=boundary.position if boundary is not None else None,
+                    )
                 version = 1 if previous_content is None else previous_content["version"] + 1
                 graph_revision = uuid.uuid4().hex
                 if has_active_plan and previous_content is not None and not starts_run:
@@ -851,13 +952,17 @@ class SessionJournalStore:
             cleared_todos = (
                 self._clear_session_todos(session, conversation_id) if clearing else False
             )
-            return row, True, entry_content, cleared_todos
+            return row, True, entry_content, cleared_todos, dropped_steps
 
-        row, created, entry_content, cleared_todos = run_write_transaction(
+        row, created, entry_content, cleared_todos, dropped_steps = run_write_transaction(
             self._session_immediate, "append", write
         )
         if entry_content is None:
-            return JournalAppend(entry=self._entries([row])[0], created=created)
+            return JournalAppend(
+                entry=self._entries([row])[0],
+                created=created,
+                dropped_unfinished_steps=dropped_steps,
+            )
         entry = JournalEntry(
             id=row.id,
             conversation_id=row.conversation_id,
@@ -869,7 +974,12 @@ class SessionJournalStore:
             content=entry_content,
             workflow_id=row.workflow_id,
         )
-        return JournalAppend(entry=entry, created=created, cleared_todos=cleared_todos)
+        return JournalAppend(
+            entry=entry,
+            created=created,
+            cleared_todos=cleared_todos,
+            dropped_unfinished_steps=dropped_steps,
+        )
 
     def _clear_session_todos(self, session: Session, conversation_id: str) -> bool:
         """Drop any persisted native todo snapshot atomically inside a plan clear."""

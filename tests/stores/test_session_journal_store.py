@@ -17,6 +17,7 @@ from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry
 from omnigent.db.utils import get_or_create_engine, shared_read_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.session_journal import (
+    DroppedPlanStep,
     InvalidJournalEntryError,
     JournalFullError,
     StepNotReadyError,
@@ -1794,3 +1795,245 @@ def test_dispatch_entries_and_manual_linked_sessions_carry_forward(
     assert fork_statuses
     assert all("linked_sessions" not in entry.content for entry in fork_statuses)
     assert any(entry.content.get("text") == "Confirm target" for entry in fork_statuses)
+
+
+def test_replacing_plan_reports_dropped_unfinished_steps_and_ignores_done(
+    journal: SessionJournalStore,
+) -> None:
+    initial = {
+        "name": "Full plan",
+        "steps": [
+            {"id": "done-step", "name": "Done step"},
+            {"id": "todo-step", "name": "Todo step"},
+            {"id": "started-step", "name": "Started step"},
+            {"id": "queued-step", "name": "Queued step"},
+            {"id": "wait-step", "name": "Wait step"},
+            {"id": "failed-step", "name": "Failed step"},
+        ],
+    }
+    first = journal.append(SESSION, "plan", initial, idempotency_key="p1")
+    assert first.dropped_unfinished_steps == ()
+
+    for step_id, status_body in (
+        ("done-step", {"status": "done", "text": "Finished"}),
+        ("started-step", {"status": "started"}),
+        ("queued-step", {"status": "queued", "text": "Waiting for slot"}),
+        ("wait-step", {"status": "needs_input", "text": "Approve?"}),
+        ("failed-step", {"status": "failed", "text": "Timed out"}),
+    ):
+        journal.append(
+            SESSION,
+            "status",
+            status_body,
+            idempotency_key=f"st-{step_id}",
+            step=step_id,
+        )
+
+    expanded = {
+        "name": "Full plan",
+        "steps": [*initial["steps"], {"id": "extra-step", "name": "Extra step"}],
+    }
+    assert (
+        journal.append(SESSION, "plan", expanded, idempotency_key="p2").dropped_unfinished_steps
+        == ()
+    )
+
+    trimmed = {
+        "name": "Trimmed plan",
+        "steps": [
+            {"id": "done-step", "name": "Done step"},
+            {"id": "extra-step", "name": "Extra step"},
+        ],
+    }
+    replaced = journal.append(SESSION, "plan", trimmed, idempotency_key="p3")
+    assert replaced.dropped_unfinished_steps == (
+        DroppedPlanStep(id="todo-step", name="Todo step", status="not_started"),
+        DroppedPlanStep(id="started-step", name="Started step", status="started"),
+        DroppedPlanStep(id="queued-step", name="Queued step", status="queued"),
+        DroppedPlanStep(id="wait-step", name="Wait step", status="needs_input"),
+        DroppedPlanStep(id="failed-step", name="Failed step", status="failed"),
+    )
+
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Extra finished"},
+        idempotency_key="st-extra",
+        step="extra-step",
+    )
+    only_extra = journal.append(
+        SESSION,
+        "plan",
+        {"name": "Final step", "steps": [{"id": "extra-step", "name": "Extra step"}]},
+        idempotency_key="p4",
+    )
+    assert only_extra.dropped_unfinished_steps == ()
+    assert (
+        journal.append(
+            SESSION, "plan", {"clear": True}, idempotency_key="p5"
+        ).dropped_unfinished_steps
+        == ()
+    )
+
+
+def test_dropped_unfinished_steps_survive_idempotent_retry_and_run_boundaries(
+    journal: SessionJournalStore,
+    conversations: SqlAlchemyConversationStore,
+) -> None:
+    journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Lead round",
+            "steps": [
+                {"id": "done-item", "name": "Done item"},
+                {"id": "active-item", "name": "Active item"},
+                {"id": "pending-item", "name": "Pending item"},
+            ],
+        },
+        idempotency_key="lead-p1",
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Merged"},
+        idempotency_key="lead-s1",
+        step="done-item",
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "started"},
+        idempotency_key="lead-s2",
+        step="active-item",
+    )
+    overwrite = journal.append(
+        SESSION,
+        "plan",
+        {"name": "Report", "steps": [{"id": "report", "name": "Post report"}]},
+        idempotency_key="auto-overwrite",
+        scheduled_task_run_id=RUN,
+    )
+    expected = (
+        DroppedPlanStep(id="active-item", name="Active item", status="started"),
+        DroppedPlanStep(id="pending-item", name="Pending item", status="not_started"),
+    )
+    assert overwrite.dropped_unfinished_steps == expected
+
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Posted"},
+        idempotency_key="auto-done",
+        step="report",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Lead round restored",
+            "steps": [
+                {"id": "done-item", "name": "Done item"},
+                {"id": "active-item", "name": "Active item"},
+                {"id": "pending-item", "name": "Pending item"},
+                {"id": "report", "name": "Post report"},
+            ],
+        },
+        idempotency_key="lead-restore",
+    )
+    replay = journal.append(
+        SESSION,
+        "plan",
+        {"name": "Report", "steps": [{"id": "report", "name": "Post report"}]},
+        idempotency_key="auto-overwrite",
+        scheduled_task_run_id=RUN,
+    )
+    assert replay.created is False
+    assert replay.dropped_unfinished_steps == expected
+
+    other_run = "9" * 32
+    journal.append(
+        OTHER,
+        "plan",
+        _plan("a", "b"),
+        idempotency_key="run1-plan",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        OTHER,
+        "status",
+        {"status": "done", "text": "Finished a"},
+        idempotency_key="run1-a-done",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        OTHER,
+        "status",
+        {"status": "started"},
+        idempotency_key="run1-b-started",
+        step="b",
+        scheduled_task_run_id=RUN,
+    )
+    run2_replace = journal.append(
+        OTHER,
+        "plan",
+        _plan("c"),
+        idempotency_key="run2-plan",
+        scheduled_task_run_id=other_run,
+    )
+    assert run2_replace.dropped_unfinished_steps == (
+        DroppedPlanStep(id="b", name="B", status="started"),
+    )
+    run2_replay = journal.append(
+        OTHER,
+        "plan",
+        _plan("c"),
+        idempotency_key="run2-plan",
+        scheduled_task_run_id=other_run,
+    )
+    assert run2_replay.created is False
+    assert run2_replay.dropped_unfinished_steps == (
+        DroppedPlanStep(id="b", name="B", status="started"),
+    )
+
+    run2_clear_key_retry = journal.append(
+        OTHER,
+        "plan",
+        {"clear": True},
+        idempotency_key="run2-plan",
+        scheduled_task_run_id=other_run,
+    )
+    assert run2_clear_key_retry.created is False
+    assert run2_clear_key_retry.dropped_unfinished_steps == (
+        DroppedPlanStep(id="b", name="B", status="started"),
+    )
+
+    forked = conversations.fork_conversation(OTHER)
+    forked_replay = journal.append(
+        forked.id,
+        "plan",
+        _plan("c"),
+        idempotency_key="run2-plan",
+    )
+    assert forked_replay.created is False
+    assert forked_replay.dropped_unfinished_steps == (
+        DroppedPlanStep(id="b", name="B", status="started"),
+    )
+
+    journal.append(OTHER, "plan", {"clear": True}, idempotency_key="other-clear")
+    assert (
+        journal.append(
+            OTHER, "plan", _plan("a"), idempotency_key="other-clear"
+        ).dropped_unfinished_steps
+        == ()
+    )
+    journal.append(OTHER, "plan", _plan("a", "b"), idempotency_key="after-clear-p1")
+    after_clear_replace = journal.append(
+        OTHER, "plan", _plan("c"), idempotency_key="after-clear-p2"
+    )
+    assert after_clear_replace.dropped_unfinished_steps == (
+        DroppedPlanStep(id="a", name="A", status="not_started"),
+        DroppedPlanStep(id="b", name="B", status="not_started"),
+    )

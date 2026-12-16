@@ -678,8 +678,23 @@ describe("stripAutomationContext", () => {
   });
 
   it("strips the note an earlier server sent", () => {
+    expect(AUTOMATION_CONTEXT_NOTE).toContain('sys_journal_read(kind="plan", limit=1)');
+    expect(AUTOMATION_CONTEXT_NOTE).toContain(
+      "if it already has a plan, keep its existing steps and add or update steps for this run (sys_journal_write_plan replaces the whole plan)",
+    );
+    expect(EARLIER_AUTOMATION_CONTEXT_NOTES.length).toBeGreaterThanOrEqual(2);
+    expect(EARLIER_AUTOMATION_CONTEXT_NOTES).toContainEqual(
+      expect.stringContaining(
+        "if the session has no plan, write one with sys_journal_write_plan (one step is fine); and before your final reply",
+      ),
+    );
     for (const note of EARLIER_AUTOMATION_CONTEXT_NOTES) {
       expect(stripAutomationContext(`Review the changes.\n\n${note}`)).toBe("Review the changes.");
+      const timed = note.replace(
+        "<omnigent-automation-context>\n",
+        "<omnigent-automation-context>\nRun time: 2026-11-17T06:03:34Z (Unix time 1794895414).\n",
+      );
+      expect(stripAutomationContext(`Review the changes.\n\n${timed}`)).toBe("Review the changes.");
     }
   });
 });

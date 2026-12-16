@@ -5657,6 +5657,18 @@ def test_unattended_run_note_opens_with_the_run_time_in_utc() -> None:
     )
 
 
+def test_unattended_run_note_instructs_preserving_an_existing_plan() -> None:
+    assert 'sys_journal_read(kind="plan", limit=1)' in fire_mod.UNATTENDED_RUN_NOTE
+    assert "if the session has no plan, write one with sys_journal_write_plan" in (
+        fire_mod.UNATTENDED_RUN_NOTE
+    )
+    assert (
+        "if it already has a plan, keep its existing steps and add or update steps for this run"
+        in fire_mod.UNATTENDED_RUN_NOTE
+    )
+    assert "sys_journal_write_plan replaces the whole plan" in fire_mod.UNATTENDED_RUN_NOTE
+
+
 def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

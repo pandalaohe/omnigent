@@ -124,7 +124,7 @@ spec can drop it with `tool_groups.journal: false` (see
 | Tool                                                               | Does                                                                                                                                                                                                                                                                            |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sys_journal_read(conversation_id?, kind?, step?, cursor?, limit?)` | Returns entries as compact lines, oldest first within the page, and `page.next_cursor` for older ones. With no arguments it reads the caller's newest entries. `kind: "plan"` returns plans with their full graphs. Another session's journal needs read access to that session. |
-| `sys_journal_write_plan(name, steps, workflow_id?, description?)`  | Sets the session's plan: its name and the whole graph; returns `{id, position, version}`. `workflow_id` names the saved workflow the plan starts a run of. `description` is a workflow planning chat's proposed workflow description; the server refuses one too large to save as the workflow's. |
+| `sys_journal_write_plan(name, steps, workflow_id?, description?)`  | Sets the session's plan: its name and the whole graph; returns `{id, position, version}`, plus `dropped_unfinished_steps` and a `warning` if a non-clear plan write omits unfinished steps from the previous active plan. `workflow_id` names the saved workflow the plan starts a run of. `description` is a workflow planning chat's proposed workflow description; the server refuses one too large to save as the workflow's. |
 | `sys_journal_write_status(status, step?, text?)`                    | Records a step's status. `step` may be left out when the plan has one step. Every status needs every step it depends on to be done first; otherwise the write fails with `step_not_ready`, naming them.                                                                         |
 | `sys_journal_write_note(body, step?)`                               | Adds a note.                                                                                                                                                                                                                                                                    |
 | `sys_workflow_request_input(step, questions)`                      | Asks the user about a task in the current plan and waits a few minutes for the answer. It marks the task `needs_input` with the first question, raises the questions as an elicitation in the Inbox with the options as buttons, and returns `{answered, answers}`, or `{answered: false, still_open: true}` when no answer came in time; a later answer reaches the session as a message. |
@@ -310,9 +310,11 @@ another project, aren't listed.
 
 ## Automations
 
-An automation's prompt asks the agent to read its journal first, write a plan if
-the session has none, and write a status for each step it worked on before its
-final reply. Before each run's prompt, Omnigent labels the session with the run
+An automation's prompt asks the agent to check the current plan with
+`sys_journal_read(kind="plan", limit=1)` and read its journal first, write a plan if
+the session has none (or keep existing steps and add or update steps for the run
+when it already has one, since `sys_journal_write_plan` replaces the whole
+plan), and write a status for each step it worked on before its final reply. Before each run's prompt, Omnigent labels the session with the run
 (`omnigent.scheduled_task_run`), so the entries written during the run carry its
 ID. A run of an automation that starts from a session copies the session's
 history but not its journal, so the run plans its own work. See

@@ -144,17 +144,37 @@ class JournalEntry:
 
 
 @dataclass(frozen=True)
+class DroppedPlanStep:
+    """An unfinished step from the previous plan omitted by a plan write.
+
+    :param id: Step ID, e.g. ``"deploy"``.
+    :param name: Step name from the previous plan.
+    :param status: The step's status before the write: ``"not_started"`` or a
+        non-``done`` member of :data:`STEP_STATUSES`.
+    """
+
+    id: str
+    name: str
+    status: str
+
+
+@dataclass(frozen=True)
 class JournalAppend:
     """The result of an append.
 
     :param entry: The entry now in the journal.
     :param created: ``False`` when an earlier attempt of the same write had
         already appended *entry*.
+    :param cleared_todos: ``True`` when an explicit clear also dropped persisted
+        native to-dos.
+    :param dropped_unfinished_steps: Steps from the previous active plan omitted
+        by a non-clear plan write whose current-run status wasn't ``done``.
     """
 
     entry: JournalEntry
     created: bool
     cleared_todos: bool = False
+    dropped_unfinished_steps: tuple[DroppedPlanStep, ...] = ()
 
 
 @dataclass(frozen=True)

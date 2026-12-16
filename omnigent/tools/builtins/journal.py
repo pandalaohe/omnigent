@@ -147,7 +147,8 @@ class SysJournalWritePlanTool(Tool):
             "workflows, pass its ID as workflow_id, so the workflow's page lists the run; "
             "leave it out when you replan. Pass clear=true alone when all remaining items are "
             "cancelled to clear the current plan while keeping earlier revisions in the journal. "
-            "Returns the plan's version."
+            "Returns the plan's version, plus dropped_unfinished_steps and a warning if any "
+            "unfinished steps from the previous plan were omitted."
         )
 
     def get_schema(self) -> dict[str, Any]:

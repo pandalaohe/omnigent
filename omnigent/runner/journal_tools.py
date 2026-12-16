@@ -27,7 +27,7 @@ import logging
 import random
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -306,6 +306,27 @@ def _publish(
     session_stream.publish(conversation_id, event)
 
 
+_DROPPED_PREVIEW_MAX = 5
+
+
+def _dropped_plan_warning(dropped: Sequence[Mapping[str, Any]], version: int) -> str:
+    """Warn the agent when a plan write drops unfinished steps from the prior plan."""
+    count = len(dropped)
+    noun = "step" if count == 1 else "steps"
+    preview = ", ".join(
+        f"{item.get('id')} [{item.get('status')}]" for item in dropped[:_DROPPED_PREVIEW_MAX]
+    )
+    if count > _DROPPED_PREVIEW_MAX:
+        preview += f", + {count - _DROPPED_PREVIEW_MAX} more"
+    return (
+        f"plan v{version} replaced v{version - 1} and dropped {count} unfinished {noun} "
+        f"({preview}). sys_journal_write_plan replaces the whole plan on every call. "
+        f'If that was unintended, call sys_journal_read(kind="plan") '
+        f"(following page.next_cursor until you reach v{version - 1}) and write a plan "
+        f"that keeps the existing steps alongside your changes."
+    )
+
+
 async def _write(
     tool_name: str,
     args: dict[str, Any],
@@ -337,11 +358,15 @@ async def _write(
     if response.status_code >= 400:
         return _journal_error(response, conversation_id)
     entry = response.json()
+    dropped = entry.pop("dropped_unfinished_steps", None)
     _publish(publish_event, conversation_id, entry)
     result: dict[str, Any] = {"id": entry["id"], "position": entry["position"]}
     if entry.get("kind") == "plan":
         result["version"] = entry["content"]["version"]
-    return json.dumps(result)
+        if isinstance(dropped, list) and dropped:
+            result["dropped_unfinished_steps"] = dropped
+            result["warning"] = _dropped_plan_warning(dropped, entry["content"]["version"])
+    return json.dumps(result, ensure_ascii=False)
 
 
 async def record_plan_step_dispatch(
