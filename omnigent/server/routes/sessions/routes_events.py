@@ -7069,6 +7069,8 @@ def register_events_routes(
                 raise OmnigentError(
                     "Invalid question reply comments.", code=ErrorCode.INVALID_INPUT
                 )
+        from omnigent.server.routes.blind_secret import mint_blind_native_turn
+
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -7083,6 +7085,11 @@ def register_events_routes(
             native_shell_authorized=native_shell_authorized,
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
+            blind_native_turn=(
+                mint_blind_native_turn(auth_provider, conv, created_by)
+                if native_terminal_ready and body.data.get("delivery_mode") != "steer"
+                else None
+            ),
             agent_revision=mcp_selection_revision(_agent.bundle_location, conv.labels)
             if _agent
             else None,

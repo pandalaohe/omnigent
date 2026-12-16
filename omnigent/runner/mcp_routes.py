@@ -108,6 +108,7 @@ def register_mcp_routes(
     spec_resolver: SpecResolver | None,
     terminal_registry: TerminalRegistry | None,
     wake_on_async_result: AsyncResultWake | None,
+    credential_turns: dict[str, tuple[str, int, str | None]],
 ) -> None:
     """Register ``/mcp/execute``, ``/v1/summarize``, and ``/v1/elicitations`` on *app*.
 
@@ -236,6 +237,11 @@ def register_mcp_routes(
             arguments = cast(_JsonObject, params.get("arguments") or {})
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
+            credential_turn = credential_turns.get(session_id)
+            retained_operation = body.get("_omnigent_retained_operation")
+            retained_id = (
+                retained_operation.get("id") if isinstance(retained_operation, dict) else None
+            )
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -368,6 +374,8 @@ def register_mcp_routes(
                         wake_on_async_result=wake_on_async_result,
                         session_workspace=await _session_explicit_workspace(session_id),
                         permission_tiers=permission_tiers,
+                        credential_turn=credential_turn,
+                        invocation_id=retained_id if isinstance(retained_id, str) else None,
                     )
                 except Exception as exc:
                     _logger.exception(

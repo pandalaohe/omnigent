@@ -390,6 +390,7 @@ import { AgentMembersBanner, EditMemberAgentDialog } from "@/components/composer
 import { ArchivedCommentsBanner } from "@/components/ArchivedCommentsBanner";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { PendingBlindSecretCard } from "@/components/blocks/BlindSecretCard";
 import { CodeBlockSendContext } from "@/components/ai-elements/message";
 import { isQuestionCardScrollHeld } from "@/components/ai-elements/conversation";
 import { useComposerVoiceCleanup } from "@/hooks/useComposerVoiceCleanup";
@@ -1924,6 +1925,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   sessionLabels,
   fallbackSessionLabels,
 }: MainAgentSurfaceProps) {
+  const serverInfo = useServerInfo();
   const terminalFirst = useTerminalFirst();
   // Streaming-hot subscriptions and the bubble pipeline live in <Transcript>.
   // The turn rail is a hover minimap with no mobile affordance (CSS-hidden
@@ -2310,6 +2312,19 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
               }
             />
           )}
+
+          {conversationId &&
+            !isTempConvId(conversationId) &&
+            serverInfo !== "loading" &&
+            serverInfo.features.blind_credentials === true &&
+            !permissionPending &&
+            isOwnerLevel(permissionLevel) && (
+              <PendingBlindSecretCard
+                key={conversationId}
+                sessionId={conversationId}
+                working={isWorking}
+              />
+            )}
 
           <Composer
             key={sessionUiKey}

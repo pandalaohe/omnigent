@@ -910,8 +910,10 @@ class ToolManager:
         ``server_client`` that ``ToolContext`` does not carry.
         """
         from omnigent.tools.builtins.ask_user import AskUserAsyncTool
+        from omnigent.tools.builtins.request_secret import RequestSecretTool
 
         self._tools[AskUserAsyncTool.name()] = AskUserAsyncTool()
+        self._tools[RequestSecretTool.name()] = RequestSecretTool()
 
     def _register_os_env_tools(self, *, schema_only: bool = False) -> None:
         """

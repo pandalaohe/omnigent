@@ -12167,6 +12167,13 @@ def _run_relay_tool(
 
     async def execute() -> object:
         with bind_tool_call_deadline(deadline):
+            if name == "request_secret":
+                from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
+
+                wait = arguments.get("timeout_seconds", 600)
+                if type(wait) is int and 60 <= wait <= 3600:
+                    with pause_tool_call_deadline(wait + 15):
+                        return await tool_executor(name, arguments)
             return await tool_executor(name, arguments)
 
     future = asyncio.run_coroutine_threadsafe(execute(), loop)

@@ -5812,6 +5812,11 @@ def create_app(
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
+        from omnigent.server.routes.blind_secret import blind_credentials_available
+
+        frontend_features["blind_credentials"] = blind_credentials_available(
+            mcp_registry, auth_provider, permission_store, conversation_store
+        )
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()
         # installable_harnesses: the exact harness ids the install route accepts
@@ -8789,6 +8794,7 @@ def create_app(
         )
 
     if mcp_registry is not None:
+        from omnigent.server.routes.blind_secret import create_blind_credential_router
         from omnigent.server.routes.mcp_registry import create_mcp_registry_router
         from omnigent.server.routes.mcp_registry_admin import create_mcp_registry_admin_router
 
@@ -8806,6 +8812,15 @@ def create_app(
             ),
             prefix="/v1",
             tags=["mcp_registry_admin"],
+        )
+        app.include_router(
+            create_blind_credential_router(
+                mcp_registry,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ),
+            prefix="/v1",
         )
 
         @app.middleware("http")

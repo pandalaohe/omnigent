@@ -4016,6 +4016,7 @@ async def _auto_create_pi_terminal(
         from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
+            filter_blind_credential_schemas,
             filter_workflow_tool_schemas,
             session_skill_registry,
         )
@@ -4041,6 +4042,7 @@ async def _auto_create_pi_terminal(
             skill_registry=skill_registry,
         )
         built_tools = filter_workflow_tool_schemas(built_tools, enabled=workflows_enabled)
+        built_tools = await filter_blind_credential_schemas(built_tools, server_client)
         built_tools = await filter_native_relay_browser_tools(
             built_tools, session_id=session_id, server_client=server_client
         )

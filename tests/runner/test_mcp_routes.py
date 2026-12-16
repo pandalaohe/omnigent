@@ -169,6 +169,7 @@ class Harness:
 
         mcp_routes.register_mcp_routes(
             self.app,
+            credential_turns={},
             _publish_event=lambda sid, payload: self.published.append((sid, payload)),
             _recover_undrained_subagent_results=_recover,
             _resolve_conversation_id=_resolve_conv,

@@ -69,6 +69,7 @@ _logger = logging.getLogger(__name__)
 @dataclass
 class _ServerWorkflowFlag:
     enabled: bool
+    blind_credentials: bool = False
     stale: bool = False
 
 
@@ -100,8 +101,19 @@ async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> b
         return cached.enabled if cached is not None else False
     features = info.get("features") if isinstance(info, dict) else None
     enabled = isinstance(features, dict) and features.get("workflows") is True
-    _server_workflow_flags[server_client] = _ServerWorkflowFlag(enabled)
+    _server_workflow_flags[server_client] = _ServerWorkflowFlag(
+        enabled,
+        blind_credentials=isinstance(features, dict) and features.get("blind_credentials") is True,
+    )
     return enabled
+
+
+async def server_blind_credentials_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    if server_client is None:
+        return False
+    await server_workflows_enabled(server_client)
+    cached = _server_workflow_flags.get(server_client)
+    return cached is not None and cached.blind_credentials
 
 
 # A read returns the newest entries whose lines fit this budget.

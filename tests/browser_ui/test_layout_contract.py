@@ -2754,6 +2754,8 @@ def test_settings_layout(
     browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": True})
     browser_contract.json("/v1/connections/github/status", {"enabled": True, "connected": False})
     browser_contract.json("/v1/mcp-registry/services", {"data": [], "next_cursor": None})
+    if section == "mcp":
+        browser_contract.json("/v1/me/blind-secret-sources", {"sources": []})
     browser_contract.json(
         "/v1/mcp-registry/admin/services",
         {
@@ -3348,6 +3350,190 @@ def test_session_approval_layout(
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Approve", exact=True)).to_be_visible()
     assert_layout(card, "session-approval", Path(output_path))
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_blind_secret_chat_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    chat = chat_session_contract
+    session = f"/v1/sessions/{chat.session_id}/blind-secrets"
+    chat.contract.json("/v1/info", {"single_user": True, "features": {"blind_credentials": True}})
+    request_id = "example-search-request"
+    answered = False
+    answers = []
+
+    def pending(_request: Request) -> dict[str, Any]:
+        return {
+            "request": None
+            if answered
+            else {
+                "id": request_id,
+                "title": "Enter an MCP credential",
+                "destination": "Example deployment service",
+                "expires_at": int(time.time()) + 120,
+            }
+        }
+
+    def search(request: Request) -> dict[str, Any]:
+        assert not urlparse(request.url).query
+        if request.post_data_json == {"query": "rate"}:
+            return {"items": [], "errors": {"onepassword": "rate_limited"}}
+        assert request.post_data_json == {"query": "deployment"}
+        return {
+            "items": [
+                {"title": "Deployment API key", "kind": "onepassword", "handle": "pick-deploy"},
+                {"title": "Deployment staging key", "kind": "onepassword", "handle": "pick-stage"},
+            ],
+            "errors": {"bitwarden": "locked", "vault": "forbidden"},
+        }
+
+    def answer(request: Request) -> dict[str, str]:
+        nonlocal answered
+        assert not urlparse(request.url).query
+        answers.append(request.post_data_json)
+        answered = True
+        return {"status": "saved"}
+
+    chat.update_session(permission_level=LEVEL_OWNER)
+    chat.contract.json(f"{session}/pending", pending)
+    chat.contract.json(f"{session}/{request_id}/search", search, method="POST")
+    chat.contract.json(f"{session}/{request_id}/answer", answer, method="POST")
+    open_live(page, chat, {"width": width, "height": height})
+    card = page.get_by_test_id("blind-secret-card")
+    expect(card.get_by_text("Example deployment service")).to_be_visible()
+    title_search = card.get_by_role("searchbox", name="Search secret titles")
+    expect(title_search).to_have_count(1)
+    title_search.fill("rate")
+    expect(card.get_by_text("Too many requests.", exact=False)).to_be_visible()
+    title_search.fill("deployment")
+    choice = card.get_by_role("button", name="Deployment API key 1Password")
+    expect(choice).to_be_visible()
+    expect(card.get_by_text("The secret source is locked.", exact=False)).to_be_visible()
+    expect(card.get_by_text("Access was denied or revoked.", exact=False)).to_be_visible()
+    expect(card.get_by_text("Too many requests.", exact=False)).to_have_count(0)
+    expect(card.get_by_label("Paste a key")).to_have_attribute("type", "password")
+    expect(card).to_be_in_viewport(ratio=0.98)
+    assert_layout(card, f"blind-secret-chat-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"blind-secret-chat-{width}.png"))
+
+    choice.focus()
+    choice.press("Enter")
+    expect(card).to_have_count(0)
+    expect(page.get_by_role("status").filter(has_text="Credential saved.")).to_be_visible()
+    assert answers == [{"selection": "pick-deploy"}]
+    page.screenshot(path=str(Path(output_path) / f"blind-secret-chat-saved-{width}.png"))
+
+    request_id = "example-manual-request"
+    answered = False
+    chat.contract.json(f"{session}/{request_id}/answer", answer, method="POST")
+    page.reload()
+    secret_input = card.get_by_label("Paste a key")
+    expect(secret_input).to_have_attribute("type", "password")
+    secret_input.fill("fixture-only-manual")
+    card.get_by_role("button", name="Save", exact=True).click()
+    expect(page.get_by_role("status").filter(has_text="Credential saved.")).to_be_visible()
+    assert answers == [{"selection": "pick-deploy"}, {"value": "fixture-only-manual"}]
+    expect(page.get_by_text("fixture-only-manual")).to_have_count(0)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_blind_secret_settings_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    sources_path = "/v1/me/blind-secret-sources"
+    browser_contract.json(
+        "/v1/info",
+        {
+            "single_user": True,
+            "enabled_connections": ["mcp"],
+            "features": {"blind_credentials": True},
+        },
+    )
+    saved_source = {
+        "kind": "onepassword",
+        "base_url": "https://connect.example.com",
+        "scope": "example-deployment-vault",
+        "field": "password",
+    }
+    saved = []
+
+    old_revision = "1" * 32
+
+    def connect(request: Request) -> dict[str, Any]:
+        assert not urlparse(request.url).query
+        saved.append(request.post_data_json)
+        return {
+            "status": "saved",
+            "source": {
+                **request.post_data_json["settings"],
+                "configured": True,
+                "revision": "2" * 32,
+            },
+        }
+
+    browser_contract.json(
+        sources_path, {"sources": [{**saved_source, "configured": True, "revision": old_revision}]}
+    )
+    browser_contract.json(sources_path, connect, method="POST")
+    browser_contract.json(
+        f"{sources_path}/onepassword/test", {"status": "connected"}, method="POST"
+    )
+    browser_contract.response(f"{sources_path}/onepassword", method="DELETE")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(f"{appearance_url}/settings/mcp")
+
+    sources = page.get_by_role("region", name="Secret sources")
+    provider = sources.get_by_role("listitem").filter(
+        has=page.get_by_role("heading", name="1Password Connect")
+    )
+    expect(provider.get_by_text("Configured", exact=True)).to_be_visible()
+    expect(sources).to_be_in_viewport(ratio=0.98)
+    assert_layout(sources, f"blind-secret-settings-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"blind-secret-settings-{width}.png"))
+
+    provider.get_by_role("button", name="Test", exact=True).click()
+    expect(provider.get_by_role("status")).to_have_text("Connection verified.")
+    provider.get_by_role("button", name="Replace", exact=True).click()
+    endpoint = provider.get_by_label("Connect URL")
+    expect(endpoint).to_have_value(saved_source["base_url"])
+    endpoint.fill("http://connect.example.com")
+    provider.get_by_role("button", name="Continue to credential").click()
+    expect(provider.get_by_role("alert")).to_contain_text("Enter an HTTPS server URL")
+    endpoint.fill("https://connect-alt.example.com")
+    provider.get_by_role("button", name="Continue to credential").click()
+
+    entry = page.get_by_role("dialog", name="Save source credential")
+    token = entry.get_by_label("Access token")
+    expect(token).to_have_value("")
+    expect(token).to_have_attribute("type", "password")
+    expect(entry.get_by_role("searchbox")).to_have_count(0)
+    expect(entry).to_be_in_viewport(ratio=0.98)
+    assert_layout(entry, f"blind-secret-settings-entry-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"blind-secret-settings-entry-{width}.png"))
+    token.fill("fixture-only-source")
+    entry.get_by_role("button", name="Save", exact=True).click()
+    expect(entry).to_have_count(0)
+    expect(provider.get_by_role("status")).to_have_text("Credential saved.")
+    assert saved == [
+        {
+            "settings": {**saved_source, "base_url": "https://connect-alt.example.com"},
+            "value": "fixture-only-source",
+            "expected_revision": old_revision,
+        }
+    ]
+    provider.get_by_role("button", name="Remove", exact=True).click()
+    expect(provider.get_by_role("status")).to_have_text("Source removed.")
+    expect(provider.get_by_role("button", name="Connect", exact=True)).to_be_visible()
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
