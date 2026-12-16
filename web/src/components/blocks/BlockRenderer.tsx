@@ -1115,6 +1115,7 @@ function renderItem(
           level={item.level}
           relatedErrors={item.relatedErrors}
           sendRecovery={item.sendRecovery}
+          quotaCutId={item.quotaCutId}
           onRetry={
             onRetryError
               ? (actionableError) =>

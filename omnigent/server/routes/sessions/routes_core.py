@@ -11599,10 +11599,15 @@ def register_core_routes(
         # labels from the fork; otherwise the copied label would shadow the
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
+        from omnigent.server.quota_resume import ACTIVE_LABEL as QUOTA_RESUME_ACTIVE_LABEL
+        from omnigent.server.quota_resume import LABEL as QUOTA_RESUME_LABEL
+
         dropped_label_keys_set: set[str] = {
             LAUNCHED_MODEL_LABEL,
             LAUNCHED_ENDPOINT_LABEL,
             ACP_SESSION_ID_LABEL_KEY,
+            QUOTA_RESUME_LABEL,
+            QUOTA_RESUME_ACTIVE_LABEL,
         }
         if drop_source_provenance:
             dropped_label_keys_set.update(_resolution_label_keys(source.labels))

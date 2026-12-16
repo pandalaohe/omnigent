@@ -494,6 +494,8 @@ class ChildIdleSettings:
     coverage: Literal["changed", "summary"] = "summary"
     checkin_instructions: str | None = None
     checkin_configured_fields: frozenset[str] = field(default_factory=frozenset, compare=False)
+    quota_report_to_mother: bool = True
+    quota_max_wait_hours: int = 12
 
 
 def normalize_checkin_instructions(value: Any) -> str | None:
@@ -540,6 +542,12 @@ def parse_child_idle_settings(value: Any) -> ChildIdleSettings:
     enabled = value.get("enabled", False)
     if not isinstance(enabled, bool):
         raise UserPreferencesValidationError("child_idle.enabled must be a boolean")
+    quota_report = value.get("quotaReportToMother", True)
+    quota_hours = value.get("quotaMaxWaitHours", 12)
+    if type(quota_report) is not bool:
+        raise UserPreferencesValidationError("child_idle.quotaReportToMother must be a boolean")
+    if type(quota_hours) is not int or not 1 <= quota_hours <= 168:
+        raise UserPreferencesValidationError("child_idle.quotaMaxWaitHours must be 1..168")
     numbers: list[int] = []
     for key, default, minimum, maximum in (
         ("idleThresholdSeconds", 3600, 60, 604800),
@@ -582,6 +590,8 @@ def parse_child_idle_settings(value: Any) -> ChildIdleSettings:
         coverage,
         normalize_checkin_instructions(value.get("checkinInstructions")),
         frozenset(value.keys() & {"minGapSeconds", "coverage"}),
+        quota_report_to_mother=quota_report,
+        quota_max_wait_hours=quota_hours,
     )
 
 

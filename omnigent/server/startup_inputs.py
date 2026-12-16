@@ -33,6 +33,7 @@ from omnigent.runtime import pending_inputs
 from omnigent.server.annotation_batch import AnnotationFailure
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
+from omnigent.server.quota_resume import AUTOMATIC as QUOTA_RESUME_AUTOMATIC
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
     current_scheduled_run,
@@ -200,6 +201,7 @@ class StartupInputContext:
     runtime_notice: bool = False
     notice_item: bool = False
     notice_turn: bool = False
+    quota_resume: bool = False
 
     async def is_disconnected(self) -> bool:
         return False
@@ -212,6 +214,14 @@ class StartupInputContext:
         if live is None or live.archived:
             return False
         expected_labels = None
+        quota_label = None
+        if self.quota_resume:
+            from omnigent.server.quota_resume import LABEL, reserve_input
+
+            quota_label = await reserve_input(self.app, store, live, self.input_id, self.user_id)
+            if quota_label is None:
+                return False
+            expected_labels = {LABEL: quota_label}
         if self.recovery_id is not None:
             from omnigent.server.host_load_queue import LABEL as LOAD_LABEL
             from omnigent.server.routes._sessions.common import _RUNNER_FORWARD_TIMEOUT
@@ -250,6 +260,12 @@ class StartupInputContext:
             expected_labels=expected_labels,
         )
         if self.submitted:
+            if quota_label is not None:
+                from omnigent.server.quota_resume import QuotaCut, clear_active
+
+                cut = QuotaCut.read(quota_label)
+                assert cut is not None
+                await clear_active(store, session_id, cut)
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
 
@@ -1255,6 +1271,7 @@ class ManagedStartupInputs:
                 runtime_notice=bool(options and options.runtime_notice),
                 notice_item=bool(options and options.notice_item),
                 notice_turn=bool(options and options.notice_turn),
+                quota_resume=bool(options and options.automatic == QUOTA_RESUME_AUTOMATIC),
             )
             event_data: dict[str, Any] = {
                 **item.data.model_dump(

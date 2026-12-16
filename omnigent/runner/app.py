@@ -16298,6 +16298,7 @@ def create_runner_app(
             recovered_entry: _SubagentWorkEntry | None = None
             result_key: str | None = None
             terminal_status = None
+            quota_wait_owned = isinstance(data, dict) and data.get("quota_wait_owned") is True
             raw_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
             identity_status = (
                 raw_outcome
@@ -16334,7 +16335,7 @@ def create_runner_app(
                     turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
                     if turn_outcome in ("completed", "cancelled", "failed"):
                         terminal_status = turn_outcome
-                        if not peer_copy:
+                        if not peer_copy and not quota_wait_owned:
                             recovered_entry = await _ensure_subagent_work_entry(
                                 conversation_id, terminal=external_terminal
                             )
@@ -16442,7 +16443,7 @@ def create_runner_app(
                         # counterpart of _on_proxy_stream_end for non-native leads.
                         _handle_member_turn_end(conversation_id)
                         _schedule_pending_rotation(conversation_id)
-                if isinstance(data, dict) and data.get("cross_host") is True:
+                if quota_wait_owned or (isinstance(data, dict) and data.get("cross_host") is True):
                     # A cross-host child's terminal edge is delivered through the
                     # PARENT's runner; this runner gets it as a mirror only, for
                     # the pane / exit bookkeeping above. Attempting local delivery

@@ -9248,7 +9248,7 @@ async def _auto_create_antigravity_terminal(
     _reader_task = asyncio.create_task(
         _run_antigravity_reader(
             base_url=server_url,
-            headers=runner_headers,
+            headers=_native_forwarder_headers(runner_headers),
             auth=_RunnerDatabricksAuth(auth_factory),
             session_id=session_id,
             bridge_dir=bridge_dir,

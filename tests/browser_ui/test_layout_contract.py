@@ -2944,6 +2944,17 @@ def test_settings_layout(
     main = page.get_by_role("main").filter(has=heading).last
     marker = _LONG_MEMBER if populated_members else ready_text
     expect(main.get_by_text(marker, exact=True)).to_be_visible(timeout=5_000)
+    if section == "general":
+        child_settings = main.locator("summary").filter(has_text=re.compile(r"^Child sessions$"))
+        child_settings.click()
+        recovery = main.get_by_role("region", name="Quota recovery")
+        expect(
+            recovery.get_by_role("switch", name="Report quota stops to the parent")
+        ).to_be_checked()
+        expect(recovery.get_by_role("textbox", name="Maximum automatic wait")).to_have_value("12")
+        assert_layout(recovery, f"quota-recovery-settings-{width}", Path(output_path))
+        recovery.screenshot(path=str(Path(output_path) / f"quota-recovery-settings-{width}.png"))
+        child_settings.click()
     if section == "agents":
         table = main.get_by_role("table", name="Model defaults")
         expect(main.get_by_role("textbox", name="Search agents")).to_have_count(1)
@@ -3136,6 +3147,47 @@ def test_settings_layout(
         expect(main.get_by_role("button", name="Remove user")).to_be_in_viewport(
             ratio=1, timeout=2_000
         )
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_quota_reset_wait_notice_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    chat = chat_session_contract
+    chat.seed_transcript(1)
+    chat.contract.json(f"/v1/sessions/{chat.session_id}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{chat.session_id}/owner", {"owner": None})
+    open_live(page, chat, {"width": width, "height": height})
+    message = (
+        "Waiting for quota to reset at 2027-01-15 15:00 UTC. This session will continue once."
+    )
+    chat.emit(
+        {
+            "event": "session.status",
+            "data": {
+                "conversation_id": chat.session_id,
+                "status": "failed",
+                "response_id": "example-quota-stop",
+                "error": {
+                    "code": "quota_reset_waiting",
+                    "title": message,
+                    "message": message,
+                    "input_stable_id": "c" * 32,
+                },
+            },
+        }
+    )
+    notice = page.get_by_test_id("error-pill").filter(has_text=message)
+    expect(notice).to_be_visible()
+    expect(notice.get_by_role("button", name="Cancel automatic continuation")).to_be_visible()
+    expect(notice.get_by_role("button", name="Retry", exact=True)).to_have_count(0)
+    assert_layout(notice, f"quota-reset-wait-{width}", Path(output_path))
+    notice.screenshot(path=str(Path(output_path) / f"quota-reset-wait-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)

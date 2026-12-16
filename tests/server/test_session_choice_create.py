@@ -1913,6 +1913,76 @@ async def test_capacity_report_does_not_consume_the_same_turns_quota_receipt(quo
 
 
 @pytest.mark.asyncio
+async def test_bound_failed_turn_creates_one_visible_cancellable_quota_wait(
+    quota_runner, monkeypatch
+):
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.quota_resume import LABEL, QuotaCut, QuotaResumes
+
+    env = quota_runner
+    resumes = QuotaResumes(env.store)
+    monkeypatch.setattr(env.app.state, "quota_resumes", resumes, raising=False)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._resolve_harness",
+        lambda *args, **kwargs: "antigravity-native",
+    )
+    env.prefs.patch_namespace(RESERVED_USER_LOCAL, "child_idle", {"quotaReportToMother": False})
+    child = (await create(env)).json()
+    sid = child["id"]
+    binding = "test-quota-resume-runner"
+    env.store.clear_runner_id(sid)
+    assert env.store.set_runner_id(sid, token_bound_runner_id(binding))
+    event = {
+        "type": "external_session_status",
+        "data": {
+            "status": "failed",
+            "response_id": "quota-stop",
+            "output": "Individual quota reached. Resets in 1h",
+            "quota_observed_at": time.time(),
+        },
+    }
+    try:
+        for _ in range(2):
+            response = await env.client.post(
+                f"/v1/sessions/{sid}/events",
+                json=event,
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: binding},
+            )
+            assert response.status_code == 202, response.text
+        cut = QuotaCut.read(env.store.get_conversation(sid).labels[LABEL])
+        assert cut is not None and cut.phase == "waiting"
+        assert len(resumes.timers) == 1
+        stale = {
+            **event,
+            "data": {
+                **event["data"],
+                "response_id": "old-quota-stop",
+                "quota_observed_at": time.time() - 600,
+            },
+        }
+        response = await env.client.post(
+            f"/v1/sessions/{sid}/events",
+            json=stale,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: binding},
+        )
+        assert response.status_code == 202
+        assert QuotaCut.read(env.store.get_conversation(sid).labels[LABEL]) == cut
+        snapshots = await env.client.get(f"/v1/sessions/{sid}")
+        assert snapshots.status_code == 200, snapshots.text
+        assert snapshots.json()["last_task_error"]["input_stable_id"] == cut.id
+        response = await env.client.post(
+            f"/v1/sessions/{sid}/quota-resume/cancel", params={"expected": cut.id}
+        )
+        assert response.status_code == 200 and response.json() == {"cancelled": True}
+        assert QuotaCut.read(env.store.get_conversation(sid).labels[LABEL]).phase == "cancelled"
+        assert not env.store.list_pending_inputs(sid)
+        snapshot = await env.client.get(f"/v1/sessions/{sid}")
+        assert snapshot.json()["last_task_error"]["message"] == "Automatic continuation cancelled."
+    finally:
+        await resumes.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "host_owner", "age", "expected_pool"),
     [

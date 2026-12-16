@@ -195,7 +195,7 @@ export const CHILD_SESSIONS_ENTRY = settingsEntry({
   id: "child-sessions",
   section: "general",
   label: "Child sessions",
-  description: "Choose how child sessions open and when idle child sessions stop.",
+  description: "Choose how child sessions open, recover after a quota reset, and check in.",
   parts: { open: "Child sessions" },
 });
 

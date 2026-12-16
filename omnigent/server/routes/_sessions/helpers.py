@@ -15034,6 +15034,7 @@ def _reject_server_reserved_label_seed(
         AUTO_TITLE_DISABLED_LABEL_KEY,
     )
     from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+    from omnigent.server.quota_resume import LABEL as QUOTA_RESUME_LABEL
     from omnigent.server.session_reply_state import REPLY_STATE_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
     from omnigent.stores.conversation_store import (
@@ -15064,6 +15065,12 @@ def _reject_server_reserved_label_seed(
 
     if not allow_model_resolution:
         _reject_model_resolution_label_seed(labels)
+
+    if any(_may_collate_to(key, QUOTA_RESUME_LABEL, prefix=True) for key in labels):
+        raise OmnigentError(
+            "Quota continuation labels are server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
     if any(
         _may_collate_to(key, REPLY_STATE_LABEL, prefix=False)

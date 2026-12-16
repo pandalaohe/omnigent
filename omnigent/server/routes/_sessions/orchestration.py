@@ -3040,6 +3040,7 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         and not k.startswith(f"{MANAGED_REPO_LABEL_KEY}.")
         # Server-owned: an older client copies snapshot labels into a create.
         and k != RESTART_RESUME_LABEL
+        and not k.startswith("omnigent.quota_resume")
     }
     if my_pin is not None:
         cleaned[PINNED_LABEL_KEY] = my_pin
@@ -23692,6 +23693,19 @@ async def _get_session_snapshot(
     if isinstance(raw_label, str) and raw_label.isdigit():
         last_total_tokens = int(raw_label)
     last_task_error = _last_task_error_from_labels(conv.labels)
+    from omnigent.server.quota_resume import LABEL as QUOTA_RESUME_LABEL
+    from omnigent.server.quota_resume import WAITING_CODE, QuotaCut
+
+    if last_task_error is not None and last_task_error.get("code") == WAITING_CODE:
+        cut = QuotaCut.read(conv.labels.get(QUOTA_RESUME_LABEL))
+        if cut is not None and last_task_error.get("input_stable_id") == cut.id:
+            code, message = cut.notice()
+            last_task_error = {
+                **last_task_error,
+                "code": code,
+                "message": message,
+                "title": message,
+            }
     # Runner-crash durability: when the bound runner reported an unexpected exit,
     # surface its cause as last_task_error so a reload still renders the error
     # banner. The report is keyed by the current runner_id, so a relaunch stops matching.

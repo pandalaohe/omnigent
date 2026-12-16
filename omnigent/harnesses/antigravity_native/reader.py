@@ -2088,6 +2088,8 @@ async def _reconcile_idle_turn(
                 event.data["output"] = "The native helper ended with a tool error."
             if state.turn_error:
                 event.data["output"] = state.turn_error
+                event.data["response_id"] = _error_response_id(cascade_id, tail)
+                event.data["quota_observed_at"] = time.time()
             if state.route_response_id is not None:
                 event.data["response_id"] = state.route_response_id
                 if (
@@ -2713,9 +2715,24 @@ async def _emit_step(
         # safety-policy / rate-limit / provider-overload error must surface as a
         # failed turn (alongside the error item the mapper now emits), not a
         # silent empty success that looks identical to a normal reply (#6).
-        await _post_event(client, session_id, _status_event(_STATUS_FAILED))
+        failed = _status_event(_STATUS_FAILED)
+        planner = step.get("plannerResponse")
+        if isinstance(planner, dict):
+            error = planner.get("error") or planner.get("errorMessage")
+            if isinstance(error, str) and error.strip():
+                failed.data.update(
+                    output=error,
+                    response_id=route_response_id or _error_response_id(cascade_id, step),
+                    quota_observed_at=time.time(),
+                )
+        await _post_event(client, session_id, failed)
 
     return turn_active
+
+
+def _error_response_id(cascade_id: str, step: dict[str, object] | None) -> str:
+    identity = json.dumps([cascade_id, _step_key(step) if step is not None else None])
+    return "agy_error_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
 def _step_is_error_planner(step: dict[str, object]) -> bool:
