@@ -175,7 +175,7 @@ export function AnnotationComposer({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (listening || !ownsShortcutKey(event.nativeEvent)) return;
-    const stack = eventMatchesShortcutAction(event, "stackComment");
+    const stack = !insert && eventMatchesShortcutAction(event, "stackComment");
     if (!stack && !isPlainEnter(event)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -248,7 +248,7 @@ export function AnnotationComposer({
           type="button"
           disabled={listening}
           hidden={insert}
-          aria-keyshortcuts={stackShortcut.aria}
+          aria-keyshortcuts={insert ? undefined : stackShortcut.aria}
           className={cn(buttonClass, "bg-popover hover:bg-secondary")}
           onClick={() => onSubmit(note, "stack")}
         >

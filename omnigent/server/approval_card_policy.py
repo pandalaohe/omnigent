@@ -45,6 +45,7 @@ from omnigent.permission_tiers.pi_light import (
     _credential_reason,
     _delete_reason,
     _git_reason,
+    _git_subcommand,
     _is_critical,
     _is_key_material,
     _parts,
@@ -985,7 +986,7 @@ def classify_approval_class(
             args = words[1:]
             lowered = [arg.lower() for arg in args]
             if cmd_name == "git" and args:
-                sub = next((a.lower() for a in args if not a.startswith("-")), "")
+                sub, _rest = _git_subcommand(args)
                 if sub == "push":
                     return "C3"
             if cmd_name in {"npm", "pnpm", "yarn", "cargo", "poetry", "docker", "podman"}:

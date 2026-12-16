@@ -6986,3 +6986,63 @@ async def test_body_cannot_confirm_a_model(
     await reader._repeat_model_report(client, _SESSION_ID, state)
     reports = [data for kind, data in sink.posts if kind == "external_model_change"]
     assert reports == [{"model": "unconfirmed", "confirmed": False}]
+
+
+@pytest.mark.asyncio
+async def test_replay_historical_error_uses_native_timestamp_and_never_forges_fresh_quota(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    user = copy.deepcopy(_load("user_input"))
+    error_planner = copy.deepcopy(_load("planner_response_text"))
+    error_planner["status"] = "CORTEX_STEP_STATUS_ERROR"
+    error_planner["metadata"]["completedAt"] = "2026-01-01T00:00:00Z"
+    error_planner["plannerResponse"] = {"error": "Model quota limit exceeded."}
+    script = _StepScript([[user, error_planner], [user, error_planner]])
+    sink = _PostSink()
+
+    dir_a = tmp_path / "with_ts"
+    dir_a.mkdir()
+    await _run(
+        bridge_dir=_bridge_dir(dir_a),
+        sink=sink,
+        steps=script,
+        monkeypatch=monkeypatch,
+        iterations=2,
+    )
+
+    failed = [
+        data
+        for kind, data in sink.posts
+        if kind == "external_session_status" and data.get("status") == "failed"
+    ]
+    assert len(failed) == 1
+    expected_ts = reader.datetime(2026, 1, 1, tzinfo=reader.UTC).timestamp()
+    assert failed[0]["quota_observed_at"] == expected_ts
+
+    error_no_ts = copy.deepcopy(_load("planner_response_text"))
+    error_no_ts["status"] = "CORTEX_STEP_STATUS_ERROR"
+    error_no_ts["metadata"].pop("completedAt", None)
+    error_no_ts["metadata"].pop("finishedGeneratingAt", None)
+    error_no_ts["metadata"].pop("createdAt", None)
+    error_no_ts["plannerResponse"] = {"error": "Model quota limit exceeded."}
+    sink_no_ts = _PostSink()
+
+    dir_b = tmp_path / "without_ts"
+    dir_b.mkdir()
+    await _run(
+        bridge_dir=_bridge_dir(dir_b),
+        sink=sink_no_ts,
+        steps=_StepScript([[user, error_no_ts], [user, error_no_ts]]),
+        monkeypatch=monkeypatch,
+        iterations=2,
+    )
+
+    failed_no_ts = [
+        data
+        for kind, data in sink_no_ts.posts
+        if kind == "external_session_status" and data.get("status") == "failed"
+    ]
+    assert len(failed_no_ts) == 1
+    assert failed_no_ts[0]["quota_observed_at"] == 0.0

@@ -2001,8 +2001,6 @@ def queue_recovery_candidates(conversation_id: str) -> dict[str, tuple[str, str]
                 or entry.interrupted
                 or entry.dismissed
                 or entry.retired
-                or entry.runtime_notice
-                or entry.notice_item
                 or _attachment_count(entry.content)
                 or entry.delivery_attempt_id is None
             ):

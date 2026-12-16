@@ -8,6 +8,7 @@ import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { commentDelivery } from "@/lib/commentDelivery";
 import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
+import { commentDelivery } from "@/lib/commentDelivery";
 import { AnnotationComposer, type AnnotationComposerProps } from "./AnnotationComposer";
 
 const dictation = vi.hoisted(() => ({
@@ -243,6 +244,35 @@ describe("AnnotationComposer content and keys", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Send ↵" }));
     expect(onSubmit).toHaveBeenLastCalledWith("via button", "send");
+  });
+
+  it("ignores the hidden Stack shortcut in cursor (insert) mode while plain Enter inserts", () => {
+    act(() => commentDelivery.set("cursor"));
+    try {
+      const { textarea, onSubmit } = renderComposer();
+      act(() =>
+        writeShortcutPreference("stackComment", {
+          common: [{ code: "KeyJ", modifiers: ["ctrl", "shift"] }],
+        }),
+      );
+      expect(screen.getByRole("button", { name: "Insert ↵" })).toHaveAttribute(
+        "aria-keyshortcuts",
+        "Enter",
+      );
+      const stackBtn = screen.getByRole("button", { name: /Stack/, hidden: true });
+      expect(stackBtn).not.toBeVisible();
+      expect(stackBtn).not.toHaveAttribute("aria-keyshortcuts");
+
+      fireEvent.change(textarea, { target: { value: "cursor note" } });
+      fireEvent.keyDown(textarea, { key: "j", code: "KeyJ", ctrlKey: true, shiftKey: true });
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      expect(onSubmit).toHaveBeenLastCalledWith("cursor note", "insert");
+    } finally {
+      act(() => commentDelivery.set("batch"));
+    }
   });
 });
 

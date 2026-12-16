@@ -152,6 +152,19 @@ def test_classifier_c3_external_vs_localhost() -> None:
     )
     assert (
         classify_approval_class(
+            {"tool_name": "Bash"}, tool_input={"command": "git -C /opt/work/repo push origin main"}
+        )
+        == "C3"
+    )
+    assert (
+        classify_approval_class(
+            {"tool_name": "Bash"},
+            tool_input={"command": "git -C /opt/work/repo push --force origin main"},
+        )
+        == "C3"
+    )
+    assert (
+        classify_approval_class(
             {"tool_name": "Bash"},
             tool_input={"command": "curl -X POST https://api.github.com/repos"},
         )

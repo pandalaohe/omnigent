@@ -1477,6 +1477,7 @@ class _ReaderState:
     continuation_tail: _StepKey | None = None
     native_work_observed: bool = False
     turn_error: str | None = None
+    turn_error_observed_at: float | None = None
     route_response_id: str | None = None
     idle_ticks: int = 0
     last_work_at: float = field(default_factory=lambda: monotonic())
@@ -1778,6 +1779,7 @@ async def _commit_step(
             # A new input discards the unconfirmed candidate before opening its turn.
             state.closed_reply = state.continuation_tail = None
             state.turn_error = None
+            state.turn_error_observed_at = None
             state.idle_ticks = 0
             state.last_text = ""
             if not state.turn_active:
@@ -1794,8 +1796,10 @@ async def _commit_step(
                 error = error_message_text(step)
                 if error is not None:
                     state.turn_error = error
+                    state.turn_error_observed_at = _step_observed_epoch(step)
             else:
                 state.turn_error = None
+                state.turn_error_observed_at = None
         text = _committed_planner_text(step)
         if text:
             state.last_text = text
@@ -2089,7 +2093,11 @@ async def _reconcile_idle_turn(
             if state.turn_error:
                 event.data["output"] = state.turn_error
                 event.data["response_id"] = _error_response_id(cascade_id, tail)
-                event.data["quota_observed_at"] = time.time()
+                event.data["quota_observed_at"] = (
+                    state.turn_error_observed_at
+                    if state.turn_error_observed_at is not None
+                    else 0.0
+                )
             if state.route_response_id is not None:
                 event.data["response_id"] = state.route_response_id
                 if (
@@ -2720,14 +2728,29 @@ async def _emit_step(
         if isinstance(planner, dict):
             error = planner.get("error") or planner.get("errorMessage")
             if isinstance(error, str) and error.strip():
+                observed_at = _step_observed_epoch(step)
                 failed.data.update(
                     output=error,
                     response_id=route_response_id or _error_response_id(cascade_id, step),
-                    quota_observed_at=time.time(),
+                    quota_observed_at=observed_at if observed_at is not None else 0.0,
                 )
         await _post_event(client, session_id, failed)
 
     return turn_active
+
+
+def _step_observed_epoch(step: dict[str, object] | None) -> float | None:
+    if not isinstance(step, dict):
+        return None
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    observed = (
+        _parse_activity_timestamp(metadata.get("completedAt"))
+        or _parse_activity_timestamp(metadata.get("finishedGeneratingAt"))
+        or _parse_activity_timestamp(metadata.get("createdAt"))
+    )
+    return observed.timestamp() if observed is not None else None
 
 
 def _error_response_id(cascade_id: str, step: dict[str, object] | None) -> str:

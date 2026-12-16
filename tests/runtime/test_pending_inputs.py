@@ -1999,3 +1999,47 @@ def test_web_edit_is_refused_while_another_queued_message_has_the_same_text() ->
         )
         == "Then summarize"
     )
+
+
+def test_queue_recovery_candidates_includes_acknowledged_runtime_notices() -> None:
+    followup_id = _record_received_queue_input("conv", [_text_block("Run tests")])
+    followup_attempt = str(
+        pending_inputs.delivery_attributes_for("conv", followup_id)["delivery_attempt_id"]
+    )
+    notice_id = pending_inputs.record(
+        "conv",
+        [_text_block("[handover notice]")],
+        native_harness="claude-native",
+        runtime_notice=True,
+        notice_item=True,
+    )
+    assert pending_inputs.claim_runner_input("conv", notice_id, "claim")
+    notice_attempt = str(
+        pending_inputs.delivery_attributes_for("conv", notice_id)["delivery_attempt_id"]
+    )
+    pending_inputs.mark_lifecycle(
+        "conv",
+        pending_id=notice_id,
+        delivery_attempt_id=notice_attempt,
+        stage="native_turn_completed",
+        input_received=True,
+    )
+
+    visible = pending_inputs.snapshot_for("conv")
+    assert [entry["pending_id"] for entry in visible] == [followup_id]
+    assert (
+        pending_inputs.plan_queued_edit(
+            "conv", notice_id, "edited", author=None, attempt_id="edit-1"
+        )
+        is None
+    )
+
+    recoverable = pending_inputs.queue_recovery_candidates("conv")
+    assert recoverable[pending_inputs.queue_prompt_fingerprint("Run tests")] == (
+        followup_id,
+        followup_attempt,
+    )
+    assert recoverable[pending_inputs.queue_prompt_fingerprint("[handover notice]")] == (
+        notice_id,
+        notice_attempt,
+    )
