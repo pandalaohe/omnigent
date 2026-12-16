@@ -49,8 +49,11 @@ from omnigent.server.approval_advice import (
     _same_detached_session,
     build_advice_unavailable,
     cancel_advice_task,
+    extract_call_fallback_explanation,
     persist_advice_to_detached_card,
+    publish_advice_update,
     redact_for_c4_advice,
+    start_advice_background_task,
 )
 from omnigent.server.approval_card_policy import USER_ONLY_TOOLS
 from omnigent.server.standing_approval import StandingApprovalService
@@ -2132,7 +2135,14 @@ def will_offer_to_mother(
     mode = _effective_offer_mode(params)
     if mode is None:
         return None
-    return mode if _find_eligible_root(session_id, store) is not None else None
+    try:
+        eligible = _find_eligible_root(session_id, store)
+    except Exception:
+        logger.warning(
+            "Child approval eligibility lookup failed for %s", session_id, exc_info=True
+        )
+        return None
+    return mode if eligible is not None else None
 
 
 def card_action(params: Mapping[str, Any]) -> tuple[str, bool]:
@@ -2453,6 +2463,90 @@ def _end_offer_and_publish_locked(
     return published_event
 
 
+async def _apply_mother_fallback_advice(
+    session_id: str,
+    elicitation_id: str,
+    restored_event: Mapping[str, Any],
+    store: ConversationStore,
+) -> None:
+    """Trigger configured fallback advice after a mother offer ends without a note."""
+    params = restored_event.get("params")
+    if not isinstance(params, Mapping):
+        return
+    advice = params.get("approval_advice")
+    if not isinstance(advice, Mapping) or advice.get("source") != "mother":
+        return
+    if advice.get("status") not in {"loading", "unavailable"}:
+        return
+    advice_source = params.get("approval_advice_source")
+    if advice_source == "off":
+        return
+    is_c4 = _is_c4_context(params)
+    if advice_source == "model":
+        from omnigent.server.routes._sessions.orchestration import (
+            _get_relay_auto_rotation_app_state,
+        )
+        from omnigent.server.session_collab import collab_owner_for
+
+        app_state = _get_relay_auto_rotation_app_state(store)
+        prefs_store = getattr(app_state, "user_preferences_store", None)
+        if prefs_store is None:
+            return
+        conv = await asyncio.to_thread(store.get_conversation, session_id)
+        owner_id = (
+            await asyncio.to_thread(
+                collab_owner_for, conv, store, getattr(app_state, "permission_store", None)
+            )
+            if conv is not None
+            else None
+        ) or "local"
+        cls_raw = params.get("approval_class")
+        cls_code = cls_raw.get("code") if isinstance(cls_raw, Mapping) else None
+        moved = await publish_advice_update(
+            session_id,
+            elicitation_id,
+            {"source": "model", "status": "loading", "c4_redacted": is_c4},
+            store,
+            only_if_status_in={"loading", "unavailable"},
+        )
+        if moved:
+            start_advice_background_task(
+                session_id=session_id,
+                elicitation_id=elicitation_id,
+                mode="model",
+                params=dict(params),
+                conversation_store=store,
+                prefs_store=prefs_store,
+                owner_id=owner_id,
+                approval_class=cls_code if isinstance(cls_code, str) else None,
+                c4_redacted=is_c4,
+            )
+        return
+
+    fallback = await asyncio.to_thread(
+        extract_call_fallback_explanation,
+        params,
+        store,
+        session_id,
+        redact=is_c4,
+    )
+    if not fallback:
+        return
+    await publish_advice_update(
+        session_id,
+        elicitation_id,
+        {
+            "source": "self",
+            "status": "fallback",
+            "explanation": fallback,
+            "c4_redacted": is_c4,
+            "updated_at": int(_wall_time()),
+        },
+        store,
+        only_if_status_in={"loading", "unavailable"},
+    )
+
+
 async def _return_to_user(
     session_id: str, elicitation_id: str, offer_id: str, store: ConversationStore
 ) -> None:
@@ -2484,6 +2578,7 @@ async def _return_to_user(
             )
         )
         await asyncio.gather(mirror_task, persist_task, return_exceptions=True)
+        await _apply_mother_fallback_advice(session_id, elicitation_id, restored_event, store)
 
 
 def offer_text(session_id: str, title: str, elicitation_id: str, params: Mapping[str, Any]) -> str:
@@ -3091,12 +3186,20 @@ async def answer(
                 return {"status": "already_resolved"}
             if not await _receipt(store, caller_now, target, elicitation_id, body, params):
                 fallback_event = _end_offer_and_publish_locked(
-                    target_id, elicitation_id, offer_id, state="unanswered", force_revoke=True
+                    target_id,
+                    elicitation_id,
+                    offer_id,
+                    state="unanswered",
+                    force_revoke=True,
+                    clear_loading_advice=True,
                 )
                 post_lock_kind = "receipt_failed"
                 post_lock_event = fallback_event
                 if fallback_event is not None:
                     post_lock_triage = dict(fallback_event["params"]["triage"])
+                    fa = fallback_event["params"].get("approval_advice")
+                    if isinstance(fa, dict):
+                        post_lock_advice = dict(fa)
             elif _offered_entry(target_id, elicitation_id, offer_id) is None:
                 return {"status": "already_resolved"}
             elif body.decision == "pass_to_user":
@@ -3206,11 +3309,15 @@ async def answer(
                             offer_id,
                             state="unanswered",
                             force_revoke=True,
+                            clear_loading_advice=True,
                         )
                         post_lock_kind = "delivery_failed"
                         post_lock_event = fallback_event
                         if fallback_event is not None:
                             post_lock_triage = dict(fallback_event["params"]["triage"])
+                            fa = fallback_event["params"].get("approval_advice")
+                            if isinstance(fa, dict):
+                                post_lock_advice = dict(fa)
                         post_lock_undelivered_ctx = (caller_now, target, dict(params))
                 if post_lock_kind is None:
                     _revoke_delivery_authority(target_id, elicitation_id, offer_id=offer_id)
@@ -3239,6 +3346,8 @@ async def answer(
         await persist_advice_to_detached_card(store, target_id, elicitation_id, post_lock_advice)
     if post_lock_event is not None:
         await _mirror_to_ancestors_best_effort(store, target_id, post_lock_event)
+        if post_lock_kind in {"receipt_failed", "delivery_failed"}:
+            await _apply_mother_fallback_advice(target_id, elicitation_id, post_lock_event, store)
     if post_lock_kind == "advised":
         return {"status": "advised"}
     if post_lock_kind == "receipt_failed":

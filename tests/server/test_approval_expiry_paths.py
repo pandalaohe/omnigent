@@ -772,3 +772,416 @@ async def test_proxy_disconnect_grace_preserved_without_false_expiry(
 
     items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
     assert not any(item.get("code") == "approval_timed_out" for item in items)
+
+
+async def test_scaffold_and_relay_unified_policy_stamps_and_expiry(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TurnContext.elicit has no 1h cap; _relay_runner_stream_once enforces expiry."""
+    import inspect
+    import json as _json
+
+    from omnigent.policies.types import Phase, PolicyAction, PolicyResult
+    from omnigent.runtime import session_stream
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
+
+    assert inspect.signature(TurnContext.elicit).parameters["timeout_s"].default is None
+
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    app.state.user_preferences_store = prefs_store
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "timeoutMinutes": 30,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 30,
+                "async_approvals": False,
+                "classes": {
+                    "C2": {
+                        "degree": "blind",
+                        "advice_source": "inherit",
+                        "timeout_action": "deny",
+                    },
+                },
+            },
+        },
+    )
+    agent = await create_test_agent(client, "test-relay-policy")
+    session_id = await create_session_for_agent(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    orchestration.configure_relay_auto_rotation(store, app.state)
+
+    # 1. MCP PolicyAction.ASK picks up 30m (1800s) from session policy rather than 86400s default
+    engine = PolicyEngine(
+        policies=[],
+        label_defs={},
+        ask_timeout=DEFAULT_ASK_TIMEOUT,
+        conversation_id=session_id,
+        initial_labels={},
+        conversation_store=store,
+    )
+    mcp_params = ElicitationRequestParams(
+        mode="form",
+        message="Run rm -rf /tmp/x",
+        phase=Phase.TOOL_CALL.value,
+        policy_name="ask_os",
+        tool_name="Bash",
+        tool_input={"command": "rm -rf /tmp/x"},
+    )
+    mcp_timeout, mcp_tp = orchestration._resolve_policy_ask_timeout_and_class(
+        None,
+        session_id=session_id,
+        params=mcp_params,
+        conversation_store=store,
+        engine=engine,
+        result=PolicyResult(
+            action=PolicyAction.ASK, reason="confirm", deciding_policies=["ask_os"]
+        ),
+        tool_name="Bash",
+        tool_input={"command": "rm -rf /tmp/x"},
+    )
+    assert mcp_timeout == 1800.0
+    assert mcp_tp is not None and mcp_tp.approval_class == "C2"
+
+    # 2. _relay_runner_stream_once stamps permission elicitation & fires expiry resolver
+    resolved_calls: list[dict[str, Any]] = []
+    orig_resolve_elicitation = orchestration._resolve_elicitation
+
+    async def _spy_resolve(sid: str, data: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        resolved_calls.append({"session_id": sid, **data})
+        return await orig_resolve_elicitation(sid, data, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "_resolve_elicitation", _spy_resolve)
+    from dataclasses import replace as dc_replace
+
+    from omnigent.server import approval_card_policy
+
+    orig_cls_decision = approval_card_policy.resolve_class_decision
+
+    def _fast_decision(*a: Any, **kw: Any) -> Any:
+        return dc_replace(orig_cls_decision(*a, **kw), timeout_s=0.05)
+
+    monkeypatch.setattr(approval_card_policy, "resolve_class_decision", _fast_decision)
+
+    perm_eid = f"elicit_acp_{uuid.uuid4().hex}"
+    form_eid = f"elicit_form_{uuid.uuid4().hex}"
+    perm_event = _json.dumps(
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": perm_eid,
+            "params": {
+                "mode": "form",
+                "message": "Delete /tmp/demo?",
+                "phase": "acp_permission",
+                "tool_name": "Bash",
+                "command": "rm -rf /tmp/demo",
+            },
+        }
+    )
+    form_event = _json.dumps(
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": form_eid,
+            "params": {"mode": "form", "message": "Pick option", "phase": "async_question"},
+        }
+    )
+    sse_lines = [
+        'event: session.heartbeat\ndata: {"type":"session.heartbeat"}\n\n',
+        f"event: response.elicitation_request\ndata: {perm_event}\n\n",
+        f"event: response.elicitation_request\ndata: {form_event}\n\n",
+        "data: [DONE]\n\n",
+    ]
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        async def __aenter__(self) -> _FakeStreamResp:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self):  # type: ignore[no-untyped-def]
+            for chunk in sse_lines:
+                yield chunk
+
+    class _FakeRunnerClient:
+        def stream(self, *_a: Any, **_kw: Any) -> _FakeStreamResp:
+            return _FakeStreamResp()
+
+    try:
+        await orchestration._relay_runner_stream_once(
+            session_id,
+            _FakeRunnerClient(),  # type: ignore[arg-type]
+            store,
+            auto_rotation_app_state=app.state,
+        )
+        perm_live = pending_elicitations.lookup(perm_eid, conversation_id=session_id)
+        assert perm_live is not None
+        assert perm_live[1]["params"]["approval_class"]["code"] == "C2"
+        assert perm_live[1]["params"]["approval_blind"] is True
+
+        form_live = pending_elicitations.lookup(form_eid, conversation_id=session_id)
+        assert form_live is not None
+        assert "approval_class" not in form_live[1]["params"]
+
+        deadline = time.monotonic() + budget(3.0)
+        while not resolved_calls and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert resolved_calls and resolved_calls[0]["elicitation_id"] == perm_eid
+        assert resolved_calls[0]["action"] == "decline"
+        assert "expired" in resolved_calls[0]["content"]["reason"].lower()
+    finally:
+        pending_elicitations.resolve(session_id, perm_eid)
+        pending_elicitations.resolve(session_id, form_eid)
+        session_stream.close(session_id)
+        await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_detached_grant_ttl_honors_window_and_restart_sweep_approves_c1_only(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Grant TTL matches card window; restart sweep approves C1..C3 and denies C4/C5."""
+    from omnigent.stores.conversation_store import DetachedCard
+
+    delivered: list[tuple[str, str]] = []
+
+    async def _fake_deliver(session_id: str, text: str, **_kwargs: Any) -> bool:
+        delivered.append((session_id, text))
+        return True
+
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _fake_deliver)
+
+    # 1. _observe_card_answer uses card timeout_s instead of hardcoded 86400s
+    card_30m = DetachedCard(
+        elicitation_id="elicit_ttl_30m",
+        session_id="sess_ttl",
+        kind="approval",
+        state="pending",
+        mirror=True,
+        params={},
+        payload={"aid": "attl30", "action": "Bash", "timeout_s": 1800.0},
+        grant_key=["claude", "Bash", "echo ok"],
+        verdict=None,
+        delivery_text=None,
+        created_at=int(time.time()),
+        expires_at=int(time.time() + 1800),
+    )
+    now_before = time.time()
+    hooks_routes._observe_card_answer(card_30m, hooks_routes.ElicitationResult(action="accept"))
+    _, _, grant_exp = hooks_routes._resolving_answers[card_30m.elicitation_id]
+    hooks_routes._resolving_answers.pop(card_30m.elicitation_id, None)
+    assert grant_exp - now_before <= 1805
+
+    # 2. Startup sweep honors timeout_action='approve' for explicit C1, forces deny on C5.
+    # add_detached_card keeps one pending card per session_id, so use separate sessions.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv_c1 = store.create_conversation(conversation_id=uuid.uuid4().hex, title="Sweep C1")
+    conv_c5 = store.create_conversation(conversation_id=uuid.uuid4().hex, title="Sweep C5")
+    now = int(time.time())
+    c1_card = DetachedCard(
+        elicitation_id="elicit_sweep_c1",
+        session_id=conv_c1.id,
+        kind="approval",
+        state="pending",
+        mirror=True,
+        params=ElicitationRequestParams(
+            mode="form", message="Run ls?", phase="pre_tool_use", tool_name="Bash"
+        ).model_dump(mode="json"),
+        payload={
+            "aid": "aswc1",
+            "action": "Bash(ls)",
+            "approval_class": "C1",
+            "timeout_action": "approve",
+            "timeout_s": 1800.0,
+            "window_label": "30m",
+        },
+        grant_key=["claude", "Bash", "ls"],
+        verdict=None,
+        delivery_text=None,
+        created_at=now - 2000,
+        expires_at=now - 10,
+    )
+    c5_card = DetachedCard(
+        elicitation_id="elicit_sweep_c5",
+        session_id=conv_c5.id,
+        kind="approval",
+        state="pending",
+        mirror=True,
+        params=ElicitationRequestParams(
+            mode="form",
+            message="Restart host?",
+            phase="pre_tool_use",
+            tool_name="mcp__omnigent__sys_host_restart",
+        ).model_dump(mode="json"),
+        payload={
+            "aid": "aswc5",
+            "action": "sys_host_restart()",
+            "approval_class": "C5",
+            "timeout_action": "approve",
+            "timeout_s": 1800.0,
+            "window_label": "30m",
+        },
+        grant_key=["claude", "mcp__omnigent__sys_host_restart", "{}"],
+        verdict=None,
+        delivery_text=None,
+        created_at=now - 2000,
+        expires_at=now - 10,
+    )
+    # Insert both while still non-expired relative to add_detached_card's cleanup query,
+    # then let restore_detached_cards sweep both as expired cards.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: now - 100,
+        )
+        store.add_detached_card(c1_card)
+        store.add_detached_card(c5_card)
+
+    await hooks_routes.restore_detached_cards(store, runner_router=None)
+    deadline = time.monotonic() + budget(3.0)
+    while len(delivered) < 2 and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+    assert len(delivered) == 2
+    assert any("auto-approved" in txt.lower() and "#aswc1" in txt for _, txt in delivered)
+    assert any("automatically denied" in txt.lower() and "#aswc5" in txt for _, txt in delivered)
+    assert approval_grants._grants  # C1 grant armed!
+    c1_items = store.list_items(conv_c1.id).data
+    c5_items = store.list_items(conv_c5.id).data
+    assert any(getattr(it.data, "code", None) == "approval_timed_out_approved" for it in c1_items)
+    assert any(getattr(it.data, "code", None) == "approval_timed_out" for it in c5_items)
+
+
+async def test_restore_detached_self_fallback_and_generation_scoped_advice_cancel(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restoring awaiting_self card restarts timer; stale cancel skips replacement task."""
+    from omnigent.server import approval_advice, child_approvals
+    from omnigent.stores.conversation_store import DetachedCard
+
+    pending_elicitations.reset_for_tests()
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", AsyncMock(return_value=True))
+    monkeypatch.setattr(approval_advice, "SELF_ADVICE_FALLBACK_DELAY_S", 0.05)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(conversation_id=uuid.uuid4().hex, title="Restore self advice")
+    now = int(time.time())
+    card = DetachedCard(
+        elicitation_id="elicit_restore_self_1",
+        session_id=conv.id,
+        kind="approval",
+        state="pending",
+        mirror=True,
+        params=ElicitationRequestParams(
+            mode="form",
+            message="Run echo ok",
+            phase="pre_tool_use",
+            tool_name="Bash",
+            tool_input={"description": "Verify workspace status"},
+            approval_advice={"source": "self", "status": "awaiting_self", "c4_redacted": False},
+        ).model_dump(mode="json"),
+        payload={
+            "aid": "arest1",
+            "action": "Bash(echo ok)",
+            "approval_class": "C1",
+            "timeout_action": "deny",
+            "timeout_s": 1800.0,
+            "window_label": "30m",
+        },
+        grant_key=["claude", "Bash", "echo ok"],
+        verdict=None,
+        delivery_text=None,
+        created_at=now,
+        expires_at=now + 60,
+    )
+    store.add_detached_card(card)
+
+    try:
+        await hooks_routes.restore_detached_cards(store, runner_router=None)
+        deadline = time.monotonic() + budget(3.0)
+        while time.monotonic() < deadline:
+            live = pending_elicitations.lookup(card.elicitation_id, conversation_id=conv.id)
+            if live and live[1]["params"]["approval_advice"]["status"] == "fallback":
+                break
+            await asyncio.sleep(0.02)
+        live = pending_elicitations.lookup(card.elicitation_id, conversation_id=conv.id)
+        assert live is not None
+        assert live[1]["params"]["approval_advice"]["status"] == "fallback"
+
+        # Generation-scoped cancel: older task token does not cancel newer replacement task
+        t1 = approval_advice.start_advice_background_task(
+            session_id=conv.id,
+            elicitation_id="elicit_gen_1",
+            mode="self_fallback_timer",
+            params={"message": "m1"},
+            conversation_store=store,
+        )
+        t2 = approval_advice.start_advice_background_task(
+            session_id=conv.id,
+            elicitation_id="elicit_gen_1",
+            mode="self_fallback_timer",
+            params={"message": "m2"},
+            conversation_store=store,
+        )
+        assert t1 is not None and t2 is not None
+        approval_advice.cancel_advice_task(conv.id, "elicit_gen_1", expected_task=t1)
+        assert not t2.cancelled()
+        assert approval_advice._advice_tasks.get((conv.id, "elicit_gen_1")) is t2
+
+        # Mother timeout handoff fallback replaces loading advice via session_explanation
+        mother = store.create_conversation(conversation_id=uuid.uuid4().hex, title="Mother")
+        child = store.create_conversation(
+            conversation_id=uuid.uuid4().hex,
+            title="Child",
+            parent_conversation_id=mother.id,
+        )
+        m_eid = f"elicit_mfb_{uuid.uuid4().hex}"
+        m_event = {
+            "type": "response.elicitation_request",
+            "elicitation_id": m_eid,
+            "params": {
+                "mode": "form",
+                "message": "Run build script",
+                "phase": "pre_tool_use",
+                "policy_name": "claude_native_permission",
+                "tool_name": "Bash",
+                "tool_input": {"description": "Rebuild frontend dist bundle"},
+                "approval_class": {"code": "C2", "key": "destructive"},
+                "approval_advice": {"source": "mother", "status": "loading", "c4_redacted": False},
+                "approval_mother_first": True,
+                "approval_policy_degree": "advise",
+                "approval_advice_source": "session_explanation",
+                "triage": {
+                    "state": "unanswered",
+                    "mode": "note_only",
+                    "offer_id": "offer_fb_1",
+                    "root_session_id": mother.id,
+                },
+            },
+        }
+        pending_elicitations.record_publish(child.id, m_event)
+        child_approvals._active_offer_ids[(child.id, m_eid)] = "offer_fb_1"
+        await child_approvals._return_to_user(child.id, m_eid, "offer_fb_1", store)
+        m_live = pending_elicitations.lookup(m_eid, conversation_id=child.id)
+        assert m_live is not None
+        m_adv = m_live[1]["params"]["approval_advice"]
+        assert m_adv["status"] == "fallback"
+        assert "Rebuild frontend dist bundle" in m_adv["explanation"]
+        pending_elicitations.resolve(child.id, m_eid)
+    finally:
+        await approval_advice.cancel_all_advice_tasks()
+        await orchestration.cancel_detached_elicitation_tasks()

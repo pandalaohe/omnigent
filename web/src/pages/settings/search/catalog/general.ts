@@ -89,7 +89,7 @@ const ADVANCED_MODE = { states: ["advanced mode"] } as const;
 const SIMPLE_MODE = { states: ["simple mode"] } as const;
 
 const DEGREE_ALL_CHOICES = [
-  "Auto (parent/self)",
+  "Auto (parent / reviewer)",
   "Advise only",
   "Blind (hidden from agents)",
 ] as const;

@@ -10,7 +10,7 @@ import secrets
 import time
 import weakref
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from typing import Any, Literal, NamedTuple
 
@@ -248,6 +248,45 @@ def _agy_review_arguments_from_params(
     return review_args
 
 
+def _agy_policy_allows_reviewer(
+    *,
+    session_id: str,
+    params: ElicitationRequestParams,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    auth_provider: Any = None,
+    prefs_store: Any,
+    project_store: Any = None,
+    review_arguments: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when class degree is 'auto' and mother-first does not claim the card."""
+    from omnigent.server.child_approvals import will_offer_to_mother
+
+    raw_cls = (
+        classify_approval_class(params, tool_name="run_command", tool_input=review_arguments)
+        or "C2"
+    )
+    policy, session_mode, _owner = resolve_session_approval_policy(
+        session_id,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+        user_preferences_store=prefs_store,
+        project_store=project_store,
+    )
+    decision = resolve_class_decision(policy, raw_cls, session_mode=session_mode)
+    if decision.degree != "auto":
+        return False
+    probe_params = {
+        **params.model_dump(mode="json"),
+        "approval_class": {"code": raw_cls},
+        "approval_blind": False,
+        "approval_mother_first": decision.mother_first_for_children,
+        "approval_policy_degree": decision.degree,
+    }
+    return will_offer_to_mother(session_id, probe_params, conversation_store) is None
+
+
 def _agy_recheck_state_before_allow(
     *,
     session_id: str,
@@ -255,7 +294,10 @@ def _agy_recheck_state_before_allow(
     snapshot: _AgySettlementSnapshot,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    auth_provider: Any = None,
     prefs_store: Any,
+    project_store: Any = None,
+    review_arguments: Mapping[str, Any] | None = None,
 ) -> Literal["ok", "stale"]:
     """Re-verify live session state, host, revision, controls readability, and owner access."""
     from omnigent.agent_controls import answer_native_permission
@@ -302,6 +344,17 @@ def _agy_recheck_state_before_allow(
         or fresh_ask.recipe_digest != snapshot.recipe_digest
         or fresh_ask.tier_revision != snapshot.tier_revision
         or fresh_ask.concept != "omni-automatic"
+    ):
+        return "stale"
+    if not _agy_policy_allows_reviewer(
+        session_id=session_id,
+        params=params,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+        prefs_store=prefs_store,
+        project_store=project_store,
+        review_arguments=review_arguments,
     ):
         return "stale"
     return "ok"
@@ -398,7 +451,9 @@ async def _settle_agy_elicitation_request(
         return await _finalize_for_caller(settled_result)
 
     req_group = _JoinedRequestGroup(request)
+    auth_provider = getattr(request.app.state, "auth_provider", None)
     prefs_store = getattr(request.app.state, "user_preferences_store", None)
+    project_store = getattr(request.app.state, "project_store", None)
     hosts = getattr(request.app.state, "host_registry", None)
 
     async def _open_manual_card(
@@ -504,7 +559,7 @@ async def _settle_agy_elicitation_request(
                         prior_snapshot.args_digest,
                         prior_snapshot.request_fingerprint,
                     ) == (args_digest, request_fingerprint):
-                        if prior_result.action == "accept" and prior_is_reviewer:
+                        if prior_is_reviewer:
                             remaining_recheck = effective_deadline - time.monotonic()
                             if remaining_recheck <= 0:
                                 return None, False
@@ -517,7 +572,10 @@ async def _settle_agy_elicitation_request(
                                         snapshot=prior_snapshot,
                                         conversation_store=conversation_store,
                                         permission_store=permission_store,
+                                        auth_provider=auth_provider,
                                         prefs_store=prefs_store,
+                                        project_store=project_store,
+                                        review_arguments=review_args_from_params,
                                     )
                             except (TimeoutError, Exception):
                                 recheck = "stale"
@@ -603,17 +661,33 @@ async def _settle_agy_elicitation_request(
                 )
                 review_deadline = review_started + max(0.0, review_budget)
                 reviewer_settings = ReviewerSettings()
+                reviewer_allowed_by_policy = False
                 if review_budget > 0:
 
-                    def _load_settings() -> ReviewerSettings:
+                    def _load_review_gate() -> tuple[bool, ReviewerSettings]:
+                        allowed = _agy_policy_allows_reviewer(
+                            session_id=session_id,
+                            params=params,
+                            conversation_store=conversation_store,
+                            permission_store=permission_store,
+                            auth_provider=auth_provider,
+                            prefs_store=prefs_store,
+                            project_store=project_store,
+                            review_arguments=review_arguments,
+                        )
+                        if not allowed:
+                            return False, ReviewerSettings()
                         owner_id = collab_owner_for(conv, conversation_store, permission_store)
-                        return read_owner_reviewer_settings(prefs_store, owner_id)
+                        return True, read_owner_reviewer_settings(prefs_store, owner_id)
 
                     remaining_load = review_deadline - time.monotonic()
                     if remaining_load > 0:
                         try:
                             async with asyncio.timeout(remaining_load):
-                                reviewer_settings = await asyncio.to_thread(_load_settings)
+                                (
+                                    reviewer_allowed_by_policy,
+                                    reviewer_settings,
+                                ) = await asyncio.to_thread(_load_review_gate)
                         except (TimeoutError, Exception):
                             _logger.warning(
                                 "Failed to load auto reviewer settings for AG session=%s; "
@@ -621,9 +695,14 @@ async def _settle_agy_elicitation_request(
                                 session_id,
                                 exc_info=True,
                             )
+                            reviewer_allowed_by_policy = False
                             reviewer_settings = ReviewerSettings()
 
-                if reviewer_settings.enabled and review_deadline > time.monotonic():
+                if (
+                    reviewer_allowed_by_policy
+                    and reviewer_settings.enabled
+                    and review_deadline > time.monotonic()
+                ):
                     ask = ReviewAsk(
                         source="agy_native",
                         binding=ReviewBinding(
@@ -664,7 +743,10 @@ async def _settle_agy_elicitation_request(
                                         snapshot=snapshot,
                                         conversation_store=conversation_store,
                                         permission_store=permission_store,
+                                        auth_provider=auth_provider,
                                         prefs_store=prefs_store,
+                                        project_store=project_store,
+                                        review_arguments=review_arguments,
                                     )
                             except (TimeoutError, Exception):
                                 _logger.warning(
@@ -1190,10 +1272,16 @@ def _observe_card_answer(card: DetachedCard, result: ElicitationResult | None) -
         _resolving_answers.pop(card.elicitation_id, None)
         return
     _last_answer_stamp = max(_last_answer_stamp + 1, time.time_ns())
+    raw_timeout = card.payload.get("timeout_s") if card.kind == "approval" else None
+    grant_ttl_s = (
+        min(_APPROVAL_GRANT_TTL_S, max(1.0, float(raw_timeout)))
+        if isinstance(raw_timeout, (int, float)) and raw_timeout > 0
+        else _APPROVAL_GRANT_TTL_S
+    )
     _resolving_answers[card.elicitation_id] = (
         card,
         _last_answer_stamp,
-        int(time.time() + _APPROVAL_GRANT_TTL_S),
+        int(time.time() + grant_ttl_s),
     )
 
 
@@ -1667,6 +1755,24 @@ def _park_detached_card(
         elicitation_id=card.elicitation_id,
         published=published,
     )
+    advice_block = params.get("approval_advice")
+    if (
+        restored
+        and card.kind == "approval"
+        and isinstance(advice_block, dict)
+        and advice_block.get("status") == "awaiting_self"
+    ):
+        cls_raw = card.payload.get("approval_class")
+        start_advice_background_task(
+            session_id=card.session_id,
+            elicitation_id=card.elicitation_id,
+            mode="self_fallback_timer",
+            params=params,
+            conversation_store=conversation_store,
+            approval_class=cls_raw if isinstance(cls_raw, str) else None,
+            c4_redacted=bool(advice_block.get("c4_redacted")),
+            published=published,
+        )
 
 
 async def _open_detached_card(
@@ -1945,12 +2051,76 @@ async def restore_detached_cards(
         ):
             aid = str(card.payload.get("aid", ""))
             action_label = str(card.payload.get("action", "requested operation"))
+            raw_timeout = card.payload.get("timeout_s")
+            card_timeout_s = (
+                float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 3600.0
+            )
             raw_window = card.payload.get("window_label")
             window_label = (
                 raw_window
                 if isinstance(raw_window, str) and raw_window
-                else format_expiry_window(float(card.payload.get("timeout_s") or 3600.0))
+                else format_expiry_window(card_timeout_s)
             )
+            raw_action = card.payload.get("timeout_action")
+            raw_class = card.payload.get("approval_class")
+            if (
+                raw_action == "approve"
+                and raw_class in {"C1", "C2", "C3"}
+                and raw_class not in HARD_LOCKED_NO_TIMEOUT_APPROVE
+                and card.grant_key is not None
+            ):
+                accept_verdict = ElicitationResult(
+                    action="accept",
+                    content={"reason": f"Auto-approved on expiry after {window_label}."},
+                    _meta={
+                        "omnigent_timeout": True,
+                        "omnigent_timeout_approved": True,
+                        "omnigent_timeout_action": "approve",
+                    },
+                )
+                approved_text = _render_card_verdict("approval", card.payload, accept_verdict)
+                grant_ttl_s = min(_APPROVAL_GRANT_TTL_S, max(1.0, card_timeout_s))
+                answered_stamp = time.time_ns()
+                verdict_payload = {
+                    **accept_verdict.model_dump(mode="json"),
+                    "answer_stamp": answered_stamp,
+                }
+                await _persist_approval_timeout_notice(
+                    card.session_id,
+                    card.elicitation_id,
+                    conversation_store,
+                    outcome="approved",
+                    window_label=window_label,
+                )
+                if await _write_card_record(
+                    conversation_store.update_detached_card,
+                    card.elicitation_id,
+                    state="answered",
+                    verdict=verdict_payload,
+                    delivery_text=approved_text,
+                    expires_at=int(time.time() + grant_ttl_s),
+                ):
+                    approval_grants.put(
+                        card.session_id,
+                        tuple(card.grant_key),
+                        accept_verdict,
+                        grant_ttl_s,
+                        source_id=card.elicitation_id,
+                        answered_at=answered_stamp,
+                    )
+                    task = asyncio.create_task(
+                        _deliver_card_verdict(
+                            card,
+                            approved_text,
+                            granted=True,
+                            conversation_store=conversation_store,
+                            runner_router=runner_router,
+                            wake_app_state=app_state if conv.host_id is not None else None,
+                        )
+                    )
+                    _detached_elicitation_tasks.add(task)
+                    task.add_done_callback(_detached_elicitation_tasks.discard)
+                continue
             expired_text = _APPROVAL_EXPIRED_DENIED_TEXT.format(
                 aid=aid, window=window_label, action=action_label
             )
@@ -2846,7 +3016,7 @@ def register_hooks_routes(
             card_decision, approval_timeout = await _resolve_hook_card_decision(
                 session_id, prelim_approval_class
             )
-        # Check ownership after the metadata awaits, without yielding before registration.
+        # Validate early before grant consumption; registration enforces ownership atomically.
         elicitation_id = _client_supplied_hook_elicitation_id(payload, session_id)
         # A re-issued call the user already granted runs without a second
         # card; consume before anything is built or published. The decision
@@ -3132,10 +3302,8 @@ def register_hooks_routes(
                 is_async=False,
                 tool_input=tool_input if isinstance(tool_input, dict) else None,
             )
-            effective_timeout_s = (
-                card_decision.timeout_s
-                if is_claude
-                else min(card_decision.timeout_s, _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S)
+            effective_timeout_s = min(
+                card_decision.timeout_s, _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
             )
             timeout_policy = HarnessTimeoutPolicy(
                 timeout_s=effective_timeout_s,

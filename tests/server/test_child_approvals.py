@@ -701,6 +701,7 @@ async def test_acp_permission_offers_parent_once_or_preserves_user_choices(tree,
                 assert handed_off["triage"]["recommend"] == "approve"
             response = await tree.client.post(
                 f"/v1/sessions/{session_id}/events",
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: ""},
                 json={
                     "type": "approval",
                     "data": {
@@ -781,6 +782,7 @@ async def test_acp_policy_ask_preserves_user_decision_without_parent_offer(tree,
         }
         response = await tree.client.post(
             f"/v1/sessions/{tree.child_id}/events",
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: ""},
             json={
                 "type": "approval",
                 "data": {
@@ -5028,6 +5030,7 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
         resolve_resp = await asyncio.wait_for(
             tree.client.post(
                 f"/v1/sessions/{tree.child_id}/elicitations/{eid}/resolve",
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: ""},
                 json={"action": "accept"},
             ),
             timeout=2.0,

@@ -601,6 +601,13 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     console.error(`omnigent pi-native: policy check fallback (${why}); allowing ${toolName || "unknown"}`);
     return { block: false, reason: "" };
   };
+  const denyFallback = (why) => {
+    console.error(`omnigent pi-native: policy check failed closed (${why}); denying ${toolName || "unknown"}`);
+    return {
+      block: true,
+      reason: `Approval request could not be completed (${why}); operation denied.`,
+    };
+  };
   if (
     !config ||
     typeof config.serverUrl !== "string" ||
@@ -660,15 +667,16 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         ...freshAuthHeaders(config.authHeaders),
       };
 
-  const parkDeadline = Date.now() + 3_600_000;
-  const transientDeadline = parkDeadline;
+  const _TRANSIENT_FAILURE_CEILING_MS = 3_600_000;
+  const parkDeadline = Date.now() + _PARK_TOTAL_BUDGET_MS;
+  let transientDeadline = Math.min(parkDeadline, Date.now() + _TRANSIENT_FAILURE_CEILING_MS);
   let transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
   let rawAskRounds = 0;
 
   while (true) {
     if (signal?.aborted) return {block: true, reason: "Tool call cancelled"};
     if (Date.now() >= parkDeadline) {
-      return allowFallback("park-timeout");
+      return denyFallback("park-timeout");
     }
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
@@ -695,10 +703,11 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         aborted && elapsed >= _PARK_REATTACH_MIN_ELAPSED_MS;
       if (isLongPollReattach) {
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
+        transientDeadline = Math.min(parkDeadline, Date.now() + _TRANSIENT_FAILURE_CEILING_MS);
         continue;
       }
       if (Date.now() + transientBackoff >= transientDeadline) {
-        return allowFallback("transport-error");
+        return denyFallback("transport-error");
       }
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
@@ -712,9 +721,12 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     }
 
     if (!resp || resp.ok !== true) {
+      if (resp && resp.status >= 400 && resp.status < 500) {
+        return allowFallback(`http-${resp.status}`);
+      }
       if (resp && resp.status >= 500) {
         if (Date.now() + transientBackoff >= transientDeadline) {
-          return allowFallback(`http-${resp.status}`);
+          return denyFallback(`http-${resp.status}`);
         }
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
@@ -723,7 +735,7 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         );
         continue;
       }
-      return allowFallback(`http-${resp ? resp.status : "none"}`);
+      return denyFallback(`http-${resp ? resp.status : "none"}`);
     }
 
     let json;
@@ -733,7 +745,7 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
           ? JSON.parse(await resp.text())
           : await resp.json();
     } catch (_err) {
-      return allowFallback("malformed-json");
+      return denyFallback("malformed-json");
     }
 
     const result = json && json.result;
@@ -749,9 +761,10 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     if (result === "POLICY_ACTION_ASK") {
       rawAskRounds += 1;
       if (rawAskRounds >= _MAX_RAW_ASK_ROUNDS) {
-        return allowFallback("raw-ask-exhausted");
+        return denyFallback("raw-ask-exhausted");
       }
       transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
+      transientDeadline = Math.min(parkDeadline, Date.now() + _TRANSIENT_FAILURE_CEILING_MS);
       await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS, signal);
       continue;
     }
@@ -761,7 +774,7 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     ) {
       return { block: false, reason: "" };
     }
-    return allowFallback(`unknown-result-${String(result)}`);
+    return denyFallback(`unknown-result-${String(result)}`);
   }
 }
 

@@ -124,7 +124,10 @@ def _extract_last_assistant_snippet(
     except Exception:
         logger.debug("Assistant message fallback lookup failed for %s", session_id, exc_info=True)
         return None
-    for item in page.data:
+    items = getattr(page, "data", None)
+    if items is None:
+        items = getattr(page, "items", ())
+    for item in items or ():
         if not isinstance(item.data, MessageData) or item.data.is_meta:
             continue
         if item.data.role != "assistant":
@@ -426,9 +429,17 @@ async def publish_advice_update(
     return True
 
 
-def cancel_advice_task(session_id: str, elicitation_id: str) -> None:
+def cancel_advice_task(
+    session_id: str,
+    elicitation_id: str,
+    *,
+    expected_task: asyncio.Task[None] | None = None,
+) -> None:
     """Cancel any pending background advice/fallback task for one elicitation."""
-    task = _advice_tasks.pop((session_id, elicitation_id), None)
+    key = (session_id, elicitation_id)
+    if expected_task is not None and _advice_tasks.get(key) is not expected_task:
+        return
+    task = _advice_tasks.pop(key, None)
     if task is not None and not task.done():
         task.cancel()
 
@@ -456,7 +467,7 @@ def start_advice_background_task(
     approval_class: str | None = None,
     c4_redacted: bool = False,
     published: asyncio.Event | None = None,
-) -> None:
+) -> asyncio.Task[None]:
     """Launch background self-fallback timer or configured-model advisor after publish."""
     key = (session_id, elicitation_id)
     cancel_advice_task(session_id, elicitation_id)
@@ -548,19 +559,23 @@ def start_advice_background_task(
             _advice_tasks.pop(key, None)
 
     task.add_done_callback(_cleanup)
+    return task
 
 
 def is_agent_http_request(request: Request | None) -> bool:
     """Return whether an HTTP request comes from a runner/agent caller rather than human UI."""
     if request is None:
         return False
-    if (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip():
-        return True
-    if ORCHESTRATION_SOURCE_HEADER in request.headers:
-        return True
     if getattr(getattr(request, "state", None), "auth_purpose", None) == "runner":
         return True
-    return bool((request.headers.get(AGENT_CONVERSATION_HEADER) or "").strip())
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    if (headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip():
+        return True
+    if ORCHESTRATION_SOURCE_HEADER in headers:
+        return True
+    return bool((headers.get(AGENT_CONVERSATION_HEADER) or "").strip())
 
 
 def redact_blind_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:

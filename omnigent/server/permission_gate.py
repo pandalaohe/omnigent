@@ -350,7 +350,9 @@ async def authorize_permission_call(
         return TierDecision(Verdict.DENY, "Session edit permission is required to approve tools")
 
     from omnigent.agent_controls import effective_permission_concept
+    from omnigent.server.approval_card_policy import classify_approval_class
     from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.child_approvals import will_offer_to_mother
     from omnigent.server.permission_reviewer import (
         DEFAULT_CARD_WAIT_S,
         REVIEWER_CALLER_RESERVE_S,
@@ -435,17 +437,74 @@ async def authorize_permission_call(
 
     approval_id = binding.approval_id()
 
+    def _reviewer_still_authorized_by_policy() -> bool:
+        fresh = conversation_store.get_conversation(binding.session_id)
+        if fresh is None:
+            return False
+        raw_cwd = arguments.get("cwd")
+        cwd_str = (
+            raw_cwd
+            if isinstance(raw_cwd, str) and raw_cwd.strip()
+            else (fresh.worktree or fresh.workspace)
+        )
+        cls_code = (
+            classify_approval_class(
+                {
+                    "phase": "permission_tier",
+                    "policy_name": "permission_tier_once",
+                    "tool_name": binding.name,
+                },
+                tool_name=binding.name,
+                tool_input=arguments if isinstance(arguments, dict) else None,
+                cwd=cwd_str,
+            )
+            or "C1"
+        )
+        owner_now = collab_owner_for(fresh, conversation_store, perm_store) or (
+            user_id or RESERVED_USER_LOCAL
+        )
+        fresh_decision, _ = _resolve_gate_card_policy(
+            session_id=binding.session_id,
+            approval_class=cls_code,
+            conv_row=fresh,
+            conversation_store=conversation_store,
+            prefs_store=prefs_store,
+            project_store=project_store,
+            owner_id=owner_now,
+        )
+        if fresh_decision.degree != "auto":
+            return False
+        if fresh.parent_conversation_id is None:
+            return True
+        probe_params = {
+            "phase": "permission_tier",
+            "policy_name": "permission_tier_once",
+            "tool_name": binding.name,
+            "approval_class": {"code": cls_code},
+            "approval_blind": False,
+            "approval_mother_first": fresh_decision.mother_first_for_children,
+            "approval_policy_degree": fresh_decision.degree,
+        }
+        return will_offer_to_mother(binding.session_id, probe_params, conversation_store) is None
+
     prior_settled = _settled_authorizations.get(approval_id)
     if prior_settled is not None:
         if prior_settled.action == Verdict.ALLOW:
-            # Verify revision hasn't drifted before replaying a retained allow.
+            # Verify revision and approval policy before replaying a retained allow.
             def _revision_still_matches() -> bool:
                 fresh = conversation_store.get_conversation(binding.session_id)
                 if fresh is None or harness is None or harness not in TIER_HARNESSES:
-                    return fresh is not None
-                return read_permission_state(fresh.labels, harness=harness).revision == (
-                    binding.tier_revision
-                )
+                    rev_match = fresh is not None
+                else:
+                    rev_match = (
+                        read_permission_state(fresh.labels, harness=harness).revision
+                        == binding.tier_revision
+                    )
+                if not rev_match:
+                    return False
+                if prior_settled.rule_id == "auto_reviewer":
+                    return _reviewer_still_authorized_by_policy()
+                return True
 
             try:
                 rev_ok = await asyncio.to_thread(_revision_still_matches)
@@ -453,6 +512,14 @@ async def authorize_permission_call(
                 rev_ok = False
             if rev_ok:
                 return await _enforce_caller_access(prior_settled)
+            _settled_authorizations.pop(approval_id, None)
+        elif prior_settled.rule_id == "auto_reviewer":
+            try:
+                still_allowed = await asyncio.to_thread(_reviewer_still_authorized_by_policy)
+            except Exception:  # noqa: BLE001
+                still_allowed = False
+            if still_allowed:
+                return prior_settled
             _settled_authorizations.pop(approval_id, None)
         else:
             return prior_settled
@@ -545,10 +612,59 @@ async def authorize_permission_call(
                     _settled_authorizations[approval_id] = grant_decision
                     return grant_decision
 
-        conv_row: Conversation | None = None
+        conv_row: Conversation | None = conversation
         owner_resolved: str | None = user_id or RESERVED_USER_LOCAL
+        if conv_row is None:
+            conv_row = await asyncio.to_thread(
+                conversation_store.get_conversation, binding.session_id
+            )
+        if conv_row is not None:
+            owner_resolved = (
+                await asyncio.to_thread(collab_owner_for, conv_row, conversation_store, perm_store)
+                or owner_resolved
+            )
+        resolved_policy, resolved_owner_id = await asyncio.to_thread(
+            _resolve_gate_card_policy,
+            session_id=binding.session_id,
+            approval_class=approval_class,
+            conv_row=conv_row,
+            conversation_store=conversation_store,
+            prefs_store=prefs_store,
+            project_store=project_store,
+            owner_id=owner_resolved,
+        )
+        mother_offer: str | None = None
+        if resolved_policy.degree == "auto" and (
+            conv_row is None or conv_row.parent_conversation_id is not None
+        ):
+            probe_params = {
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": binding.name,
+                "approval_class": {"code": approval_class},
+                "approval_blind": False,
+                "approval_mother_first": resolved_policy.mother_first_for_children,
+                "approval_policy_degree": resolved_policy.degree,
+            }
+            try:
+                mother_offer = await asyncio.to_thread(
+                    will_offer_to_mother, binding.session_id, probe_params, conversation_store
+                )
+            except Exception:
+                _logger.warning(
+                    "Mother-first precheck failed for session=%s; skipping auto reviewer",
+                    binding.session_id,
+                    exc_info=True,
+                )
+                mother_offer = "note_only"
+
         try:
-            if harness is not None and harness in TIER_HARNESSES:
+            if (
+                harness is not None
+                and harness in TIER_HARNESSES
+                and resolved_policy.degree == "auto"
+                and mother_offer is None
+            ):
                 review_budget = min(
                     REVIEWER_MAX_BUDGET_S,
                     (effective_deadline - gate_started) - REVIEWER_CALLER_RESERVE_S,
@@ -558,31 +674,31 @@ async def authorize_permission_call(
                 def _load_review_inputs() -> tuple[
                     Conversation | None, str | None, ReviewerSettings
                 ]:
-                    conv_row = conversation or conversation_store.get_conversation(
+                    fresh_conv = conv_row or conversation_store.get_conversation(
                         binding.session_id
                     )
-                    if conv_row is None:
+                    if fresh_conv is None:
                         return None, None, ReviewerSettings()
                     owner_id = (
-                        collab_owner_for(conv_row, conversation_store, perm_store)
+                        collab_owner_for(fresh_conv, conversation_store, perm_store)
                         or RESERVED_USER_LOCAL
                     )
                     controls_doc: dict[str, Any] | None = None
                     if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
                         controls_doc, _ = prefs_store.read_agent_controls(owner_id)
-                    state_now = read_permission_state(conv_row.labels, harness=harness)
+                    state_now = read_permission_state(fresh_conv.labels, harness=harness)
                     concept = effective_permission_concept(harness, state_now.tier, controls_doc)
                     if concept != "omni-automatic":
-                        return conv_row, concept, ReviewerSettings()
-                    return conv_row, concept, read_owner_reviewer_settings(prefs_store, owner_id)
+                        return fresh_conv, concept, ReviewerSettings()
+                    return fresh_conv, concept, read_owner_reviewer_settings(prefs_store, owner_id)
 
-                conv_row: Conversation | None = None
+                review_conv: Conversation | None = None
                 concept: str | None = None
                 reviewer_settings = ReviewerSettings()
                 if review_budget > 0:
                     try:
                         async with asyncio.timeout(max(0.05, review_deadline - time.monotonic())):
-                            conv_row, concept, reviewer_settings = await asyncio.to_thread(
+                            review_conv, concept, reviewer_settings = await asyncio.to_thread(
                                 _load_review_inputs
                             )
                     except (TimeoutError, Exception):
@@ -592,10 +708,10 @@ async def authorize_permission_call(
                             binding.session_id,
                             exc_info=True,
                         )
-                        conv_row, concept, reviewer_settings = None, None, ReviewerSettings()
+                        review_conv, concept, reviewer_settings = None, None, ReviewerSettings()
 
                 if (
-                    conv_row is not None
+                    review_conv is not None
                     and concept == "omni-automatic"
                     and reviewer_settings.enabled
                 ):
@@ -603,7 +719,7 @@ async def authorize_permission_call(
                     ask_cwd = (
                         raw_cwd
                         if isinstance(raw_cwd, str) and raw_cwd.strip()
-                        else (conv_row.worktree or conv_row.workspace)
+                        else (review_conv.worktree or review_conv.workspace)
                     )
                     ask = ReviewAsk(
                         source="pi_tier",
@@ -623,7 +739,7 @@ async def authorize_permission_call(
                         ),
                     )
                     outcome = await answer_with_reviewer(
-                        conv_row,
+                        review_conv,
                         ask,
                         conversation_store=conversation_store,
                         user_preferences_store=prefs_store,
@@ -633,7 +749,7 @@ async def authorize_permission_call(
                         settings_override=reviewer_settings,
                     )
                     if outcome.decision == "allow":
-                        # Re-check revision and concept inside the remaining budget (D7/D11).
+                        # Re-check revision, concept, degree, and mother-first inside budget.
                         def _recheck_state_before_allow() -> Literal["ok", "stale"]:
                             fresh = conversation_store.get_conversation(binding.session_id)
                             if fresh is None:
@@ -657,6 +773,36 @@ async def authorize_permission_call(
                                 != "omni-automatic"
                             ):
                                 return "stale"
+                            fresh_decision, _ = _resolve_gate_card_policy(
+                                session_id=binding.session_id,
+                                approval_class=approval_class,
+                                conv_row=fresh,
+                                conversation_store=conversation_store,
+                                prefs_store=prefs_store,
+                                project_store=project_store,
+                                owner_id=owner_now,
+                            )
+                            if fresh_decision.degree != "auto":
+                                return "stale"
+                            if fresh.parent_conversation_id is not None:
+                                fresh_probe = {
+                                    "phase": "permission_tier",
+                                    "policy_name": "permission_tier_once",
+                                    "tool_name": binding.name,
+                                    "approval_class": {"code": approval_class},
+                                    "approval_blind": False,
+                                    "approval_mother_first": (
+                                        fresh_decision.mother_first_for_children
+                                    ),
+                                    "approval_policy_degree": fresh_decision.degree,
+                                }
+                                if (
+                                    will_offer_to_mother(
+                                        binding.session_id, fresh_probe, conversation_store
+                                    )
+                                    is not None
+                                ):
+                                    return "stale"
                             return "ok"
 
                         remaining_recheck = review_deadline - time.monotonic()
@@ -700,24 +846,6 @@ async def authorize_permission_call(
                             outcome, forbidden_arguments=arguments
                         )
 
-            card_policy_conv = conv_row or conversation
-            if card_policy_conv is not None:
-                owner_resolved = (
-                    await asyncio.to_thread(
-                        collab_owner_for, card_policy_conv, conversation_store, perm_store
-                    )
-                    or owner_resolved
-                )
-            resolved_policy, resolved_owner_id = await asyncio.to_thread(
-                _resolve_gate_card_policy,
-                session_id=binding.session_id,
-                approval_class=approval_class,
-                conv_row=card_policy_conv,
-                conversation_store=conversation_store,
-                prefs_store=prefs_store,
-                project_store=project_store,
-                owner_id=owner_resolved,
-            )
             window_label = format_expiry_window(resolved_policy.timeout_s)
             blind = resolved_policy.degree == "blind"
             base_tool = binding.name.removeprefix("mcp__omnigent__")

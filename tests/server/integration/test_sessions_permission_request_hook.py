@@ -6984,9 +6984,11 @@ async def test_pi_extension_ui_hook_requires_edit_access(
         publish.assert_not_awaited()
     else:
         publish.assert_awaited_once()
-        assert (
-            publish.call_args.kwargs["timeout_s"] == sessions_route._PI_EXTENSION_UI_HOOK_TIMEOUT_S
+        expected_timeout = min(
+            _BLOCKING_APPROVAL_TIMEOUT.timeout_s,
+            sessions_route._PI_EXTENSION_UI_HOOK_TIMEOUT_S,
         )
+        assert publish.call_args.kwargs["timeout_s"] == expected_timeout
 
 
 async def test_pi_extension_ui_hook_malformed_body_400(

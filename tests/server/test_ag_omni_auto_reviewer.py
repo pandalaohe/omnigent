@@ -81,6 +81,7 @@ def _configure_reviewer(
     *,
     owner_id: str = RESERVED_USER_LOCAL,
     enabled: bool = True,
+    mother_first: bool = True,
 ) -> None:
     monkeypatch.setattr(connections, "resolve_data_dir", lambda: tmp_path)
     monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
@@ -104,6 +105,21 @@ def _configure_reviewer(
             "fallback_model": "backup-reviewer",
             "effort": "default",
             "policy": "",
+        },
+    )
+    prefs.patch_namespace(
+        owner_id,
+        "approval_timeout",
+        {
+            "policy": {
+                "mode": "advanced",
+                "mother_first_for_children": mother_first,
+                "classes": {
+                    "C1": {"degree": "auto"},
+                    "C2": {"degree": "auto"},
+                    "C3": {"degree": "auto"},
+                },
+            }
         },
     )
 
@@ -986,19 +1002,19 @@ async def test_ag_omni_auto_card_fallback_survives_overlapping_disconnect_and_in
 async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reason(
     tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D2/D11: child AG native session -> reviewer ask -> mother offered with reviewer_reason
-    -> mother pass_to_user -> mirrored card in mother stream preserves reviewer_reason
-    -> user settlement resolves child AG hook.
-    """
+    """Mother-first routes AG child ask to mother before reviewer; off routes to reviewer."""
     from omnigent.server import child_approvals
     from omnigent.server.routes._sessions import orchestration
 
     app, prefs, convs = _make_app(tmp_path, db_uri)
-    _configure_reviewer(tmp_path, monkeypatch, prefs)
+    _configure_reviewer(tmp_path, monkeypatch, prefs, mother_first=True)
     forwarded_interrupts = _record_interrupts(monkeypatch)
+    gw_calls = 0
 
     async def _gw_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gw_calls
         del request
+        gw_calls += 1
         return _chat_verdict("ask", "Confirm whether deleting system files is required.")
 
     gw_client = httpx.AsyncClient(transport=httpx.MockTransport(_gw_handler))
@@ -1019,6 +1035,7 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
         offered_texts: list[str] = []
         offer_ready = asyncio.Event()
         parent_events: list[dict[str, Any]] = []
+        child_events: list[dict[str, Any]] = []
         orig_publish = session_stream.publish
 
         async def _fake_post_system_message(session_id: str, text: str, **_kwargs: Any) -> bool:
@@ -1030,6 +1047,8 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
         def _capture_stream(sid: str, event: dict[str, Any]) -> None:
             if sid == mother_id:
                 parent_events.append(event)
+            elif sid == child_id:
+                child_events.append(event)
             orig_publish(sid, event)
 
         monkeypatch.setattr(child_approvals, "_active_root", lambda _root: True)
@@ -1042,6 +1061,7 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
         monkeypatch.setattr(session_stream, "publish", _capture_stream)
 
         try:
+            # Part 1: mother_first=True -> mother offered before reviewer (0 gateway calls).
             params = _severe_permission_params(
                 step_index=9, command="rm -rf /", action_description="Run shell command"
             )
@@ -1056,9 +1076,8 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
             )
             await asyncio.wait_for(offer_ready.wait(), timeout=5.0)
             assert len(offered_texts) == 1
-            assert "Confirm whether deleting system files is required." in offered_texts[0]
+            assert gw_calls == 0
 
-            # Mother passes the offer to the user; mirrored card keeps reviewer_reason.
             passed = await child_approvals.answer(
                 mother_row,
                 child_id,
@@ -1081,15 +1100,11 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
             assert mirrored
             mirrored_card = mirrored[-1]
             assert mirrored_card["params"].get("triage", {}).get("state") == "passed"
-            assert mirrored_card["params"].get("reviewer_reason") == (
-                "Confirm whether deleting system files is required."
-            )
+            assert mirrored_card["params"].get("approval_advice", {}).get("source") == "mother"
             target_sid = mirrored_card["params"].get("target_session_id")
             mirrored_eid = mirrored_card["elicitation_id"]
             assert target_sid == child_id
 
-            # Submit through the UI's dedicated /elicitations/{id}/resolve endpoint using
-            # the mirrored card's own target_session_id and elicitation_id.
             verdict_resp = await client.post(
                 f"/v1/sessions/{target_sid}/elicitations/{mirrored_eid}/resolve",
                 json={"action": "accept"},
@@ -1098,6 +1113,49 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
             resp = await asyncio.wait_for(hook_task, timeout=5.0)
             assert resp.status_code == 200
             assert resp.json() == {"action": "accept", "content": None}
+            assert forwarded_interrupts == []
+
+            # Part 2: mother_first=False -> skips mother, runs reviewer ask -> user card.
+            _configure_reviewer(tmp_path, monkeypatch, prefs, mother_first=False)
+            direct_params = _severe_permission_params(
+                step_index=10, command="rm -rf /", action_description="Run shell command"
+            )
+            direct_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{child_id}/hooks/antigravity-elicitation-request",
+                    json={
+                        "elicitation_id": "elicit_agy_child_10",
+                        "params": direct_params.model_dump(mode="json"),
+                    },
+                )
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("elicitation_id") == "elicit_agy_child_10"
+                    for ev in child_events
+                ),
+                timeout_s=5.0,
+            )
+            assert gw_calls == 1
+            assert len(offered_texts) == 1
+            direct_card = next(
+                ev
+                for ev in reversed(child_events)
+                if ev.get("type") == "response.elicitation_request"
+                and ev.get("elicitation_id") == "elicit_agy_child_10"
+            )
+            assert direct_card["params"].get("reviewer_reason") == (
+                "Confirm whether deleting system files is required."
+            )
+            direct_resp = await client.post(
+                f"/v1/sessions/{child_id}/elicitations/elicit_agy_child_10/resolve",
+                json={"action": "accept"},
+            )
+            assert direct_resp.status_code == 202, direct_resp.text
+            settled_direct = await asyncio.wait_for(direct_task, timeout=5.0)
+            assert settled_direct.status_code == 200
+            assert settled_direct.json() == {"action": "accept", "content": None}
             assert forwarded_interrupts == []
         finally:
             await gw_client.aclose()

@@ -734,7 +734,7 @@ class TurnContext:
         elicitation_id: str,
         params: ElicitationRequestParams,
         *,
-        timeout_s: float = 3600.0,
+        timeout_s: float | None = None,
     ) -> ElicitationResult:
         """
         Emit an elicitation request and park until the reply.
@@ -765,17 +765,24 @@ class TurnContext:
                 params=params,
             )
         )
-        bounded_timeout = min(max(float(timeout_s), 1.0), 86400.0)
         result: ElicitationResult | None = None
+        bounded_timeout: float | None = None
         try:
-            result = await asyncio.wait_for(future, timeout=bounded_timeout)
+            if timeout_s is None:
+                result = await future
+            else:
+                bounded_timeout = min(max(float(timeout_s), 1.0), 86400.0)
+                result = await asyncio.wait_for(future, timeout=bounded_timeout)
             return result
         except TimeoutError:
-            _logger.warning(
-                "Elicitation %s timed out after %.1fs; denying",
-                elicitation_id,
-                bounded_timeout,
-            )
+            if bounded_timeout is not None:
+                _logger.warning(
+                    "Elicitation %s timed out after %.1fs; denying",
+                    elicitation_id,
+                    bounded_timeout,
+                )
+            else:
+                _logger.warning("Elicitation %s timed out; denying", elicitation_id)
             return ElicitationResult(
                 action="decline",
                 content={"reason": "Approval expired without an answer and was denied."},

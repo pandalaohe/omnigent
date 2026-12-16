@@ -975,3 +975,306 @@ async def test_agent_http_boundaries_block_mode_mutation_generic_resolve_and_bli
         pending_elicitations.resolve(session_id, c4_eid)
         pending_elicitations.resolve(child.id, blind_eid)
         pending_elicitations.resolve(root.id, blind_eid)
+
+
+async def test_pi_and_ag_policy_and_mother_first_gate_before_reviewer(
+    tmp_path: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pi and AG skip auto-reviewer when degree != auto or mother-first claims."""
+    from omnigent.permission_tiers import Verdict
+    from omnigent.server import permission_gate as gate
+    from omnigent.server.app import create_app
+    from omnigent.server.approval_card_policy import APPROVAL_CARD_MODE_LABEL_KEY
+    from omnigent.server.permission_reviewer import (
+        ReviewerSettings,
+        ReviewOutcome,
+        clear_review_state,
+    )
+    from omnigent.server.permission_tiers import (
+        PERMISSION_CAPABILITY_LABEL_KEY,
+        PERMISSION_CAPABILITY_VALUE,
+        BoundToolCall,
+        ConfirmedPermissionState,
+    )
+    from omnigent.server.routes._antigravity_elicitation import to_elicitation_params
+    from omnigent.server.routes.sessions import routes_hooks
+    from omnigent.server.schemas import ElicitationResult
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    clear_review_state()
+    routes_hooks.clear_agy_review_settlements()
+    gate._active_approvals.clear()
+    gate._consumed_approvals.clear()
+    gate._settled_authorizations.clear()
+    pending_elicitations.reset_for_tests()
+
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    prefs_store.write_permission_reviewer(
+        RESERVED_USER_LOCAL,
+        ReviewerSettings(
+            enabled=True,
+            connection="litellm",
+            row="primary",
+            model="test-reviewer-model",
+        ).model_dump(mode="json"),
+    )
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "timeoutMinutes": 60,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "simple",
+                "timeout_minutes": 60,
+                "async_approvals": False,
+                "mother_first_for_children": True,
+            },
+        },
+    )
+
+    reviewer_calls: list[str] = []
+
+    async def _fake_reviewer(_conv: Any, ask: Any, **_kw: Any) -> ReviewOutcome:
+        reviewer_calls.append(ask.source)
+        return ReviewOutcome(
+            decision="allow",
+            reason="Routine check",
+            model="test-reviewer-model",
+            latency_ms=1,
+            prompt_digest="d1",
+        )
+
+    import omnigent.agent_controls as agent_controls_mod
+    from omnigent.server import permission_reviewer as pr_mod
+
+    monkeypatch.setattr(pr_mod, "answer_with_reviewer", _fake_reviewer)
+    monkeypatch.setattr(
+        orchestration,
+        "_publish_and_wait_for_harness_elicitation",
+        AsyncMockReturn(ElicitationResult(action="decline")),
+    )
+    monkeypatch.setattr(
+        routes_hooks,
+        "_publish_and_wait_for_harness_elicitation",
+        AsyncMockReturn(ElicitationResult(action="decline")),
+    )
+
+    # 1. Pi C4 (gh auth token) + Simple C2 (rm -rf) + advise_only + blind_all all skip reviewer
+    pi_state = ConfirmedPermissionState("auto", 2, "ready")
+    pi_conv = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Pi auto",
+        host_id=None,
+        workspace="/opt/work/project",
+        labels={
+            **pi_state.labels("pi"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    monkeypatch.setattr(
+        agent_controls_mod,
+        "effective_permission_concept",
+        lambda *_a, **_kw: "omni-automatic",
+    )
+    monkeypatch.setattr(
+        pr_mod,
+        "read_owner_reviewer_settings",
+        lambda *_a, **_kw: ReviewerSettings(
+            enabled=True, connection="litellm", row="primary", model="test-reviewer-model"
+        ),
+    )
+
+    c4_args: dict[str, object] = {"command": "gh auth token"}
+    c4_ins = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=pi_conv.id,
+            host_id="local",
+            tier_revision=2,
+            name="bash",
+            arguments=c4_args,
+            call_id="c4_1",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "C4 ask", rule_id=None),
+    )
+    res_c4 = await gate.authorize_permission_call(
+        c4_ins,
+        request=None,
+        harness="pi",
+        arguments=c4_args,
+        conversation_store=store,
+        runner_router=None,
+        conversation=pi_conv,
+        user_preferences_store=prefs_store,
+        turn_id="t1",
+    )
+    assert res_c4.action == Verdict.DENY
+    assert reviewer_calls == []
+
+    # C1 under blind_all must NOT invoke reviewer; cached C1 allow must invalidate on tighten
+    c1_args: dict[str, object] = {"command": "git status"}
+    c1_ins = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=pi_conv.id,
+            host_id="local",
+            tier_revision=2,
+            name="bash",
+            arguments=c1_args,
+            call_id="c1_cache",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "C1 ask", rule_id=None),
+    )
+    allowed_first = await gate.authorize_permission_call(
+        c1_ins,
+        request=None,
+        harness="pi",
+        arguments=c1_args,
+        conversation_store=store,
+        runner_router=None,
+        conversation=pi_conv,
+        user_preferences_store=prefs_store,
+        turn_id="t1",
+    )
+    assert allowed_first.action == Verdict.ALLOW
+    assert reviewer_calls == ["pi_tier"]
+
+    store.set_labels(pi_conv.id, {**pi_conv.labels, APPROVAL_CARD_MODE_LABEL_KEY: "blind_all"})
+    replayed_after_blind = await gate.authorize_permission_call(
+        c1_ins,
+        request=None,
+        harness="pi",
+        arguments=c1_args,
+        conversation_store=store,
+        runner_router=None,
+        conversation=store.get_conversation(pi_conv.id),
+        user_preferences_store=prefs_store,
+        turn_id="t1",
+    )
+    assert replayed_after_blind.action == Verdict.DENY
+    assert reviewer_calls == ["pi_tier"]
+
+    # 2. AG severe floor with advise_only mode skips answer_with_reviewer
+    from omnigent.runtime.agent_cache import AgentCache
+
+    reviewer_calls.clear()
+    ag_artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    ag_app = create_app(
+        conversation_store=store,
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        artifact_store=ag_artifact_store,
+        agent_cache=AgentCache(artifact_store=ag_artifact_store, cache_dir=tmp_path / "cache"),
+        user_preferences_store=prefs_store,
+    )
+    ag_state = ConfirmedPermissionState("omni-auto", 1, "ready")
+    ag_conv = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="AG auto",
+        host_id=None,
+        workspace="/opt/work/project",
+        labels={
+            **ag_state.labels("antigravity-native"),
+            APPROVAL_CARD_MODE_LABEL_KEY: "advise_only",
+        },
+    )
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        agent_controls_mod,
+        "answer_native_permission",
+        lambda *_a, **_kw: SimpleNamespace(
+            decision="ask_severe_floor",
+            severe_floor_ask=SimpleNamespace(
+                command="ls /opt/work/project",
+                action_description="List project",
+                tier_id="omni-auto",
+                base_tier="omni-auto",
+                tier_revision=1,
+                recipe_digest="r1",
+                concept="omni-automatic",
+            ),
+        ),
+    )
+    ag_params = to_elicitation_params(
+        {
+            "kind": "permission",
+            "trajectory_id": "11111111-2222-3333-4444-555555555555",
+            "step_index": 1,
+            "spec": {
+                "resource": {"action": "command", "target": "ls /opt/work/project"},
+                "actionDescription": "List project",
+            },
+        },
+        echo_waiting_step_id=True,
+    )
+    async with (
+        ag_app.router.lifespan_context(ag_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ag_app), base_url="http://test"
+        ) as ag_client,
+    ):
+        ag_resp = await ag_client.post(
+            f"/v1/sessions/{ag_conv.id}/hooks/antigravity-elicitation-request",
+            json={
+                "elicitation_id": "elicit_agy_" + "b" * 32,
+                "params": ag_params.model_dump(mode="json"),
+            },
+        )
+        assert ag_resp.status_code == 200
+        assert reviewer_calls == []
+
+    # 3. Child with mother-first skips auto-reviewer on Pi
+    reviewer_calls.clear()
+    mother = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Mother",
+        host_id=None,
+        workspace="/opt/work/project",
+    )
+    StandingApprovalService(store).change(
+        mother, "grant", ["answer-child-approvals"], source="test"
+    )
+    monkeypatch.setattr(child_approvals, "_active_root", lambda _r: True)
+    child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Child",
+        host_id=None,
+        workspace="/opt/work/project",
+        parent_conversation_id=mother.id,
+        labels={
+            **pi_state.labels("pi"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    child_c1_args: dict[str, object] = {"command": "echo hi"}
+    child_ins = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=child.id,
+            host_id="local",
+            tier_revision=2,
+            name="bash",
+            arguments=child_c1_args,
+            call_id="child_c1",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "C1 child", rule_id=None),
+    )
+    res_child = await gate.authorize_permission_call(
+        child_ins,
+        request=None,
+        harness="pi",
+        arguments=child_c1_args,
+        conversation_store=store,
+        runner_router=None,
+        conversation=child,
+        user_preferences_store=prefs_store,
+        turn_id="t1",
+    )
+    assert res_child.action == Verdict.DENY
+    assert reviewer_calls == []
+    await cancel_all_advice_tasks()
+    await orchestration.cancel_detached_elicitation_tasks()

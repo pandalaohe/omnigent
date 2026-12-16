@@ -73,7 +73,7 @@ const SIMPLE_TIMEOUT_OPTIONS: { value: SimpleTimeoutAction; label: string }[] = 
 ];
 
 const DEGREE_ALL_OPTIONS: { value: ApprovalDegree; label: string }[] = [
-  { value: "auto", label: "Auto (parent/self)" },
+  { value: "auto", label: "Auto (parent / reviewer)" },
   { value: "advise", label: "Advise only" },
   { value: "blind", label: "Blind (hidden from agents)" },
 ];

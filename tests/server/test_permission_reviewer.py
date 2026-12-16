@@ -567,6 +567,29 @@ async def test_gateway_slow_primary_times_out_without_fallback(tmp_path, monkeyp
 # ── authorize_permission_call: T2, T3, T4, T5, T6, T8, T13, T17, T18 ──
 
 
+def _enable_auto_c1_c3(
+    prefs_store: SqlAlchemyUserPreferencesStore,
+    owner_id: str = "local",
+    *,
+    mother_first: bool = True,
+) -> None:
+    prefs_store.patch_namespace(
+        owner_id,
+        "approval_timeout",
+        {
+            "policy": {
+                "mode": "advanced",
+                "mother_first_for_children": mother_first,
+                "classes": {
+                    "C1": {"degree": "auto"},
+                    "C2": {"degree": "auto"},
+                    "C3": {"degree": "auto"},
+                },
+            }
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_authorize_permission_call_allow_block_ask_and_events(tmp_path, monkeypatch, caplog):
     _configure_fake_provider(tmp_path, monkeypatch)
@@ -582,6 +605,7 @@ async def test_authorize_permission_call_allow_block_ask_and_events(tmp_path, mo
             model="ark-seed-2.0-mini-nothink",
         ).model_dump(mode="json"),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     events: list[dict[str, Any]] = []
     monkeypatch.setattr(
@@ -704,6 +728,7 @@ async def test_retry_joins_inflight_review_and_stale_revision_falls_back_to_card
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     started = asyncio.Event()
     release = asyncio.Event()
@@ -834,19 +859,22 @@ async def test_card_wait_shortened_by_review_budget_and_off_reviewer_keeps_cards
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
     caller_deadline = time.monotonic() + 25.0
 
     async def slow_ask(_request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.15)
         return _chat_json_response({"decision": "ask", "reason": "Reads CLI auth token"})
 
-    ins_ask = _make_inspection(conv, arguments={"command": "gh auth token"}, call_id="call_ask")
+    ins_ask = _make_inspection(
+        conv, arguments={"command": "rm -rf /tmp/sensitive-dir"}, call_id="call_ask"
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(slow_ask)) as client:
         res_ask = await gate.authorize_permission_call(
             ins_ask,
             request=None,
             harness="pi",
-            arguments={"command": "gh auth token"},
+            arguments={"command": "rm -rf /tmp/sensitive-dir"},
             conversation_store=store,  # type: ignore[arg-type]
             runner_router=None,
             conversation=conv,
@@ -1099,6 +1127,7 @@ async def test_execution_access_revoked_during_review_denies_allow_and_bridged_t
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     # D11: Execution access revoked while reviewer is in flight -> allow is NOT granted (DENY).
     started = asyncio.Event()
@@ -1244,6 +1273,7 @@ async def test_concurrent_retries_share_single_card_settlement_and_decline_both(
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     gateway_calls = 0
     published_cards: list[dict[str, Any]] = []
@@ -1261,7 +1291,7 @@ async def test_concurrent_retries_share_single_card_settlement_and_decline_both(
 
     monkeypatch.setattr(session_stream, "publish", capture_publish)
 
-    args: dict[str, object] = {"command": "gh auth token"}
+    args: dict[str, object] = {"command": "rm -rf /tmp/sensitive-dir"}
     ins = _make_inspection(conv, arguments=args, call_id="call_card_retry", tier_revision=2)
     assert ins.binding is not None
     approval_id = ins.binding.approval_id()
@@ -1474,6 +1504,7 @@ async def test_corrupt_reviewer_row_and_recheck_store_errors_degrade_to_card(
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     class _FlakyStore(_FakeConvStore):
         def get_conversation(self, session_id: str) -> Conversation | None:
@@ -1672,7 +1703,7 @@ async def test_breaker_uses_authoritative_turn_id_when_ask_turn_id_is_empty(tmp_
 
 @pytest.mark.asyncio
 async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path, monkeypatch):
-    """T4: child ask -> reviewer ask -> mother offered -> pass_to_user -> user card -> settles."""
+    """Mother-first routes child ask to mother before reviewer; off routes to reviewer -> user."""
     from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -1701,10 +1732,12 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store, mother_first=True)
 
     offered_texts: list[str] = []
     offer_ready = asyncio.Event()
     parent_events: list[dict[str, Any]] = []
+    child_events: list[dict[str, Any]] = []
     orig_publish = session_stream.publish
 
     async def fake_post_system_message(session_id: str, text: str, **_kwargs: Any) -> bool:
@@ -1716,6 +1749,8 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
     def capture_stream(sid: str, event: dict[str, Any]) -> None:
         if sid == parent.id:
             parent_events.append(event)
+        elif sid == child_row.id:
+            child_events.append(event)
         orig_publish(sid, event)
 
     monkeypatch.setattr(child_approvals, "_active_root", lambda _root: True)
@@ -1727,25 +1762,32 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
     monkeypatch.setattr(orchestration, "_post_system_message", fake_post_system_message)
     monkeypatch.setattr(session_stream, "publish", capture_stream)
 
+    gw_calls = 0
+
+    def _gw_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal gw_calls
+        gw_calls += 1
+        return _chat_json_response(
+            {"decision": "ask", "reason": "Reads auth token; needs human confirm"}
+        )
+
     ins = _make_inspection(
-        child_row, arguments={"command": "gh auth token"}, call_id="call_child_t4", tier_revision=2
+        child_row,
+        arguments={"command": "rm -rf /tmp/sensitive-dir"},
+        call_id="call_child_t4",
+        tier_revision=2,
     )
     assert ins.binding is not None
     elicit_id = ins.binding.approval_id()
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: _chat_json_response(
-                {"decision": "ask", "reason": "Reads auth token; needs human confirm"}
-            )
-        )
-    ) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gw_handler)) as client:
+        # Part 1: mother_first=True -> mother offered before auto-reviewer (0 gateway calls).
         auth_task = asyncio.create_task(
             gate.authorize_permission_call(
                 ins,
                 request=None,
                 harness="pi",
-                arguments={"command": "gh auth token"},
+                arguments={"command": "rm -rf /tmp/sensitive-dir"},
                 conversation_store=store,
                 runner_router=None,
                 conversation=child_row,
@@ -1756,7 +1798,7 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
         )
         await asyncio.wait_for(offer_ready.wait(), timeout=5.0)
         assert len(offered_texts) == 1
-        assert "Reads auth token; needs human confirm" in offered_texts[0]
+        assert gw_calls == 0
 
         passed = await child_approvals.answer(
             parent_row,
@@ -1764,8 +1806,8 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
             elicit_id,
             child_approvals.ApprovalAnswer(
                 decision="pass_to_user",
-                reason="Credential read requires user approval",
-                note="Child wants to inspect auth token",
+                reason="Destructive command requires user approval",
+                note="Child wants to clean temp dir",
                 recommend="decline",
             ),
             store,
@@ -1778,7 +1820,7 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
             and ev.get("elicitation_id") == elicit_id
         ]
         assert mirrored
-        assert mirrored[-1]["params"]["reviewer_reason"] == "Reads auth token; needs human confirm"
+        assert mirrored[-1]["params"]["triage"]["note"] == "Child wants to clean temp dir"
 
         # User declines the passed card -> child's authorize_permission_call settles to DENY.
         future = orchestration._harness_elicitation_registry.get(elicit_id)
@@ -1787,6 +1829,53 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
 
         settled = await asyncio.wait_for(auth_task, timeout=5.0)
         assert settled.action == Verdict.DENY
+
+        # Part 2: mother_first=False -> skips mother, runs reviewer ask -> user card.
+        _enable_auto_c1_c3(prefs_store, mother_first=False)
+        ins_direct = _make_inspection(
+            child_row,
+            arguments={"command": "rm -rf /tmp/sensitive-dir"},
+            call_id="call_child_t4_direct",
+            tier_revision=2,
+        )
+        assert ins_direct.binding is not None
+        direct_eid = ins_direct.binding.approval_id()
+        direct_task = asyncio.create_task(
+            gate.authorize_permission_call(
+                ins_direct,
+                request=None,
+                harness="pi",
+                arguments={"command": "rm -rf /tmp/sensitive-dir"},
+                conversation_store=store,
+                runner_router=None,
+                conversation=child_row,
+                user_preferences_store=prefs_store,
+                turn_id="t1",
+                reviewer_client=client,
+            )
+        )
+        await poll_until_async(
+            lambda: orchestration._harness_elicitation_registry.get(direct_eid) is not None,
+            timeout_s=5.0,
+        )
+        assert gw_calls == 1
+        assert len(offered_texts) == 1
+        direct_cards = [
+            ev
+            for ev in child_events
+            if ev.get("type") == "response.elicitation_request"
+            and ev.get("elicitation_id") == direct_eid
+        ]
+        assert direct_cards
+        assert direct_cards[-1]["params"]["reviewer_reason"] == (
+            "Reads auth token; needs human confirm"
+        )
+        direct_future = orchestration._harness_elicitation_registry.get(direct_eid)
+        assert direct_future is not None and not direct_future.done()
+        direct_future.set_result(ElicitationResult(action="decline"))
+
+        settled_direct = await asyncio.wait_for(direct_task, timeout=5.0)
+        assert settled_direct.action == Verdict.DENY
 
 
 @pytest.mark.asyncio
@@ -1808,6 +1897,7 @@ async def test_http_request_card_parks_survives_overlapping_disconnect_and_retai
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     q1: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     q2: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -1835,7 +1925,7 @@ async def test_http_request_card_parks_survives_overlapping_disconnect_and_retai
 
     monkeypatch.setattr(session_stream, "publish", capture_publish)
 
-    args: dict[str, object] = {"command": "gh auth token"}
+    args: dict[str, object] = {"command": "rm -rf /tmp/sensitive-dir"}
     ins = _make_inspection(conv, arguments=args, call_id="call_http_decline", tier_revision=2)
     assert ins.binding is not None
     approval_id = ins.binding.approval_id()
@@ -1946,6 +2036,7 @@ async def test_joined_caller_access_checked_per_caller_and_shared_client_drops_c
             mode="json"
         ),
     )
+    _enable_auto_c1_c3(prefs_store)
 
     started = asyncio.Event()
     release = asyncio.Event()
