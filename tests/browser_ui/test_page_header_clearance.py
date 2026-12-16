@@ -24,6 +24,7 @@ def pages_url(appearance_url: str, browser_contract: BrowserContract) -> str:
             "accounts_enabled": False,
             "single_user": True,
             "task_board_enabled": True,
+            "usage_board_enabled": True,
             "features": {
                 "usage_page": True,
                 "canvas": True,
@@ -208,6 +209,7 @@ def test_sidebar_primary_menu(
     page.screenshot(path=shots / f"primary-collapsed-{width}.png", animations="disabled")
     more.click()
     expect(usage).to_be_visible()
+    expect(primary.get_by_test_id("usage-settings-nav")).to_have_attribute("href", "/usage/board")
     assert sessions.evaluate("el => el.clientHeight") < collapsed
     assert primary.evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=shots / f"primary-expanded-{width}.png", animations="disabled")

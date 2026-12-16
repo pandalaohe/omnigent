@@ -1793,7 +1793,37 @@ describe("Sidebar session list", () => {
     expect(usage).toHaveClass("bg-[var(--sidebar-active)]");
   });
 
-  it("shows Usage navigation when the Usage module is enabled and hides it when user disables sidebar entry", () => {
+  it.each(["/usage", "/usage/board", "/usage/board/example/models"])(
+    "offers both Usage destinations and highlights the right one at %s",
+    (route) => {
+      mockConversations(THREE_TYPE_CONVERSATIONS);
+      renderSidebar(true, route, undefined, {
+        ...FALLBACK_SERVER_INFO,
+        features: { usage_page: true },
+        usage_board_enabled: true,
+      });
+      const nav = within(screen.getByTestId("sidebar-primary-nav"));
+      const usage = nav.getByRole("link", { name: "Usage" });
+      const board = nav.getByRole("link", { name: "Usage board" });
+      expect(usage).toHaveAttribute("href", "/usage");
+      expect(board).toHaveAttribute("href", "/usage/board");
+      expect(route === "/usage" ? usage : board).toHaveAttribute("aria-current", "page");
+      expect(route === "/usage" ? board : usage).not.toHaveAttribute("aria-current");
+    },
+  );
+
+  it("leaves the settings sidebar in place on account settings routes", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/usage/board/example/settings", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      features: { usage_page: true },
+      usage_board_enabled: true,
+    });
+    expect(screen.getByTestId("settings-nav-appearance")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-primary-nav")).toBeNull();
+  });
+
+  it("gates the board separately from the upstream usage page", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     const first = renderSidebar(true, "/usage/board", undefined, {
       ...FALLBACK_SERVER_INFO,
@@ -1801,6 +1831,7 @@ describe("Sidebar session list", () => {
     });
 
     const boardNav = screen.getByTestId("usage-settings-nav");
+    expect(screen.queryByTestId("usage-nav")).toBeNull();
     expect(boardNav).toHaveAttribute("href", "/usage/board");
     expect(boardNav).toHaveTextContent("Usage");
     first.unmount();
@@ -1810,8 +1841,10 @@ describe("Sidebar session list", () => {
       renderSidebar(true, "/usage/board", undefined, {
         ...FALLBACK_SERVER_INFO,
         usage_board_enabled: true,
+        features: { usage_page: true },
       });
       expect(screen.queryByTestId("usage-settings-nav")).toBeNull();
+      expect(screen.getByTestId("usage-nav")).toHaveAttribute("href", "/usage");
     } finally {
       window.localStorage.removeItem(USAGE_CONTEXT_STORAGE_KEY);
     }

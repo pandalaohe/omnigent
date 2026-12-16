@@ -1,5 +1,4 @@
 import { AgentBadge } from "@/components/AgentBadge";
-import { t as usageText } from "@/pages/usageBoard/usageText";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { WORKTREE_LIST_POLL_MS } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
@@ -844,10 +843,11 @@ function useActiveNavItem(): {
     !isExtensionRoute && (leaf === "workflows" || segments.at(-2) === "workflows");
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
-  const isUsagePage = !isExtensionRoute && leaf === "usage";
-  // The board's routes are `/usage/board`, `/usage/board/<id>` and its
-  // settings; the "usage" segment one before the leaf tells them apart.
-  const isUsageBoardPage = !isExtensionRoute && segments.at(-2) === "usage";
+  const usageRoot = rebasePath("/usage");
+  const isUsagePage = location.pathname.replace(/\/+$/, "") === usageRoot;
+  const isUsageBoardPage =
+    location.pathname === `${usageRoot}/board` ||
+    location.pathname.startsWith(`${usageRoot}/board/`);
   const isTaskBoardPage = !isExtensionRoute && leaf === "task-board";
   const isSystemStatusPage = !isExtensionRoute && leaf === "system";
   const activeExtensionPageId =
@@ -1106,8 +1106,6 @@ function SidebarImpl({
   useSidebarNavCommands(navDestinations);
   const usagePageEnabled = navDestinations.usage.enabled;
   const usageBoardEnabledPref = useUsageContextPreferences().board.enabled;
-  // The board replaces the Usage row only when both are on: the deployment
-  // allows the module and this user turned it on.
   const usageBoardOn = usageBoardAvailable(serverInfo) && usageBoardEnabledPref;
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");
   const canvasEnabled = navDestinations.canvas.enabled;
@@ -2087,19 +2085,18 @@ function SidebarImpl({
                   componentId: "sidebar.usage_board",
                   testId: "usage-settings-nav",
                   to: "/usage/board",
-                  label: usageText("boardTitle"),
+                  label: interfaceText("primaryMenuUsageBoard"),
                   icon: GaugeIcon,
                   active: isUsageBoardPage,
                 },
-                usagePageEnabled &&
-                  !usageBoardOn && {
-                    componentId: "sidebar.usage",
-                    testId: "usage-nav",
-                    to: navDestinations.usage.to,
-                    label: "Usage",
-                    icon: WalletIcon,
-                    active: isUsagePage,
-                  },
+                usagePageEnabled && {
+                  componentId: "sidebar.usage",
+                  testId: "usage-nav",
+                  to: navDestinations.usage.to,
+                  label: "Usage",
+                  icon: WalletIcon,
+                  active: isUsagePage,
+                },
                 {
                   componentId: "sidebar.system_status",
                   testId: "system-status-nav",
