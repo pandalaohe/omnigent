@@ -7,9 +7,12 @@ from typing import Any
 
 from fastapi import (
     APIRouter,
+    Depends,
     Request,
 )
+from pydantic import BaseModel, ConfigDict
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -23,6 +26,10 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.approval_card_policy import (
+    APPROVAL_CARD_MODE_LABEL_KEY,
+    SessionCardMode,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
@@ -34,6 +41,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
+from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
     _logger,
@@ -65,6 +73,11 @@ from omnigent.stores.permission_store import PermissionStore
 # two paths must stay at the same level. Raising it to owner is a product
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
+
+
+class _ApprovalCardModePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: SessionCardMode
 
 
 def register_elicitations_routes(
@@ -301,7 +314,45 @@ def register_elicitations_routes(
                     "terminal_access_instance_id",
                     "terminal_access_host_id",
                     "terminal_access_tier",
+                    "approval_class",
+                    "approval_advice",
+                    "approval_expiry",
+                    "approval_blind",
                 )
                 if key in params
             },
         }
+
+    @router.patch(
+        "/sessions/{session_id}/approval-card-mode",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def set_session_approval_card_mode(
+        request: Request,
+        session_id: str,
+        body: _ApprovalCardModePatch,
+    ) -> dict[str, Any]:
+        """Set or clear a human-only tighten-only approval card override for one session."""
+        user_id = _get_user_id(request, auth_provider)
+        access = await _require_access_and_level(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        conv = access.conversation or await asyncio.to_thread(
+            conversation_store.get_conversation, session_id
+        )
+        if conv is None:
+            raise _session_not_found()
+        if _has_runner_tunnel_authority(request, conv, runner_tunnel_tokens):
+            raise OmnigentError(
+                "Only a human user may change session approval card mode.",
+                code=ErrorCode.FORBIDDEN,
+            )
+        label_val = "" if body.mode == "inherit" else body.mode
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            session_id,
+            {APPROVAL_CARD_MODE_LABEL_KEY: label_val},
+        )
+        return {"session_id": session_id, "mode": body.mode}

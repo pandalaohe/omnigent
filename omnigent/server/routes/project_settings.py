@@ -38,6 +38,7 @@ from omnigent.harness_availability import HARNESS_NEEDS_AUTH, reported_harness_a
 from omnigent.harness_capabilities import IntegrationMode
 from omnigent.harness_plugins import capability_for_harness
 from omnigent.project_agent_blocks import check_default_agents_not_blocked
+from omnigent.server.approval_card_policy import ProjectApprovalPolicyOverride
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, effective_admin
 from omnigent.server.model_resolution import ResolutionContext, read_provider_groups
 from omnigent.server.project_host_agents import resolve_project_host_template
@@ -118,6 +119,7 @@ class _OrchestrationPatch(BaseModel):
     child_cap: Annotated[StrictInt, Field(gt=0)] | Literal["none"] | None = None
     session_choice: Literal["off"] | _ProjectChoicePin | None = None
     attention: ProjectAttentionSettings | None = None
+    approval_policy: ProjectApprovalPolicyOverride | None = None
     standing_approval: _ProjectStandingApprovalPatch = Field(
         default_factory=_ProjectStandingApprovalPatch,
         validation_alias=AliasChoices("standing_approval", "standing_pass"),
@@ -237,6 +239,15 @@ def _apply_patch(config: dict[str, Any], body: _SettingsPatch) -> tuple[dict[str
                 orchestration["standing_approval"] = standing_approval
             else:
                 orchestration.pop("standing_approval", None)
+        if "approval_policy" in patch.model_fields_set:
+            ap = patch.approval_policy
+            if ap is None or (
+                ap.follow_account and not (ap.model_fields_set - {"follow_account"})
+            ):
+                orchestration.pop("approval_policy", None)
+            else:
+                orchestration["approval_policy"] = ap.model_dump(mode="json", exclude_none=True)
+            named.append("orchestration.approval_policy")
         if orchestration:
             result["orchestration"] = orchestration
         else:

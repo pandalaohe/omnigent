@@ -6413,6 +6413,10 @@ class ElicitationRequestParams(BaseModel):
     content_preview: str | None = None
     target_session_id: str | None = None
     reviewer_reason: str | None = None
+    approval_class: dict[str, Any] | None = None
+    approval_advice: dict[str, Any] | None = None
+    approval_expiry: dict[str, Any] | None = None
+    approval_blind: bool | None = None
 
     # MCP's ElicitRequestParams uses ``extra="allow"``; mirror
     # that here so MCP-shaped passthrough (an MCP server's
