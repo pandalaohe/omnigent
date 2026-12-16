@@ -678,6 +678,7 @@ describe("stripAutomationContext", () => {
   });
 
   it("strips the note an earlier server sent", () => {
+    expect(AUTOMATION_CONTEXT_NOTE).toContain('sys_journal_read(kind="plan", limit=1)');
     expect(AUTOMATION_CONTEXT_NOTE).toContain(
       "if it already has a plan, keep its existing steps and add or update steps for this run (sys_journal_write_plan replaces the whole plan)",
     );

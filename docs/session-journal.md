@@ -310,7 +310,8 @@ another project, aren't listed.
 
 ## Automations
 
-An automation's prompt asks the agent to read its journal first, write a plan if
+An automation's prompt asks the agent to check the current plan with
+`sys_journal_read(kind="plan", limit=1)` and read its journal first, write a plan if
 the session has none (or keep existing steps and add or update steps for the run
 when it already has one, since `sys_journal_write_plan` replaces the whole
 plan), and write a status for each step it worked on before its final reply. Before each run's prompt, Omnigent labels the session with the run

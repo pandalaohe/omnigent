@@ -5658,6 +5658,7 @@ def test_unattended_run_note_opens_with_the_run_time_in_utc() -> None:
 
 
 def test_unattended_run_note_instructs_preserving_an_existing_plan() -> None:
+    assert 'sys_journal_read(kind="plan", limit=1)' in fire_mod.UNATTENDED_RUN_NOTE
     assert "if the session has no plan, write one with sys_journal_write_plan" in (
         fire_mod.UNATTENDED_RUN_NOTE
     )
