@@ -1679,7 +1679,8 @@ def test_skipped_runtime_notice_is_drained_as_uncertain_and_tracked_retired() ->
     assert removed is not None and removed.runtime_notice is True
     pending_inputs.reset_for_tests()
     pending_inputs.restore("conv", removed)
-    assert pending_inputs.snapshot_for("conv")[0]["pending_id"] == notice_id
+    assert pending_inputs.pending_ids("conv") == [notice_id]
+    assert pending_inputs.snapshot_for("conv") == []
 
     peer_id = pending_inputs.record(
         "conv",

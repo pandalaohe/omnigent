@@ -1848,11 +1848,9 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     the transcript round-trip persists the message.
 
     Returns deep copies of the stored content so a caller mutating the
-    replayed entry cannot poison the index. Entries the person cancelled by
-    interrupting (see :func:`mark_interrupted`) are left out, so a reload does
-    not redraw a bubble the web client already cleared. The native request-phase
-    policy hook (``routes_hooks``) also reads this as "a web prompt is in
-    flight", so a cancelled entry does not exempt a later prompt from its gate.
+    replayed entry cannot poison the index. Interrupted and dismissed inputs
+    stay hidden on reload. Internal runtime notices have no live preview;
+    their transcript mirror is what belongs in chat history.
 
     :param conversation_id: Conversation/session id to query, e.g.
         ``"conv_abc123"``.
@@ -1884,7 +1882,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 **_wire_fields(entry),
             }
             for _pending_id, entry in _active_entries(entries, now)
-            if not entry.interrupted and not entry.dismissed
+            if not entry.interrupted and not entry.dismissed and not entry.runtime_notice
         ]
 
 
