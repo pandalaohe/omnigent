@@ -3493,6 +3493,12 @@ def create_app(
         if child_idle is not None:
             await child_idle.start(app_inst)
 
+        from omnigent.server.quota_resume import QuotaResumes
+
+        quota_resumes = QuotaResumes(conversation_store)
+        app_inst.state.quota_resumes = quota_resumes
+        await quota_resumes.start(app_inst)
+
         from omnigent.server.routes._sessions.orchestration import (
             configure_relay_auto_rotation,
         )
@@ -3695,6 +3701,7 @@ def create_app(
                 await asyncio.to_thread(agent_quota_service.flush, force=True)
             if child_idle is not None:
                 await child_idle.shutdown()
+            await quota_resumes.shutdown()
             # Keep-warm stops first: its notices post through the peer
             # sweeper, so that sweeper must still be alive while it drains.
             if child_keep_warm is not None:

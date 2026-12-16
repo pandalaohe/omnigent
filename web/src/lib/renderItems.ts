@@ -77,6 +77,7 @@ export interface RenderErrorDetails {
   cause?: string;
   remediation?: string;
   deliveryAttemptId?: string;
+  quotaCutId?: string;
   sendRecovery?: { stableId: string; deadline: number; refused: boolean };
 }
 
@@ -671,6 +672,9 @@ function errorDetails(block: ErrorBlock): RelatedRenderError {
     ...(block.cause ? { cause: block.cause } : {}),
     ...(block.remediation ? { remediation: block.remediation } : {}),
     ...(block.deliveryAttemptId ? { deliveryAttemptId: block.deliveryAttemptId } : {}),
+    ...(block.code === "quota_reset_waiting" && block.inputStableId
+      ? { quotaCutId: block.inputStableId }
+      : {}),
     ...(block.unansweredSend?.draft
       ? {
           sendRecovery: {

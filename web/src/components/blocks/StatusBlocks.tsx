@@ -43,6 +43,7 @@ import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { t } from "@/lib/autoRotationText";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
+import { authenticatedFetch } from "@/lib/identity";
 import { requestNativeSendDraft, useChatStore } from "@/store/chatStore";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
@@ -72,6 +73,7 @@ interface ErrorBannerProps {
   /** Later failures emitted by the same response, turn, and agent. */
   relatedErrors?: RelatedRenderError[];
   sendRecovery?: RenderErrorDetails["sendRecovery"];
+  quotaCutId?: string;
 }
 
 /**
@@ -129,11 +131,14 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
 
 const SESSION_ROTATION_FAILED_CODE = "session_rotation_failed";
 const COMPACTION_MODEL_FAILED_CODE = "codex_compaction_model_failed";
+const QUOTA_WAITING_CODE = "quota_reset_waiting";
 // A spent budget, and the compaction it blocks, is an account limit rather than a failure.
 const NEUTRAL_TONE_CODES = new Set([
   "budget_exhausted",
   ROUTER_QUOTA_EXHAUSTED_CODE,
   COMPACTION_MODEL_FAILED_CODE,
+  QUOTA_WAITING_CODE,
+  "quota_reset_parent",
 ]);
 
 const RETRYABLE_ERROR_CODES = new Set([
@@ -374,6 +379,7 @@ export function ErrorBanner({
   onRetry,
   relatedErrors = EMPTY_RELATED_ERRORS,
   sendRecovery,
+  quotaCutId,
 }: ErrorBannerProps) {
   const conversationId = useScopedConversationId();
   const deadline = sendRecovery?.refused ? undefined : sendRecovery?.deadline;
@@ -481,6 +487,23 @@ export function ErrorBanner({
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
+  const [quotaAction, setQuotaAction] = useState<"busy" | "cancelled" | "changed" | "error">();
+  const quotaWaiting = code === QUOTA_WAITING_CODE;
+  const cancelQuotaWait = async () => {
+    if (!conversationId || !quotaCutId) return;
+    setQuotaAction("busy");
+    try {
+      const result = await authenticatedFetch(
+        `/v1/sessions/${encodeURIComponent(conversationId)}/quota-resume/cancel?${new URLSearchParams({ expected: quotaCutId })}`,
+        { method: "POST" },
+      );
+      if (!result.ok) throw new Error("Cancel failed");
+      const reply = (await result.json()) as { cancelled: boolean };
+      setQuotaAction(reply.cancelled ? "cancelled" : "changed");
+    } catch {
+      setQuotaAction("error");
+    }
+  };
   const copyResetRef = useRef<number>(0);
   const retryInFlightRef = useRef(false);
   const dismissButtonRef = useRef<HTMLButtonElement>(null);
@@ -490,7 +513,13 @@ export function ErrorBanner({
     { itemId, message, source, code, level, title, cause, remediation },
     ...relatedErrors,
   ].find((error) => RETRYABLE_ERROR_CODES.has(error.code));
-  const retryable = !workspaceMissing && onRetry !== undefined && actionableError !== undefined;
+  const retryable =
+    !quotaWaiting &&
+    code !== "quota_reset_parent" &&
+    code !== "quota_reset_attention" &&
+    !workspaceMissing &&
+    onRetry !== undefined &&
+    actionableError !== undefined;
   const retryLabel =
     actionableError && CONTINUE_TURN_ERROR_CODES.has(actionableError.code)
       ? "Retry"
@@ -655,7 +684,11 @@ export function ErrorBanner({
                 title={headline}
                 className={cn(
                   "min-w-0 leading-6",
-                  code === SESSION_ROTATION_FAILED_CODE || sendRecovery
+                  code === SESSION_ROTATION_FAILED_CODE ||
+                    quotaWaiting ||
+                    code === "quota_reset_parent" ||
+                    code === "quota_reset_attention" ||
+                    sendRecovery
                     ? "break-words whitespace-normal"
                     : "truncate whitespace-nowrap",
                   warning ? "text-warning" : neutral ? "text-foreground" : "text-destructive",
@@ -768,6 +801,33 @@ export function ErrorBanner({
             <ErrorForkAction label="Fork session…" icon={SplitIcon} />
           </div>
         ) : null}
+        {quotaWaiting && conversationId && quotaCutId && (
+          <div
+            className="mx-2 mt-1 flex flex-wrap items-center gap-2"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {(quotaAction === undefined || quotaAction === "busy" || quotaAction === "error") && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={quotaAction === "busy"}
+                onClick={() => void cancelQuotaWait()}
+              >
+                Cancel automatic continuation
+              </Button>
+            )}
+            {quotaAction === "cancelled" && (
+              <span role="status">Automatic continuation cancelled.</span>
+            )}
+            {quotaAction === "changed" && (
+              <span role="status">This wait is no longer scheduled.</span>
+            )}
+            {quotaAction === "error" && (
+              <span role="alert">Could not cancel the wait. Try again.</span>
+            )}
+          </div>
+        )}
         {signInComplete && parsed.message ? (
           <p
             data-testid="error-notice-body"

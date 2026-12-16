@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ChildIdleSettings } from "@/components/ChildIdleSettings";
 import { OfflineHostArchiveSettings } from "@/components/OfflineHostArchiveSettings";
+import { QuotaRecoverySettings } from "@/components/QuotaRecoverySettings";
 import { SettingRow } from "@/components/SettingsFields";
 import { StandingApprovalDefaults } from "@/components/StandingApprovalDefaults";
 import { Button } from "@/components/ui/button";
@@ -168,6 +169,7 @@ export function ChildSessionsPanel({ openingControls }: { openingControls?: Reac
         <StandingApprovalDefaults />
         {openingControls}
       </section>
+      <QuotaRecoverySettings />
       <section
         id="child-idle"
         aria-label="Check-ins"

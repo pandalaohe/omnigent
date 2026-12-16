@@ -1,4 +1,7 @@
-import { queueUserPreferencePatch } from "@/lib/userPreferencesSync";
+import {
+  queueAcknowledgedUserPreferencePatch,
+  queueUserPreferencePatch,
+} from "@/lib/userPreferencesSync";
 
 export const CHILD_IDLE_STORAGE_KEY = "omnigent:child-idle";
 export const CHILD_IDLE_CHANGED_EVENT = "omnigent:child-idle-changed";
@@ -27,6 +30,8 @@ export interface ChildIdlePreferences {
   checkinInstructions: string | null;
   freezeDefault: ChildFreezePreferences;
   agents: Record<string, ChildFreezePreferences>;
+  quotaReportToMother: boolean;
+  quotaMaxWaitHours: number;
 }
 
 export const CHILD_IDLE_DEFAULTS: ChildIdlePreferences = {
@@ -39,6 +44,8 @@ export const CHILD_IDLE_DEFAULTS: ChildIdlePreferences = {
   checkinInstructions: null,
   freezeDefault: CHILD_FREEZE_DEFAULTS,
   agents: {},
+  quotaReportToMother: true,
+  quotaMaxWaitHours: 12,
 };
 
 function normalize(value: unknown): ChildIdlePreferences {
@@ -80,6 +87,8 @@ function normalize(value: unknown): ChildIdlePreferences {
       resumeOnce: raw.freezeDefault?.resumeOnce === true,
     },
     agents,
+    quotaReportToMother: raw.quotaReportToMother !== false,
+    quotaMaxWaitHours: number(raw.quotaMaxWaitHours, 12, 1, 168),
   };
 }
 
@@ -91,13 +100,23 @@ export function readChildIdlePreferences(): ChildIdlePreferences {
   }
 }
 
-export function writeChildIdlePreferences(preferences: ChildIdlePreferences): void {
-  const normalized = normalize(preferences);
+function applyChildIdlePreferences(normalized: ChildIdlePreferences): void {
   try {
     window.localStorage.setItem(CHILD_IDLE_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // The server remains authoritative when local storage is unavailable.
   }
   window.dispatchEvent(new Event(CHILD_IDLE_CHANGED_EVENT));
+}
+
+export function writeChildIdlePreferences(preferences: ChildIdlePreferences): void {
+  const normalized = normalize(preferences);
+  applyChildIdlePreferences(normalized);
   queueUserPreferencePatch("child_idle", normalized);
+}
+
+export async function saveChildIdlePreferences(preferences: ChildIdlePreferences): Promise<void> {
+  const normalized = normalize(preferences);
+  await queueAcknowledgedUserPreferencePatch("child_idle", normalized);
+  applyChildIdlePreferences(normalized);
 }

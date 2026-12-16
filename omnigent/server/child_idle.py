@@ -171,6 +171,10 @@ def effective_checkin_policy(parent: Conversation, settings: ChildIdleSettings) 
 
 
 def transient_child_error(conv: Conversation) -> bool:
+    from omnigent.server.quota_resume import owns_wait
+
+    if owns_wait(conv):
+        return False
     error_runner = conv.labels.get("omnigent.last_task_error_runner_id")
     if error_runner and error_runner != conv.runner_id:
         return False
@@ -182,7 +186,6 @@ def transient_child_error(conv: Conversation) -> bool:
         "overloaded",
         "approval_service_timeout",
         "transient_upstream_error",
-        "rate_limit_exceeded",
     } or any(
         phrase in message
         for phrase in (
@@ -504,6 +507,10 @@ class ChildIdleSweeper:
         liveness_failed: bool = False,
     ) -> str | None:
         status = _session_status_from_cache(conv.id, conv.live_status)
+        from omnigent.server.quota_resume import owns_wait
+
+        if owns_wait(conv):
+            return None
         needs_live = row.enabled or (settings.enabled and _has_server_wait_hint(conv))
         live: SessionLiveness | None = None
         if needs_live:

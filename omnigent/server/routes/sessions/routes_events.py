@@ -1895,6 +1895,30 @@ def register_events_routes(
         return {"admitted": admitted}
 
     @event_router.post(
+        "/sessions/{session_id}/quota-resume/cancel",
+        include_in_schema=False,
+    )
+    async def cancel_quota_resume(
+        request: Request, session_id: str, expected: str
+    ) -> dict[str, bool]:
+        from omnigent.server.quota_resume import LABEL, QuotaCut, cancel_wait
+
+        _, conv = await _authorized_conversation(request, session_id)
+        cut = QuotaCut.read(conv.labels.get(LABEL))
+        if cut is None or cut.id != expected:
+            return {"cancelled": False}
+        cancelled = await cancel_wait(conversation_store, conv, expected_id=cut.id)
+        if cancelled is not None:
+            code, message = cancelled.notice()
+            _publish_status(
+                session_id,
+                "failed",
+                ErrorDetail(code=code, message=message, title=message),
+                failure_origin="quota_resume",
+            )
+        return {"cancelled": cancelled is not None}
+
+    @event_router.post(
         "/sessions/{session_id}/events",
         # Internal event ingestion — hidden from the public API reference.
         include_in_schema=False,
@@ -3332,8 +3356,12 @@ def register_events_routes(
             _server_notice(request)
             or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
         ):
+            from omnigent.server.quota_resume import LABEL as QUOTA_RESUME_LABEL
+            from omnigent.server.quota_resume import cancel_for_input
             from omnigent.server.turn_recovery import cancel_turn_recovery
 
+            if QUOTA_RESUME_LABEL in conv.labels:
+                await cancel_for_input(conversation_store, session_id)
             await cancel_turn_recovery(conversation_store, session_id)
 
         if body.type == "message" and body.data.get("role", "user") == "user":
@@ -4889,6 +4917,18 @@ def register_events_routes(
                 if status == "failed"
                 else None
             )
+            quota_observed = body.data.pop("quota_observed_at", None)
+            if (
+                status == "failed"
+                and quota_observed is not None
+                and _has_bound_runner_authority(request, conv)
+            ):
+                now = time.time()
+                if (
+                    type(quota_observed) not in (int, float)
+                    or not now - 300 <= quota_observed <= now + 1
+                ):
+                    return {"queued": False}
             response_id = body.data.get("response_id")
             if response_id is not None and not isinstance(response_id, str):
                 raise OmnigentError(
@@ -5264,6 +5304,14 @@ def register_events_routes(
                 )
             output = data.get("output")
             status_error: ErrorDetail | None = None
+            from omnigent.server.quota_resume import owns_wait
+
+            quota_wait_owned = (
+                status == "idle"
+                and data.get("turn_completed") is not True
+                and conv.parent_conversation_id is not None
+                and owns_wait(conv)
+            )
             if status == "failed" and isinstance(output, str) and output.strip():
                 if not replayed:
                     from omnigent.server.session_choice_runtime import record_quota_exhaustion
@@ -5348,6 +5396,71 @@ def register_events_routes(
                 )
                 if classified_code == "router_quota_exhausted" and isinstance(data, dict):
                     data = {**data, "output": status_error.message}
+                quota_resumes = getattr(request.app.state, "quota_resumes", None)
+                active_response = _session_active_response_cache.get(session_id)
+                turn_id = response_id or native_identity.turn_id or active_response
+                if (
+                    quota_resumes is not None
+                    and not replayed
+                    and turn_id
+                    and _has_bound_runner_authority(request, conv)
+                    and (active_response is None or active_response == turn_id)
+                    and data.get("event_kind") != "dispatch_failed"
+                    and not _is_codex_native_subagent(conv)
+                    and not _is_devin_native_subagent(conv)
+                    and conv.labels.get("omnigent.wrapper") != "claude-code-native-ui-subagent"
+                ):
+                    # Keep proof from the bound edge. Router formatting discards its window and scope.
+                    proof = body.data.get("failure_detail") or reported_output
+                    if isinstance(proof, str) and proof:
+                        now = time.time()
+                        observed = quota_observed
+                        fresh = (
+                            isinstance(observed, (int, float))
+                            and not isinstance(observed, bool)
+                            and now - 300 <= observed <= now + 1
+                        )
+                        cut = await quota_resumes.record(
+                            request.app,
+                            conv,
+                            harness=harness,
+                            error=status_error,
+                            proof=proof,
+                            turn_id=turn_id,
+                            observed_at=float(observed) if fresh else now,
+                            allow_reset=fresh or (active_response == turn_id and observed is None),
+                        )
+                        if cut is not None:
+                            code, message = cut.notice()
+                            status_error = status_error.model_copy(
+                                update={
+                                    "code": code,
+                                    "title": message,
+                                    "message": message,
+                                    "cause": None,
+                                    "remediation": None,
+                                    "input_stable_id": cut.id,
+                                }
+                            )
+                            if cut.phase == "parent":
+                                from omnigent.server.session_choice_runtime import choice_record
+
+                                pool = (choice_record(conv) or {}).get("pool")
+                                pool_summary = (
+                                    f" Affected pool: {pool}." if isinstance(pool, str) else ""
+                                )
+                                data = {
+                                    **data,
+                                    "output": (
+                                        f"{message}{pool_summary} Review the routing table for an "
+                                        "available agent, or wait for the confirmed reset before "
+                                        "continuing."
+                                    ),
+                                }
+                            quota_wait_owned = (
+                                cut.phase in {"waiting", "claimed", "cancelled"}
+                                and conv.parent_conversation_id is not None
+                            )
             public_status = "idle" if status in {"completed", "stopped", "killed"} else status
             # A confirmed turn completion after a failure means a later turn
             # succeeded, so the earlier failure must not outlive it.
@@ -5624,14 +5737,16 @@ def register_events_routes(
                     data, session_id, conversation_store
                 )
             forward_body = body.model_dump(exclude={"workflow_run_id"})
-            forward_body["data"] = data
+            data.pop("quota_wait_owned", None)
+            forward_body["data"] = {**data, "quota_wait_owned": True} if quota_wait_owned else data
             # A cross-host member child's own runner has no parent inbox: the
             # terminal edge it gets is a mirror for its pane / exit bookkeeping
             # (marked so it does not attempt undeliverable work), while the
             # PARENT's runner owns delivery into the parent inbox.
             cross_host_parent = (
                 await _cross_host_subagent_parent(conv, conversation_store)
-                if status in {"idle", "completed", "failed", "stopped", "killed"}
+                if not quota_wait_owned
+                and status in {"idle", "completed", "failed", "stopped", "killed"}
                 else None
             )
             child_forward_body = (
@@ -5646,6 +5761,7 @@ def register_events_routes(
             )
             if (
                 conv.kind == "sub_agent"
+                and not quota_wait_owned
                 and status in {"idle", "completed", "failed", "stopped", "killed"}
                 and not _is_codex_native_subagent(conv)
                 and not _is_devin_native_subagent(conv)

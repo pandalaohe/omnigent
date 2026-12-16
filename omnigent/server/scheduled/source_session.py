@@ -19,6 +19,8 @@ from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
 from omnigent.server.permission_tiers import PERMISSION_LABEL_KEYS
+from omnigent.server.quota_resume import ACTIVE_LABEL as QUOTA_RESUME_ACTIVE_LABEL
+from omnigent.server.quota_resume import LABEL as QUOTA_RESUME_LABEL
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -34,6 +36,8 @@ _NEVER_COPIED_LABEL_KEYS = (
     frozenset(
         {
             FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+            QUOTA_RESUME_ACTIVE_LABEL,
+            QUOTA_RESUME_LABEL,
             SCHEDULED_TASK_ORIGIN_LABEL_KEY,
             SCHEDULED_TASK_SOURCE_LABEL_KEY,
         }

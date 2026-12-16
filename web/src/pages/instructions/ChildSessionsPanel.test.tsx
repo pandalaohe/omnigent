@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as RegistryModule from "@/hooks/useAgentRegistry";
@@ -13,6 +13,7 @@ vi.mock("@/lib/identity", () => ({
 }));
 vi.mock("@/lib/userPreferencesSync", () => ({
   queueUserPreferencePatch: queuePatchMock,
+  queueAcknowledgedUserPreferencePatch: async () => {},
   USER_PREFERENCES_PATCH_REJECTED_EVENT: "omnigent:user-preference-rejected",
 }));
 vi.mock("@/lib/agentLabels", async (original) => ({
@@ -139,6 +140,28 @@ function renderChildPanel() {
 }
 
 describe("ChildSessionsPanel", () => {
+  it("saves quota preferences independently of idle reminders", async () => {
+    render(<ChildSessionsPanel />);
+    const recovery = screen.getByRole("region", { name: "Quota recovery" });
+    const report = within(recovery).getByRole("switch", {
+      name: "Report quota stops to the parent",
+    });
+    const hours = within(recovery).getByRole("textbox", { name: "Maximum automatic wait" });
+    expect(report).toBeChecked();
+    expect(hours).toHaveValue("12");
+    fireEvent.click(report);
+    fireEvent.change(hours, { target: { value: "8" } });
+    fireEvent.click(within(recovery).getByRole("button", { name: "Save quota settings" }));
+    expect(await within(recovery).findByRole("status")).toHaveTextContent(
+      "Saved quota preferences",
+    );
+    expect(readChildIdlePreferences()).toMatchObject({
+      enabled: false,
+      quotaReportToMother: false,
+      quotaMaxWaitHours: 8,
+    });
+  });
+
   it("loads the default and saves custom, opt-out and reset without dropping idle settings", async () => {
     writeChildIdlePreferences({
       ...readChildIdlePreferences(),

@@ -48,6 +48,8 @@ from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, R
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+from omnigent.server.quota_resume import ACTIVE_LABEL as QUOTA_RESUME_ACTIVE_LABEL
+from omnigent.server.quota_resume import LABEL as QUOTA_RESUME_LABEL
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
@@ -5757,6 +5759,8 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     assert {
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
         FORK_SOURCE_LABEL_KEY,
+        QUOTA_RESUME_ACTIVE_LABEL,
+        QUOTA_RESUME_LABEL,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
     } <= fork["dropped_label_keys"]
     assert fork["extra_labels"][SCHEDULED_TASK_ORIGIN_LABEL_KEY] == "task_1"
