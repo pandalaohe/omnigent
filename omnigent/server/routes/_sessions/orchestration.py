@@ -17385,25 +17385,10 @@ async def _relay_runner_stream_once(
                                     _raw_cls: Any = raw_cls,
                                     _app_state: Any = relay_app_state,
                                 ) -> tuple[Any, Any, str | None]:
+                                    from collections.abc import Mapping as _Mapping
+
                                     from pydantic import ValidationError as _ValidationError
 
-                                    probe_fields = {
-                                        k: v
-                                        for k, v in _event_params.items()
-                                        if k in ElicitationRequestParams.model_fields
-                                        and not (k == "mode" and v not in ("form", "url"))
-                                    }
-                                    try:
-                                        probe = ElicitationRequestParams.model_validate(
-                                            probe_fields
-                                        )
-                                    except _ValidationError:
-                                        _logger.debug(
-                                            "Skipping card policy stamp on "
-                                            "non-standard relayed elicitation frame",
-                                            exc_info=True,
-                                        )
-                                        return None, None, None
                                     policy, session_mode, owner_id = (
                                         resolve_session_approval_policy(
                                             session_id,
@@ -17425,6 +17410,69 @@ async def _relay_runner_stream_once(
                                     cls_dec = resolve_class_decision(
                                         policy, _raw_cls, session_mode=session_mode
                                     )
+                                    probe_fields = {
+                                        k: v
+                                        for k, v in _event_params.items()
+                                        if k in ElicitationRequestParams.model_fields
+                                        and not (k == "mode" and v not in ("form", "url"))
+                                    }
+                                    try:
+                                        probe = ElicitationRequestParams.model_validate(
+                                            probe_fields
+                                        )
+                                    except _ValidationError as exc:
+                                        bad_fields = sorted(
+                                            {
+                                                str(err["loc"][0])
+                                                for err in exc.errors()
+                                                if err.get("loc")
+                                            }
+                                        )
+                                        err_types = sorted(
+                                            {
+                                                str(err.get("type") or "invalid")
+                                                for err in exc.errors()
+                                            }
+                                        )
+                                        _logger.debug(
+                                            "Normalizing non-standard relayed elicitation frame "
+                                            "for policy stamp (invalid_fields=%s, error_types=%s)",
+                                            bad_fields,
+                                            err_types,
+                                        )
+                                        raw_mode = _event_params.get("mode")
+                                        safe_mode = (
+                                            raw_mode
+                                            if raw_mode == "form"
+                                            or (
+                                                raw_mode == "url"
+                                                and isinstance(_event_params.get("url"), str)
+                                            )
+                                            else "form"
+                                        )
+                                        raw_msg = _event_params.get("message")
+                                        minimal_fields: dict[str, Any] = {
+                                            "mode": safe_mode,
+                                            "message": raw_msg if isinstance(raw_msg, str) else "",
+                                        }
+                                        for str_key in (
+                                            "phase",
+                                            "policy_name",
+                                            "content_preview",
+                                            "target_session_id",
+                                            "tool_name",
+                                            "command",
+                                        ):
+                                            val = _event_params.get(str_key)
+                                            if isinstance(val, str):
+                                                minimal_fields[str_key] = val
+                                        if isinstance(_event_params.get("tool_input"), _Mapping):
+                                            minimal_fields["tool_input"] = dict(
+                                                _event_params["tool_input"]
+                                            )
+                                        probe = ElicitationRequestParams.model_validate(
+                                            minimal_fields
+                                        )
                                     raw_tool_input = _event_params.get("tool_input")
                                     t_input = (
                                         raw_tool_input

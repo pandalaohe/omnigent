@@ -550,8 +550,12 @@ async def test_pi_native_async_defer_grant_and_tier_revision_invalidation(
         file_store=None,
     )
     deadline = time.monotonic() + budget(8.0)
-    while not approval_grants._grants and time.monotonic() < deadline:
+    while (
+        not any(entry[2] == eid for entry in approval_grants._grants.values())
+        and time.monotonic() < deadline
+    ):
         await asyncio.sleep(0.02)
+    assert any(entry[2] == eid for entry in approval_grants._grants.values())
 
     # Bump conversation tier_revision to 3 -> stale rev=2 grant must NOT allow!
     state_v3 = ConfirmedPermissionState("ask", 3, "ready")
@@ -679,8 +683,12 @@ async def test_opencode_native_async_defer_and_forwarder_message_gating(
         file_store=None,
     )
     deadline = time.monotonic() + budget(8.0)
-    while not approval_grants._grants and time.monotonic() < deadline:
+    while (
+        not any(entry[2] == cards[0].elicitation_id for entry in approval_grants._grants.values())
+        and time.monotonic() < deadline
+    ):
         await asyncio.sleep(0.02)
+    assert any(entry[2] == cards[0].elicitation_id for entry in approval_grants._grants.values())
 
     rerun = await client.post(
         f"/v1/sessions/{session_id}/policies/evaluate",
@@ -1521,3 +1529,159 @@ async def test_round2_native_c4_parity_sdk_form_budget_and_settled_grant_ttl(
     session_stream.close(session_id)
     pending_elicitations.reset_for_tests()
     await orchestration.cancel_detached_elicitation_tasks()
+
+
+@pytest.mark.asyncio
+async def test_relayed_malformed_c4_and_c5_frames_keep_blind_expiry_and_avoid_secret_log(
+    client: Any,
+    app: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Malformed optional fields must preserve C4 blind / C5 expiry and not log raw values."""
+    import json as _json
+    import logging as _logging
+    from dataclasses import replace as dc_replace
+
+    from omnigent.runtime import session_stream
+    from omnigent.server import approval_card_policy
+    from omnigent.server.approval_advice import (
+        cancel_all_advice_tasks,
+        project_elicitation_for_caller,
+    )
+
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    app.state.user_preferences_store = prefs_store
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "timeoutMinutes": 30,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "simple",
+                "timeout_minutes": 30,
+                "async_approvals": False,
+            },
+        },
+    )
+    agent = await create_test_agent(client, "test-malformed-relay")
+    session_id = await create_session_for_agent(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    orchestration.configure_relay_auto_rotation(store, app.state)
+
+    runner_forwards: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_runner_forward(sid: str, data: dict[str, Any], *_args: Any) -> None:
+        runner_forwards.append((sid, dict(data)))
+
+    monkeypatch.setattr(orchestration, "_forward_approval_to_runner", _fake_runner_forward)
+    orig_cls_decision = approval_card_policy.resolve_class_decision
+
+    def _fast_decision(*a: Any, **kw: Any) -> Any:
+        return dc_replace(orig_cls_decision(*a, **kw), timeout_s=0.05)
+
+    monkeypatch.setattr(approval_card_policy, "resolve_class_decision", _fast_decision)
+
+    c4_eid = f"elicit_c4_{uuid.uuid4().hex}"
+    c5_eid = f"elicit_c5_{uuid.uuid4().hex}"
+    c4_secret_marker = "sk-" + "malformed-secret-token-value"
+    c4_event = _json.dumps(
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": c4_eid,
+            "params": {
+                "mode": "form",
+                "message": f"Approve reading token {c4_secret_marker}",
+                "phase": "acp_permission",
+                "tool_name": "Bash",
+                "command": "gh auth token",
+                "requestedSchema": "not-a-dict",
+            },
+        }
+    )
+    c5_event = _json.dumps(
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": c5_eid,
+            "params": {
+                "mode": "form",
+                "message": "Approve host restart C5 marker",
+                "phase": "acp_permission",
+                "tool_name": "sys_host_restart",
+                "url": 12345,
+            },
+        }
+    )
+    sse_lines = [
+        'event: session.heartbeat\ndata: {"type":"session.heartbeat"}\n\n',
+        f"event: response.elicitation_request\ndata: {c4_event}\n\n",
+        f"event: response.elicitation_request\ndata: {c5_event}\n\n",
+        "data: [DONE]\n\n",
+    ]
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        async def __aenter__(self) -> _FakeStreamResp:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self):  # type: ignore[no-untyped-def]
+            for chunk in sse_lines:
+                yield chunk
+
+    class _FakeRunnerClient:
+        def stream(self, *_a: Any, **_kw: Any) -> _FakeStreamResp:
+            return _FakeStreamResp()
+
+    try:
+        with caplog.at_level(_logging.DEBUG, logger="omnigent.server.routes._sessions"):
+            await orchestration._relay_runner_stream_once(
+                session_id,
+                _FakeRunnerClient(),  # type: ignore[arg-type]
+                store,
+                auto_rotation_app_state=app.state,
+            )
+
+        log_dump = caplog.text + "\n" + "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "not-a-dict" not in log_dump
+        assert "12345" not in log_dump
+        assert c4_secret_marker not in log_dump
+        assert "Approve host restart C5 marker" not in log_dump
+
+        c4_live = pending_elicitations.lookup(c4_eid, conversation_id=session_id)
+        assert c4_live is not None
+        assert c4_live[1]["params"]["approval_class"]["code"] == "C4"
+        assert c4_live[1]["params"]["approval_blind"] is True
+        assert c4_live[1]["params"]["approval_expiry"] is not None
+        projected_c4 = project_elicitation_for_caller(c4_live[1], is_agent=True)
+        assert c4_secret_marker not in str(projected_c4)
+        assert "command" not in projected_c4["params"]
+
+        c5_live = pending_elicitations.lookup(c5_eid, conversation_id=session_id)
+        assert c5_live is not None
+        assert c5_live[1]["params"]["approval_class"]["code"] == "C5"
+        assert c5_live[1]["params"]["approval_expiry"] is not None
+
+        deadline = time.monotonic() + budget(8.0)
+        while time.monotonic() < deadline:
+            forwarded_ids = {fwd[1].get("elicitation_id") for fwd in runner_forwards}
+            if c4_eid in forwarded_ids and c5_eid in forwarded_ids:
+                break
+            await asyncio.sleep(0.02)
+        forwarded_by_id = {fwd[1].get("elicitation_id"): fwd[1] for fwd in runner_forwards}
+        assert forwarded_by_id.get(c5_eid, {}).get("action") == "decline"
+        assert forwarded_by_id.get(c4_eid, {}).get("action") == "decline"
+    finally:
+        await orchestration.cancel_detached_elicitation_tasks()
+        await cancel_all_advice_tasks()
+        session_stream.close(session_id)
+        pending_elicitations.reset_for_tests()
