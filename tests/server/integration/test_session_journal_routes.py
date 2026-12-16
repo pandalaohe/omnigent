@@ -819,6 +819,94 @@ async def test_the_agents_tools_write_and_read_through_the_runner(
     assert len(published) == count
 
 
+async def test_replacing_plan_with_unfinished_steps_warns_without_leaking_to_journal_or_sse(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.runner.journal_tools import execute_journal_tool
+
+    session_id = _session(db_uri, title="Lead session")
+    client.headers.update(_runner(session_id))
+    published: list[dict[str, object]] = []
+
+    async def run(tool: str, args: dict[str, object], *, call_id: str | None = None) -> dict:
+        output = await execute_journal_tool(
+            tool,
+            json.dumps(args),
+            server_client=client,
+            conversation_id=session_id,
+            call_id=call_id,
+            publish_event=lambda _session, event: published.append(event),
+        )
+        return json.loads(output)
+
+    initial_steps = [
+        {"id": "done-task", "name": "Done task", "depends_on": []},
+        {"id": "started-task", "name": "Started task", "depends_on": ["done-task"]},
+        {"id": "todo-task", "name": "Todo task", "depends_on": ["started-task"]},
+    ]
+    first = await run(
+        "sys_journal_write_plan",
+        {"name": "Lead round", "steps": initial_steps},
+        call_id="lead-plan",
+    )
+    assert set(first) == {"id", "position", "version"}
+    await run(
+        "sys_journal_write_status",
+        {"status": "done", "step": "done-task", "text": "Merged"},
+        call_id="done-1",
+    )
+    await run(
+        "sys_journal_write_status",
+        {"status": "started", "step": "started-task"},
+        call_id="start-1",
+    )
+
+    run_id = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        session_id, {SCHEDULED_TASK_RUN_LABEL_KEY: run_id}
+    )
+    overwrite = await run(
+        "sys_journal_write_plan",
+        {
+            "name": "Progress report",
+            "steps": [{"id": "progress", "name": "Report", "depends_on": []}],
+        },
+        call_id="auto-plan",
+    )
+    assert overwrite["version"] == 2
+    assert overwrite["dropped_unfinished_steps"] == [
+        {"id": "started-task", "name": "Started task", "status": "started"},
+        {"id": "todo-task", "name": "Todo task", "status": "not_started"},
+    ]
+    assert "plan v2 replaced v1" in overwrite["warning"]
+    assert 'sys_journal_read(kind="plan")' in overwrite["warning"]
+    assert "dropped_unfinished_steps" not in published[-1]["entry"]  # type: ignore[operator]
+
+    journal_entries = (
+        await client.get(f"/v1/sessions/{session_id}/journal", headers=_headers(ALICE))
+    ).json()["data"]
+    assert all("dropped_unfinished_steps" not in entry for entry in journal_entries)
+
+    plans = await run("sys_journal_read", {"kind": "plan"})
+    v1 = next(entry for entry in plans["entries"] if entry["version"] == 1)
+    merged_steps = [*v1["steps"], {"id": "progress", "name": "Report", "depends_on": []}]
+    http_merged = await client.post(
+        f"/v1/sessions/{session_id}/journal",
+        json=_write("plan", {"name": v1["name"], "steps": merged_steps}, "restore-plan"),
+        headers=_runner(session_id),
+    )
+    assert http_merged.status_code == 200
+    assert "dropped_unfinished_steps" not in http_merged.json()
+
+    http_clear = await client.post(
+        f"/v1/sessions/{session_id}/journal",
+        json=_write("plan", {"clear": True}, "clear-after-restore"),
+        headers=_runner(session_id),
+    )
+    assert http_clear.status_code == 200
+    assert "dropped_unfinished_steps" not in http_clear.json()
+
+
 _DEPLOY_QUESTION = {
     "question": "Approve the deploy to prod?",
     "header": "Deploy",

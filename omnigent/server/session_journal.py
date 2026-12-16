@@ -71,10 +71,12 @@ from omnigent.server.routes._auth_helpers import get_user_id, require_access_and
 from omnigent.server.routes._errors import session_not_found
 from omnigent.server.routes.workflow_permissions import readable_workflow
 from omnigent.server.schemas import (
+    DroppedPlanStep,
     ElicitationRequestEvent,
     ElicitationRequestParams,
     JournalEntryKind,
     SessionJournalAppendRequest,
+    SessionJournalAppendResponse,
     SessionJournalAuthor,
     SessionJournalEntry,
     SessionJournalInputRequest,
@@ -553,7 +555,7 @@ def create_session_journal_router(
         workflow_id: str | None = None,
         start_run: bool = True,
         require_plan_id: str | None = None,
-    ) -> JournalEntry:
+    ) -> JournalAppend:
         store = _store()
         if kind == "status" and content.get("status") == "needs_input":
             await asyncio.to_thread(_require_attended_session, conversation_store, session)
@@ -588,12 +590,16 @@ def create_session_journal_router(
                 )
             )
         await _observe_entry(conversation_store, store, session, appended, user_id=user_id)
-        return appended.entry
+        return appended
 
-    @router.post("/sessions/{session_id}/journal", response_model=SessionJournalEntry)
+    @router.post(
+        "/sessions/{session_id}/journal",
+        response_model=SessionJournalAppendResponse,
+        response_model_exclude_unset=True,
+    )
     async def append_session_journal_entry(
         request: Request, session_id: str, body: SessionJournalAppendRequest
-    ) -> SessionJournalEntry:
+    ) -> SessionJournalAppendResponse:
         """Append an entry written by the session's agent; only its runner calls this."""
         session = await _agent_session(request, session_id)
         if body.kind == "plan":
@@ -620,7 +626,7 @@ def create_session_journal_router(
             await asyncio.to_thread(_check_proposed_description, conversation_store, description)
         if body.workflow_id is not None:
             await _require_workflow(request, body.kind, body.workflow_id)
-        entry = await _append(
+        appended = await _append(
             session,
             body.kind,
             body.content,
@@ -630,7 +636,34 @@ def create_session_journal_router(
             workflow_id=body.workflow_id,
             start_run=body.start_run,
         )
-        return (await asyncio.to_thread(_entries_to_responses, _store(), [entry]))[0]
+        base = (await asyncio.to_thread(_entries_to_responses, _store(), [appended.entry]))[0]
+        if appended.dropped_unfinished_steps:
+            return SessionJournalAppendResponse(
+                id=base.id,
+                position=base.position,
+                created_at=base.created_at,
+                scheduled_task_run_id=base.scheduled_task_run_id,
+                step=base.step,
+                author=base.author,
+                kind=base.kind,
+                content=base.content,
+                workflow_id=base.workflow_id,
+                dropped_unfinished_steps=[
+                    DroppedPlanStep(id=s.id, name=s.name, status=s.status)
+                    for s in appended.dropped_unfinished_steps
+                ],
+            )
+        return SessionJournalAppendResponse(
+            id=base.id,
+            position=base.position,
+            created_at=base.created_at,
+            scheduled_task_run_id=base.scheduled_task_run_id,
+            step=base.step,
+            author=base.author,
+            kind=base.kind,
+            content=base.content,
+            workflow_id=base.workflow_id,
+        )
 
     async def _require_workflow(request: Request, kind: str, workflow_id: str) -> None:
         """Refuse a workflow on anything but a plan, or one the caller can't run."""
@@ -676,15 +709,17 @@ def create_session_journal_router(
                 else f"invalid_input: step {step!r} isn't in the current plan",
                 code=ErrorCode.INVALID_INPUT,
             )
-        entry = await _append(
-            session,
-            "status",
-            normalize_status("needs_input", text=status_text(questions)),
-            idempotency_key=body.idempotency_key,
-            step=step,
-            user_id=get_user_id(request, auth_provider),
-            require_plan_id=plan.id,
-        )
+        entry = (
+            await _append(
+                session,
+                "status",
+                normalize_status("needs_input", text=status_text(questions)),
+                idempotency_key=body.idempotency_key,
+                step=step,
+                user_id=get_user_id(request, auth_provider),
+                require_plan_id=plan.id,
+            )
+        ).entry
         # Re-check before publishing the prompt so a clear landing right after the
         # append never surfaces an orphaned question in the chat or Inbox.
         current = await asyncio.to_thread(_store().current_plan, session.id)

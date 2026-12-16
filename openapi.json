@@ -6353,6 +6353,30 @@
         "title": "DiscussionActionRequest",
         "type": "object"
       },
+      "DroppedPlanStep": {
+        "description": "An unfinished step from the previous active plan omitted by a plan write.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "status"
+        ],
+        "title": "DroppedPlanStep",
+        "type": "object"
+      },
       "ElicitationAnswerer": {
         "description": "Parent session that answered an approval, with its rationale.",
         "properties": {
@@ -19136,6 +19160,102 @@
           "idempotency_key"
         ],
         "title": "SessionJournalAppendRequest",
+        "type": "object"
+      },
+      "SessionJournalAppendResponse": {
+        "description": "Response of `POST /v1/sessions/{id}/journal`.\n\n`dropped_unfinished_steps` is populated only when a non-clear plan write\nomits unfinished steps from the previous active plan.",
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/SessionJournalAuthor"
+          },
+          "content": {
+            "additionalProperties": true,
+            "title": "Content",
+            "type": "object"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "dropped_unfinished_steps": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DroppedPlanStep"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dropped Unfinished Steps"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "status",
+              "note",
+              "dispatch",
+              "dispatch_result",
+              "plan",
+              "plan_status"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "position": {
+            "format": "int64",
+            "title": "Position",
+            "type": "integer"
+          },
+          "scheduled_task_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduled Task Run Id"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step"
+          },
+          "workflow_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Id"
+          }
+        },
+        "required": [
+          "id",
+          "position",
+          "created_at",
+          "author",
+          "kind",
+          "content"
+        ],
+        "title": "SessionJournalAppendResponse",
         "type": "object"
       },
       "SessionJournalAppendedEvent": {
@@ -55004,7 +55124,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionJournalEntry"
+                  "$ref": "#/components/schemas/SessionJournalAppendResponse"
                 }
               }
             },

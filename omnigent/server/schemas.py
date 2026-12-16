@@ -4119,6 +4119,25 @@ class SessionJournalEntry(BaseModel):
     workflow_id: str | None = None
 
 
+class DroppedPlanStep(BaseModel):
+    """An unfinished step from the previous active plan omitted by a plan write."""
+
+    id: str
+    name: str
+    status: str
+
+
+class SessionJournalAppendResponse(SessionJournalEntry):
+    """
+    Response of ``POST /v1/sessions/{id}/journal``.
+
+    ``dropped_unfinished_steps`` is populated only when a non-clear plan write
+    omits unfinished steps from the previous active plan.
+    """
+
+    dropped_unfinished_steps: list[DroppedPlanStep] | None = None
+
+
 class SessionJournalPage(BaseModel):
     """
     One page of a session's journal, for ``GET /v1/sessions/{id}/journal``.

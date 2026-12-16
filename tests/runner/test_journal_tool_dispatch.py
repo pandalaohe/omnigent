@@ -471,6 +471,62 @@ async def test_write_plan_clear_posts_clear_payload_and_reads_compactly() -> Non
     assert plans["entries"][0]["steps"] == []
 
 
+async def test_write_plan_surfaces_dropped_unfinished_steps_and_strips_stream_entry() -> None:
+    from omnigent.tools.builtins.journal import SysJournalWritePlanTool
+
+    description = SysJournalWritePlanTool().get_schema()["function"]["description"]
+    assert "dropped_unfinished_steps" in description
+
+    published: list[dict[str, object]] = []
+    dropped = [
+        {"id": "step-1", "name": "先做一步", "status": "started"},
+        {"id": "step-2", "name": "Step two", "status": "not_started"},
+        {"id": "step-3", "name": "Step three", "status": "queued"},
+        {"id": "step-4", "name": "Step four", "status": "needs_input"},
+        {"id": "step-5", "name": "Step five", "status": "failed"},
+        {"id": "step-6", "name": "Step six", "status": "not_started"},
+    ]
+    server_entry = {
+        **_ENTRY,
+        "position": 5,
+        "kind": "plan",
+        "content": {
+            "name": "One step",
+            "steps": [{"id": "auto", "name": "Auto", "goal": None, "depends_on": []}],
+            "version": 4,
+            "source": "agent",
+        },
+        "dropped_unfinished_steps": dropped,
+    }
+
+    async with _client(lambda _req: httpx.Response(200, json=server_entry)) as client:
+        raw_output = await execute_journal_tool(
+            "sys_journal_write_plan",
+            json.dumps(
+                {"name": "One step", "steps": [{"id": "auto", "name": "Auto", "depends_on": []}]}
+            ),
+            server_client=client,
+            conversation_id=SESSION,
+            call_id="toolu_dropped",
+            publish_event=lambda _session, event: published.append(event),
+        )
+    assert "先做一步" in raw_output
+    result = json.loads(raw_output)
+
+    assert result["id"] == server_entry["id"]
+    assert result["position"] == 5
+    assert result["version"] == 4
+    assert result["dropped_unfinished_steps"] == dropped
+    assert "6 unfinished steps" in result["warning"]
+    assert "plan v4 replaced v3" in result["warning"]
+    assert 'sys_journal_read(kind="plan")' in result["warning"]
+    assert "step-1 [started]" in result["warning"]
+    assert "+ 1 more" in result["warning"]
+    assert "step-6" not in result["warning"]
+    assert "sys_journal_write_plan replaces the whole plan" in result["warning"]
+    assert "dropped_unfinished_steps" not in published[0]["entry"]  # type: ignore[operator]
+
+
 async def _no_sleep(_seconds: float) -> None:
     return None
 
