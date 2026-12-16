@@ -15,7 +15,12 @@ import shlex
 from collections.abc import Callable, Collection
 from typing import Any, TypeAlias
 
-from omnigent.policies.builtins._shell import SHELL_TOOLS, shell_command
+from omnigent.policies.builtins._shell import (
+    SHELL_TOOLS,
+    UnsupportedShellSyntax,
+    shell_command,
+    split_command_segments,
+)
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
@@ -130,9 +135,55 @@ _SUDO_VALUE_OPTS: frozenset[str] = frozenset(
     }
 )
 _GIT_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+    {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 )
+_GIT_GLOBAL_UNSAFE_FOR_LEASE_PREFIXES: tuple[str, ...] = ("-c", "--config-env", "--exec-path")
 _PUSH_SHORT_VALUE_OPTS: frozenset[str] = frozenset({"o"})
+_PUSH_SAFE_SHORT_OPTS: frozenset[str] = frozenset({"v", "q", "n", "u", "4", "6"})
+_PUSH_LONG_VALUE_OPTS: frozenset[str] = frozenset(
+    {"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"}
+)
+_PUSH_SAFE_LONG_VALUE_OPTS: frozenset[str] = frozenset({"--push-option"})
+_PUSH_SHELL_EXPANSION_CHARS: frozenset[str] = frozenset("${}`<>?*[]")
+_PUSH_SAFE_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--verbose",
+        "--quiet",
+        "--dry-run",
+        "--porcelain",
+        "--thin",
+        "--set-upstream",
+        "--progress",
+        "--verify",
+        "--signed",
+        "--atomic",
+        "--ipv4",
+        "--ipv6",
+    }
+)
+_PUSH_SAFE_NEGATED_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--no-verbose",
+        "--no-quiet",
+        "--no-dry-run",
+        "--no-porcelain",
+        "--no-thin",
+        "--no-set-upstream",
+        "--no-progress",
+        "--no-verify",
+        "--no-signed",
+        "--no-atomic",
+        "--no-ipv4",
+        "--no-ipv6",
+        "--no-follow-tags",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-prune",
+        "--no-all",
+        "--no-branches",
+    }
+)
+_PUSH_BROAD_FLAGS: frozenset[str] = frozenset({"--all", "--branches", "--tags", "--follow-tags"})
 _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
@@ -165,6 +216,28 @@ def _shell_statements(command: str) -> list[list[str]]:
         if argv:
             statements.append(argv)
     return statements
+
+
+def _parse_shell_statements(command: str) -> tuple[list[list[str]], bool]:
+    """
+    Split *command* quote-aware into per-statement token lists.
+
+    Returns ``(statements, exact)`` where ``exact`` is ``True`` only when
+    :func:`split_command_segments` and :func:`shlex.split` parsed every segment
+    without encountering unsupported shell syntax or quoting errors. On any
+    parse failure, falls back to quote-blind :func:`_shell_statements` with
+    ``exact=False`` so create-only lease exemptions are withheld.
+
+    :param command: A shell command string.
+    :returns: Tuple of tokenized statements and whether quote-aware parsing
+        completed cleanly.
+    """
+    try:
+        segments = split_command_segments(command)
+        statements = [shlex.split(seg) for seg in segments]
+        return [argv for argv in statements if argv], True
+    except (UnsupportedShellSyntax, ValueError):
+        return _shell_statements(re.sub(r"\\\r?\n", "", command)), False
 
 
 def _rm_target_is_catastrophic(target: str) -> bool:
@@ -310,43 +383,189 @@ def _push_short_option_is_destructive(token: str) -> bool:
     return False
 
 
-def _push_severity(argv: list[str]) -> str | None:
+def _canonical_push_ref(ref: str) -> str | None:
+    """
+    Validate a fully qualified Git ref for create-only lease matching.
+
+    Requires an explicit ``refs/<namespace>/<name>`` ref (e.g.
+    ``refs/heads/feature``) and rejects short names, wildcards, ``HEAD``, and
+    malformed ref syntax. Short refs cannot be proven from argv alone because
+    Git may resolve them outside ``refs/heads/``.
+
+    :param ref: Raw ref name from a lease flag or ``src:dst`` destination.
+    :returns: Validated fully qualified ref string or ``None``.
+    """
+    if not ref or not ref.startswith("refs/"):
+        return None
+    if ref.endswith(("/", ".")):
+        return None
+    if any(part in ref for part in ("..", "@{", "//")):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F or ch in "~^:?*[\\" for ch in ref):
+        return None
+    parts = ref.split("/")
+    if len(parts) < 3:
+        return None
+    if any(not part or part.startswith(".") or part.endswith(".lock") for part in parts):
+        return None
+    return ref
+
+
+def _parse_create_only_lease_ref(token: str) -> str | None:
+    """
+    Parse a create-only ``--force-with-lease=<ref>:`` option token.
+
+    Only an explicit colon with an empty expected value (meaning Git refuses if
+    the remote ref already exists) is create-only; bare ``--force-with-lease``,
+    ``--force-with-lease=<ref>`` without a colon, and any non-empty expected
+    value return ``None``.
+
+    :param token: A ``git push`` option token starting with ``"--force-with-lease="``.
+    :returns: Validated fully qualified lease ref string if create-only, else ``None``.
+    """
+    spec = token.removeprefix("--force-with-lease=")
+    ref, sep, expect = spec.partition(":")
+    if sep != ":" or expect != "":
+        return None
+    return _canonical_push_ref(ref)
+
+
+def _push_refspec_destination(refspec: str) -> str | None:
+    """
+    Extract and validate the explicit ``src:dst`` destination ref of a refspec.
+
+    Requires an explicit ``src:dst`` pair with a fully qualified destination ref
+    so ``remote.<name>.push`` mappings cannot remap a source-only refspec onto
+    another branch or force-update it.
+
+    :param refspec: A positional refspec token (already checked not to start
+        with ``+`` or ``:``), e.g. ``"<sha>:refs/heads/feature"``.
+    :returns: Validated fully qualified destination ref string, or ``None``.
+    """
+    if not refspec or refspec == "tag" or refspec[0] in "+:" or ":" not in refspec:
+        return None
+    src, _, dst = refspec.partition(":")
+    if not src or not dst or ":" in dst:
+        return None
+    return _canonical_push_ref(dst)
+
+
+def _push_severity(argv: list[str], *, allow_create_only_lease: bool = True) -> str | None:
     """
     Classify a single ``git push`` statement by blast radius.
 
     A force-push (``--force`` / ``--force-with-lease`` / ``-f`` / a
     ``+``-prefixed refspec / ``--mirror``) or a remote-branch deletion
     (``--delete`` / ``--prune`` / ``-d`` / a ``:``-prefixed refspec) is
-    irreversible → ``"DENY"``. Any other ``git push`` is outward → ``"ASK"``.
-    The ``git`` subcommand is resolved past global options
+    irreversible → ``"DENY"``. The sole exception (when *allow_create_only_lease*
+    is ``True``) is an explicit create-only lease
+    (``--force-with-lease=refs/...:``, empty expected value) whose fully
+    qualified lease ref matches every explicit ``src:dst`` pushed destination
+    ref with no other force, delete, broad, canceling, or ambiguous option: Git
+    rejects that push if the remote ref already exists, so it cannot overwrite or
+    delete and is classified as outward ``"ASK"`` like an ordinary push. The
+    ``git`` subcommand is resolved past global options
     (``git -C <path> push …``) so ``"push"`` appearing as an argument value
-    (e.g. a commit message) is not mistaken for the subcommand. Anything that
-    is not a ``git push`` returns ``None``.
+    (e.g. a commit message) is not mistaken for the subcommand. Anything that is
+    not a ``git push`` returns ``None``.
 
     :param argv: One statement's tokens, e.g.
         ``["git", "push", "origin", "+main"]``.
+    :param allow_create_only_lease: When ``False`` (e.g. after a shell parse
+        fallback), withhold the create-only lease exemption and fail closed.
     :returns: ``"DENY"``, ``"ASK"``, or ``None``.
     """
     i = _command_index_after_shell_prefixes(argv)
     if i >= len(argv) or argv[i] != "git":
         return None
     j = i + 1
+    global_unsafe_for_lease = False
     while j < len(argv) and argv[j].startswith("-"):
+        if argv[j].startswith(_GIT_GLOBAL_UNSAFE_FOR_LEASE_PREFIXES):
+            global_unsafe_for_lease = True
         j += 2 if argv[j] in _GIT_GLOBAL_VALUE_OPTS and j + 1 < len(argv) else 1
     if j >= len(argv) or argv[j] != "push":
         return None
-    for tok in argv[j + 1 :]:
-        if tok.startswith("--force") or tok in ("--delete", "--mirror", "--prune"):
-            return "DENY"
-        if (
-            tok.startswith("-")
-            and not tok.startswith("--")
-            and _push_short_option_is_destructive(tok)
-        ):
-            return "DENY"
+
+    push_args = argv[j + 1 :]
+    create_only_leases: list[str] = []
+    positionals: list[str] = []
+    positional_only = False
+    ambiguous_for_lease = global_unsafe_for_lease
+    idx = 0
+    while idx < len(push_args):
+        tok = push_args[idx]
+        idx += 1
+        if positional_only:
+            if len(tok) > 1 and tok[0] in "+:":
+                return "DENY"
+            positionals.append(tok)
+            continue
+        if tok == "--":
+            positional_only = True
+            continue
+        if tok.startswith("--"):
+            if allow_create_only_lease and tok.startswith("--force-with-lease="):
+                lease_ref = _parse_create_only_lease_ref(tok)
+                if lease_ref is None:
+                    return "DENY"
+                create_only_leases.append(lease_ref)
+                continue
+            if tok.startswith("--force") or tok in ("--delete", "--mirror", "--prune"):
+                return "DENY"
+            name, equal, _attached = tok.partition("=")
+            if name in _PUSH_LONG_VALUE_OPTS:
+                if name not in _PUSH_SAFE_LONG_VALUE_OPTS:
+                    ambiguous_for_lease = True
+                if not equal:
+                    if idx >= len(push_args):
+                        ambiguous_for_lease = True
+                    else:
+                        idx += 1
+            elif name in _PUSH_SAFE_LONG_FLAGS:
+                if equal and name != "--signed":
+                    ambiguous_for_lease = True
+            elif name in _PUSH_SAFE_NEGATED_LONG_FLAGS:
+                if equal:
+                    ambiguous_for_lease = True
+            elif name in _PUSH_BROAD_FLAGS:
+                ambiguous_for_lease = True
+            else:
+                ambiguous_for_lease = True
+            continue
+        if tok.startswith("-") and tok != "-":
+            if _push_short_option_is_destructive(tok):
+                return "DENY"
+            for offset, opt in enumerate(tok[1:]):
+                if opt in _PUSH_SHORT_VALUE_OPTS:
+                    if offset == len(tok) - 2:
+                        if idx >= len(push_args):
+                            ambiguous_for_lease = True
+                        else:
+                            idx += 1
+                    break
+                if opt not in _PUSH_SAFE_SHORT_OPTS:
+                    ambiguous_for_lease = True
+            continue
         if len(tok) > 1 and tok[0] in "+:":  # +refspec (force) / :refspec (delete)
             return "DENY"
-    return "ASK"
+        positionals.append(tok)
+
+    if not create_only_leases:
+        return "ASK"
+    if (
+        ambiguous_for_lease
+        or len(positionals) < 2
+        or any(ch in _PUSH_SHELL_EXPANSION_CHARS for tok in argv[i + 1 :] for ch in tok)
+    ):
+        return "DENY"
+    dest_refs: set[str] = set()
+    for refspec in positionals[1:]:
+        dest = _push_refspec_destination(refspec)
+        if dest is None:
+            return "DENY"
+        dest_refs.add(dest)
+    return "ASK" if dest_refs == set(create_only_leases) else "DENY"
 
 
 def blast_radius(
@@ -399,10 +618,13 @@ def blast_radius(
         # rm + git push are classified by flag/refspec-robust helpers (a regex
         # missed split/long rm flags, root children, and force/delete refspecs);
         # the remaining regex patterns cover git-reset / gh / infra tools.
-        statements = _shell_statements(command)
-        severities = {
-            sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
-        }
+        statements, exact = _parse_shell_statements(command)
+        push_severities = [
+            _push_severity(stmt, allow_create_only_lease=exact) for stmt in statements
+        ]
+        severities = {*(_rm_severity(stmt) for stmt in statements), *push_severities}
+        if not exact and any(sev is not None for sev in push_severities) and "--force" in command:
+            severities.add("DENY")
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
             return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
         if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):
