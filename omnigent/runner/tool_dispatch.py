@@ -13178,16 +13178,26 @@ async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None
     if client is None:
         return json.dumps({"error": "sys_host_load requires server access"})
     advice = {
-        "spare": "Spare capacity: this host can take more work.",
-        "normal": "Heavy work may proceed; check current load before dispatching more work.",
-        "heavy_hold": "Wait before starting new heavy work on this host; recheck for clearance.",
+        "spare": (
+            "Spare capacity for new sessions and discretionary work; "
+            "test admission is managed separately by the test queue."
+        ),
+        "normal": (
+            "Normal load for new sessions; use agent judgement before starting discretionary "
+            "heavy work (test admission is managed separately by the test queue)."
+        ),
+        "heavy_hold": (
+            "Advisory load hold: use agent judgement and defer discretionary heavy work; "
+            "does not block test admission (managed separately by the test queue)."
+        ),
         "new_session_hold": (
-            "Wait before starting new heavy work or creating new child sessions on this host; "
-            "recheck for clearance."
+            "New-session hold: avoid starting new child sessions here (queued when workspace "
+            "queuing is enabled) and defer discretionary heavy work; test admission is managed "
+            "separately by the test queue."
         ),
         "unknown": (
             "Load telemetry is unavailable, warming up, or stale. No load hold is confirmed; "
-            "verify capacity before starting heavy work."
+            "use agent judgement for new sessions and rely on the test queue for test admission."
         ),
     }
     fields = (

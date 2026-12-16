@@ -430,7 +430,7 @@ async def test_checkin_includes_all_child_hosts_and_spare_capacity(
         harness.now += 5400
         reporter = SimpleNamespace(hub=hub, clock=SimpleNamespace(now=harness.now))
         _report(reporter, "spare", host=HOST_A, reason=None)
-        _report(reporter, "normal", host=HOST_B, reason=None)
+        _report(reporter, "heavy_hold", host=HOST_B, reason="memory")
         await harness.sweeper._tick()
         assert len(harness.calls) == 1
         assert first.id in harness.calls[0][1] and second.id in harness.calls[0][1]
@@ -438,8 +438,9 @@ async def test_checkin_includes_all_child_hosts_and_spare_capacity(
             assert "Hosts:" not in harness.calls[0][1]
         else:
             assert (
-                f"Hosts: laptop-{HOST_A} 4.25/core spare; laptop-{HOST_B} 4.25/core normal"
-                in harness.calls[0][1]
+                f"Hosts: laptop-{HOST_A} 4.25/core spare; "
+                f"laptop-{HOST_B} 4.25/core heavy_hold "
+                "(memory; advisory; test queue handles tests)" in harness.calls[0][1]
             )
     finally:
         hub.close()

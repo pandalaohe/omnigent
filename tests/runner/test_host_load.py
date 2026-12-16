@@ -116,11 +116,23 @@ async def test_host_load_returns_every_visible_host_with_current_load_and_advice
         assert "last_snapshot" not in returned
     advice = [host["scheduling_advice"] for host in result["hosts"]]
     assert "Spare capacity" in advice[0]
-    assert "Heavy work may proceed" in advice[1]
-    assert "Wait before starting new heavy work" in advice[2]
+    assert "test queue" in advice[0]
+    assert "Normal load for new sessions" in advice[1]
+    assert "agent judgement" in advice[1]
+    assert "test queue" in advice[1]
+    assert "Advisory load hold" in advice[2]
+    assert "does not block test admission" in advice[2]
     assert "new child sessions" in advice[3]
+    assert "test queue" in advice[3]
     assert "stale" in advice[4]
+    assert "test queue" in advice[4]
     assert "not online" in advice[5]
+
+    tool_desc = SysHostLoadTool.description()
+    assert "advisory" in tool_desc
+    assert "new_session_hold" in tool_desc
+    assert "test queue" in tool_desc
+    assert len(tool_desc) <= 508
 
 
 @pytest.mark.asyncio

@@ -136,7 +136,8 @@ function LoadLinesSettingsForm({ lines }: { lines: SystemLoadLinesSettings }) {
             />
           </label>
           <span className="text-sm text-muted-foreground">
-            At or above it, new heavy work on a host waits. Memory above its alert line counts too.
+            At or above it, agents see an advisory hold for discretionary work (test queues manage
+            test admission separately). Memory above its alert line counts too.
           </span>
         </div>
         <div className="flex flex-col gap-1">

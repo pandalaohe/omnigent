@@ -768,7 +768,7 @@ describe("SystemStatusPage host load", () => {
   it.each([
     ["spare", 0.4, "Spare capacity"],
     ["normal", 2.1, "Normal"],
-    ["heavy_hold", 4.3, "Heavy work waiting"],
+    ["heavy_hold", 4.3, "Heavy-work advisory"],
     ["new_session_hold", 6.2, "New sessions waiting"],
     ["unknown", null, "Incomplete data"],
   ] as const)("names level %s in text beside its colour", (level, perCore, label) => {
@@ -840,7 +840,7 @@ describe("SystemStatusPage host load", () => {
       mem_pct: 92,
     });
     expect(within(row).getByTestId("host-load-level")).toHaveTextContent(
-      "Heavy work waiting (memory 92%)",
+      "Heavy-work advisory (memory 92%)",
     );
   });
 
@@ -1300,7 +1300,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(loadRow).toHaveTextContent("(24 cores)");
     expect(within(loadRow).queryByTestId("host-load-equiv")).toBeNull();
     expect(within(loadRow).getByTestId("host-load-level")).toHaveTextContent(
-      "Heavy work waiting (CPU)",
+      "Heavy-work advisory (CPU)",
     );
     expect(within(loadRow).getByTestId("host-load-since")).toHaveTextContent("for 3 min");
     expect(within(loadRow).getByTestId("host-load-tick-heavy")).toHaveTextContent("85%");
@@ -1446,7 +1446,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
       load_per_core: 4.4,
     });
     expect(within(posixRow).getByTestId("host-load-level")).toHaveTextContent(
-      "Heavy work waiting (load)",
+      "Heavy-work advisory (load)",
     );
     expect(within(posixRow).getByTestId("host-load-since")).toHaveTextContent("for 4 min");
     cleanup();
@@ -1683,7 +1683,7 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     });
     expect(row).toHaveTextContent("CPU 60s 82.0%");
     const badge = within(row).getByTestId("host-load-level");
-    expect(badge).toHaveTextContent("Heavy work waiting (CPU)");
+    expect(badge).toHaveTextContent("Heavy-work advisory (CPU)");
     expect(badge).not.toHaveTextContent("Above heavy-work line");
   });
 });

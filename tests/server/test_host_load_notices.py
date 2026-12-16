@@ -120,9 +120,11 @@ async def test_busy_hold_clear_hold_composes_current_level_once(enabled_notices)
     await _tick(h)
     assert len(h.posts) == 1
     assert h.posts[0][0] == parent.id
-    assert "heavy-work hold (current load line 4 per core)" in h.posts[0][1]
+    assert "advisory heavy-work hold (current load line 4 per core)" in h.posts[0][1]
     assert "4.25 per core" not in h.posts[0][1]
-    assert "Do not dispatch new heavy work" in h.posts[0][1]
+    assert "agent judgement" in h.posts[0][1]
+    assert "test queue" in h.posts[0][1]
+    assert "heavy test runs" not in h.posts[0][1].lower()
     assert h.posts[0][2] == "owner"
     await _tick(h)
     assert len(h.posts) == 1
@@ -202,7 +204,7 @@ async def test_notice_uses_deciding_minute_even_when_latest_sample_crosses_line(
     assert len(h.posts) == 2
     clear = h.posts[1][1]
 
-    assert "is on heavy-work hold" in hold
+    assert "is on advisory heavy-work hold" in hold
     assert "deciding minute averaged 4.50 per core and 50.0% memory" in hold
     assert "2.01 per core" not in hold
     assert "is clear" in clear
@@ -238,7 +240,7 @@ async def test_delayed_clear_keeps_deciding_minute_after_spare_to_normal(
         sample_host_load(60000 + 60 * minute, load)
     await _tick(h)
     assert len(h.posts) == 1
-    assert "is on heavy-work hold" in h.posts[0][1]
+    assert "is on advisory heavy-work hold" in h.posts[0][1]
 
     h.clock.state = "busy"
     for minute, load in enumerate((0.4, 0.4, 1.4), start=4):
@@ -279,8 +281,9 @@ async def test_step_down_to_heavy_hold_omits_new_session_clear_reading(
     sample_host_load(60480, 4.5)
     await _tick(h)
     assert len(h.posts) == 2
-    assert "is on heavy-work hold (current load line 4 per core)" in h.posts[1][1]
-    assert "Do not dispatch new heavy work" in h.posts[1][1]
+    assert "is on advisory heavy-work hold (current load line 4 per core)" in h.posts[1][1]
+    assert "agent judgement" in h.posts[1][1]
+    assert "test queue" in h.posts[1][1]
     assert "deciding minute" not in h.posts[1][1]
 
 
@@ -297,7 +300,8 @@ async def test_cooldown_and_spare_clear_then_normal_are_quiet(enabled_notices):
     assert len(h.posts) == 1
     h.clock.now += 1
     await _tick(h)
-    assert "Heavy work may resume" in h.posts[1][1]
+    assert "discretionary work may resume" in h.posts[1][1]
+    assert "test queue" in h.posts[1][1]
     for level in ("normal", "spare", "normal"):
         h.clock.now += 300
         _report(h, level, reason=None)
@@ -432,6 +436,8 @@ async def test_queue_disabled_notice_does_not_promise_automatic_start(enabled_no
     h.hub.put_settings({"load_lines": {"queue_enabled": False}}, workspace_id=0)
     _report(h, "new_session_hold")
     await _tick(h)
+    assert "heavy test runs" not in h.posts[0][1].lower()
+    assert "test queue" in h.posts[0][1]
     assert "queuing is disabled" in h.posts[0][1]
     assert "queued and start automatically" not in h.posts[0][1]
 
@@ -473,7 +479,12 @@ async def test_cpu_basis_notice_and_hosts_line_use_cpu_units(enabled_notices):
     assert "current CPU line 85%" in h.posts[0][1]
     assert "deciding window averaged 91.0% CPU and 50.0% memory" in h.posts[0][1]
     assert "per core" not in h.posts[0][1]
-    assert "94% CPU heavy_hold" in hosts_line(h.hub, 0, {HOST_A}, now)
+    line = hosts_line(h.hub, 0, {HOST_A}, now)
+    assert "94% CPU heavy_hold (cpu; advisory; test queue handles tests)" in line
+
+    _report(h, "new_session_hold", host=HOST_B, reason="load")
+    line_both = hosts_line(h.hub, 0, {HOST_A, HOST_B}, now)
+    assert "new_session_hold (load; new sessions held; test queue handles tests)" in line_both
 
 
 def _status(h, values, *, host=HOST_A, reason="from the writer"):

@@ -1125,7 +1125,7 @@ it("explains memory-triggered heavy_hold accurately without claiming automatic d
   const pane = screen.getByRole("region", { name: "Hosts" });
   const card = within(pane).getByText("mem-work", { exact: true }).closest("article")!;
   expect(card.textContent).toContain("Memory");
-  expect(card.textContent).toContain("Heavy hold");
+  expect(card.textContent).toContain("Heavy advisory");
   expect(card.textContent).not.toContain("wait automatically");
   expect(card.textContent).not.toContain("Heavy work paused");
 });
