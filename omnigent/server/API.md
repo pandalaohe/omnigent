@@ -1019,6 +1019,15 @@ documented in [codex-API.md](codex-API.md).
 
 ### Post Event
 
+When `/v1/info` advertises `queued_message_edit`, the sender can edit an
+accepted, unconsumed Claude Code follow-up through this endpoint. Supply
+`data.pending_id` and plain-text `data.content`. The runner can report
+`claude_native_queued_message_edit_incomplete` (HTTP 503) when it cannot
+verify or restore the full queue. A matching `session.input.edited` still
+confirms the intended replacement. Known missing inputs and inputs whose
+requeue could not be confirmed get separate per-message delivery records.
+Only the session's bound runner can post `external_queue_operations`.
+
 ```
 POST /v1/sessions/{session_id}/events
 Content-Type: application/json
@@ -1655,6 +1664,7 @@ stream and surface queue/interrupt semantics.
 | `session.codex_approval_mode` | `SessionCodexApprovalModeEvent` | `{type, conversation_id, approval_mode: "ask-for-approval" \| "approve-for-me" \| "full-access" \| "read-only"}` |
 | `session.background_tasks` | `SessionBackgroundTasksEvent` | `{type, conversation_id, background_task_count: int, background_tasks: BackgroundTaskInfo[]}` |
 | `session.input.consumed` | `SessionInputConsumedEvent` | `{type, data: {queued_item_id, type, data, position}}` (nested envelope) |
+| `session.input.edited` | `SessionInputEditedEvent` | `{type, data: {pending_id, content, merged_pending_ids}}` — a queued Claude Code message was edited with Up (nested envelope) |
 | `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, queued_item_id?: null}}` (nested envelope) |
 | `session.created` | `SessionCreatedEvent` | `{type, conversation_id: <parent>, child_conversation_id, agent_id, ...}` — emitted on the PARENT session's stream when a sub-agent is spawned. |
 

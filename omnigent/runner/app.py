@@ -17777,6 +17777,44 @@ def create_runner_app(
                 return await _handle_claude_native_btw_dismiss(conversation_id)
             return Response(status_code=204)
 
+        if body_type == "queued_message_edit":
+            if _session_harness_name(conversation_id) != "claude-native":
+                return Response(status_code=204)
+            original = body.get("original") if isinstance(body, dict) else None
+            replacement = body.get("replacement") if isinstance(body, dict) else None
+            if not isinstance(original, str) or not isinstance(replacement, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_input",
+                        "detail": "Body 'original' and 'replacement' must be strings",
+                    },
+                )
+            recoverable = body.get("recoverable", {})
+            attempt_id = body.get("attempt_id")
+            if (
+                not isinstance(recoverable, dict)
+                or len(recoverable) > 256
+                or (
+                    attempt_id is not None
+                    and (
+                        not isinstance(attempt_id, str)
+                        or re.fullmatch(r"[0-9a-f]{32}", attempt_id) is None
+                    )
+                )
+                or any(
+                    not isinstance(key, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", key) is None
+                    or not isinstance(attempt, str)
+                    or re.fullmatch(r"[0-9a-f]{32}", attempt) is None
+                    for key, attempt in recoverable.items()
+                )
+            ):
+                return JSONResponse(status_code=400, content={"error": "invalid_input"})
+            return await _handle_claude_native_queued_message_edit(
+                conversation_id, original, replacement, recoverable, attempt_id
+            )
+
         if body_type == "codex_approval_mode_change":
             harness = _session_harness_name(conversation_id)
             if harness == "codex":
@@ -18627,6 +18665,9 @@ def create_runner_app(
         _native_controls.handle_claude_native_permission_mode_change
     )
     _handle_claude_native_slash_command = _native_controls.handle_claude_native_slash_command
+    _handle_claude_native_queued_message_edit = (
+        _native_controls.handle_claude_native_queued_message_edit
+    )
     _handle_claude_sdk_clear = _native_controls.handle_claude_sdk_clear
     _handle_claude_sdk_compact = _native_controls.handle_claude_sdk_compact
     _handle_codex_native_approval_mode_change = (

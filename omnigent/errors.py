@@ -268,6 +268,7 @@ class ErrorCode:
     HOST_OFFLINE = "host_offline"
     WRONG_REPLICA = "wrong_replica"
     RUNNER_CAPABILITY_MISMATCH = "runner_capability_mismatch"
+    CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE = "claude_native_queued_message_edit_incomplete"
     # Keep the string equal to frames.HARNESS_NOT_CONFIGURED_ERROR_CODE —
     # the host's wire error code passes through as the API error code.
     HARNESS_NOT_CONFIGURED = "harness_not_configured"
@@ -332,6 +333,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # code just sees a clean client-error, not a phantom outage.
     ErrorCode.WRONG_REPLICA: 400,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: 503,
+    ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE: 503,
     # 412 Precondition Failed: the request is well-formed but the host
     # can't satisfy it until the user runs `omnigent setup` there —
     # neither a 400 (input is fine) nor a 503 (a retry won't help).
@@ -394,6 +396,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
+    ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE: ErrorCategory.RUNNER,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorCategory.CONFIG,
@@ -440,6 +443,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
+    ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE: ErrorImpact.TRANSIENT,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
@@ -507,6 +511,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.TERMINAL_TRANSFER_OWNER_WRITE_FAILED: ErrorPhase.ROUTING,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE: ErrorPhase.TURN,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,

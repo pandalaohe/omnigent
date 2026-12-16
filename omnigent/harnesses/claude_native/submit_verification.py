@@ -55,7 +55,9 @@ def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundar
         return None
 
 
-def read_fresh_submit_records(boundary: SubmitBoundary) -> list[JsonObject]:
+def read_fresh_submit_records(
+    boundary: SubmitBoundary, *, end_offset: int | None = None
+) -> list[JsonObject]:
     """Return complete appended records while the captured file still matches."""
     try:
         with boundary.path.open("rb") as handle:
@@ -66,15 +68,17 @@ def read_fresh_submit_records(boundary: SubmitBoundary) -> list[JsonObject]:
             ):
                 return []
             handle.seek(0, 2)
-            if handle.tell() < boundary.byte_offset:
+            file_size = handle.tell()
+            end = file_size if end_offset is None else end_offset
+            if not boundary.byte_offset <= end <= file_size:
                 return []
             handle.seek(max(0, boundary.byte_offset - 256))
             prefix = handle.read(min(boundary.byte_offset, 256))
             if hashlib.sha256(prefix).hexdigest() != boundary.prefix_sha256:
                 return []
-            data = handle.read(_MAX_FRESH_BYTES + 1)
-            if len(data) > _MAX_FRESH_BYTES:
+            if end - boundary.byte_offset > _MAX_FRESH_BYTES:
                 return []
+            data = handle.read(end - boundary.byte_offset)
         records: list[JsonObject] = []
         for line in data.splitlines(keepends=True):
             if not line.endswith(b"\n"):

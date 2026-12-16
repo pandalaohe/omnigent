@@ -1074,6 +1074,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
     case "session_mcp_startup":
     case "session_input_consumed":
     case "session_input_sending":
+    case "session_input_edited":
     case "session_created":
       return;
 

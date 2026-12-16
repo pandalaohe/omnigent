@@ -10952,6 +10952,345 @@ describe("Composer file-attachment focus", () => {
   });
 });
 
+describe("Composer — editing Claude Code's queued messages", () => {
+  const CONV = "conv_native_queued_edit";
+  const QUEUED_TEXT = "Then summarize the findings";
+  const EDITED_TEXT = "Then summarize the findings briefly";
+  const initial = useChatStore.getState();
+
+  beforeEach(() => {
+    clearSessionDrafts();
+    useChatStore.setState({
+      conversationId: CONV,
+      boundAgentId: "agent_xyz",
+      status: "idle",
+      sessionStatus: "running",
+      sessionHarness: "claude-native",
+      queuedMessages: [],
+      queuedInputEdits: {},
+      pendingUserMessages: [
+        {
+          tempId: "tmp_1",
+          pendingId: "pending_1",
+          posted: true,
+          received: true,
+          content: [{ type: "input_text", text: QUEUED_TEXT }],
+        },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useChatStore.setState({
+      sessionHarness: initial.sessionHarness,
+      pendingUserMessages: [],
+      editQueuedMessage: initial.editQueuedMessage,
+    });
+    for (let i = window.localStorage.length - 1; i >= 0; i--) {
+      const key = window.localStorage.key(i);
+      if (key?.startsWith("omnigent:prompt-history")) window.localStorage.removeItem(key);
+    }
+  });
+
+  function renderComposer(sessionEventTypes = ["message", "queued_message_edit"]) {
+    const editQueuedMessage = vi.fn<ChatState["editQueuedMessage"]>().mockResolvedValue();
+    useChatStore.setState({ editQueuedMessage });
+    const props = composerProps({ isNativeWrapper: true });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    renderWithTooltips(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, session_event_types: sessionEventTypes }}
+      >
+        <Composer {...props} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    return { editQueuedMessage, onSend: props.onSend, ref };
+  }
+
+  function recallAndSubmit(text: string) {
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue(QUEUED_TEXT);
+    fireEvent.change(textarea(), { target: { value: text } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+  }
+
+  const editApplied = (text: string) =>
+    handleSessionEvent({
+      type: "session_input_edited",
+      pendingId: "pending_1",
+      content: [{ type: "input_text", text }],
+      mergedPendingIds: [],
+    });
+
+  it("Up edits the queued message and keeps the edit in prompt history", () => {
+    appendPromptHistoryEntry("Earlier prompt", CONV);
+    const { editQueuedMessage, onSend } = renderComposer();
+
+    recallAndSubmit(EDITED_TEXT);
+
+    expect(editQueuedMessage).toHaveBeenCalledExactlyOnceWith("pending_1", EDITED_TEXT);
+    expect(onSend).not.toHaveBeenCalled();
+    act(() => useChatStore.setState({ pendingUserMessages: [] }));
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue(EDITED_TEXT);
+  });
+
+  it("Up recalls prompt history when the server can't edit queued messages", () => {
+    appendPromptHistoryEntry("Earlier prompt", CONV);
+    const { editQueuedMessage, onSend } = renderComposer(["message"]);
+
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue("Earlier prompt");
+    fireEvent.change(textarea(), { target: { value: "Earlier prompt edited" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(editQueuedMessage).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("Earlier prompt edited", undefined);
+  });
+
+  it.each([
+    [
+      new ApiError("Couldn't edit the queued message in the terminal.", 503, "runner_unavailable"),
+      "Couldn't edit the queued message in the terminal. Your edit is back in the composer.",
+    ],
+    [
+      new TypeError("Failed to fetch"),
+      "Couldn't edit the queued message. Your edit is back in the composer.",
+    ],
+  ])("Enter retries an edit that failed with %s", async (failure, message) => {
+    const toastError = vi.spyOn(toast, "error");
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage.mockRejectedValueOnce(failure);
+
+    recallAndSubmit(EDITED_TEXT);
+
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(message);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(editQueuedMessage.mock.calls).toEqual([
+      ["pending_1", EDITED_TEXT],
+      ["pending_1", EDITED_TEXT],
+    ]);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unanswered edit from becoming a new send after its bubble is consumed", async () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    recallAndSubmit(EDITED_TEXT);
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    act(() => useChatStore.setState({ pendingUserMessages: [] }));
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editQueuedMessage).toHaveBeenCalledOnce();
+    expect(textarea()).toHaveValue(EDITED_TEXT);
+    expect(screen.getByText(/This edit may already have been applied/)).toBeInTheDocument();
+  });
+
+  it("keeps retrying an unanswered edit by id after a refusal while its bubble remains", async () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new ApiError("This message is no longer queued.", 409, "conflict"));
+    recallAndSubmit(EDITED_TEXT);
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(editQueuedMessage.mock.calls).toEqual(Array(3).fill(["pending_1", EDITED_TEXT]));
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "keeps an edit the pane confirmed before failure (partial = %s)",
+    async (partial) => {
+      const toastError = vi.spyOn(toast, "error");
+      const toastWarning = vi.spyOn(toast, "warning");
+      const { onSend } = renderComposer();
+      let request: Promise<void> | undefined;
+      act(() =>
+        useChatStore.setState({
+          editQueuedMessage: (pendingId, text) =>
+            (request = initial.editQueuedMessage(pendingId, text)),
+        }),
+      );
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        editApplied(EDITED_TEXT);
+        const error = partial
+          ? {
+              code: "claude_native_queued_message_edit_incomplete",
+              message: "One other message could not be requeued.",
+            }
+          : { code: "runner_unavailable", message: "It may still apply." };
+        return new Response(JSON.stringify({ error }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+
+      recallAndSubmit(EDITED_TEXT);
+      await act(() => request?.catch(() => {}));
+
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      expect(toastError).not.toHaveBeenCalled();
+      if (partial) {
+        expect(toastWarning).toHaveBeenCalledExactlyOnceWith(
+          "One other message could not be requeued.",
+        );
+      } else {
+        expect(toastWarning).not.toHaveBeenCalled();
+      }
+      expect(textarea()).toHaveValue("");
+      expect(useChatStore.getState().pendingUserMessages[0]?.content).toEqual([
+        { type: "input_text", text: EDITED_TEXT },
+      ]);
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("clears a restored edit once Claude Code applies it", async () => {
+    const toastSuccess = vi.spyOn(toast, "success");
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    recallAndSubmit(EDITED_TEXT);
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    act(() => editApplied(EDITED_TEXT));
+
+    expect(textarea()).toHaveValue("");
+    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("Claude Code applied your edit.");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(editQueuedMessage).toHaveBeenCalledOnce();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("sends a new message after a slash menu's Escape clears the recalled text", () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    fireEvent.change(textarea(), { target: { value: "/" } });
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(textarea()).toHaveValue("");
+
+    fireEvent.change(textarea(), { target: { value: "A new question" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(editQueuedMessage).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("A new question", undefined);
+  });
+
+  it.each([false, true])(
+    "keeps the new draft when an edit fails (quote-only = %s)",
+    async (quoteOnly) => {
+      const toastError = vi.spyOn(toast, "error");
+      const { editQueuedMessage, ref } = renderComposer();
+      let fail: (error: unknown) => void = () => {};
+      editQueuedMessage.mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+      );
+
+      recallAndSubmit(EDITED_TEXT);
+      if (quoteOnly) {
+        act(() => ref.current?.appendReplyQuote("Keep this newer quote"));
+      } else {
+        fireEvent.change(textarea(), { target: { value: "A new draft" } });
+      }
+      await act(async () => fail(new TypeError("Failed to fetch")));
+
+      expect(toastError).toHaveBeenCalledExactlyOnceWith("Couldn't edit the queued message.");
+      expect(textarea()).toHaveValue(quoteOnly ? "" : "A new draft");
+      if (quoteOnly) {
+        expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent(
+          "Keep this newer quote",
+        );
+      }
+    },
+  );
+
+  it.each([
+    new ApiError("This message is no longer queued.", 409, "conflict"),
+    new ApiError("You can only edit queued messages you sent.", 403, "forbidden"),
+  ])("sends the edit as a new message after the server refuses it: %s", async (refusal) => {
+    const toastError = vi.spyOn(toast, "error");
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage.mockRejectedValueOnce(refusal);
+
+    recallAndSubmit(EDITED_TEXT);
+
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(
+      `${refusal.message} Your edit is back in the composer.`,
+    );
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(editQueuedMessage).toHaveBeenCalledOnce();
+    expect(onSend).toHaveBeenCalledExactlyOnceWith(EDITED_TEXT, undefined);
+  });
+
+  it("stops recalling queued messages once the runner reports it can't edit them", async () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage.mockRejectedValueOnce(
+      new ApiError(
+        "This session's runner can't edit queued messages.",
+        503,
+        "runner_capability_mismatch",
+      ),
+    );
+
+    recallAndSubmit(EDITED_TEXT);
+
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledExactlyOnceWith(EDITED_TEXT, undefined);
+    fireEvent.change(textarea(), { target: { value: "" } });
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).not.toHaveValue(QUEUED_TEXT);
+    expect(editQueuedMessage).toHaveBeenCalledOnce();
+  });
+
+  it("sends a recalled message as new when Claude Code takes it before Enter", () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    act(() => useChatStore.setState({ pendingUserMessages: [] }));
+
+    fireEvent.change(textarea(), { target: { value: EDITED_TEXT } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(editQueuedMessage).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledExactlyOnceWith(EDITED_TEXT, undefined);
+  });
+
+  it("runs a shell command typed over a recalled message instead of editing it", () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+
+    recallAndSubmit("!git status");
+
+    expect(editQueuedMessage).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("!git status", undefined);
+  });
+
+  it("keeps the edit of a recalled message to text", () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    const file = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+
+    const draftWithAttachment = textarea().value;
+    expect(draftWithAttachment).toContain(QUEUED_TEXT);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(screen.getByText(/A queued message can only be edited as text\./)).toBeInTheDocument();
+    expect(textarea()).toHaveValue(draftWithAttachment);
+    expect(editQueuedMessage).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+});
+
 // Paste mirrors drop on the in-session composer: files on the clipboard attach
 // instead of inserting as text, while plain text is inserted as typed input.
 // Same contract as the landing composer's paste suite.

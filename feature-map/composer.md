@@ -399,7 +399,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `prompt-history`: Up starts history recall only from empty text in an existing
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
-  for editing remain drafts.
+  for editing remain drafts. In a Claude Code session, Up recalls the latest
+  plain-text follow-up once Claude has accepted it into its queue, if you sent
+  it and no other queued message has its text. Enter edits it in both Chat and
+  the terminal. Edits made in a runner-bound Claude terminal update Chat too.
+  An occupied terminal input box must be cleared by the person before Chat
+  can edit the queue. If Claude moves prompts into the terminal draft that
+  Chat cannot recover individually, the full draft stays in the terminal.
 - `edit-sent-message`: Edit and resend (pencil) on your own sent message copies
   its text and "@"-mentions into that pane's composer; attachments stay with the
   original message, which the agent already has. The transcript is unchanged.
@@ -554,6 +560,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Attachments stay on the original message.
 - With the in-session message box empty, press Up to recall a previous prompt
   (or the last queued message). While writing a draft, Up stops at the top.
+- In a Claude Code session, queue a follow-up while a turn runs, press Up, edit
+  it and press Enter; the chat bubble and the terminal both show the edit.
 - With a native session's host offline, send a message; it waits in the queue
   as "Waiting for host" until the host reconnects.
 - With an unreachable session, type a message: the box accepts it, Send
@@ -1266,6 +1274,10 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   Multiline, whitespace, quotes, and queued drafts have component coverage in
   `web/src/pages/ChatPage.composer.test.tsx`. The new-session and side-chat
   composers have no prompt recall; the vendor terminal owns its own history.
+- **`prompt-history`, Claude Code queued follow-ups (chat and terminal):**
+  `tests/e2e_ui/messages/test_native_claude_queued_follow_up_edit.py`
+  edits a queued follow-up from each side in the real Claude Code CLI with a
+  mock model.
 - **`edit-sent-message`:**
   `tests/e2e_ui/chat/test_edit_sent_message.py` covers editing a message with
   an image (only its text is copied), editing mid-turn, and side chats. The
