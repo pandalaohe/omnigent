@@ -17613,8 +17613,29 @@ def create_runner_app(
                         "detail": "Body 'original' and 'replacement' must be strings",
                     },
                 )
+            recoverable = body.get("recoverable", {})
+            attempt_id = body.get("attempt_id")
+            if (
+                not isinstance(recoverable, dict)
+                or len(recoverable) > 256
+                or (
+                    attempt_id is not None
+                    and (
+                        not isinstance(attempt_id, str)
+                        or re.fullmatch(r"[0-9a-f]{32}", attempt_id) is None
+                    )
+                )
+                or any(
+                    not isinstance(key, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", key) is None
+                    or not isinstance(attempt, str)
+                    or re.fullmatch(r"[0-9a-f]{32}", attempt) is None
+                    for key, attempt in recoverable.items()
+                )
+            ):
+                return JSONResponse(status_code=400, content={"error": "invalid_input"})
             return await _handle_claude_native_queued_message_edit(
-                conversation_id, original, replacement
+                conversation_id, original, replacement, recoverable, attempt_id
             )
 
         if body_type == "codex_approval_mode_change":

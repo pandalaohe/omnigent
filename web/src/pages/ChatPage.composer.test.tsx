@@ -11042,6 +11042,36 @@ describe("Composer — editing Claude Code's queued messages", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("keeps an unanswered edit from becoming a new send after its bubble is consumed", async () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    recallAndSubmit(EDITED_TEXT);
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    act(() => useChatStore.setState({ pendingUserMessages: [] }));
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editQueuedMessage).toHaveBeenCalledOnce();
+    expect(textarea()).toHaveValue(EDITED_TEXT);
+    expect(screen.getByText(/This edit may already have been applied/)).toBeInTheDocument();
+  });
+
+  it("keeps retrying an unanswered edit by id after a refusal while its bubble remains", async () => {
+    const { editQueuedMessage, onSend } = renderComposer();
+    editQueuedMessage
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new ApiError("This message is no longer queued.", 409, "conflict"));
+    recallAndSubmit(EDITED_TEXT);
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(textarea()).toHaveValue(EDITED_TEXT));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(editQueuedMessage.mock.calls).toEqual(Array(3).fill(["pending_1", EDITED_TEXT]));
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])(
     "keeps an edit the pane confirmed before failure (partial = %s)",
     async (partial) => {
@@ -11216,10 +11246,12 @@ describe("Composer — editing Claude Code's queued messages", () => {
     const file = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
     fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
 
+    const draftWithAttachment = textarea().value;
+    expect(draftWithAttachment).toContain(QUEUED_TEXT);
     fireEvent.keyDown(textarea(), { key: "Enter" });
 
     expect(screen.getByText(/A queued message can only be edited as text\./)).toBeInTheDocument();
-    expect(textarea()).toHaveValue(QUEUED_TEXT);
+    expect(textarea()).toHaveValue(draftWithAttachment);
     expect(editQueuedMessage).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
   });

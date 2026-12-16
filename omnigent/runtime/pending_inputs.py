@@ -118,6 +118,7 @@ lease still expires. Failure, rejection, or cancellation retires its shell input
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import re
 import threading
@@ -483,8 +484,9 @@ class _QueueMirror:
     applied: deque[tuple[str, str, str, int]] = field(default_factory=deque)
     # pending id -> latest web edit text, kept while the entry is queued to attribute late records
     planned_edits: dict[str, str] = field(default_factory=dict)
-    # pending id -> when its web edit was sent to the pane, until confirmed or refused
-    edits_in_flight: dict[str, float] = field(default_factory=dict)
+    # pending id -> identity and start time of its current web edit
+    edits_in_flight: dict[str, tuple[str, float]] = field(default_factory=dict)
+    recovery: dict[str, tuple[str, dict[str, tuple[str, str]]]] = field(default_factory=dict)
     # Whether the current Up batch is a web edit's, which queues each popped prompt again
     web_batch: bool = False
     # When a web edit was confirmed before its Up records were reported
@@ -1982,8 +1984,68 @@ def is_claude_queue_edit_text(text: str) -> bool:
     )
 
 
+def queue_prompt_fingerprint(text: str) -> str:
+    """Identify possible recovery targets without returning their text from the runner."""
+    return hashlib.sha256(_collapse_whitespace(text).encode("utf-8")).hexdigest()
+
+
+def queue_recovery_candidates(conversation_id: str) -> dict[str, tuple[str, str]]:
+    """Capture identities of uniquely identified Claude prompts before driving Up."""
+    with _lock:
+        entries = _pending.get(conversation_id, {})
+        candidates: dict[str, tuple[str, str]] = {}
+        duplicate: set[str] = set()
+        for entry in entries.values():
+            if (
+                entry.native_harness != "claude-native"
+                or not _agent_received(entry)
+                or entry.held
+                or entry.interrupted
+                or entry.dismissed
+                or entry.retired
+                or entry.runtime_notice
+                or entry.notice_item
+                or _attachment_count(entry.content)
+                or entry.delivery_attempt_id is None
+            ):
+                continue
+            fingerprint = queue_prompt_fingerprint(_content_text(entry.content))
+            if fingerprint in candidates:
+                duplicate.add(fingerprint)
+            candidates[fingerprint] = (entry.pending_id, entry.delivery_attempt_id)
+        for fingerprint in duplicate:
+            del candidates[fingerprint]
+        return candidates
+
+
+def remember_queue_recovery(
+    conversation_id: str, pending_id: str, attempt_id: str, candidates: dict[str, tuple[str, str]]
+) -> None:
+    with _lock:
+        mirror = _queue_mirrors.get(conversation_id)
+        if mirror is not None:
+            mirror.recovery[attempt_id] = (pending_id, candidates)
+            if len(mirror.recovery) > 256:
+                del mirror.recovery[next(iter(mirror.recovery))]
+
+
+def queue_recovery_by_attempt(
+    conversation_id: str, attempt_id: str
+) -> tuple[str, dict[str, tuple[str, str]]] | None:
+    with _lock:
+        mirror = _queue_mirrors.get(conversation_id)
+        return mirror.recovery.get(attempt_id) if mirror is not None else None
+
+
+def forget_queue_recovery(conversation_id: str, attempt_id: str) -> None:
+    with _lock:
+        mirror = _queue_mirrors.get(conversation_id)
+        if mirror is not None:
+            mirror.recovery.pop(attempt_id, None)
+
+
 def plan_queued_edit(
-    conversation_id: str, pending_id: str, replacement: str, *, author: str | None
+    conversation_id: str, pending_id: str, replacement: str, *, author: str | None, attempt_id: str
 ) -> str | None:
     """
     Register a web edit of a queued message and return the text to replace.
@@ -2017,7 +2079,8 @@ def plan_queued_edit(
             or entry.retired
             or entry.runtime_notice
             or entry.notice_item
-            or (entry.native_harness == "claude-native" and not _agent_received(entry))
+            or entry.native_harness != "claude-native"
+            or not _agent_received(entry)
             or _attachment_count(entry.content)
         ):
             return None
@@ -2039,28 +2102,28 @@ def plan_queued_edit(
         if mirror is None:
             mirror = _QueueMirror()
             _queue_mirrors[conversation_id] = mirror
-        started = mirror.edits_in_flight.get(pending_id)
-        if started is not None and now - started <= _PLANNED_EDIT_TTL_S:
+        in_flight = mirror.edits_in_flight.get(pending_id)
+        if in_flight is not None and now - in_flight[1] <= _PLANNED_EDIT_TTL_S:
             raise QueuedEditInProgress(pending_id)
         mirror.planned_edits[pending_id] = replacement
-        mirror.edits_in_flight[pending_id] = now
+        mirror.edits_in_flight[pending_id] = (attempt_id, now)
         return text
 
 
-def cancel_queued_edit(conversation_id: str, pending_id: str) -> None:
-    """
-    Settle a web edit the pane refused, so the message can be edited again.
-
-    Its text stays planned while the entry is queued: should the pane have
-    queued it after all, its records still edit this entry alone.
-    """
+def cancel_queued_edit(conversation_id: str, pending_id: str, *, attempt_id: str) -> None:
+    """Release the matching attempt after a definite refusal."""
     with _lock:
         mirror = _queue_mirrors.get(conversation_id)
-        if mirror is not None:
+        attempt = mirror.edits_in_flight.get(pending_id) if mirror is not None else None
+        if mirror is not None and attempt is not None and attempt[0] == attempt_id:
             mirror.edits_in_flight.pop(pending_id, None)
+            mirror.planned_edits.pop(pending_id, None)
+            mirror.recovery.pop(attempt_id, None)
 
 
-def confirm_queued_edit(conversation_id: str, pending_id: str) -> QueueEdit | None:
+def confirm_queued_edit(
+    conversation_id: str, pending_id: str, *, attempt_id: str
+) -> QueueEdit | None:
     """
     Apply a planned web edit the pane confirmed, unless its queue records did.
 
@@ -2074,8 +2137,11 @@ def confirm_queued_edit(conversation_id: str, pending_id: str) -> QueueEdit | No
     """
     with _lock:
         mirror = _queue_mirrors.get(conversation_id)
-        if mirror is None or mirror.edits_in_flight.pop(pending_id, None) is None:
+        attempt = mirror.edits_in_flight.get(pending_id) if mirror is not None else None
+        if mirror is None or attempt is None or attempt[0] != attempt_id:
             return None
+        mirror.edits_in_flight.pop(pending_id, None)
+        mirror.recovery.pop(attempt_id, None)
         replacement = mirror.planned_edits.pop(pending_id, None)
         entry = _pending.get(conversation_id, {}).get(pending_id)
         if replacement is None or entry is None:
@@ -2148,7 +2214,15 @@ def apply_queue_operations(
             live = [
                 entry
                 for entry in entries.values()
-                if not entry.held and not entry.interrupted and entry.pending_id not in popped_ids
+                if not entry.held
+                and not entry.interrupted
+                and not entry.dismissed
+                and not entry.retired
+                and not entry.runtime_notice
+                and not entry.notice_item
+                and entry.native_harness == "claude-native"
+                and _agent_received(entry)
+                and entry.pending_id not in popped_ids
             ]
             if operation.operation in {"popAll", "popOne"}:
                 match = next((entry for entry in live if _queued_text_matches(entry, text)), None)
@@ -2159,22 +2233,25 @@ def apply_queue_operations(
             if operation.operation != "enqueue":
                 continue
             popped_entries = [pid for _text, pid in mirror.popped if pid in entries]
-            planned = next(
-                (
-                    pid
-                    for pid in popped_entries
-                    if _collapse_whitespace(mirror.planned_edits.get(pid, "")) == text
-                ),
-                None,
-            )
             returned = next(
                 (index for index, (popped, _pid) in enumerate(mirror.popped) if popped == text),
                 None,
             )
+            # The bridge requeues in pop order. A same-text prompt from another
+            # slot cannot attest to a replacement of the current slot.
+            first_popped = mirror.popped[0][1] if mirror.popped else None
+            planned = (
+                first_popped
+                if first_popped is not None
+                and first_popped in entries
+                and returned is None
+                and not any(_queued_text_matches(entry, text) for entry in live)
+                and _collapse_whitespace(mirror.planned_edits.get(first_popped, "")) == text
+                else None
+            )
             if planned is not None:
                 target, merged = planned, []
                 mirror.planned_edits.pop(planned, None)
-                mirror.edits_in_flight.pop(planned, None)
                 mirror.popped = [item for item in mirror.popped if item[1] != planned]
             elif returned is not None and mirror.web_batch:
                 mirror.popped.pop(returned)

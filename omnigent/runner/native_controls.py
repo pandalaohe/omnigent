@@ -367,7 +367,7 @@ class NativeControls:
     ]
     handle_claude_native_slash_command: Callable[..., Coroutine[Any, Any, Response]]
     handle_claude_native_queued_message_edit: Callable[
-        [str, str, str], Coroutine[Any, Any, Response]
+        [str, str, str, dict[str, str], str | None], Coroutine[Any, Any, Response]
     ]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_compact: Callable[..., Coroutine[Any, Any, Response]]
@@ -1621,7 +1621,11 @@ def build_native_controls(
         return Response(status_code=200)
 
     async def _handle_claude_native_queued_message_edit(
-        conv_id: str, original: str, replacement: str
+        conv_id: str,
+        original: str,
+        replacement: str,
+        recoverable: dict[str, str],
+        attempt_id: str | None,
     ) -> Response:
         """
         Replace a message waiting in a claude-native pane's queue with edited text.
@@ -1633,12 +1637,16 @@ def build_native_controls(
             queue and some prompts did not go back; any other 503 left it untouched.
         """
         from omnigent.harnesses.claude_native.bridge import (
+            ClaudeInputBoxOccupied,
             ClaudeQueuedEditIncomplete,
             ClaudeQueuedMessageAmbiguous,
             ClaudeQueuedMessageMissing,
+            ClaudeUserPromptPending,
             bridge_dir_for_bridge_id,
             edit_queued_user_message,
+            write_queued_edit_result,
         )
+        from omnigent.runtime.pending_inputs import queue_prompt_fingerprint
 
         deadline = _ClaudeControlDeadline()
         bridge_id = await _claude_native_bridge_id_for_session(
@@ -1653,26 +1661,53 @@ def build_native_controls(
                 bridge_dir,
                 original=original,
                 replacement=replacement,
+                recoverable=recoverable,
                 deadline=deadline.at,
             )
         except ClaudeQueuedMessageMissing:
             return JSONResponse(status_code=409, content={"error": "queued_message_missing"})
         except ClaudeQueuedMessageAmbiguous:
             return JSONResponse(status_code=409, content={"error": "queued_message_ambiguous"})
+        except (ClaudeInputBoxOccupied, ClaudeUserPromptPending) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_queued_message_edit_not_started",
+                    "detail": str(exc),
+                },
+            )
         except ClaudeQueuedEditIncomplete as exc:
-            count = len(exc.unsent)
+            count = len(exc.unsent) + int(exc.uncertain is not None)
             _logger.warning(
-                "claude-native queued message edit left %d prompt(s) unqueued for session=%s",
+                "claude-native queued message edit has %d unconfirmed prompt(s) for session=%s",
                 count,
                 conv_id,
             )
+            if attempt_id is not None and count:
+                await asyncio.to_thread(
+                    write_queued_edit_result,
+                    bridge_dir,
+                    attempt_id,
+                    {
+                        "attempt_id": attempt_id,
+                        "unsent": [queue_prompt_fingerprint(text) for text in exc.unsent],
+                        "uncertain": (
+                            queue_prompt_fingerprint(exc.uncertain)
+                            if exc.uncertain is not None
+                            else None
+                        ),
+                        "confirmed_edit": exc.confirmed_edit,
+                    },
+                )
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "claude_native_queued_message_edit_incomplete",
                     "detail": (
-                        f"Claude Code couldn't put {count} message(s) back in its queue. "
-                        "Check the terminal and resend any missing messages."
+                        f"Claude Code couldn't confirm {count} queued message(s). "
+                        "Check the terminal and conversation before resending."
+                        if count
+                        else str(exc)
                     ),
                 },
             )

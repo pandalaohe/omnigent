@@ -689,7 +689,10 @@ _EDIT = {"original": "Then summarize", "replacement": "Then list"}
             _EDIT,
             claude_native_bridge.ClaudeUserPromptPending("Answer it first.", nothing_typed=True),
             503,
-            {"error": "claude_native_queued_message_edit_failed", "detail": "Answer it first."},
+            {
+                "error": "claude_native_queued_message_edit_not_started",
+                "detail": "Answer it first.",
+            },
         ),
         (
             "claude-native",
@@ -699,8 +702,8 @@ _EDIT = {"original": "Then summarize", "replacement": "Then list"}
             {
                 "error": "claude_native_queued_message_edit_incomplete",
                 "detail": (
-                    "Claude Code couldn't put 1 message(s) back in its queue. "
-                    "Check the terminal and resend any missing messages."
+                    "Claude Code couldn't confirm 1 queued message(s). "
+                    "Check the terminal and conversation before resending."
                 ),
             },
         ),
@@ -738,7 +741,15 @@ async def test_events_queued_message_edit_drives_the_claude_native_pane(
     edits: list[tuple[Path, str, str]] = []
     deadlines: list[tuple[float, float | None]] = []
 
-    def _fake_edit(bridge_dir: Path, *, original: str, replacement: str, deadline: float) -> None:
+    def _fake_edit(
+        bridge_dir: Path,
+        *,
+        original: str,
+        replacement: str,
+        deadline: float,
+        recoverable: dict[str, str],
+    ) -> None:
+        assert recoverable == {}
         edits.append((bridge_dir, original, replacement))
         deadlines.append((deadline, _injection_deadline()))
         if pane_error is not None:
@@ -773,7 +784,7 @@ async def test_events_queued_message_edit_drives_the_claude_native_pane(
     # The edit has the same time left as the deadline that stops its keys.
     assert all(passed == bound for passed, bound in deadlines)
     if isinstance(pane_error, claude_native_bridge.ClaudeQueuedEditIncomplete):
-        assert "1 prompt(s) unqueued" in caplog.text
+        assert "1 unconfirmed prompt(s)" in caplog.text
         assert "Last" not in caplog.text
         assert "Last" not in resp.text
 

@@ -3698,11 +3698,6 @@ class _QueuedPromptPane:
         # Refusals each submission of a prompt raises before it is queued.
         self.refusals: dict[str, list[Exception]] = {}
         self.on_up: Callable[[], None] = lambda: None
-        # Holds Up's pop records back until the composer is next cleared.
-        self.late_pop = False
-        # The clear that publishes late pop records then leaves the composer full.
-        self.late_clear_refused = False
-        self._late_records: list[str] = []
         # Seconds between Up's pop records when Claude writes them slowly.
         self.pop_record_gap_s = 0.0
         self._slow_records: list[tuple[float, str]] = []
@@ -3713,6 +3708,7 @@ class _QueuedPromptPane:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Route the bridge's pane calls to this queue."""
         monkeypatch.setattr(claude_native_bridge, "_run_tmux", self._run_tmux)
+        monkeypatch.setattr(claude_native_bridge, "_capture_pane", self._capture_pane)
         monkeypatch.setattr(claude_native_bridge, "_clear_composer", self._clear_composer)
         monkeypatch.setattr(claude_native_bridge, "_paste_and_submit", self._paste_and_submit)
         monkeypatch.setattr(
@@ -3757,9 +3753,7 @@ class _QueuedPromptPane:
             _queue_record("popAll", text, f"2026-11-05T09:45:20.{index:03d}Z") + "\n"
             for index, text in enumerate(self.queued)
         ]
-        if self.late_pop:
-            self._late_records = records
-        elif self.pop_record_gap_s:
+        if self.pop_record_gap_s:
             self._append(records[:1])
             self._slow_records = [
                 (self.clock.now + self.pop_record_gap_s * index, record)
@@ -3773,20 +3767,28 @@ class _QueuedPromptPane:
 
     def _clear_composer(self, *_args: object, **_kwargs: object) -> None:
         claude_native_bridge._check_injection_cancelled()
-        late_records, self._late_records = self._late_records, []
-        self._append(late_records)
-        if late_records and self.late_clear_refused:
-            raise claude_native_bridge.ClaudeComposerNotCleared("The popped prompts fill the box.")
         self.composer = ""
+
+    def _capture_pane(self, *_args: object, **_kwargs: object) -> str:
+        draft = self.composer or ("Press up to edit queued messages" if self.queued else "")
+        return f"────────────────\n❯ {draft}\n────────────────\n"
 
     def _append(self, records: list[str]) -> None:
         with self.transcript.open("a", encoding="utf-8") as transcript:
             transcript.writelines(records)
 
     def _paste_and_submit(
-        self, bridge_dir: Path, socket_path: str, tmux_target: str, *, text: str, needle: str
+        self,
+        bridge_dir: Path,
+        socket_path: str,
+        tmux_target: str,
+        *,
+        text: str,
+        needle: str,
+        require_native_receipt: bool = False,
     ) -> None:
         del bridge_dir, socket_path, tmux_target, needle
+        assert require_native_receipt
         claude_native_bridge._check_injection_cancelled()
         refusals = self.refusals.get(text, [])
         if refusals:
@@ -3828,20 +3830,67 @@ def test_edit_queued_user_message_requeues_every_prompt_with_the_edit_in_place(
     assert pane.submitted == ["First", "Then summarize the logs", "Last"]
 
 
-@pytest.mark.parametrize("late_clear_refused", [False, True], ids=["cleared", "clear-refused"])
-def test_edit_queued_user_message_requeues_prompts_whose_pop_records_were_late(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_clear_refused: bool
+def test_edit_queued_user_message_preserves_the_draft_if_pop_records_never_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, ["First", "Then summarize"])
-    pane.late_pop = True
-    pane.late_clear_refused = late_clear_refused
+    pane.pop_record_gap_s = claude_native_bridge._QUEUE_POP_TIMEOUT_S * 2
 
-    claude_native_bridge.edit_queued_user_message(
-        bridge_dir, original="Then summarize", replacement="Then summarize the logs"
-    )
+    with pytest.raises(claude_native_bridge.ClaudeQueuedEditIncomplete):
+        claude_native_bridge.edit_queued_user_message(
+            bridge_dir, original="Then summarize", replacement="Then summarize the logs"
+        )
 
     assert pane.up_presses == 1
-    assert pane.queued == ["First", "Then summarize the logs"]
+    assert pane.submitted == []
+    assert pane.composer == "First\nThen summarize"
+    assert claude_native_bridge.has_unrecognized_protected_draft(bridge_dir)
+
+
+def test_queued_edit_never_claims_a_new_terminal_prompt_after_its_original_was_consumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime.pending_inputs import queue_prompt_fingerprint
+
+    bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, ["Then summarize"])
+    owner = claude_native_bridge._MessagePane(
+        bridge_dir,
+        _TEST_TMUX_SOCKET,
+        "claude:0.0",
+        None,
+        "claude-session",
+        wrote_paste=True,
+        queue_attempt_id="edit-entry",
+    )
+    owner.capture_receipt_boundary()
+    enqueue = {
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": "Then summarize",
+        "sessionId": "claude-session",
+    }
+    pane._append([json.dumps(enqueue) + "\n"])
+    token = claude_native_bridge._MESSAGE_PANE.set(owner)
+    try:
+        claude_native_bridge._record_accepted_input(bridge_dir, owner.check_owner)
+    finally:
+        claude_native_bridge._MESSAGE_PANE.reset(token)
+    consumed = {
+        "type": "user",
+        "sessionId": "claude-session",
+        "message": {"role": "user", "content": "Then summarize"},
+    }
+    pane._append([json.dumps(consumed) + "\n", json.dumps(enqueue) + "\n"])
+
+    with pytest.raises(claude_native_bridge.ClaudeInputBoxOccupied, match="verify the original"):
+        claude_native_bridge.edit_queued_user_message(
+            bridge_dir,
+            original="Then summarize",
+            replacement="Then summarize the logs",
+            recoverable={queue_prompt_fingerprint("Then summarize"): "edit-entry"},
+        )
+    assert pane.up_presses == 0
+    assert pane.queued == ["Then summarize"]
 
 
 def test_edit_queued_user_message_waits_for_pop_records_written_slowly(
@@ -3850,8 +3899,8 @@ def test_edit_queued_user_message_waits_for_pop_records_written_slowly(
     bridge_dir, pane = _queued_prompt_pane(
         tmp_path, monkeypatch, ["First", "Then summarize", "Last"]
     )
-    # Each record lands inside the settle window, but the batch outlasts one window.
-    pane.pop_record_gap_s = claude_native_bridge._QUEUE_POP_SETTLE_S * 0.9
+    # Each gap outlasts the old settle window while the full batch arrives in time.
+    pane.pop_record_gap_s = 0.6
 
     claude_native_bridge.edit_queued_user_message(
         bridge_dir, original="Then summarize", replacement="Then summarize the logs"
@@ -3965,8 +4014,13 @@ def test_edit_queued_user_message_reports_the_prompts_it_could_not_requeue(
         )
 
     assert pane.queued == ["First"]
-    assert raised.value.unsent == ["Then summarize the logs", "Last"]
-    assert '"Then summarize the logs"; "Last"' in str(raised.value)
+    ambiguous = (
+        isinstance(refusal, claude_native_bridge.ClaudeUserPromptPending)
+        and not refusal.nothing_typed
+    )
+    assert raised.value.unsent == (["Last"] if ambiguous else ["Then summarize", "Last"])
+    assert raised.value.uncertain == ("Then summarize" if ambiguous else None)
+    assert "Then summarize" not in str(raised.value)
 
 
 def test_edit_queued_user_message_refuses_before_up_without_time_to_requeue(
@@ -4007,24 +4061,23 @@ def test_edit_queued_user_message_stops_waiting_out_a_question_at_the_deadline(
             deadline=deadline,
         )
 
-    assert raised.value.unsent == ["Then summarize the logs"]
+    assert raised.value.unsent == ["Then summarize"]
     assert claude_native_bridge.time.monotonic() <= (
         deadline + claude_native_bridge._CLAUDE_READY_POLL_INTERVAL_S
     )
 
 
-def test_edit_queued_user_message_clears_the_recalled_prompt_without_a_queue(
+def test_edit_queued_user_message_avoids_recalling_history_without_a_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, [])
-    pane.composer = "a draft typed in the terminal"
 
     with pytest.raises(claude_native_bridge.ClaudeQueuedMessageMissing):
         claude_native_bridge.edit_queued_user_message(
             bridge_dir, original="Then summarize", replacement="Then summarize the logs"
         )
 
-    assert pane.up_presses == 1
+    assert pane.up_presses == 0
     assert pane.composer == ""
     assert pane.submitted == []
 
@@ -4032,16 +4085,9 @@ def test_edit_queued_user_message_clears_the_recalled_prompt_without_a_queue(
 def test_edit_never_retries_up_after_uncertain_pop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, [])
-    clear = pane._clear_composer
-
-    def clear_before_up_only(*args: object, **kwargs: object) -> None:
-        if pane.up_presses:
-            raise claude_native_bridge.ClaudeComposerNotCleared("Still waiting for the pane.")
-        clear(*args, **kwargs)
-
-    monkeypatch.setattr(claude_native_bridge, "_clear_composer", clear_before_up_only)
-    with pytest.raises(RuntimeError, match="verify its queue after Up"):
+    bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, ["First", "Then summarize"])
+    pane.pop_record_gap_s = claude_native_bridge._QUEUE_POP_TIMEOUT_S * 2
+    with pytest.raises(claude_native_bridge.ClaudeQueuedEditIncomplete):
         claude_native_bridge.edit_queued_user_message(
             bridge_dir, original="Then summarize", replacement="Then list"
         )

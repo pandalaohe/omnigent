@@ -379,6 +379,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _runner_live_on_another_replica_from_conversations,
     _session_is_moving,
     _session_is_starting,
+    _settle_lost_runner_input,
     _side_chat_source_id,
     _stop_host_runner_intentionally,
     _wait_for_host_bound_runner_client,
@@ -1375,6 +1376,7 @@ def _queue_operations_from_event(data: Mapping[str, Any]) -> list[pending_inputs
 
 _PANE_EDIT_ERRORS = frozenset(
     {
+        "claude_native_queued_message_edit_not_started",
         "claude_native_queued_message_edit_failed",
         ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE,
     }
@@ -1385,6 +1387,69 @@ _AMBIGUOUS_EDIT_MESSAGE = (
     "Another queued message has the same text, so this one can't be edited here. "
     "Edit it in the terminal."
 )
+
+
+async def _settle_partial_queue_edit(
+    conversation_store: ConversationStore, session_id: str, payload: object
+) -> None:
+    if not isinstance(payload, dict) or not isinstance(
+        attempt_id := payload.get("attempt_id"), str
+    ):
+        raise OmnigentError(
+            "Queue edit outcome requires an attempt id.", code=ErrorCode.INVALID_INPUT
+        )
+    plan = pending_inputs.queue_recovery_by_attempt(session_id, attempt_id)
+    if plan is None:
+        return
+    pending_id, recoverable = plan
+    restored = payload.get("confirmed_edit") is True
+    unsent = payload.get("unsent")
+    uncertain = payload.get("uncertain")
+    lost = (
+        {key: False for key in unsent if isinstance(key, str)} if isinstance(unsent, list) else {}
+    )
+    if isinstance(uncertain, str):
+        lost[uncertain] = True
+    for key, unconfirmed in lost.items():
+        identity = recoverable.get(key)
+        if identity is None or (identity[0] == pending_id and restored):
+            continue
+        input_id, delivery_attempt_id = identity
+        code = (
+            "native_input_delivery_uncertain"
+            if unconfirmed
+            else ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE
+        )
+        settled = await _settle_lost_runner_input(
+            conversation_store,
+            session_id,
+            input_id,
+            code,
+            claim_outcome=unconfirmed,
+            expected_attempt_id=delivery_attempt_id,
+            reported_error=ErrorData(
+                source="execution",
+                code=code,
+                message=(
+                    "Claude may have received this message. Check before resending."
+                    if unconfirmed
+                    else "Claude did not put this message back in its queue."
+                ),
+            ),
+        )
+        if not settled:
+            current = pending_inputs.delivery_attributes_for(session_id, input_id)
+            if current.get("delivery_attempt_id") == delivery_attempt_id:
+                raise OmnigentError(
+                    "Couldn't persist the queue edit outcome.", code=ErrorCode.RUNNER_UNAVAILABLE
+                )
+    if restored:
+        edit = pending_inputs.confirm_queued_edit(session_id, pending_id, attempt_id=attempt_id)
+        if edit is not None:
+            _publish_input_edited(session_id, edit)
+    elif any(identity[0] == pending_id for key, identity in recoverable.items() if key in lost):
+        pending_inputs.cancel_queued_edit(session_id, pending_id, attempt_id=attempt_id)
+    pending_inputs.forget_queue_recovery(session_id, attempt_id)
 
 
 async def _edit_queued_native_message(
@@ -1434,16 +1499,17 @@ async def _edit_queued_native_message(
             "queued_message_edit requires string data.pending_id and a plain-text prompt.",
             code=ErrorCode.INVALID_INPUT,
         )
-    harness = await asyncio.to_thread(
-        _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-    )
+    harness = await _native_pane_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
     if harness != "claude-native":
         raise OmnigentError(
             "Queued messages can only be edited in Claude Code sessions.",
             code=ErrorCode.INVALID_INPUT,
         )
+    attempt_id = secrets.token_hex(16)
     try:
-        original = pending_inputs.plan_queued_edit(session_id, pending_id, content, author=author)
+        original = pending_inputs.plan_queued_edit(
+            session_id, pending_id, content, author=author, attempt_id=attempt_id
+        )
     except pending_inputs.QueuedEditForbidden:
         raise OmnigentError(
             "You can only edit queued messages you sent.", code=ErrorCode.FORBIDDEN
@@ -1458,15 +1524,23 @@ async def _edit_queued_native_message(
         ) from None
     if original is None:
         raise OmnigentError("This message is no longer queued.", code=ErrorCode.CONFLICT)
+    recoverable = pending_inputs.queue_recovery_candidates(session_id)
+    pending_inputs.remember_queue_recovery(session_id, pending_id, attempt_id, recoverable)
     result = await _forward_session_change_to_runner(
         session_id,
         runner_router,
-        {"type": _QUEUED_MESSAGE_EDIT_TYPE, "original": original, "replacement": content},
+        {
+            "type": _QUEUED_MESSAGE_EDIT_TYPE,
+            "original": original,
+            "replacement": content,
+            "recoverable": {key: identity[1] for key, identity in recoverable.items()},
+            "attempt_id": attempt_id,
+        },
         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
         conversation=conv,
     )
     if result is not None and result.status_code == 200:
-        edit = pending_inputs.confirm_queued_edit(session_id, pending_id)
+        edit = pending_inputs.confirm_queued_edit(session_id, pending_id, attempt_id=attempt_id)
         if edit is not None:
             _publish_input_edited(session_id, edit)
         return
@@ -1483,10 +1557,10 @@ async def _edit_queued_native_message(
     if (
         old_runner
         or result.status_code < 500
-        or error in _PANE_EDIT_ERRORS
+        or error == "claude_native_queued_message_edit_not_started"
         or error == "queued_message_edit_not_dispatched"
     ):
-        pending_inputs.cancel_queued_edit(session_id, pending_id)
+        pending_inputs.cancel_queued_edit(session_id, pending_id, attempt_id=attempt_id)
     if old_runner:
         raise OmnigentError(
             "This session's runner can't edit queued messages. Update omnigent on its host, "
@@ -3099,7 +3173,6 @@ def register_events_routes(
         if body.type in {
             _EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE,
             _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
-            _EXTERNAL_QUEUE_OPERATIONS_TYPE,
         } and not _has_bound_runner_authority(request, conv):
             # Owner-authenticated local forwarders also report native settings.
             await _require_access_and_level(
@@ -4945,10 +5018,27 @@ def register_events_routes(
                 await keep_warm.settle_receipt(session_id, body.data)
             return {"queued": False}
         if body.type == _EXTERNAL_QUEUE_OPERATIONS_TYPE:
+            if not _has_bound_runner_authority(request, conv):
+                raise OmnigentError(
+                    "Claude queue records require the current bound runner",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if (
+                await _native_pane_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
+                != "claude-native"
+            ):
+                raise OmnigentError(
+                    "Queue records require a Claude Code native session.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             for edit in pending_inputs.apply_queue_operations(
                 session_id, _queue_operations_from_event(body.data)
             ):
                 _publish_input_edited(session_id, edit)
+            if "edit_result" in body.data:
+                await _settle_partial_queue_edit(
+                    conversation_store, session_id, body.data["edit_result"]
+                )
             return {"queued": False}
         if body.type == _QUEUED_MESSAGE_EDIT_TYPE:
             await _edit_queued_native_message(

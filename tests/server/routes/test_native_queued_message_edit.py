@@ -42,7 +42,11 @@ def _route_to_runner(
         return SimpleNamespace(status_code=runner_status, body=json.dumps(runner_reply or {}))
 
     monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", forward)
-    monkeypatch.setattr(routes_events, "_native_pane_harness", lambda *_args, **_kwargs: harness)
+
+    async def native_harness(*_args: Any, **_kwargs: Any) -> str:
+        return harness
+
+    monkeypatch.setattr(routes_events, "_native_pane_harness", native_harness)
     return forwarded
 
 
@@ -58,6 +62,24 @@ async def _edit(pending_id: str, content: object) -> None:
     )
 
 
+def _record_received_queue_input(
+    conversation_id: str, content: list[dict], *, created_by: str | None = None
+) -> str:
+    pending_id = pending_inputs.record(
+        conversation_id, content, created_by=created_by, native_harness="claude-native"
+    )
+    assert pending_inputs.claim_runner_input(conversation_id, pending_id, "claim")
+    attempt = pending_inputs.delivery_attributes_for(conversation_id, pending_id)
+    pending_inputs.mark_lifecycle(
+        conversation_id,
+        pending_id=pending_id,
+        delivery_attempt_id=str(attempt["delivery_attempt_id"]),
+        stage="native_turn_completed",
+        input_received=True,
+    )
+    return pending_id
+
+
 def _pending_texts() -> list[str]:
     return [
         block["text"]
@@ -71,17 +93,26 @@ async def test_confirmed_web_edit_updates_the_queued_message_and_publishes_it(
     monkeypatch: pytest.MonkeyPatch, published: list[dict[str, Any]]
 ) -> None:
     forwarded = _route_to_runner(monkeypatch, harness="claude-native", runner_status=200)
-    pending_id = pending_inputs.record(
+    pending_id = _record_received_queue_input(
         _SESSION_ID, [{"type": "input_text", "text": "Then summarize"}]
     )
 
     await _edit(pending_id, "Then summarize the logs")
 
+    assert len(forwarded) == 1
+    assert isinstance(forwarded[0].pop("attempt_id"), str)
     assert forwarded == [
         {
             "type": "queued_message_edit",
             "original": "Then summarize",
             "replacement": "Then summarize the logs",
+            "recoverable": {
+                pending_inputs.queue_prompt_fingerprint(
+                    "Then summarize"
+                ): pending_inputs.delivery_attributes_for(_SESSION_ID, pending_id)[
+                    "delivery_attempt_id"
+                ]
+            },
         }
     ]
     assert _pending_texts() == ["Then summarize the logs"]
@@ -105,7 +136,7 @@ async def test_confirmed_web_edit_updates_the_queued_message_and_publishes_it(
         (
             503,
             {
-                "error": "claude_native_queued_message_edit_failed",
+                "error": "claude_native_queued_message_edit_not_started",
                 "detail": "Answer the pending Claude question first.",
             },
             ErrorCode.RUNNER_UNAVAILABLE,
@@ -169,7 +200,7 @@ async def test_refused_web_edit_keeps_the_queued_message(
         runner_status=runner_status,
         runner_reply=runner_reply,
     )
-    pending_id = pending_inputs.record(
+    pending_id = _record_received_queue_input(
         _SESSION_ID, [{"type": "input_text", "text": "Then summarize"}]
     )
 
@@ -209,8 +240,8 @@ async def test_unconfirmed_web_edit_still_applies_to_its_own_message(
         harness="claude-native",
         runner_status=None,
     )
-    pending_inputs.record(_SESSION_ID, [{"type": "input_text", "text": "First"}])
-    pending_id = pending_inputs.record(
+    _record_received_queue_input(_SESSION_ID, [{"type": "input_text", "text": "First"}])
+    pending_id = _record_received_queue_input(
         _SESSION_ID, [{"type": "input_text", "text": "Then summarize"}]
     )
 
@@ -248,8 +279,11 @@ async def test_unconfirmed_web_edit_still_applies_to_its_own_message(
         ("queued_message_edit_not_dispatched", ErrorCode.RUNNER_UNAVAILABLE),
     ],
 )
-async def test_incomplete_or_unsent_edit_reports_its_outcome_and_releases_the_plan(
-    monkeypatch: pytest.MonkeyPatch, runner_error: str, api_error: str
+async def test_incomplete_or_unsent_edit_reports_its_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    published: list[dict[str, Any]],
+    runner_error: str,
+    api_error: str,
 ) -> None:
     detail = "Claude Code couldn't put 1 message back in its queue."
     forwarded = _route_to_runner(
@@ -258,15 +292,61 @@ async def test_incomplete_or_unsent_edit_reports_its_outcome_and_releases_the_pl
         runner_status=503,
         runner_reply={"error": runner_error, "detail": detail},
     )
-    pending_id = pending_inputs.record(_SESSION_ID, [{"type": "input_text", "text": "First"}])
+    pending_id = _record_received_queue_input(
+        _SESSION_ID, [{"type": "input_text", "text": "First"}]
+    )
 
     expected_detail = detail if runner_error.endswith("_incomplete") else "unreachable"
-    for replacement in ("Edited", "Edited again"):
-        with pytest.raises(OmnigentError) as exc:
-            await _edit(pending_id, replacement)
-        assert exc.value.code == api_error
-        assert expected_detail in exc.value.message
-    assert [event["replacement"] for event in forwarded] == ["Edited", "Edited again"]
+    with pytest.raises(OmnigentError) as exc:
+        await _edit(pending_id, "Edited")
+    assert exc.value.code == api_error
+    assert expected_detail in exc.value.message
+    with pytest.raises(OmnigentError, match=r"earlier edit|unreachable"):
+        await _edit(pending_id, "Edited again")
+    assert len(forwarded) == (1 if runner_error.endswith("_incomplete") else 2)
+
+
+@pytest.mark.asyncio
+async def test_partial_requeue_settles_each_reported_input_by_its_captured_identity(
+    monkeypatch: pytest.MonkeyPatch, published: list[dict[str, Any]]
+) -> None:
+    original = "Then summarize"
+    missed = "Then check"
+    target = _record_received_queue_input(_SESSION_ID, [{"type": "input_text", "text": original}])
+    other = _record_received_queue_input(_SESSION_ID, [{"type": "input_text", "text": missed}])
+    attempts = [
+        pending_inputs.delivery_attributes_for(_SESSION_ID, pid)["delivery_attempt_id"]
+        for pid in (target, other)
+    ]
+    forwarded = _route_to_runner(monkeypatch, harness="claude-native", runner_status=None)
+    settled: list[tuple[str, bool, str]] = []
+
+    async def settle(
+        _store: object,
+        _session_id: str,
+        pending_id: str,
+        _code: str,
+        *,
+        claim_outcome: bool,
+        expected_attempt_id: str,
+        reported_error: object,
+    ) -> bool:
+        settled.append((pending_id, claim_outcome, expected_attempt_id))
+        return True
+
+    monkeypatch.setattr(routes_events, "_settle_lost_runner_input", settle)
+    with pytest.raises(OmnigentError, match="may still apply"):
+        await _edit(target, "New summary")
+    result = {
+        "attempt_id": forwarded[0]["attempt_id"],
+        "uncertain": pending_inputs.queue_prompt_fingerprint(original),
+        "unsent": [pending_inputs.queue_prompt_fingerprint(missed)],
+    }
+    store = SimpleNamespace()
+    await routes_events._settle_partial_queue_edit(store, _SESSION_ID, result)  # type: ignore[arg-type]
+    await routes_events._settle_partial_queue_edit(store, _SESSION_ID, result)  # type: ignore[arg-type]
+    assert settled == [(other, False, attempts[1]), (target, True, attempts[0])]
+    assert published == []
 
 
 @pytest.mark.asyncio
@@ -305,15 +385,16 @@ async def test_web_edit_is_refused_before_reaching_the_runner(
     refusal: str,
 ) -> None:
     forwarded = _route_to_runner(monkeypatch, harness=harness, runner_status=200)
-    pending_id = pending_inputs.record(
-        _SESSION_ID,
-        [{"type": "input_text", "text": "original"}],
-        native_harness="claude-native" if queue == "not-received" else None,
+    content_blocks = [{"type": "input_text", "text": "original"}]
+    pending_id = (
+        pending_inputs.record(_SESSION_ID, content_blocks, native_harness="claude-native")
+        if queue == "not-received"
+        else _record_received_queue_input(_SESSION_ID, content_blocks)
     )
     if queue == "consumed":
         pending_inputs.resolve_matching_text(_SESSION_ID, "original")
     elif queue == "queued-twice":
-        pending_id = pending_inputs.record(
+        pending_id = _record_received_queue_input(
             _SESSION_ID, [{"type": "input_text", "text": "original"}]
         )
     texts = _pending_texts()

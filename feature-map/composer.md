@@ -402,7 +402,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   for editing remain drafts. In a Claude Code session, Up recalls the latest
   plain-text follow-up once Claude has accepted it into its queue, if you sent
   it and no other queued message has its text. Enter edits it in both Chat and
-  the terminal. Up in the terminal updates Chat's queued messages too.
+  the terminal. Edits made in a runner-bound Claude terminal update Chat too.
+  An occupied terminal input box must be cleared by the person before Chat
+  can edit the queue. If Claude moves prompts into the terminal draft that
+  Chat cannot recover individually, the full draft stays in the terminal.
 - `edit-sent-message`: Edit and resend (pencil) on your own sent message copies
   its text and "@"-mentions into that pane's composer; attachments stay with the
   original message, which the agent already has. The transcript is unchanged.

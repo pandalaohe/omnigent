@@ -1717,6 +1717,24 @@ def test_skipped_runtime_notice_is_drained_as_uncertain_and_tracked_retired() ->
     )
 
 
+def _record_received_queue_input(
+    conversation_id: str, content: list[dict], *, created_by: str | None = None
+) -> str:
+    pending_id = pending_inputs.record(
+        conversation_id, content, created_by=created_by, native_harness="claude-native"
+    )
+    assert pending_inputs.claim_runner_input(conversation_id, pending_id, "claim")
+    attempt = pending_inputs.delivery_attributes_for(conversation_id, pending_id)
+    pending_inputs.mark_lifecycle(
+        conversation_id,
+        pending_id=pending_id,
+        delivery_attempt_id=str(attempt["delivery_attempt_id"]),
+        stage="native_turn_completed",
+        input_received=True,
+    )
+    return pending_id
+
+
 def _queue_ops(*records: tuple[str, str, str]) -> list[pending_inputs.QueueOperation]:
     return [
         pending_inputs.QueueOperation(operation=operation, content=content, timestamp=timestamp)
@@ -1725,7 +1743,7 @@ def _queue_ops(*records: tuple[str, str, str]) -> list[pending_inputs.QueueOpera
 
 
 def test_terminal_edit_of_a_queued_message_replaces_its_text() -> None:
-    first = pending_inputs.record("conv", [_text_block("Then summarize")])
+    first = _record_received_queue_input("conv", [_text_block("Then summarize")])
 
     [edit] = pending_inputs.apply_queue_operations(
         "conv",
@@ -1743,8 +1761,8 @@ def test_terminal_edit_of_a_queued_message_replaces_its_text() -> None:
 def test_terminal_edit_of_two_queued_messages_merges_them_into_the_first(
     second_pop_at: str,
 ) -> None:
-    first = pending_inputs.record("conv", [_text_block("first")])
-    second = pending_inputs.record("conv", [_text_block("second")])
+    first = _record_received_queue_input("conv", [_text_block("first")])
+    second = _record_received_queue_input("conv", [_text_block("second")])
 
     [edit] = pending_inputs.apply_queue_operations(
         "conv",
@@ -1763,7 +1781,8 @@ def test_terminal_edit_of_two_queued_messages_merges_them_into_the_first(
 @pytest.mark.parametrize("kept", ["first", "second"])
 def test_terminal_draft_cut_to_one_queued_message_retires_the_others(kept: str) -> None:
     ids = {
-        text: pending_inputs.record("conv", [_text_block(text)]) for text in ("first", "second")
+        text: _record_received_queue_input("conv", [_text_block(text)])
+        for text in ("first", "second")
     }
     [deleted] = [text for text in ids if text != kept]
 
@@ -1782,8 +1801,8 @@ def test_terminal_draft_cut_to_one_queued_message_retires_the_others(kept: str) 
 
 
 def test_a_later_up_press_forgets_prompts_left_from_an_earlier_one() -> None:
-    first = pending_inputs.record("conv", [_text_block("first")])
-    second = pending_inputs.record("conv", [_text_block("second")])
+    first = _record_received_queue_input("conv", [_text_block("first")])
+    second = _record_received_queue_input("conv", [_text_block("second")])
     assert pending_inputs.apply_queue_operations(
         "conv",
         _queue_ops(
@@ -1802,7 +1821,7 @@ def test_a_later_up_press_forgets_prompts_left_from_an_earlier_one() -> None:
 @pytest.mark.parametrize("marker", ["", "[Attached: /tmp/x.png]\n\n"], ids=["bare", "marked"])
 def test_terminal_edit_keeps_the_queued_messages_attachments(marker: str) -> None:
     image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
-    pending_inputs.record("conv", [image, _text_block("describe")])
+    _record_received_queue_input("conv", [image, _text_block("describe")])
 
     [edit] = pending_inputs.apply_queue_operations(
         "conv",
@@ -1826,14 +1845,14 @@ def test_terminal_edit_keeps_the_queued_messages_attachments(marker: str) -> Non
 def test_queue_records_without_an_edited_web_message_change_nothing(
     records: list[tuple[str, str, str]],
 ) -> None:
-    pending_inputs.record("conv", [_text_block("queued")])
+    _record_received_queue_input("conv", [_text_block("queued")])
 
     assert pending_inputs.apply_queue_operations("conv", _queue_ops(*records)) == []
     assert pending_inputs.snapshot_for("conv")[0]["content"] == [_text_block("queued")]
 
 
 def test_queue_records_reported_twice_apply_once() -> None:
-    pending_inputs.record("conv", [_text_block("one")])
+    _record_received_queue_input("conv", [_text_block("one")])
     records = _queue_ops(("popAll", "one", "t1"), ("enqueue", "two", "t2"))
     pending_inputs.apply_queue_operations("conv", records)
 
@@ -1841,24 +1860,25 @@ def test_queue_records_reported_twice_apply_once() -> None:
     assert pending_inputs.snapshot_for("conv")[0]["content"] == [_text_block("two")]
 
 
-@pytest.mark.parametrize("plan_state", ["unsettled", "confirmed", "refused", "expired"])
+@pytest.mark.parametrize("plan_state", ["unsettled", "confirmed", "expired"])
 def test_web_edit_resubmitted_one_by_one_edits_only_its_message(
     monkeypatch: pytest.MonkeyPatch, plan_state: str
 ) -> None:
     """Late records still edit only the planned message once its edit is settled or stale."""
     clock = {"t": 1000.0}
     monkeypatch.setattr(pending_inputs, "_now", lambda: clock["t"])
-    first = pending_inputs.record("conv", [_text_block("first")])
-    second = pending_inputs.record("conv", [_text_block("second")])
-    third = pending_inputs.record("conv", [_text_block("third")])
+    first = _record_received_queue_input("conv", [_text_block("first")])
+    second = _record_received_queue_input("conv", [_text_block("second")])
+    third = _record_received_queue_input("conv", [_text_block("third")])
     assert (
-        pending_inputs.plan_queued_edit("conv", second, "second edited", author=None) == "second"
+        pending_inputs.plan_queued_edit(
+            "conv", second, "second edited", author=None, attempt_id="edit-1"
+        )
+        == "second"
     )
     edits: list[pending_inputs.QueueEdit | None] = []
     if plan_state == "confirmed":
-        edits.append(pending_inputs.confirm_queued_edit("conv", second))
-    elif plan_state == "refused":
-        pending_inputs.cancel_queued_edit("conv", second)
+        edits.append(pending_inputs.confirm_queued_edit("conv", second, attempt_id="edit-1"))
     elif plan_state == "expired":
         clock["t"] += pending_inputs._PLANNED_EDIT_TTL_S + 1
 
@@ -1876,28 +1896,41 @@ def test_web_edit_resubmitted_one_by_one_edits_only_its_message(
 
     assert edits == [pending_inputs.QueueEdit(second, [_text_block("second edited")])]
     assert pending_inputs.pending_ids("conv") == [first, second, third]
-    assert pending_inputs.confirm_queued_edit("conv", second) is None
+    assert pending_inputs.confirm_queued_edit("conv", second, attempt_id="edit-1") is None
 
 
 def test_a_settled_web_edit_can_be_planned_again() -> None:
-    queued = pending_inputs.record("conv", [_text_block("first")])
-    pending_inputs.plan_queued_edit("conv", queued, "first edited", author=None)
+    queued = _record_received_queue_input("conv", [_text_block("first")])
+    pending_inputs.plan_queued_edit(
+        "conv", queued, "first edited", author=None, attempt_id="edit-1"
+    )
 
     with pytest.raises(pending_inputs.QueuedEditInProgress):
-        pending_inputs.plan_queued_edit("conv", queued, "first edited again", author=None)
-    pending_inputs.cancel_queued_edit("conv", queued)
+        pending_inputs.plan_queued_edit(
+            "conv", queued, "first edited again", author=None, attempt_id="edit-1"
+        )
+    pending_inputs.cancel_queued_edit("conv", queued, attempt_id="edit-1")
 
     assert (
-        pending_inputs.plan_queued_edit("conv", queued, "first edited again", author=None)
+        pending_inputs.plan_queued_edit(
+            "conv", queued, "first edited again", author=None, attempt_id="edit-2"
+        )
         == "first"
     )
+    assert pending_inputs.confirm_queued_edit("conv", queued, attempt_id="edit-1") is None
+    pending_inputs.cancel_queued_edit("conv", queued, attempt_id="edit-1")
+    assert pending_inputs.confirm_queued_edit(
+        "conv", queued, attempt_id="edit-2"
+    ) == pending_inputs.QueueEdit(queued, [_text_block("first edited again")])
 
 
 def test_confirmed_web_edit_applies_before_its_queue_records_arrive_and_only_once() -> None:
-    queued = pending_inputs.record("conv", [_text_block("first")])
-    pending_inputs.plan_queued_edit("conv", queued, "first edited", author=None)
+    queued = _record_received_queue_input("conv", [_text_block("first")])
+    pending_inputs.plan_queued_edit(
+        "conv", queued, "first edited", author=None, attempt_id="edit-1"
+    )
 
-    edit = pending_inputs.confirm_queued_edit("conv", queued)
+    edit = pending_inputs.confirm_queued_edit("conv", queued, attempt_id="edit-1")
 
     assert edit == pending_inputs.QueueEdit(queued, [_text_block("first edited")])
     late_records = _queue_ops(("popAll", "first", "t1"), ("enqueue", "first edited", "t2"))
@@ -1907,38 +1940,61 @@ def test_confirmed_web_edit_applies_before_its_queue_records_arrive_and_only_onc
 
 def test_web_edit_is_refused_for_a_missing_or_attachment_message_and_cancellable() -> None:
     image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
-    with_image = pending_inputs.record("conv", [image, _text_block("describe")])
-    plain = pending_inputs.record("conv", [_text_block("plain")])
+    with_image = _record_received_queue_input("conv", [image, _text_block("describe")])
+    plain = _record_received_queue_input("conv", [_text_block("plain")])
 
-    assert pending_inputs.plan_queued_edit("conv", "pending_missing", "x", author=None) is None
-    assert pending_inputs.plan_queued_edit("conv", with_image, "x", author=None) is None
-    assert pending_inputs.plan_queued_edit("conv", plain, "plain edited", author=None) == "plain"
-    pending_inputs.cancel_queued_edit("conv", plain)
-    assert pending_inputs.confirm_queued_edit("conv", plain) is None
+    assert (
+        pending_inputs.plan_queued_edit(
+            "conv", "pending_missing", "x", author=None, attempt_id="edit-1"
+        )
+        is None
+    )
+    assert (
+        pending_inputs.plan_queued_edit("conv", with_image, "x", author=None, attempt_id="edit-1")
+        is None
+    )
+    assert (
+        pending_inputs.plan_queued_edit(
+            "conv", plain, "plain edited", author=None, attempt_id="edit-1"
+        )
+        == "plain"
+    )
+    pending_inputs.cancel_queued_edit("conv", plain, attempt_id="edit-1")
+    assert pending_inputs.confirm_queued_edit("conv", plain, attempt_id="edit-1") is None
 
 
 def test_web_edit_is_refused_for_someone_elses_message() -> None:
-    owners = pending_inputs.record("conv", [_text_block("first")], created_by="alice@example.com")
+    owners = _record_received_queue_input(
+        "conv", [_text_block("first")], created_by="alice@example.com"
+    )
 
     for editor in ("bob@example.com", None):
         with pytest.raises(pending_inputs.QueuedEditForbidden):
-            pending_inputs.plan_queued_edit("conv", owners, "first edited", author=editor)
+            pending_inputs.plan_queued_edit(
+                "conv", owners, "first edited", author=editor, attempt_id="edit-1"
+            )
 
     assert (
-        pending_inputs.plan_queued_edit("conv", owners, "first edited", author="alice@example.com")
+        pending_inputs.plan_queued_edit(
+            "conv", owners, "first edited", author="alice@example.com", attempt_id="edit-1"
+        )
         == "first"
     )
 
 
 def test_web_edit_is_refused_while_another_queued_message_has_the_same_text() -> None:
-    earlier = pending_inputs.record("conv", [_text_block("Then  summarize")])
-    later = pending_inputs.record("conv", [_text_block("Then summarize")])
+    earlier = _record_received_queue_input("conv", [_text_block("Then  summarize")])
+    later = _record_received_queue_input("conv", [_text_block("Then summarize")])
 
     with pytest.raises(pending_inputs.QueuedEditAmbiguous):
-        pending_inputs.plan_queued_edit("conv", later, "Then summarize the logs", author=None)
+        pending_inputs.plan_queued_edit(
+            "conv", later, "Then summarize the logs", author=None, attempt_id="edit-1"
+        )
     pending_inputs.resolve("conv", earlier)
 
     assert (
-        pending_inputs.plan_queued_edit("conv", later, "Then summarize the logs", author=None)
+        pending_inputs.plan_queued_edit(
+            "conv", later, "Then summarize the logs", author=None, attempt_id="edit-1"
+        )
         == "Then summarize"
     )

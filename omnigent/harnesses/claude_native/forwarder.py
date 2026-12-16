@@ -54,6 +54,7 @@ from omnigent.harnesses.claude_native.bridge import (
     encode_confirmed_claude_session,
     inject_interrupt,
     price_transcript_cost_ledger,
+    queued_edit_results,
     read_active_session_id,
     read_bridge_id,
     read_claude_context_state,
@@ -73,6 +74,7 @@ from omnigent.harnesses.claude_native.bridge import (
     transcript_has_recent_local_command,
     url_component,
     write_active_session_id,
+    write_queued_edit_result,
     write_resume_cost_baseline,
 )
 from omnigent.harnesses.claude_native.bridge import (
@@ -8244,6 +8246,17 @@ async def _forward_transcript_item_batch(
         dedupe=dedupe,
     ):
         return state
+    for attempt_id, edit_result in queued_edit_results(bridge_dir):
+        if await _post_external_queue_operations(
+            client,
+            session_id=session_id,
+            operations=(),
+            retry_tracker=retry_tracker,
+            retry_key=f"queue-edit:{attempt_id}",
+            dedupe=dedupe,
+            edit_result=edit_result,
+        ):
+            write_queued_edit_result(bridge_dir, attempt_id, None)
     items = result.items
     if not items:
         if result.line_cursor == state.line_cursor and result.byte_offset == (
@@ -9867,6 +9880,7 @@ async def _post_external_queue_operations(
     retry_tracker: _PostRetryTracker,
     retry_key: str,
     dedupe: _ForwardDedupeState,
+    edit_result: dict[str, object] | None = None,
 ) -> bool:
     """
     Report Claude's prompt-queue records so edited queued bubbles follow the pane.
@@ -9901,7 +9915,8 @@ async def _post_external_queue_operations(
                             "timestamp": operation.timestamp,
                         }
                         for operation in operations
-                    ]
+                    ],
+                    **({"edit_result": edit_result} if edit_result is not None else {}),
                 },
             },
         )

@@ -587,7 +587,7 @@ def _queued_texts(session_id: str) -> list[str]:
 
 
 @pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE])
-async def test_native_queue_operations_require_owner_authority(
+async def test_native_queue_operations_require_bound_runner(
     auth_client: httpx.AsyncClient, level: int
 ) -> None:
     agent = await create_test_agent(auth_client, name="native-queue", user=ALICE)
@@ -609,8 +609,8 @@ async def test_native_queue_operations_require_owner_authority(
     assert response.status_code == 403, response.text
     assert _queued_texts(session_id) == ["Then summarize"]
     response = await auth_client.post(path, json=event, headers={"X-Forwarded-Email": ALICE})
-    assert response.status_code == 202, response.text
-    assert _queued_texts(session_id) == ["Then summarize briefly"]
+    assert response.status_code == 403, response.text
+    assert _queued_texts(session_id) == ["Then summarize"]
 
 
 @pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["edit", "manage"])
@@ -630,14 +630,16 @@ async def test_only_the_sender_can_edit_a_queued_native_message(
     monkeypatch.setattr(
         "omnigent.server.routes.sessions._forward_session_change_to_runner", forward
     )
-    monkeypatch.setattr(
-        routes_events, "_native_pane_harness", lambda *_args, **_kw: "claude-native"
-    )
+
+    async def native_harness(*_args: object, **_kwargs: object) -> str:
+        return "claude-native"
+
+    monkeypatch.setattr(routes_events, "_native_pane_harness", native_harness)
     agent = await create_test_agent(auth_client, name="native-queue-edit", user=ALICE)
     session_id = agent["_session_id"]
     path = f"/v1/sessions/{session_id}/events"
     await _share_editor(auth_client, session_id, ALICE, BOB, level)
-    pending_id = pending_inputs.record(
+    pending_id = _record_received_queue_input(
         session_id, [{"type": "input_text", "text": "Then summarize"}], created_by=ALICE
     )
     event = {
@@ -653,3 +655,21 @@ async def test_only_the_sender_can_edit_a_queued_native_message(
     assert response.status_code == 202, response.text
     assert len(forwarded) == 1
     assert _queued_texts(session_id) == ["Then delete the logs"]
+
+
+def _record_received_queue_input(
+    conversation_id: str, content: list[dict], *, created_by: str | None = None
+) -> str:
+    pending_id = pending_inputs.record(
+        conversation_id, content, created_by=created_by, native_harness="claude-native"
+    )
+    assert pending_inputs.claim_runner_input(conversation_id, pending_id, "claim")
+    attempt = pending_inputs.delivery_attributes_for(conversation_id, pending_id)
+    pending_inputs.mark_lifecycle(
+        conversation_id,
+        pending_id=pending_id,
+        delivery_attempt_id=str(attempt["delivery_attempt_id"]),
+        stage="native_turn_completed",
+        input_received=True,
+    )
+    return pending_id

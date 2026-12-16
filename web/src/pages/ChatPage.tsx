@@ -5374,7 +5374,11 @@ function ComposerImpl(
   // User edits and quote changes leave recall mode.
   const recallingRef = useRef(false);
   // An edit put back after its request failed, retracted if Claude Code applies it anyway.
-  const restoredQueuedEditRef = useRef<{ pendingId: string; text: string } | null>(null);
+  const restoredQueuedEditRef = useRef<{
+    pendingId: string;
+    text: string;
+    uncertain: boolean;
+  } | null>(null);
   // Sessions whose runner predates queued edits, so Up browses history there.
   const queuedEditUnsupportedRef = useRef(new Set<string>());
   useEffect(() => {
@@ -5651,8 +5655,26 @@ function ComposerImpl(
     )
       return;
 
+    // A restored edit may have been consumed while its request was unanswered.
+    const restoredQueuedEdit = restoredQueuedEditRef.current;
+    if (
+      restoredQueuedEdit?.uncertain &&
+      (!isClaudeQueueEditText(trimmed) ||
+        !useChatStore
+          .getState()
+          .pendingUserMessages.some((message) =>
+            isPendingInput(message, restoredQueuedEdit.pendingId),
+          ))
+    ) {
+      setCommandError(
+        "This edit may already have been applied. Check the conversation before sending it again.",
+      );
+      return;
+    }
     // Commands run as usual, and text for a message Claude has taken sends anew.
-    const editingQueuedId = editingQueuedIdRef.current;
+    const editingQueuedId = restoredQueuedEdit?.uncertain
+      ? restoredQueuedEdit.pendingId
+      : editingQueuedIdRef.current;
     editingQueuedIdRef.current = null;
     restoredQueuedEditRef.current = null;
     const queuedEditId =
@@ -5690,12 +5712,20 @@ function ComposerImpl(
           !tailTextareaRef.current?.value &&
           !queuedEditHasContextRef.current;
         const unsupported = refusal && error.code === "runner_capability_mismatch";
+        const uncertain =
+          (restoredQueuedEdit?.pendingId === queuedEditId && restoredQueuedEdit.uncertain) ||
+          !refusal ||
+          (error.status >= 500 && !unsupported);
         if (unsupported && editedIn) queuedEditUnsupportedRef.current.add(editedIn);
         const reason = refusal ? error.message : "Couldn't edit the queued message.";
         toast.error(restored ? `${reason} Your edit is back in the composer.` : reason);
         if (!restored) return;
         replaceText(edited);
-        restoredQueuedEditRef.current = { pendingId: queuedEditId, text: edited };
+        restoredQueuedEditRef.current = {
+          pendingId: queuedEditId,
+          text: edited,
+          uncertain,
+        };
         // Enter retries the edit only after a failure that may pass.
         if (!refusal || (error.status >= 500 && !unsupported)) {
           editingQueuedIdRef.current = queuedEditId;
@@ -6238,7 +6268,10 @@ function ComposerImpl(
     if (voiceTakeRef.current && !writingDictationRef.current) voiceTakeRef.current.clean = false;
     if (replyDocument !== null) setReplyDocument(input.value);
     else editText(id, input.value);
-    if (!input.value) editingQueuedIdRef.current = null;
+    if (!input.value) {
+      editingQueuedIdRef.current = null;
+      restoredQueuedEditRef.current = null;
+    }
     dirtyRef.current = true;
     if (commandError !== null) setCommandError(null);
     if (attachmentError !== null) clearError();

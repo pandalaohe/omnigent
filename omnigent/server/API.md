@@ -1022,9 +1022,11 @@ documented in [codex-API.md](codex-API.md).
 When `/v1/info` advertises `queued_message_edit`, the sender can edit an
 accepted, unconsumed Claude Code follow-up through this endpoint. Supply
 `data.pending_id` and plain-text `data.content`. The runner can report
-`claude_native_queued_message_edit_incomplete` (HTTP 503) if any popped messages
-could not be put back. A matching `session.input.edited` still confirms the
-intended replacement.
+`claude_native_queued_message_edit_incomplete` (HTTP 503) when it cannot
+verify or restore the full queue. A matching `session.input.edited` still
+confirms the intended replacement. Known missing inputs and inputs whose
+requeue could not be confirmed get separate per-message delivery records.
+Only the session's bound runner can post `external_queue_operations`.
 
 ```
 POST /v1/sessions/{session_id}/events

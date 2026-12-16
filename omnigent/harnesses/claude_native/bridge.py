@@ -592,7 +592,6 @@ _SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
 _PASTE_COMMIT_TIMEOUT_S = 5.0
 # How long Up gets to log its ``popAll`` records, then to finish the batch.
 _QUEUE_POP_TIMEOUT_S = 3.0
-_QUEUE_POP_SETTLE_S = 0.3
 # How long popped prompts wait out a question or an uncleared draft before an
 # edit gives up queueing them again; never past the caller's deadline.
 _QUEUE_RESUBMIT_HOLD_S = 8.0
@@ -1037,13 +1036,46 @@ class ClaudeQueuedEditIncomplete(RuntimeError):
     """
     An edit emptied Claude Code's prompt queue but could not queue every prompt again.
 
-    :param message: Human-readable failure naming the prompts to resend.
-    :param unsent: The prompts left out of the queue, in queue order.
+    :param message: Human-readable failure without prompt text.
+    :param unsent: Prompts that were definitely never submitted again.
+    :param uncertain: The single prompt whose new delivery could not be confirmed.
+    :param confirmed_edit: True once the target prompt itself was verified.
     """
 
-    def __init__(self, message: str, *, unsent: list[str]) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        unsent: list[str],
+        uncertain: str | None = None,
+        confirmed_edit: bool = False,
+    ) -> None:
         super().__init__(message)
         self.unsent = unsent
+        self.uncertain = uncertain
+        self.confirmed_edit = confirmed_edit
+
+
+def queued_edit_results(bridge_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    results = _read_json_file(bridge_dir / _STATE_FILE).get("queued_edit_results")
+    if not isinstance(results, dict):
+        return []
+    return [(key, value) for key, value in results.items() if isinstance(value, dict)]
+
+
+def write_queued_edit_result(
+    bridge_dir: Path, attempt_id: str, result: dict[str, Any] | None
+) -> None:
+    """Retain a partial outcome until the bound forwarder acknowledges it."""
+    with _bridge_metadata_write_lock(bridge_dir):
+        state = _read_json_file(bridge_dir / _STATE_FILE)
+        results = dict(queued_edit_results(bridge_dir))
+        if result is None:
+            results.pop(attempt_id, None)
+        else:
+            results[attempt_id] = result
+        state["queued_edit_results"] = results
+        _write_json_file(bridge_dir / _STATE_FILE, state)
 
 
 @contextlib.contextmanager
@@ -6043,6 +6075,7 @@ class _MessagePane:
     message_text: str | None = None
     transcript_boundary: SubmitBoundary | None = None
     hook_boundary: SubmitBoundary | None = None
+    queue_attempt_id: str | None = None
 
     def check_owner(self) -> None:
         current = read_claude_session_id(self.bridge_dir)
@@ -6370,7 +6403,79 @@ def _record_accepted_input(bridge_dir: Path, check_owner: Callable[[], None]) ->
         check_owner()
         state = _read_json_file(bridge_dir / _STATE_FILE)
         state["accepted_input_tmux"] = _tmux_input_identity(bridge_dir)
+        owner = _MESSAGE_PANE.get()
+        if owner is not None and owner.wrote_paste and owner.transcript_boundary is not None:
+            from omnigent.native.input_diagnostics import current_input_attributes
+
+            boundary = owner.transcript_boundary
+            attempt_id = owner.queue_attempt_id or current_input_attributes().get(
+                "delivery_attempt_id"
+            )
+            if isinstance(attempt_id, str) and boundary.file_id is not None:
+                receipts = state.get("queued_input_boundaries")
+                if not isinstance(receipts, dict):
+                    receipts = {}
+                receipts.pop(attempt_id, None)
+                receipts[attempt_id] = {
+                    "native_session_id": boundary.native_session_id,
+                    "byte_offset": boundary.byte_offset,
+                    "prefix_sha256": boundary.prefix_sha256,
+                    "dev": boundary.file_id[0],
+                    "ino": boundary.file_id[1],
+                }
+                state["queued_input_boundaries"] = dict(list(receipts.items())[-256:])
         _write_json_file(bridge_dir / _STATE_FILE, state)
+
+
+def _queue_input_still_owned(
+    receipt: object, owner: _MessagePane, transcript: Path, text: str, *, before: int | None = None
+) -> bool:
+    """Verify that the original enqueue still accounts for this native prompt."""
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("native_session_id") != owner.native_session_id
+    ):
+        return False
+    if owner.native_session_id is None:
+        return False
+    offset = receipt.get("byte_offset")
+    prefix = receipt.get("prefix_sha256")
+    dev, ino = receipt.get("dev"), receipt.get("ino")
+    if not isinstance(offset, int) or not isinstance(prefix, str):
+        return False
+    if not isinstance(dev, int) or not isinstance(ino, int):
+        return False
+    boundary = SubmitBoundary(transcript, owner.native_session_id, offset, prefix, (dev, ino))
+    expected = " ".join(text.split())
+    enqueued = False
+    for entry in read_fresh_submit_records(boundary, end_offset=before):
+        if entry.get("sessionId") != owner.native_session_id or entry.get("isSidechain"):
+            continue
+        if entry.get("type") == "queue-operation":
+            content = entry.get("content")
+            operation = entry.get("operation")
+            if not isinstance(content, str):
+                if enqueued and operation in {"dequeue", "remove", "popAll", "popOne"}:
+                    return False
+                continue
+            if " ".join(_unwrap_pasted_content_markers(content).split()) != expected:
+                continue
+            if enqueued or operation != "enqueue":
+                return False
+            enqueued = True
+        elif enqueued and entry.get("type") == "user" and not entry.get("isMeta"):
+            message = entry.get("message")
+            if isinstance(message, dict):
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        block["text"]
+                        for block in content
+                        if isinstance(block, dict) and isinstance(block.get("text"), str)
+                    )
+                if isinstance(content, str) and " ".join(content.split()) == expected:
+                    return False
+    return enqueued
 
 
 def _claim_message_delivery() -> None:
@@ -6420,7 +6525,12 @@ def _check_message_readiness_budget() -> None:
 
 @_serialize_bridge_injection
 def edit_queued_user_message(
-    bridge_dir: Path, *, original: str, replacement: str, deadline: float | None = None
+    bridge_dir: Path,
+    *,
+    original: str,
+    replacement: str,
+    deadline: float | None = None,
+    recoverable: Mapping[str, str] | None = None,
 ) -> None:
     """
     Replace a prompt waiting in Claude Code's queue with edited text.
@@ -6437,11 +6547,12 @@ def edit_queued_user_message(
     :param bridge_dir: Bridge directory path.
     :param original: The queued text to replace, e.g. ``"Then summarize"``.
     :param replacement: The edited text, e.g. ``"Then summarize the logs"``.
+    :param recoverable: The queued prompts that Chat can recover by identity if submission fails.
     :param deadline: ``time.monotonic()`` value by which the caller needs the
         outcome, e.g. the runner's control deadline; ``None`` for no limit.
     :raises ClaudeInjectionCancelled: If less than
         :data:`_QUEUED_EDIT_MIN_BUDGET_S` was left before Up; the queue is
-        untouched, but a terminal draft may already have been cleared.
+        untouched.
     :raises ClaudeQueuedMessageMissing: If no queued prompt matches
         ``original``; any prompts Up popped were submitted again unchanged.
     :raises ClaudeQueuedMessageAmbiguous: If several queued prompts match
@@ -6455,6 +6566,8 @@ def edit_queued_user_message(
     :raises RuntimeError: If the pane is not ready or a ``tmux`` invocation
         fails before Up.
     """
+    from omnigent.runtime.pending_inputs import queue_prompt_fingerprint
+
     info = _wait_for_tmux_info(bridge_dir, timeout_s=_TMUX_READY_TIMEOUT_S)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
@@ -6467,20 +6580,46 @@ def edit_queued_user_message(
             "Answer the pending Claude question or permission request before editing a message.",
             nothing_typed=True,
         )
-    surface = _restore_occupied_input(socket_path, tmux_target, bridge_dir=bridge_dir)
-    if surface is not None and surface != _OVERLAY_SURFACE:
-        raise ClaudeInputBoxOccupied(
-            f"Claude Code's input box is occupied by {surface}, so the message was not "
-            "edited. Open the terminal, dismiss it, then edit the message again.",
-            surface=surface,
-        )
     _wait_for_claude_prompt_ready(
         socket_path, tmux_target, timeout_s=_TMUX_READY_TIMEOUT_S, bridge_dir=bridge_dir
     )
     _check_queued_edit_budget(deadline)
-    # Up pops the queue only from an empty composer. Claude may drop its "Press up to
-    # edit queued messages" placeholder once cleared, so only the popAll records tell.
-    _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+    pane = _capture_pane(socket_path, tmux_target)
+    box = _composer_box(pane)
+    queue_hint = (
+        box is not None
+        and _composer_reads_clear(box)
+        and box.rows[0].strip() == f"{_CLAUDE_PROMPT_GLYPH} {_QUEUED_MESSAGE_HINT}"
+    )
+    if not queue_hint and not _chat_composer_empty(pane):
+        raise ClaudeInputBoxOccupied(
+            "Claude Code's input box holds a draft or another control. "
+            "Finish in the terminal before editing this message.",
+            surface="the terminal input box",
+        )
+    if not queue_hint:
+        raise ClaudeQueuedMessageMissing("Claude Code has no queued message to edit.")
+    owner = _MessagePane(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        read_active_session_id(bridge_dir),
+        read_claude_session_id(bridge_dir),
+    )
+    receipts: dict[str, object] = {}
+    if recoverable is not None:
+        state = _read_json_file(bridge_dir / _STATE_FILE)
+        boundaries = state.get("queued_input_boundaries")
+        if isinstance(boundaries, dict):
+            receipts = boundaries
+        attempt_id = recoverable.get(queue_prompt_fingerprint(original))
+        if attempt_id is None or not _queue_input_still_owned(
+            receipts.get(attempt_id), owner, transcript, original
+        ):
+            raise ClaudeInputBoxOccupied(
+                "Couldn't verify the original prompt in Claude's queue. Check the terminal.",
+                surface="an unverified Claude queue",
+            )
     try:
         offset = transcript.stat().st_size
     except OSError as exc:
@@ -6491,49 +6630,74 @@ def edit_queued_user_message(
             "Answer the pending Claude question or permission request before editing a message.",
             nothing_typed=True,
         )
+    owner.check_owner()
+    # The transcript can still advance while Claude handles Up. Re-check
+    # provenance against the complete records just before this pop.
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Up")
     cancel_token = _INJECTION_CANCEL_EVENT.set(None)
     try:
-        popped = _popped_queue_prompts(transcript, offset)
+        popped, first_pop_offset = _popped_queue_prompts(transcript, offset, owner=owner)
         if not popped:
-            # With nothing queued, Up recalled a history prompt into the composer instead.
-            clear_failure: RuntimeError | None = None
-            try:
-                _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-            except RuntimeError as exc:
-                clear_failure = exc
-            # Pop records written late mean the composer held queued prompts.
-            popped = _popped_queue_prompts(transcript, offset)
-            if not popped and clear_failure is not None:
-                # A delayed pop is still possible. The injection wrapper retries
-                # ClaudeComposerNotCleared for ordinary sends, but a second Up
-                # here could remove prompts the user just queued.
-                raise RuntimeError(
-                    "Claude Code could not verify its queue after Up. "
-                    "Check the terminal before retrying."
-                ) from clear_failure
-            if not popped:
-                raise ClaudeQueuedMessageMissing("Claude Code has no queued message to edit.")
+            _set_protected_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                protect=True,
+                unrecognized=True,
+                check_owner=owner.check_owner,
+            )
+            raise ClaudeQueuedEditIncomplete(
+                "Claude Code could not verify the full draft after Up. Check the terminal.",
+                unsent=[],
+            )
+        queue_attempt_ids: list[str | None] = [None] * len(popped)
+        if recoverable is not None:
+            fingerprints = [queue_prompt_fingerprint(text) for text in popped]
+            queue_attempt_ids = [recoverable.get(key) for key in fingerprints]
+            if len(fingerprints) != len(set(fingerprints)) or not all(
+                attempt_id is not None
+                and _queue_input_still_owned(
+                    receipts.get(attempt_id), owner, transcript, text, before=first_pop_offset
+                )
+                for attempt_id, text in zip(queue_attempt_ids, popped, strict=True)
+            ):
+                _set_protected_draft(
+                    bridge_dir,
+                    socket_path,
+                    tmux_target,
+                    protect=True,
+                    unrecognized=True,
+                    check_owner=owner.check_owner,
+                )
+                raise ClaudeQueuedEditIncomplete(
+                    "Some prompts can only be recovered in the terminal. "
+                    "Claude's full draft is still there.",
+                    unsent=[],
+                )
         target = " ".join(original.split())
         matches = [index for index, text in enumerate(popped) if " ".join(text.split()) == target]
+        if len(matches) == 1 and any(
+            index != matches[0] and " ".join(text.split()) == " ".join(replacement.split())
+            for index, text in enumerate(popped)
+        ):
+            matches = [*matches, -1]
+        originals = list(popped)
         if len(matches) == 1:
             popped[matches[0]] = replacement
         hold_until = time.monotonic() + _QUEUE_RESUBMIT_HOLD_S
         if deadline is not None:
             hold_until = min(hold_until, deadline)
-        unsent = _resubmit_popped_prompts(
-            bridge_dir, socket_path, tmux_target, popped, hold_until=hold_until
+        completed, uncertain = _resubmit_popped_prompts(
+            owner, popped, queue_attempt_ids, hold_until=hold_until
         )
     finally:
         _INJECTION_CANCEL_EVENT.reset(cancel_token)
-    if unsent:
-        from textwrap import shorten
-
-        previews = "; ".join(f'"{shorten(text, width=60, placeholder="…")}"' for text in unsent)
+    if completed < len(popped):
         raise ClaudeQueuedEditIncomplete(
-            f"Claude Code could not queue {len(unsent)} message(s) again: {previews}. "
-            "Resend them.",
-            unsent=unsent,
+            "Claude Code could not restore the full queue. Check which messages arrived.",
+            unsent=originals[completed + int(uncertain) :],
+            uncertain=originals[completed] if uncertain else None,
+            confirmed_edit=len(matches) == 1 and matches[0] < completed,
         )
     if not matches:
         raise ClaudeQueuedMessageMissing("The message is no longer queued in Claude Code.")
@@ -6559,13 +6723,12 @@ def _check_queued_edit_budget(deadline: float | None) -> None:
 
 
 def _resubmit_popped_prompts(
-    bridge_dir: Path,
-    socket_path: str,
-    tmux_target: str,
+    pane: _MessagePane,
     prompts: list[str],
+    queue_attempt_ids: list[str | None],
     *,
     hold_until: float,
-) -> list[str]:
+) -> tuple[int, bool]:
     """
     Queue the prompts Up moved into the composer again, in order.
 
@@ -6573,26 +6736,40 @@ def _resubmit_popped_prompts(
     are retried until *hold_until*; any other failure stops. An uncleared
     draft also gives a short pane room for the rest of the resubmission.
 
-    :param bridge_dir: Bridge directory path.
-    :param socket_path: Absolute path to the tmux socket.
-    :param tmux_target: tmux pane target string, e.g. ``"main"``.
+    :param pane: The pane whose queue was moved into its composer.
     :param prompts: The prompts to submit, e.g. ``["First", "Then summarize the logs"]``.
     :param hold_until: ``time.monotonic()`` value after which a delayed prompt
         is reported unsent.
-    :returns: The prompts that were not queued again, in order; empty on success.
+    :returns: The verified prefix length and whether the next submit was ambiguous.
     """
     with contextlib.ExitStack() as resize:
         resize_tried = False
         for index, text in enumerate(prompts):
             while True:
+                owner = _MessagePane(
+                    pane.bridge_dir,
+                    pane.socket_path,
+                    pane.tmux_target,
+                    pane.active_session_id,
+                    pane.native_session_id,
+                    queue_attempt_id=queue_attempt_ids[index],
+                )
                 try:
-                    _paste_and_submit(
-                        bridge_dir,
-                        socket_path,
-                        tmux_target,
-                        text=_escape_unsupported_slash_command(text),
-                        needle=_submit_needle(text),
-                    )
+                    owner.check_owner()
+                    token = _MESSAGE_PANE.set(owner)
+                    budget_token = _message_readiness_deadline.set(hold_until)
+                    try:
+                        _paste_and_submit(
+                            pane.bridge_dir,
+                            pane.socket_path,
+                            pane.tmux_target,
+                            text=_escape_unsupported_slash_command(text),
+                            needle=_submit_needle(text),
+                            require_native_receipt=True,
+                        )
+                    finally:
+                        _message_readiness_deadline.reset(budget_token)
+                        _MESSAGE_PANE.reset(token)
                     break
                 except (ClaudeUserPromptPending, ClaudeComposerNotCleared) as exc:
                     held = not isinstance(exc, ClaudeUserPromptPending) or exc.nothing_typed
@@ -6600,29 +6777,32 @@ def _resubmit_popped_prompts(
                         _logger.warning(
                             "claude-native: could not requeue a popped prompt: %s", exc
                         )
-                        return prompts[index:]
+                        return index, not held
                     if isinstance(exc, ClaudeComposerNotCleared) and not resize_tried:
                         resize_tried = True
                         with contextlib.suppress(RuntimeError, OSError):
-                            resize.enter_context(_usable_composer_height(socket_path, tmux_target))
+                            resize.enter_context(
+                                _usable_composer_height(pane.socket_path, pane.tmux_target)
+                            )
                     time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
                 except (RuntimeError, OSError) as exc:
                     _logger.warning("claude-native: could not requeue a popped prompt: %s", exc)
-                    return prompts[index:]
-    return []
+                    return index, owner.wrote_paste
+    return len(prompts), False
 
 
-def _popped_queue_prompts(transcript: Path, byte_offset: int) -> list[str]:
+def _popped_queue_prompts(
+    transcript: Path, byte_offset: int, *, owner: _MessagePane
+) -> tuple[list[str], int]:
     """
     Wait for the prompts one Up press moved out of Claude Code's queue.
 
     :param transcript: Claude transcript path.
     :param byte_offset: Transcript size before Up was pressed.
-    :returns: The popped prompt texts in queue order; empty when none appear.
+    :param owner: The pane whose composer must match the complete popped batch.
+    :returns: The proven batch in queue order, or an empty list without that proof.
     """
     deadline = time.monotonic() + _QUEUE_POP_TIMEOUT_S
-    settle_until: float | None = None
-    popped: list[str] = []
     while True:
         records = _read_complete_jsonl_records(transcript, byte_offset=byte_offset, start_line=0)
         operations = []
@@ -6635,16 +6815,15 @@ def _popped_queue_prompts(transcript: Path, byte_offset: int) -> list[str]:
                 _queue_operation_from_transcript_entry(entry) if isinstance(entry, dict) else None
             )
             if operation is not None and operation.operation in {"popAll", "popOne"}:
-                operations.append(operation)
-        if len(operations) > len(popped):
-            # Claude writes one pop record per prompt, so wait for a quiet window after the last.
-            popped = [operation.content for operation in operations]
-            settle_until = time.monotonic() + _QUEUE_POP_SETTLE_S
-        now = time.monotonic()
-        if (settle_until is not None and now >= settle_until) or (
-            settle_until is None and now >= deadline
+                operations.append((record.byte_offset, operation))
+        owner.check_owner()
+        popped = [operation.content for _, operation in operations]
+        if popped and _full_draft_visible(
+            _capture_pane(owner.socket_path, owner.tmux_target), "\n".join(popped)
         ):
-            return popped
+            return popped, operations[0][0]
+        if time.monotonic() >= deadline:
+            return [], byte_offset
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
 
 
@@ -6655,6 +6834,7 @@ def _paste_and_submit(
     *,
     text: str,
     needle: str,
+    require_native_receipt: bool = False,
 ) -> None:
     r"""
     Deliver *text* into Claude's input box as one paste plus a verified Enter.
@@ -6858,7 +7038,7 @@ def _paste_and_submit(
         )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
-    if not draft_seen:
+    if not draft_seen and not require_native_receipt:
         delivery_diagnostics.record_details(verification="unverified")
         # The draft was never observed, so its absence proves nothing —
         # verification would trivially "pass". Submit blind as before.
@@ -6881,8 +7061,9 @@ def _paste_and_submit(
             wait_for_startup=startup_submit,
             submit_boundary=owner.transcript_boundary if owner is not None else None,
             submitted_text=text,
-            retry_enter=not clipped_draft,
+            retry_enter=draft_seen and not clipped_draft,
             require_evidence=True,
+            require_native_receipt=require_native_receipt,
             check_owner=owns_paste,
             read_receipt=read_receipt,
         )
@@ -7202,6 +7383,7 @@ def _verify_submit_accepted(
     before_retry: Callable[[], None] | None = None,
     retry_enter: bool = True,
     require_evidence: bool = False,
+    require_native_receipt: bool = False,
     check_owner: Callable[[], bool] | None = None,
     read_receipt: Callable[[], bool | None] | None = None,
 ) -> bool:
@@ -7235,6 +7417,7 @@ def _verify_submit_accepted(
         nothing: acceptance then needs a mounted composer, a dialog of the started
         turn or a fresh native record of *submitted_text*.
     :param check_owner: Recheck that the message still belongs to the observed pane.
+    :param require_native_receipt: Require a fresh match from the pane's transcript or hook.
     :param read_receipt: Read fresh native evidence from the original paste boundary.
     :returns: ``True`` when delivery is confirmed. With *require_evidence*,
         ``False`` means the complete draft remains visible after the verify window.
@@ -7299,7 +7482,8 @@ def _verify_submit_accepted(
             )
         receipt = read_receipt is not None and read_receipt() is True
         if receipt or (
-            not draft_present
+            not require_native_receipt
+            and not draft_present
             and (_submit_left_composer(pane) if require_evidence else bool(pane.strip()))
         ):
             delivery_diagnostics.record_verification(
