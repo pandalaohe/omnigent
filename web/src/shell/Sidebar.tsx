@@ -412,8 +412,9 @@ import {
   type SidebarShowField,
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
-import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
-import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
+import { interfaceText } from "@/lib/interfaceText";
+import { extensionNavItems } from "@/extensions/ExtensionPrimaryNavigation";
+import { PrimaryNavMenu } from "@/shell/PrimaryNavMenu";
 import { useSystemStatusSummary, type SystemStatusLevel } from "@/hooks/useSystemStatus";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -822,7 +823,7 @@ function useActiveNavItem(): {
   isUsageBoardPage: boolean;
   isTaskBoardPage: boolean;
   isSystemStatusPage: boolean;
-  activeExtensionPageId: string | null;
+  extensionItems: ReturnType<typeof extensionNavItems>;
   newSessionProjectName: string | null;
   projectHomeName: string | null;
 } {
@@ -876,7 +877,7 @@ function useActiveNavItem(): {
     isUsageBoardPage,
     isTaskBoardPage,
     isSystemStatusPage,
-    activeExtensionPageId,
+    extensionItems: extensionNavItems(extensions, activeExtensionPageId),
     newSessionProjectName,
     projectHomeName,
   };
@@ -897,49 +898,31 @@ const SYSTEM_STATUS_DOT_CLASS: Record<Exclude<SystemStatusLevel, "ok">, string> 
  * `system_status_changed` nudge or a socket reconnect), so the sidebar adds
  * no resident poll of its own.
  */
-function SystemStatusPrimaryNavLink({
-  active,
-  onClick,
-}: {
-  active: boolean;
-  onClick: (event: MouseEvent<HTMLAnchorElement>) => void;
-}) {
+function SystemStatusIndicator({ active }: { active: boolean }) {
   const { data } = useSystemStatusSummary();
   const level = data?.level ?? "ok";
   const count = data?.findings?.length ?? 0;
+  if (level === "ok") return null;
   return (
-    <PrimaryNavLink
-      to="/system"
-      label="System status"
-      icon={ActivityIcon}
-      active={active}
-      onClick={onClick}
-      componentId="sidebar.system_status"
-      testId="system-status-nav"
-      trailing={
-        level === "ok" ? undefined : (
-          <span className="ml-auto flex items-center gap-1.5">
-            <span
-              data-testid="system-status-dot"
-              role="img"
-              aria-label={`System status: ${level}`}
-              className={cn("size-2 shrink-0 rounded-full", SYSTEM_STATUS_DOT_CLASS[level])}
-            />
-            {count > 0 && (
-              <span
-                data-testid="system-status-count"
-                className={cn(
-                  "text-10 font-medium tabular-nums",
-                  active ? "text-[var(--sidebar-active-foreground)]" : "text-muted-foreground",
-                )}
-              >
-                {count}
-              </span>
-            )}
-          </span>
-        )
-      }
-    />
+    <span className="ml-auto flex items-center gap-1.5">
+      <span
+        data-testid="system-status-dot"
+        role="img"
+        aria-label={`System status: ${level}`}
+        className={cn("size-2 shrink-0 rounded-full", SYSTEM_STATUS_DOT_CLASS[level])}
+      />
+      {count > 0 && (
+        <span
+          data-testid="system-status-count"
+          className={cn(
+            "text-10 font-medium tabular-nums",
+            active ? "text-[var(--sidebar-active-foreground)]" : "text-muted-foreground",
+          )}
+        >
+          {count}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -1408,7 +1391,7 @@ function SidebarImpl({
     isUsageBoardPage,
     isTaskBoardPage,
     isSystemStatusPage,
-    activeExtensionPageId,
+    extensionItems,
     newSessionProjectName,
     projectHomeName,
   } = useActiveNavItem();
@@ -1963,140 +1946,94 @@ function SidebarImpl({
               />
             </div>
 
-            <div
-              className={cn(
-                "flex flex-col gap-px px-2 pt-2 pb-0 max-md:pt-0",
-                SIDEBAR_ROW_MOBILE_INSET,
-              )}
-              data-testid="sidebar-primary-nav"
-            >
-              {/* "New session" routes to the home composer ("/"), which now owns
-            session creation end-to-end (host/workspace/worktree chips +
-            send). Rendered as a Link so cmd/middle-click opens it in a new
-            tab; onNavClick still closes the sidebar on a plain mobile tap. */}
-              <Button
-                asChild
-                className={cn(
-                  // px-2 + gap-2 puts the icon on the sidebar's left (red) column
-                  // and the label on the label (blue) column — matching section
-                  // headers and project folders. border-0 drops the Button base's
-                  // transparent 1px border so the icon lands exactly on that
-                  // column, flush with the Inbox row and folder rows.
-                  SIDEBAR_ROW,
-                  "group/new-session w-full justify-start border-0 font-normal mobile-touch-target",
-                  SIDEBAR_HOVER_HIGHLIGHT,
-                  isNewChatPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                )}
-                variant="ghost"
-                data-testid="new-chat-button"
-              >
-                {/* New session always creates a session the viewer owns, which
+            <PrimaryNavMenu
+              key={mobileLayout ? "mobile" : "desktop"}
+              mobile={mobileLayout}
+              onNavigate={onNavClick}
+              items={[
+                {
+                  componentId: "sidebar.new_chat",
+                  label: interfaceText("primaryMenuNew"),
+                  active: isNewChatPage,
+                  icon: MessageCirclePlusIcon,
+                  content: (
+                    <Button
+                      asChild
+                      className={cn(
+                        // px-2 + gap-2 puts the icon on the sidebar's left (red) column
+                        // and the label on the label (blue) column — matching section
+                        // headers and project folders. border-0 drops the Button base's
+                        // transparent 1px border so the icon lands exactly on that
+                        // column, flush with the Inbox row and folder rows.
+                        SIDEBAR_ROW,
+                        "group/new-session w-full justify-start border-0 font-normal mobile-touch-target",
+                        SIDEBAR_HOVER_HIGHLIGHT,
+                        isNewChatPage && SIDEBAR_ACTIVE_HIGHLIGHT,
+                      )}
+                      variant="ghost"
+                      data-testid="new-chat-button"
+                    >
+                      {/* New session always creates a session the viewer owns, which
               lands under "My sessions" — so snap the tab back there on click
               (the button stays visible on both tabs). */}
-                <Link
-                  to={newSessionTargetRoute}
-                  componentId="sidebar.new_chat"
-                  aria-label={`New session in ${newSessionTargetLabel(newSessionTarget)}`}
-                  aria-keyshortcuts={newSessionShortcut.aria}
-                  onClick={(e) => {
-                    switchTab("mine");
-                    onNavClick(e);
-                  }}
-                >
-                  <MessageCirclePlusIcon
-                    className={cn(
-                      "ui-icon",
-                      isNewChatPage
-                        ? "text-[var(--sidebar-active-foreground)]"
-                        : "text-muted-foreground",
-                    )}
-                  />
-                  <span className="min-w-0 flex-1 truncate">New session</span>
-                  <span
-                    data-testid="new-session-target-label"
-                    className="ml-auto max-w-28 truncate text-sm text-muted-foreground transition-opacity group-focus-visible/new-session:opacity-0 [@media((hover:hover)_and_(pointer:fine))]:group-hover/new-session:opacity-0"
-                  >
-                    {newSessionTargetLabel(newSessionTarget)}
-                  </span>
-                  <NewSessionShortcutHint />
-                </Link>
-              </Button>
-              {/* Keep Scheduled in the primary nav group with the same row treatment as New session. */}
-              {automationsEnabled && (
-                <Button
-                  asChild
-                  className={cn(
-                    // Same shared nav-row construct as "New session" / "Inbox" so
-                    // the active-pill, hover, insets, icon column, and text weight
-                    // all match post-refactor.
-                    SIDEBAR_ROW,
-                    "w-full justify-start border-0 font-normal mobile-touch-target",
-                    SIDEBAR_HOVER_HIGHLIGHT,
-                    isTasksPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                  )}
-                  variant="ghost"
-                  data-testid="scheduled-tasks-nav"
-                >
-                  <Link to="/tasks" onClick={onNavClick} componentId="sidebar.tasks">
-                    <ClockIcon
-                      className={cn(
-                        "ui-icon",
-                        isTasksPage
-                          ? "text-[var(--sidebar-active-foreground)]"
-                          : "text-muted-foreground",
-                      )}
-                    />
-                    Automations
-                  </Link>
-                </Button>
-              )}
-              {workflowsPageEnabled && (
-                <Button
-                  asChild
-                  className={cn(
-                    SIDEBAR_ROW,
-                    "w-full justify-start border-0 font-normal mobile-touch-target",
-                    SIDEBAR_HOVER_HIGHLIGHT,
-                    isWorkflowsPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                  )}
-                  variant="ghost"
-                  data-testid="workflows-nav"
-                >
-                  <Link to="/workflows" onClick={onNavClick} componentId="sidebar.workflows">
-                    <WorkflowIcon
-                      className={cn(
-                        "ui-icon",
-                        isWorkflowsPage
-                          ? "text-[var(--sidebar-active-foreground)]"
-                          : "text-muted-foreground",
-                      )}
-                    />
-                    Workflows
-                  </Link>
-                </Button>
-              )}
-              <Button
-                asChild
-                variant="ghost"
-                className={cn(
-                  SIDEBAR_ROW,
-                  "w-full justify-start border-0 font-normal mobile-touch-target",
-                  SIDEBAR_HOVER_HIGHLIGHT,
-                  isInboxPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                )}
-                data-testid="inbox-button"
-              >
-                <Link to="/inbox" onClick={onNavClick} componentId="sidebar.inbox">
-                  <InboxIcon
-                    className={cn(
-                      "ui-icon",
-                      isInboxPage
-                        ? "text-[var(--sidebar-active-foreground)]"
-                        : "text-muted-foreground",
-                    )}
-                  />
-                  Inbox
-                  {(inboxCount > 0 || inboxCountIncomplete) && (
+                      <Link
+                        to={newSessionTargetRoute}
+                        componentId="sidebar.new_chat"
+                        aria-label={interfaceText("primaryMenuNewTarget", {
+                          target: newSessionTargetLabel(newSessionTarget),
+                        })}
+                        aria-keyshortcuts={newSessionShortcut.aria}
+                        onClick={(e) => {
+                          switchTab("mine");
+                          onNavClick(e);
+                        }}
+                      >
+                        <MessageCirclePlusIcon
+                          className={cn(
+                            "ui-icon",
+                            isNewChatPage
+                              ? "text-[var(--sidebar-active-foreground)]"
+                              : "text-muted-foreground",
+                          )}
+                        />
+                        <span className="min-w-0 flex-1 truncate">
+                          {interfaceText("primaryMenuNew")}
+                        </span>
+                        <span
+                          data-testid="new-session-target-label"
+                          className="ml-auto max-w-28 truncate text-sm text-muted-foreground transition-opacity group-focus-visible/new-session:opacity-0 [@media((hover:hover)_and_(pointer:fine))]:group-hover/new-session:opacity-0"
+                        >
+                          {newSessionTargetLabel(newSessionTarget)}
+                        </span>
+                        <NewSessionShortcutHint />
+                      </Link>
+                    </Button>
+                  ),
+                },
+                automationsEnabled && {
+                  componentId: "sidebar.tasks",
+                  testId: "scheduled-tasks-nav",
+                  to: "/tasks",
+                  label: interfaceText("primaryMenuTasks"),
+                  icon: ClockIcon,
+                  active: isTasksPage,
+                },
+                workflowsPageEnabled && {
+                  componentId: "sidebar.workflows",
+                  testId: "workflows-nav",
+                  to: "/workflows",
+                  label: interfaceText("primaryMenuWorkflows"),
+                  icon: WorkflowIcon,
+                  active: isWorkflowsPage,
+                },
+                {
+                  componentId: "sidebar.inbox",
+                  testId: "inbox-button",
+                  to: "/inbox",
+                  label: interfaceText("primaryMenuInbox"),
+                  icon: InboxIcon,
+                  active: isInboxPage,
+                  trailing: (inboxCount > 0 || inboxCountIncomplete) && (
                     <span
                       title={
                         inboxCountIncomplete ? "Open Inbox to check older automations." : undefined
@@ -2116,100 +2053,64 @@ function SidebarImpl({
                       {inboxCount > 0 ? inboxCount : ""}
                       {inboxCountIncomplete || inboxCountCapped ? "+" : ""}
                     </span>
-                  )}
-                </Link>
-              </Button>
-              <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
-              {canvasEnabled && (
-                <PrimaryNavLink
-                  to={navDestinations.canvas.to}
-                  label="Canvas"
-                  icon={LayoutDashboardIcon}
-                  active={isCanvasPage}
-                  onClick={onNavClick}
-                  componentId="sidebar.canvas"
-                  testId="canvas-nav"
-                />
-              )}
-              <ExtensionPrimaryNavigation
-                activePageId={activeExtensionPageId}
-                onNavigate={onNavClick}
-              />
-              {taskBoardAvailable(serverInfo) && showTaskBoard && (
-                <PrimaryNavLink
-                  to="/task-board"
-                  label={taskBoardText("board.title")}
-                  icon={PanelsTopLeftIcon}
-                  active={isTaskBoardPage}
-                  onClick={onNavClick}
-                  componentId="sidebar.task_board"
-                  testId="task-board-nav"
-                  trailing={
-                    taskBoardNativeAttentionAvailable(serverInfo) ? (
+                  ),
+                },
+                isFeatureEnabled(serverInfo, "spaces") && {
+                  componentId: "sidebar.spaces",
+                  label: "Spaces",
+                  icon: PanelsTopLeftIcon,
+                  active: isSpacePage || fullScreenSpaceId !== null,
+                  content: <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />,
+                },
+                canvasEnabled && {
+                  componentId: "sidebar.canvas",
+                  testId: "canvas-nav",
+                  to: navDestinations.canvas.to,
+                  label: interfaceText("primaryMenuCanvas"),
+                  icon: LayoutDashboardIcon,
+                  active: isCanvasPage,
+                },
+                ...extensionItems,
+                taskBoardAvailable(serverInfo) &&
+                  showTaskBoard && {
+                    componentId: "sidebar.task_board",
+                    testId: "task-board-nav",
+                    to: "/task-board",
+                    label: taskBoardText("board.title"),
+                    icon: PanelsTopLeftIcon,
+                    active: isTaskBoardPage,
+                    trailing: taskBoardNativeAttentionAvailable(serverInfo) ? (
                       <TaskBoardNavBadge isTaskBoardPage={isTaskBoardPage} />
-                    ) : undefined
-                  }
-                />
-              )}
-              {usageBoardOn && (
-                <Button
-                  asChild
-                  variant="ghost"
-                  className={cn(
-                    SIDEBAR_ROW,
-                    "w-full justify-start border-0 font-normal",
-                    SIDEBAR_HOVER_HIGHLIGHT,
-                    isUsageBoardPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                  )}
-                  data-testid="usage-settings-nav"
-                >
-                  <Link to="/usage/board" onClick={onNavClick} componentId="sidebar.usage_board">
-                    <GaugeIcon
-                      className={cn(
-                        "ui-icon",
-                        isUsageBoardPage
-                          ? "text-[var(--sidebar-active-foreground)]"
-                          : "text-muted-foreground",
-                      )}
-                    />
-                    {usageText("boardTitle")}
-                  </Link>
-                </Button>
-              )}
-              {/* One entry, not two: with the board on, its row is the usage
-                  destination and the per-session Usage page stays reachable
-                  from the board's cost page and by its own path. */}
-              {usagePageEnabled && !usageBoardOn && (
-                <Button
-                  asChild
-                  variant="ghost"
-                  className={cn(
-                    SIDEBAR_ROW,
-                    "w-full justify-start border-0 font-normal mobile-touch-target",
-                    SIDEBAR_HOVER_HIGHLIGHT,
-                    isUsagePage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                  )}
-                  data-testid="usage-nav"
-                >
-                  <Link
-                    to={navDestinations.usage.to}
-                    onClick={onNavClick}
-                    componentId="sidebar.usage"
-                  >
-                    <WalletIcon
-                      className={cn(
-                        "ui-icon",
-                        isUsagePage
-                          ? "text-[var(--sidebar-active-foreground)]"
-                          : "text-muted-foreground",
-                      )}
-                    />
-                    Usage
-                  </Link>
-                </Button>
-              )}
-              <SystemStatusPrimaryNavLink active={isSystemStatusPage} onClick={onNavClick} />
-            </div>
+                    ) : undefined,
+                  },
+                usageBoardOn && {
+                  componentId: "sidebar.usage_board",
+                  testId: "usage-settings-nav",
+                  to: "/usage/board",
+                  label: usageText("boardTitle"),
+                  icon: GaugeIcon,
+                  active: isUsageBoardPage,
+                },
+                usagePageEnabled &&
+                  !usageBoardOn && {
+                    componentId: "sidebar.usage",
+                    testId: "usage-nav",
+                    to: navDestinations.usage.to,
+                    label: "Usage",
+                    icon: WalletIcon,
+                    active: isUsagePage,
+                  },
+                {
+                  componentId: "sidebar.system_status",
+                  testId: "system-status-nav",
+                  to: "/system",
+                  label: interfaceText("primaryMenuStatus"),
+                  icon: ActivityIcon,
+                  active: isSystemStatusPage,
+                  trailing: <SystemStatusIndicator active={isSystemStatusPage} />,
+                },
+              ]}
+            />
 
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div

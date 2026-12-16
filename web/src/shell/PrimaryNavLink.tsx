@@ -54,7 +54,9 @@ export function PrimaryNavLink({
             active ? "text-[var(--sidebar-active-foreground)]" : "text-muted-foreground",
           )}
         />
-        {label}
+        <span className="truncate" title={label}>
+          {label}
+        </span>
         {trailing}
       </Link>
     </Button>

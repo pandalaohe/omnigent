@@ -38,16 +38,19 @@ const extensions = [
   },
 ];
 
-vi.mock("./ExtensionProvider", () => ({ useExtensions: () => extensions }));
-
-import { ExtensionPrimaryNavigation } from "./ExtensionPrimaryNavigation";
+import { PrimaryNavMenu } from "@/shell/PrimaryNavMenu";
+import { extensionNavItems } from "./ExtensionPrimaryNavigation";
 
 describe("ExtensionPrimaryNavigation", () => {
   it("orders entries, falls back unknown icons, and marks the active page", () => {
     const onNavigate = vi.fn();
     render(
       <MemoryRouter>
-        <ExtensionPrimaryNavigation activePageId="acme.review.first" onNavigate={onNavigate} />
+        <PrimaryNavMenu
+          mobile={false}
+          items={extensionNavItems(extensions, "acme.review.first")}
+          onNavigate={onNavigate}
+        />
       </MemoryRouter>,
     );
 
