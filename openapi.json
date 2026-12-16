@@ -2113,6 +2113,237 @@
         "title": "ArtifactOpenRequestEvent",
         "type": "object"
       },
+      "AskConfirmGroupBody": {
+        "additionalProperties": false,
+        "properties": {
+          "ask_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Id"
+          },
+          "item_refs": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Item Refs",
+            "type": "array"
+          },
+          "project": {
+            "default": "",
+            "maxLength": 72,
+            "title": "Project",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "item_refs"
+        ],
+        "title": "AskConfirmGroupBody",
+        "type": "object"
+      },
+      "AskCreateBody": {
+        "additionalProperties": false,
+        "properties": {
+          "origin_message_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Message Id"
+          },
+          "origin_session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Session Id"
+          },
+          "origin_span": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Span"
+          },
+          "origin_url": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Url"
+          },
+          "project": {
+            "default": "",
+            "maxLength": 72,
+            "title": "Project",
+            "type": "string"
+          },
+          "quote": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quote"
+          },
+          "reopened_from_ask_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reopened From Ask Id"
+          },
+          "title": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "AskCreateBody",
+        "type": "object"
+      },
+      "AskLinkBody": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "confirm",
+              "reject",
+              "unlink"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "uid": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uid"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "AskLinkBody",
+        "type": "object"
+      },
+      "AskReopenBody": {
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "AskReopenBody",
+        "type": "object"
+      },
+      "AskShelveBody": {
+        "additionalProperties": false,
+        "properties": {
+          "shelved": {
+            "title": "Shelved",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shelved"
+        ],
+        "title": "AskShelveBody",
+        "type": "object"
+      },
       "AttentionPatch": {
         "additionalProperties": false,
         "properties": {
@@ -4446,6 +4677,30 @@
       "CloseBody": {
         "additionalProperties": false,
         "properties": {
+          "delivery_ref": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Ref"
+          },
+          "delivery_summary": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Summary"
+          },
           "disposition": {
             "enum": [
               "done",
@@ -4454,6 +4709,11 @@
             ],
             "title": "Disposition",
             "type": "string"
+          },
+          "offer_acceptance": {
+            "default": false,
+            "title": "Offer Acceptance",
+            "type": "boolean"
           },
           "reason": {
             "anyOf": [
@@ -10488,6 +10748,18 @@
       "NativeFields": {
         "additionalProperties": false,
         "properties": {
+          "ask_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Id"
+          },
           "description": {
             "anyOf": [
               {
@@ -10561,6 +10833,18 @@
             ],
             "title": "Links"
           },
+          "omnigent.ai:ask": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Omnigent.Ai:Ask"
+          },
           "owner": {
             "anyOf": [
               {
@@ -10633,6 +10917,18 @@
               }
             ],
             "title": "Shelved"
+          },
+          "shelved_at": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shelved At"
           },
           "start": {
             "anyOf": [
@@ -10753,6 +11049,18 @@
       "NativePatch": {
         "additionalProperties": false,
         "properties": {
+          "ask_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Id"
+          },
           "description": {
             "anyOf": [
               {
@@ -10839,6 +11147,18 @@
             ],
             "title": "Links"
           },
+          "omnigent.ai:ask": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Omnigent.Ai:Ask"
+          },
           "owner": {
             "anyOf": [
               {
@@ -10911,6 +11231,18 @@
               }
             ],
             "title": "Shelved"
+          },
+          "shelved_at": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shelved At"
           },
           "start": {
             "anyOf": [
@@ -11080,6 +11412,194 @@
         "title": "NativeUsageBaseline",
         "type": "object"
       },
+      "OfferCreateBody": {
+        "additionalProperties": false,
+        "properties": {
+          "ask_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Id"
+          },
+          "delivery_ref": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Ref"
+          },
+          "delivery_summary": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Summary"
+          },
+          "offer_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Offer Id"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "maxLength": 72,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref"
+          },
+          "source_id": {
+            "default": "native",
+            "maxLength": 64,
+            "title": "Source Id",
+            "type": "string"
+          },
+          "uid": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uid"
+          }
+        },
+        "title": "OfferCreateBody",
+        "type": "object"
+      },
+      "OfferRespondBody": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "accept",
+              "reject"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "expected_rev": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Rev"
+          },
+          "feedback": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "tz_offset_minutes": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 1439.0,
+            "minimum": -1439.0,
+            "title": "Tz Offset Minutes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "OfferRespondBody",
+        "type": "object"
+      },
+      "OfferUndoBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_rev": {
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Expected Rev",
+            "type": "integer"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "expected_rev"
+        ],
+        "title": "OfferUndoBody",
+        "type": "object"
+      },
       "OpenFileRequest": {
         "additionalProperties": false,
         "description": "A workspace-relative file to show, without reading or modifying it.",
@@ -11111,6 +11631,211 @@
           "subscribers"
         ],
         "title": "OpenFileResponse",
+        "type": "object"
+      },
+      "OrganizerRunBody": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "default": "",
+            "maxLength": 72,
+            "title": "Project",
+            "type": "string"
+          },
+          "settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrganizerSettingsPatchBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "OrganizerRunBody",
+        "type": "object"
+      },
+      "OrganizerSettingsPatchBody": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "auto_accept_days": {
+            "anyOf": [
+              {
+                "enum": [
+                  0,
+                  3,
+                  7
+                ],
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Accept Days"
+          },
+          "backfill_days": {
+            "anyOf": [
+              {
+                "enum": [
+                  0,
+                  7,
+                  30
+                ],
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backfill Days"
+          },
+          "cadence": {
+            "anyOf": [
+              {
+                "enum": [
+                  "daily",
+                  "6h",
+                  "2h",
+                  "manual",
+                  "off"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cadence"
+          },
+          "connection": {
+            "anyOf": [
+              {
+                "maxLength": 48,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection"
+          },
+          "injections": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Injections"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "builtin",
+                  "custom"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "model_row": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Row"
+          },
+          "project_cadences": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "enum": [
+                    "inherit",
+                    "daily",
+                    "6h",
+                    "2h",
+                    "manual",
+                    "off"
+                  ],
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Cadences"
+          },
+          "prompt": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 300.0,
+                "minimum": 10.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          }
+        },
+        "title": "OrganizerSettingsPatchBody",
         "type": "object"
       },
       "OutputFileDoneEvent": {
@@ -16568,6 +17293,12 @@
             "default": false,
             "title": "Spaces",
             "type": "boolean"
+          },
+          "task_board_digest_contract": {
+            "default": 0,
+            "format": "int64",
+            "title": "Task Board Digest Contract",
+            "type": "integer"
           },
           "task_board_enabled": {
             "default": false,
@@ -30442,7 +31173,8 @@
                 "voice_input",
                 "model_provider_aliases",
                 "mobile_menu_pins",
-                "agent_controls"
+                "agent_controls",
+                "task_board_organizer"
               ]
             },
             "title": "Settings",
@@ -37738,6 +38470,7 @@
                         "sidebar_layout",
                         "sound_alerts",
                         "task_board",
+                        "task_board_organizer",
                         "usage_context",
                         "voice_input",
                         "worktree_archive",
@@ -37919,7 +38652,8 @@
                 "voice_input",
                 "model_provider_aliases",
                 "mobile_menu_pins",
-                "agent_controls"
+                "agent_controls",
+                "task_board_organizer"
               ],
               "title": "Namespace",
               "type": "string"
@@ -39268,6 +40002,338 @@
           }
         },
         "summary": "Read Account Spend"
+      }
+    },
+    "/v1/me/tasks/asks": {
+      "post": {
+        "operationId": "create_ask_v1_me_tasks_asks_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Ask V1 Me Tasks Asks Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Ask"
+      }
+    },
+    "/v1/me/tasks/asks/confirm-group": {
+      "post": {
+        "operationId": "confirm_ask_group_global_v1_me_tasks_asks_confirm_group_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskConfirmGroupBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Confirm Ask Group Global V1 Me Tasks Asks Confirm Group Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Ask Group Global"
+      }
+    },
+    "/v1/me/tasks/asks/{ask_id}": {
+      "get": {
+        "operationId": "get_ask_v1_me_tasks_asks__ask_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ask_id",
+            "required": true,
+            "schema": {
+              "title": "Ask Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Ask V1 Me Tasks Asks  Ask Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Ask"
+      }
+    },
+    "/v1/me/tasks/asks/{ask_id}/confirm-group": {
+      "post": {
+        "operationId": "confirm_ask_group_for_ask_v1_me_tasks_asks__ask_id__confirm_group_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ask_id",
+            "required": true,
+            "schema": {
+              "title": "Ask Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskConfirmGroupBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Confirm Ask Group For Ask V1 Me Tasks Asks  Ask Id  Confirm Group Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Ask Group For Ask"
+      }
+    },
+    "/v1/me/tasks/asks/{ask_id}/links": {
+      "post": {
+        "operationId": "update_ask_link_v1_me_tasks_asks__ask_id__links_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ask_id",
+            "required": true,
+            "schema": {
+              "title": "Ask Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskLinkBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Ask Link V1 Me Tasks Asks  Ask Id  Links Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Ask Link"
+      }
+    },
+    "/v1/me/tasks/asks/{ask_id}/reopen": {
+      "post": {
+        "operationId": "reopen_ask_v1_me_tasks_asks__ask_id__reopen_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ask_id",
+            "required": true,
+            "schema": {
+              "title": "Ask Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AskReopenBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Reopen Ask V1 Me Tasks Asks  Ask Id  Reopen Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reopen Ask"
+      }
+    },
+    "/v1/me/tasks/asks/{ask_id}/shelve": {
+      "patch": {
+        "operationId": "shelve_ask_v1_me_tasks_asks__ask_id__shelve_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ask_id",
+            "required": true,
+            "schema": {
+              "title": "Ask Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskShelveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Shelve Ask V1 Me Tasks Asks  Ask Id  Shelve Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Shelve Ask"
       }
     },
     "/v1/me/tasks/attention": {
@@ -41027,6 +42093,278 @@
         "summary": "Rename Native Series"
       }
     },
+    "/v1/me/tasks/offers": {
+      "post": {
+        "operationId": "create_offer_v1_me_tasks_offers_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfferCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Offer V1 Me Tasks Offers Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Offer"
+      }
+    },
+    "/v1/me/tasks/offers/{offer_id}/respond": {
+      "post": {
+        "operationId": "respond_offer_v1_me_tasks_offers__offer_id__respond_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "offer_id",
+            "required": true,
+            "schema": {
+              "title": "Offer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfferRespondBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Respond Offer"
+      }
+    },
+    "/v1/me/tasks/offers/{offer_id}/undo": {
+      "post": {
+        "operationId": "undo_offer_v1_me_tasks_offers__offer_id__undo_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "offer_id",
+            "required": true,
+            "schema": {
+              "title": "Offer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfferUndoBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Undo Offer"
+      }
+    },
+    "/v1/me/tasks/organizer/preview": {
+      "post": {
+        "operationId": "preview_organizer_v1_me_tasks_organizer_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizerRunBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Organizer V1 Me Tasks Organizer Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Organizer"
+      }
+    },
+    "/v1/me/tasks/organizer/run": {
+      "post": {
+        "operationId": "trigger_organizer_v1_me_tasks_organizer_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizerRunBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Trigger Organizer V1 Me Tasks Organizer Run Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Trigger Organizer"
+      }
+    },
+    "/v1/me/tasks/organizer/settings": {
+      "get": {
+        "operationId": "get_organizer_settings_v1_me_tasks_organizer_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Organizer Settings V1 Me Tasks Organizer Settings Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Organizer Settings"
+      },
+      "patch": {
+        "operationId": "patch_organizer_settings_v1_me_tasks_organizer_settings_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizerSettingsPatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Patch Organizer Settings V1 Me Tasks Organizer Settings Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Organizer Settings"
+      }
+    },
     "/v1/me/tasks/overview": {
       "get": {
         "operationId": "read_overview_v1_me_tasks_overview_get",
@@ -41115,6 +42453,295 @@
           }
         },
         "summary": "Read Overview"
+      }
+    },
+    "/v1/me/tasks/progress/overview": {
+      "get": {
+        "operationId": "get_progress_overview_v1_me_tasks_progress_overview_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "need",
+                "stopped",
+                "running"
+              ],
+              "title": "Filter",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 4,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "backfill_days",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 30,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Backfill Days"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tz_offset_minutes",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 1439,
+              "minimum": -1439,
+              "title": "Tz Offset Minutes",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Progress Overview"
+      }
+    },
+    "/v1/me/tasks/progress/project": {
+      "get": {
+        "operationId": "get_progress_project_v1_me_tasks_progress_project_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "maxLength": 72,
+              "title": "Project",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "day",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 16,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Day"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tz_offset_minutes",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 1439,
+              "minimum": -1439,
+              "title": "Tz Offset Minutes",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "wait_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "day_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Day Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Open Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "done_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Done Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "shelved_open",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Shelved Open",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "in_progress_limit",
+            "required": false,
+            "schema": {
+              "default": 5,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "In Progress Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 14,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Progress Project"
       }
     },
     "/v1/me/tasks/project-usage": {

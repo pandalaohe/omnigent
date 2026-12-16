@@ -1068,8 +1068,9 @@ def test_session_tasks_cost_per_trigger_and_pg_explain(store: TaskBoardStore, db
 
         large = _measure_round("r2", "close-s-2", NOW + timedelta(hours=4))
         assert large == small, f"statement count grew with data: {small} -> {large}"
-        # Project counters, document indexing, and the indexed mark reset share this path.
-        assert large["report_delta"] <= 17
+        # Project counters, document indexing, indexed mark reset, batched Ask link check, and
+        # organizer queue dirty upsert share this O(1) write path.
+        assert large["report_delta"] <= 19
         assert large["by_session_p1"] <= 4
         assert large["by_session_p2"] <= 4
 

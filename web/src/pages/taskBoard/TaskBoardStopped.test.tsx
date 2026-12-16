@@ -220,7 +220,20 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
       unplannedTodo: { count: 0, items: [] },
       sourcesWithoutPlanned: [],
     },
-    projects: [],
+    projects: [
+      {
+        key: "proj-1",
+        name: "Omnigent",
+        now: 1,
+        wait: 0,
+        run: 1,
+        rest: 0,
+        open: 1,
+        shelved: 0,
+        done24: 1,
+        stalled: 1,
+      },
+    ],
   };
   const stoppedRow: BoardSession = {
     id: "sess-stop-1",
@@ -300,43 +313,44 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
               onExpandTimeline={vi.fn()}
               onSelectTask={vi.fn()}
               onSelectProject={vi.fn()}
+              onOpenSessions={() => onOpenMovingSessions()}
             />
           </TabStateWrapper>
         </MemoryRouter>
       </QueryClientProvider>,
     );
 
-    const stoppedCard = screen.getByRole("button", { name: /^Stopped 1\b/ });
-    const movingCard = screen.getByRole("button", { name: /^Moving 1\b/ });
-    const unattendedCard = screen.getByRole("button", { name: /^Nobody working 1\b/ });
+    const allPill = screen.getByRole("button", { name: "All projects" });
+    const needPill = screen.getByRole("button", { name: /^Needs action · 1\b/ });
+    const stoppedPill = screen.getByRole("button", { name: /^Stopped · 1\b/ });
+    const runningPill = screen.getByRole("button", { name: /^Running · 1\b/ });
 
-    expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
-    expect(movingCard).toHaveAttribute("aria-pressed", "false");
-    expect(unattendedCard).toHaveAttribute("aria-pressed", "false");
+    expect(allPill).toHaveAttribute("aria-pressed", "true");
+    expect(needPill).toHaveAttribute("aria-pressed", "false");
+    expect(stoppedPill).toHaveAttribute("aria-pressed", "false");
+    expect(runningPill).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(stoppedPill);
+    expect(stoppedPill).toHaveAttribute("aria-pressed", "true");
+    expect(allPill).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText("Stopped task session")).toBeInTheDocument();
-    expect(scrollIntoViewMock).not.toHaveBeenCalled();
 
-    fireEvent.click(movingCard);
-    expect(movingCard).toHaveAttribute("aria-pressed", "true");
-    expect(stoppedCard).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByText("Active moving worker")).toBeInTheDocument();
-    expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
-    expect(scrollObservedText[0]).toContain("Active moving worker");
+    fireEvent.click(runningPill);
+    expect(runningPill).toHaveAttribute("aria-pressed", "true");
+    expect(stoppedPill).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Omnigent")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View in Sessions" }));
     expect(onOpenMovingSessions).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(unattendedCard);
-    expect(unattendedCard).toHaveAttribute("aria-pressed", "true");
-    expect(movingCard).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(needPill);
+    expect(needPill).toHaveAttribute("aria-pressed", "true");
+    expect(runningPill).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText(/Unattended smoke item/)).toBeInTheDocument();
-    expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
-    expect(scrollObservedText[1]).toContain("Unattended smoke item");
 
-    fireEvent.click(stoppedCard);
-    expect(stoppedCard).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(stoppedPill);
+    expect(stoppedPill).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Stopped task session")).toBeInTheDocument();
-    expect(scrollIntoViewMock).toHaveBeenCalledTimes(3);
-    expect(scrollObservedText[2]).toContain("Stopped task session");
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
   } finally {
     Element.prototype.scrollIntoView = origScrollIntoView;
   }

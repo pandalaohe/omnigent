@@ -20,6 +20,8 @@ import type { Comment } from "@/hooks/useComments";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import * as runnerHealth from "@/hooks/RunnerHealthProvider";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
 import { useChatStore, type ChatState } from "@/store/chatStore";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
@@ -1986,5 +1988,175 @@ describe("withUncommittedUserBubbles with failed uploads", () => {
     expect(screen.getByRole("button", { name: "Retry upload of a.png" })).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "b.png" })).toBeInTheDocument();
     expect(screen.queryByRole("status", { name: "Uploading image: b.png" })).toBeNull();
+  });
+
+  it("captures user message as an ask with typed projectId and mount-rebased origin_url", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ask: { ask_id: "ask_1" }, deduped: false }));
+    useChatStore.setState({ conversationId: "conv_proj" });
+    const client = new QueryClient();
+    client.setQueryData(["session", "conv_proj"], {
+      id: "conv_proj",
+      projectId: "proj-alpha",
+    });
+    const info: ServerInfo = {
+      accounts_enabled: false,
+      single_user: true,
+      login_url: null,
+      needs_setup: false,
+      databricks_features: false,
+      managed_sandboxes_enabled: true,
+      sandbox_provider: null,
+      sandbox_providers: [],
+      enabled_connections: [],
+      sharing_mode: "on",
+      public_sharing_enabled: true,
+      server_version: null,
+      smart_routing_enabled: false,
+      smart_routing_sources: { external: false, oss: false },
+      features: {},
+      harness_install_enabled: false,
+      installable_harnesses: [],
+      dictation_available: false,
+      task_board_digest_contract: 1,
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/mount/c/conv_proj"]}>
+        <RoutingProvider value={basenamedRouting("/mount")}>
+          <CapabilitiesProvider info={info}>
+            <QueryClientProvider client={client}>
+              <BubbleView
+                bubble={{
+                  kind: "user",
+                  itemId: "msg_capture_1",
+                  content: [{ type: "input_text", text: "Export monthly report to CSV" }],
+                }}
+                isLastAssistant={false}
+              />
+            </QueryClientProvider>
+          </CapabilitiesProvider>
+        </RoutingProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("capture-task-ask"));
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/v1/me/tasks/asks",
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(body.project).toBe("proj-alpha");
+    expect(body.origin_session_id).toBe("conv_proj");
+    expect(body.origin_message_id).toBe("msg_capture_1");
+    expect(body.origin_url).toContain("/mount/c/conv_proj?message=msg_capture_1");
+  });
+
+  it("captures side-chat user message with scoped child session and project instead of active root chat", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ ask: { ask_id: "ask_side" }, deduped: false }));
+    useChatStore.setState({ conversationId: "conv_parent" });
+    const client = new QueryClient();
+    client.setQueryData(["session", "conv_parent"], {
+      id: "conv_parent",
+      projectId: "proj-parent",
+    });
+    client.setQueryData(["session", "conv_child"], {
+      id: "conv_child",
+      projectId: "proj-child",
+    });
+    client.setQueryData(["session", "conv_explicit"], {
+      id: "conv_explicit",
+      projectId: "proj-explicit",
+    });
+    const info: ServerInfo = {
+      accounts_enabled: false,
+      single_user: true,
+      login_url: null,
+      needs_setup: false,
+      databricks_features: false,
+      managed_sandboxes_enabled: true,
+      sandbox_provider: null,
+      sandbox_providers: [],
+      enabled_connections: [],
+      sharing_mode: "on",
+      public_sharing_enabled: true,
+      server_version: null,
+      smart_routing_enabled: false,
+      smart_routing_sources: { external: false, oss: false },
+      features: {},
+      harness_install_enabled: false,
+      installable_harnesses: [],
+      dictation_available: false,
+      task_board_digest_contract: 1,
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/mount/c/conv_parent"]}>
+        <RoutingProvider value={basenamedRouting("/mount")}>
+          <CapabilitiesProvider info={info}>
+            <QueryClientProvider client={client}>
+              <ConversationScopeContext.Provider value="conv_child">
+                <BubbleView
+                  bubble={{
+                    kind: "user",
+                    itemId: "msg_side_1",
+                    content: [{ type: "input_text", text: "Fix side chat export link" }],
+                  }}
+                  isLastAssistant={false}
+                />
+              </ConversationScopeContext.Provider>
+            </QueryClientProvider>
+          </CapabilitiesProvider>
+        </RoutingProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("capture-task-ask"));
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/v1/me/tasks/asks",
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+    const sideBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(sideBody.project).toBe("proj-child");
+    expect(sideBody.origin_session_id).toBe("conv_child");
+    expect(sideBody.origin_message_id).toBe("msg_side_1");
+    expect(sideBody.origin_url).toContain("/mount/c/conv_child?message=msg_side_1");
+    expect(sideBody.origin_url).not.toContain("conv_parent");
+
+    // Explicit prop outranks ConversationScopeContext and root store.
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={["/mount/c/conv_parent"]}>
+        <RoutingProvider value={basenamedRouting("/mount")}>
+          <CapabilitiesProvider info={info}>
+            <QueryClientProvider client={client}>
+              <ConversationScopeContext.Provider value="conv_child">
+                <BubbleView
+                  bubble={{
+                    kind: "user",
+                    itemId: "msg_explicit_1",
+                    content: [{ type: "input_text", text: "Capture from archive transcript" }],
+                  }}
+                  isLastAssistant={false}
+                  sessionId="conv_explicit"
+                />
+              </ConversationScopeContext.Provider>
+            </QueryClientProvider>
+          </CapabilitiesProvider>
+        </RoutingProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("capture-task-ask"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const explicitBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(explicitBody.project).toBe("proj-explicit");
+    expect(explicitBody.origin_session_id).toBe("conv_explicit");
+    expect(explicitBody.origin_url).toContain("/mount/c/conv_explicit?message=msg_explicit_1");
   });
 });

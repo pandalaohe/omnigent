@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -35,6 +35,12 @@ from omnigent.server.task_board.models import (
     utc_timestamp,
 )
 from omnigent.server.task_board.overview import read_task_board_overview
+from omnigent.server.task_board.progress_projection import (
+    OverviewFilterMode,
+    read_overview_progress,
+    read_project_digest,
+)
+from omnigent.server.task_board.settings import read_user_organizer_settings
 from omnigent.server.task_board.tree import read_task_board_tree
 from omnigent.stores.task_board_store import (
     SEARCH_TEXT_LIMIT,
@@ -169,9 +175,32 @@ def create_task_board_router(
             report = parse_report(
                 bytes(body), request.headers.get("content-type", ""), store.limits
             )
+            auto_accept_days = 3
+            display = (report.group or {}).get("omnigent.ai:sourceDisplay") or {}
+            snapshot_op = (display.get("snapshot") or {}).get("operation")
+            needs_auto_accept = (
+                snapshot_op == "publish"
+                or (
+                    isinstance(report.group, dict)
+                    and report.group.get("omnigent.ai:shadow") is False
+                )
+                or any("omnigent.ai:acceptance" in task for task in report.tasks)
+            )
+            if needs_auto_accept:
+                organizer_settings = await asyncio.to_thread(
+                    read_user_organizer_settings,
+                    getattr(request.app.state, "user_preferences_store", None),
+                    owner,
+                )
+                auto_accept_days = organizer_settings.auto_accept_days
             before_write_ts = datetime.now(UTC).timestamp()
             outcome = await asyncio.to_thread(
-                store.write, owner, source_id, report, project_owner=project_owner
+                store.write,
+                owner,
+                source_id,
+                report,
+                project_owner=project_owner,
+                auto_accept_days=auto_accept_days,
             )
         except ReportError as error:
             if error.status in {413, 422}:
@@ -431,6 +460,100 @@ def create_task_board_router(
             payload["docs_today"] = await asyncio.to_thread(
                 read_docs_today, store, owner, utc_timestamp(since_text)
             )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/progress/overview")
+    async def get_progress_overview(
+        request: Request,
+        filter_mode: Annotated[OverviewFilterMode, Query(alias="filter")] = "all",
+        cursor: Annotated[str | None, Query(max_length=4096)] = None,
+        page_size: Annotated[int, Query(ge=1, le=50)] = 4,
+        backfill_days: Annotated[int | None, Query(ge=0, le=30)] = None,
+        project: Annotated[str | None, Query(max_length=72)] = None,
+        tz_offset_minutes: Annotated[int, Query(ge=-1439, le=1439)] = 0,
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        from omnigent.server import session_live_state
+
+        liveness_store = getattr(request.app.state, "session_liveness_store", None)
+        host_store = getattr(request.app.state, "host_store", None)
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+
+        def read() -> dict[str, Any]:
+            online_hosts = (
+                session_live_state.online_liveness_hosts(host_store)
+                if liveness_store is not None
+                else set()
+            )
+            return read_overview_progress(
+                store,
+                owner,
+                filter_mode=filter_mode,
+                cursor=cursor,
+                page_size=page_size,
+                backfill_days=backfill_days,
+                project=project,
+                project_owner=project_owner,
+                include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+                tz_offset_minutes=tz_offset_minutes,
+                settle_expired=True,
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
+                user_preferences_store=prefs_store,
+            )
+
+        payload = await asyncio.to_thread(read)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/progress/project")
+    async def get_progress_project(
+        request: Request,
+        project: Annotated[str, Query(max_length=72)],
+        day: Annotated[str | None, Query(max_length=16)] = None,
+        tz_offset_minutes: Annotated[int, Query(ge=-1439, le=1439)] = 0,
+        wait_cursor: Annotated[str | None, Query(max_length=4096)] = None,
+        day_cursor: Annotated[str | None, Query(max_length=4096)] = None,
+        open_cursor: Annotated[str | None, Query(max_length=4096)] = None,
+        done_cursor: Annotated[str | None, Query(max_length=4096)] = None,
+        shelved_open: Annotated[bool, Query()] = False,
+        in_progress_limit: Annotated[int, Query(ge=1, le=50)] = 5,
+        page_size: Annotated[int, Query(ge=1, le=50)] = 14,
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        from omnigent.server import session_live_state
+
+        liveness_store = getattr(request.app.state, "session_liveness_store", None)
+        host_store = getattr(request.app.state, "host_store", None)
+
+        def read() -> dict[str, Any]:
+            online_hosts = (
+                session_live_state.online_liveness_hosts(host_store)
+                if liveness_store is not None
+                else set()
+            )
+            return read_project_digest(
+                store,
+                owner,
+                project=project,
+                day=day,
+                tz_offset_minutes=tz_offset_minutes,
+                wait_cursor=wait_cursor,
+                day_cursor=day_cursor,
+                open_cursor=open_cursor,
+                done_cursor=done_cursor,
+                shelved_open=shelved_open,
+                in_progress_limit=in_progress_limit,
+                page_size=page_size,
+                settle_expired=True,
+                project_owner=project_owner,
+                include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
+            )
+
+        payload = await asyncio.to_thread(read)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/tree")
@@ -751,6 +874,9 @@ def create_task_board_router(
                 headers={"Cache-Control": "no-store"},
             )
 
+    from omnigent.server.routes.task_attention import add_task_digest_routes
+
+    add_task_digest_routes(router, store, auth_provider)
     if native_attention:
         from omnigent.server.routes.task_attention import add_task_attention_routes
         from omnigent.stores.task_board_attention_store import AttentionStore

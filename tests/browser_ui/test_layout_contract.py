@@ -738,10 +738,379 @@ def test_task_board_status_and_detail_layout(
         {
             "task_board_enabled": True,
             "task_board_native_attention_enabled": True,
+            "task_board_digest_contract": 1,
             "single_user": True,
             "features": {},
         },
     )
+    digest_projects = [
+        {
+            "project_key": "proj-alpha",
+            "project_name": "File Transfers",
+            "counts": {
+                "shelved": 1,
+                "done_48h": 2,
+                "awaiting_acceptance": 1,
+                "needs_you": 1,
+                "running": 1,
+                "not_moving": 1,
+                "possible_related": 0,
+            },
+            "headline": "1 awaiting confirmation · 1 needs you",
+            "top_need": {
+                "ask_id": "ask-1",
+                "title": title,
+                "status": "awaiting_acceptance",
+                "reason_code": None,
+                "reason": "Choose the maximum number of retry attempts.",
+            },
+            "last_activity_at": now_iso,
+            "last_organized_at": now_iso,
+            "dirty": False,
+        },
+        {
+            "project_key": "proj-beta",
+            "project_name": "Archive Ops",
+            "counts": {
+                "shelved": 0,
+                "done_48h": 1,
+                "awaiting_acceptance": 0,
+                "needs_you": 0,
+                "running": 0,
+                "not_moving": 1,
+                "possible_related": 0,
+            },
+            "headline": "1 stalled",
+            "top_need": None,
+            "last_activity_at": now_iso,
+            "last_organized_at": now_iso,
+            "dirty": False,
+        },
+        {
+            "project_key": "proj-gamma",
+            "project_name": "Sync Daemon",
+            "counts": {
+                "shelved": 0,
+                "done_48h": 0,
+                "awaiting_acceptance": 0,
+                "needs_you": 0,
+                "running": 1,
+                "not_moving": 0,
+                "possible_related": 0,
+            },
+            "headline": "1 running",
+            "top_need": None,
+            "last_activity_at": now_iso,
+            "last_organized_at": None,
+            "dirty": False,
+        },
+        {
+            "project_key": "proj-delta",
+            "project_name": "Release Gate",
+            "counts": {
+                "shelved": 0,
+                "done_48h": 1,
+                "awaiting_acceptance": 0,
+                "needs_you": 0,
+                "running": 1,
+                "not_moving": 0,
+                "possible_related": 0,
+            },
+            "headline": "1 running",
+            "top_need": None,
+            "last_activity_at": now_iso,
+            "last_organized_at": None,
+            "dirty": False,
+        },
+        {
+            "project_key": "proj-epsilon",
+            "project_name": "Edge Gateway",
+            "counts": {
+                "shelved": 0,
+                "done_48h": 0,
+                "awaiting_acceptance": 0,
+                "needs_you": 0,
+                "running": 1,
+                "not_moving": 0,
+                "possible_related": 0,
+            },
+            "headline": "1 running",
+            "top_need": None,
+            "last_activity_at": now_iso,
+            "last_organized_at": None,
+            "dirty": False,
+        },
+    ]
+
+    def progress_overview(request: Request) -> dict[str, Any]:
+        params = parse_qs(urlparse(request.url).query)
+        flt = params.get("filter", ["all"])[0]
+        cursor = params.get("cursor", [None])[0]
+        req_page_size = int(params.get("page_size", ["4"])[0])
+        if flt == "need":
+            return {
+                "as_of": now_iso,
+                "filter": "need",
+                "view_kind": "action_rows",
+                "backfill_days": 7,
+                "filter_counts": {"all": 5, "need": 1, "stopped": 1, "running": 4},
+                "totals": {
+                    "shelved": 1,
+                    "done_48h": 4,
+                    "awaiting_acceptance": 1,
+                    "needs_you": 1,
+                    "running": 4,
+                    "not_moving": 2,
+                    "possible_related": 0,
+                    "active_projects": 5,
+                    "summary_line": "1 needs your confirmation",
+                },
+                "projects": [],
+                "rows": [
+                    {
+                        "project_key": "proj-alpha",
+                        "project_name": "File Transfers",
+                        "kind": "unlinked_item",
+                        "ask_id": None,
+                        "source": "example",
+                        "uid": "retry",
+                        "title": title,
+                        "status": "needs_you",
+                        "reason_code": None,
+                        "reason_text": "Waiting on you",
+                        "waiting_note": "Choose the maximum number of retry attempts.",
+                        "blocker_title": None,
+                        "current_sessions": ["stopped-review"],
+                        "pending_offer": None,
+                        "updated_at": now_iso,
+                        "actions": ["handle", "shelve"],
+                    }
+                ],
+                "has_more": False,
+                "next_cursor": None,
+            }
+        if flt == "stopped":
+            return {
+                "as_of": now_iso,
+                "filter": "stopped",
+                "view_kind": "recovery_rows",
+                "backfill_days": 7,
+                "filter_counts": {"all": 5, "need": 1, "stopped": 1, "running": 4},
+                "totals": {
+                    "shelved": 1,
+                    "done_48h": 4,
+                    "awaiting_acceptance": 1,
+                    "needs_you": 1,
+                    "running": 4,
+                    "not_moving": 2,
+                    "possible_related": 0,
+                    "active_projects": 5,
+                    "summary_line": "1 stopped session",
+                },
+                "projects": [],
+                "rows": [
+                    {
+                        "session_id": "stopped-review",
+                        "project_key": "proj-alpha",
+                        "project_name": "File Transfers",
+                        "kind": "session_recovery",
+                        "ask_id": None,
+                        "source": "example",
+                        "uid": "retry",
+                        "title": "Stopped retry review",
+                        "status": "not_moving",
+                        "reason_code": "session_stopped",
+                        "reason_text": "Session stopped",
+                        "waiting_note": None,
+                        "blocker_title": None,
+                        "current_sessions": ["stopped-review"],
+                        "pending_offer": None,
+                        "affected_count": 1,
+                        "actions": ["resume", "shelve", "close_session"],
+                        "updated_at": now_iso,
+                    }
+                ],
+                "has_more": False,
+                "next_cursor": None,
+            }
+        start_idx = int(cursor) if cursor else 0
+        pool = [p for p in digest_projects if flt != "running" or p["counts"]["running"] > 0]
+        page_slice = pool[start_idx : start_idx + req_page_size]
+        more = start_idx + req_page_size < len(pool)
+        return {
+            "as_of": now_iso,
+            "filter": flt,
+            "view_kind": "projects",
+            "backfill_days": 7,
+            "filter_counts": {"all": 5, "need": 1, "stopped": 1, "running": 4},
+            "totals": {
+                "shelved": 1,
+                "done_48h": 4,
+                "awaiting_acceptance": 1,
+                "needs_you": 1,
+                "running": 4,
+                "not_moving": 2,
+                "possible_related": 0,
+                "active_projects": 5,
+                "summary_line": "5 active projects",
+            },
+            "projects": page_slice,
+            "rows": [],
+            "has_more": more,
+            "next_cursor": str(start_idx + req_page_size) if more else None,
+        }
+
+    browser_contract.json("/v1/me/tasks/progress/overview", progress_overview)
+    browser_contract.json(
+        "/v1/me/tasks/progress/project",
+        {
+            "as_of": now_iso,
+            "project_key": "proj-alpha",
+            "project_name": "File Transfers",
+            "top_line": {
+                "counts": digest_projects[0]["counts"],
+                "summary_line": "1 awaiting confirmation · 1 needs you · 1 in progress",
+                "organizer_summary": "Retry policy change is ready for confirmation.",
+                "organizer_last_run_at": now_iso,
+                "organizer_dirty": False,
+            },
+            "waiting_you": {
+                "items": [
+                    {
+                        "kind": "ask",
+                        "ask_id": "ask-1",
+                        "title": title,
+                        "quote": "Choose the maximum number of retry attempts.",
+                        "origin_url": "/c/stopped-review?message=m1",
+                        "summary_text": "Configurable upload retry backoff ready to confirm.",
+                        "status": "awaiting_acceptance",
+                        "outcome_code": None,
+                        "reason_code": None,
+                        "reason_text": "Awaiting confirmation",
+                        "waiting_note": None,
+                        "blocker_title": None,
+                        "step": {"completed": 2, "total": 2, "label": "2/2 steps"},
+                        "items": [
+                            {
+                                "source": "example",
+                                "uid": "retry",
+                                "key": "ENG-1",
+                                "title": title,
+                                "progress": "completed",
+                                "closed": True,
+                            }
+                        ],
+                        "current_sessions": [],
+                        "pending_offer": {
+                            "source": "native",
+                            "offer_id": "offer-1",
+                            "ask_id": "ask-1",
+                            "uid": None,
+                            "project_key": "proj-alpha",
+                            "state": "pending",
+                            "offered_at": now_iso,
+                            "expires_at": future_iso,
+                            "remaining_seconds": 86400,
+                            "decided_at": None,
+                            "delivery_summary": "Upload retry policy implemented and tested.",
+                            "delivery_ref": None,
+                            "feedback_text": None,
+                            "followup_ask_id": None,
+                            "undo_until": None,
+                            "can_undo": False,
+                            "daily_notice_date": None,
+                            "responded_rev": 1,
+                        },
+                        "updated_at": now_iso,
+                    }
+                ],
+                "total": 1,
+                "has_more": False,
+                "next_cursor": None,
+            },
+            "recent_undoable_decisions": [],
+            "recent_24h": {
+                "window": {
+                    "day": datetime.now(UTC).date().isoformat(),
+                    "tz_offset_minutes": 0,
+                    "start_at": past_iso,
+                    "end_at": now_iso,
+                    "prev_day": (datetime.now(UTC).date() - timedelta(days=1)).isoformat(),
+                    "next_day": None,
+                    "has_older": True,
+                },
+                "groups": [
+                    {
+                        "kind": "ask",
+                        "ask_id": "ask-1",
+                        "title": title,
+                        "status": "awaiting_acceptance",
+                        "reason_text": "Awaiting confirmation",
+                        "events": [
+                            {
+                                "time": now_iso,
+                                "kind": "offer_created",
+                                "label": "Offer submitted",
+                            }
+                        ],
+                        "landed_notice": False,
+                        "event_at": now_iso,
+                    }
+                ],
+                "total": 1,
+                "has_more": False,
+                "next_cursor": None,
+            },
+            "in_progress": {
+                "items": [],
+                "total": 0,
+                "remaining_count": 0,
+                "has_more": False,
+                "next_cursor": None,
+            },
+            "recent_done_48h": {"items": [], "total": 0, "has_more": False, "next_cursor": None},
+            "shelved": {
+                "total": 1,
+                "shelved_open": False,
+                "within_7d": [],
+                "days_7_to_30_by_series": [],
+                "older_than_30d_count": 1,
+            },
+            "possible_related": {"items": [], "total": 0},
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/organizer/settings",
+        {
+            "settings": {
+                "mode": "builtin",
+                "agent_id": "",
+                "connection": "server-llm",
+                "model_row": "",
+                "model": "",
+                "cadence": "daily",
+                "project_cadences": {},
+                "auto_accept_days": 3,
+                "backfill_days": 7,
+                "prompt": "",
+                "injections": "",
+                "timeout_seconds": 60,
+            },
+            "defaults": {"prompt": "Default organizer prompt", "injections": "Default injections"},
+            "agent_options": [
+                {
+                    "mode": "builtin",
+                    "agent_id": "",
+                    "name": "Built-in default",
+                    "harness": None,
+                    "model": None,
+                    "supported": True,
+                    "disabled_reason": None,
+                },
+            ],
+        },
+    )
+    browser_contract.json("/v1/model-connections", {"connections": []})
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
     )
@@ -833,16 +1202,91 @@ def test_task_board_status_and_detail_layout(
     page.goto(appearance_url + "/frame/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
-    expect(overview_region.get_by_role("button", name=title, exact=True)).to_be_visible()
+    progress_panel = overview_region.get_by_test_id("overview-project-progress")
+    progress_viewport = overview_region.get_by_test_id("overview-progress-viewport")
+    timeline_panel = overview_region.get_by_role("region", name="Timeline", exact=True)
+    expect(progress_panel).to_be_visible()
+    expect(progress_panel.get_by_text("File Transfers", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Stopped 1", exact=True)).to_have_count(0)
     tabs = page.get_by_role("navigation", name="Board views")
     expect(tabs.get_by_role("radio")).to_have_count(6)
     assert tabs.evaluate("element => element.scrollWidth <= element.clientWidth + 1")
-    assert len(task_api_paths) == 1, f"Expected strictly 1 task API request, got: {task_api_paths}"
-    assert "/v1/me/tasks/overview" in task_api_paths[0]
+    assert 1 <= len(task_api_paths) <= 2 and all(
+        ("/v1/me/tasks/overview" in p or "/v1/me/tasks/progress/overview" in p)
+        for p in task_api_paths
+    ), f"Unexpected task API requests on Overview: {task_api_paths}"
+    proj_box = progress_panel.bounding_box()
+    tl_box_initial = timeline_panel.bounding_box()
+    vp_box_p1 = progress_viewport.bounding_box()
+    assert proj_box and tl_box_initial and vp_box_p1
+    assert proj_box["y"] < tl_box_initial["y"]
+    assert abs(vp_box_p1["height"] - 248) <= 2
     assert_layout(overview_region, f"task-board-overview-{width}", Path(output_path))
     page.screenshot(
         path=str(Path(output_path) / f"task-board-overview-{width}.png"), full_page=True
     )
+    if width >= 1280:
+        page.set_viewport_size({"width": 1280, "height": 800})
+        proj_box_1280 = progress_panel.bounding_box()
+        tl_box_1280 = timeline_panel.bounding_box()
+        vp_box_1280 = progress_viewport.bounding_box()
+        assert proj_box_1280 and tl_box_1280 and vp_box_1280
+        assert proj_box_1280["y"] < tl_box_1280["y"]
+        assert abs(vp_box_1280["height"] - 248) <= 2
+        assert_layout(overview_region, "task-board-overview-1280", Path(output_path))
+        page.screenshot(
+            path=str(Path(output_path) / "task-board-overview-1280.png"), full_page=True
+        )
+        # Exercise trailing page and filter transitions at 1280x800 as well.
+        progress_panel.get_by_role("button", name="Next page", exact=True).click()
+        expect(progress_panel.get_by_text("Edge Gateway", exact=True)).to_be_visible()
+        vp_1280_p2 = progress_viewport.bounding_box()
+        tl_1280_p2 = timeline_panel.bounding_box()
+        assert vp_1280_p2 and abs(vp_1280_p2["height"] - 248) <= 2
+        assert tl_1280_p2 and abs(tl_1280_p2["y"] - tl_box_1280["y"]) <= 1.5
+        progress_panel.get_by_role("button", name="Previous page", exact=True).click()
+        expect(progress_panel.get_by_text("File Transfers", exact=True)).to_be_visible()
+
+        progress_panel.get_by_role("button", name=re.compile(r"^Stopped · 1")).click()
+        expect(progress_panel.get_by_text("Stopped retry review", exact=True)).to_be_visible()
+        vp_1280_stop = progress_viewport.bounding_box()
+        tl_1280_stop = timeline_panel.bounding_box()
+        assert vp_1280_stop and abs(vp_1280_stop["height"] - 248) <= 2
+        assert tl_1280_stop and abs(tl_1280_stop["y"] - tl_box_1280["y"]) <= 1.5
+
+        progress_panel.get_by_role("button", name=re.compile(r"^Needs action · 1")).click()
+        expect(progress_panel.get_by_role("button", name=title, exact=True)).to_be_visible()
+        vp_1280_need = progress_viewport.bounding_box()
+        tl_1280_need = timeline_panel.bounding_box()
+        assert vp_1280_need and abs(vp_1280_need["height"] - 248) <= 2
+        assert tl_1280_need and abs(tl_1280_need["y"] - tl_box_1280["y"]) <= 1.5
+
+        progress_panel.get_by_role("button", name="All projects", exact=True).click()
+        expect(progress_panel.get_by_text("File Transfers", exact=True)).to_be_visible()
+        page.set_viewport_size({"width": width, "height": height})
+
+    # Trailing page and filter transitions keep Project progress locked at 248px.
+    progress_panel.get_by_role("button", name="Next page", exact=True).click()
+    if width >= 640:
+        expect(progress_panel.get_by_text("Edge Gateway", exact=True)).to_be_visible()
+    else:
+        expect(progress_panel.get_by_text("Sync Daemon", exact=True)).to_be_visible()
+    vp_box_p2 = progress_viewport.bounding_box()
+    tl_box_p2 = timeline_panel.bounding_box()
+    assert vp_box_p2 and tl_box_p2
+    assert abs(vp_box_p2["height"] - 248) <= 2
+    assert abs(tl_box_p2["y"] - tl_box_initial["y"]) <= 1.5
+    if width < 640:
+        progress_panel.get_by_role("button", name="Next page", exact=True).click()
+        expect(progress_panel.get_by_text("Edge Gateway", exact=True)).to_be_visible()
+        vp_box_p3 = progress_viewport.bounding_box()
+        tl_box_p3 = timeline_panel.bounding_box()
+        assert vp_box_p3 and tl_box_p3
+        assert abs(vp_box_p3["height"] - 248) <= 2
+        assert abs(tl_box_p3["y"] - tl_box_initial["y"]) <= 1.5
+        progress_panel.get_by_role("button", name="Previous page", exact=True).click()
+    progress_panel.get_by_role("button", name="Previous page", exact=True).click()
+    expect(progress_panel.get_by_text("File Transfers", exact=True)).to_be_visible()
 
     # Quiet-projects fold has >= 34 px hit area and toggles open/closed reliably.
     quiet_summary = overview_region.locator("details.tb-ov-fold > summary")
@@ -879,9 +1323,30 @@ def test_task_board_status_and_detail_layout(
     page.go_back()
     expect(overview_region).to_be_visible()
 
-    stopped_tile = overview_region.get_by_role("button", name=re.compile(r"^Stopped 1"))
-    stopped_tile.click()
-    expect(overview_region.get_by_role("region", name="Stopped")).to_be_visible()
+    # Test Stopped & Needs action modes in locked viewport, then open Project progress digest.
+    progress_panel.get_by_role("button", name=re.compile(r"^Stopped · 1")).click()
+    expect(progress_panel.get_by_text("Stopped retry review", exact=True)).to_be_visible()
+    vp_stopped = progress_viewport.bounding_box()
+    tl_stopped = timeline_panel.bounding_box()
+    assert vp_stopped and abs(vp_stopped["height"] - 248) <= 2
+    assert tl_stopped and abs(tl_stopped["y"] - tl_box_initial["y"]) <= 1.5
+
+    progress_panel.get_by_role("button", name=re.compile(r"^Needs action · 1")).click()
+    expect(progress_panel.get_by_role("button", name=title, exact=True)).to_be_visible()
+    vp_need = progress_viewport.bounding_box()
+    tl_need = timeline_panel.bounding_box()
+    assert vp_need and abs(vp_need["height"] - 248) <= 2
+    assert tl_need and abs(tl_need["y"] - tl_box_initial["y"]) <= 1.5
+
+    progress_panel.get_by_role("button", name="All projects", exact=True).click()
+    progress_panel.get_by_test_id("dg-ov-card-proj-alpha").click()
+    digest_page = page.get_by_test_id("task-board-project-digest")
+    expect(digest_page).to_be_visible()
+    expect(page.get_by_role("radio", name="Project progress", exact=True)).to_be_checked()
+    assert_layout(digest_page, f"task-board-digest-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"task-board-digest-{width}.png"), full_page=True)
+
+    # Non-overview header shows Stopped 1 drawer and task detail side-panel contract.
     stopped_chip = page.get_by_role("button", name="Stopped 1", exact=True)
     stopped_chip.click()
     panel = page.get_by_role("complementary", name="Selected item details")
@@ -894,7 +1359,6 @@ def test_task_board_status_and_detail_layout(
     expect(panel.get_by_text("What determines this status")).to_be_visible()
     panel.get_by_role("button", name="Back in details", exact=True).click()
     expect(stopped_panel).to_be_visible()
-    expect(panel).to_be_visible()
     trigger = stopped_panel.get_by_role("button", name="ENG-1", exact=True)
     trigger.click()
     side = page.get_by_role("complementary", name="Selected item details")
@@ -916,19 +1380,16 @@ def test_task_board_status_and_detail_layout(
     expect(detail).to_have_count(0)
     expect(stopped_chip).to_be_focused()
 
-    unattended_tile = overview_region.get_by_role("button", name=re.compile(r"^Nobody working "))
-    unattended_tile.click()
-    expect(unattended_tile).to_have_attribute("aria-pressed", "true")
-    expect(overview_region.get_by_role("region", name="Nobody working")).to_be_visible()
-    expect(page.get_by_role("complementary", name="Selected item details")).to_have_count(0)
+    # Check SettingsOrganizer layout, then return to Overview Running filter -> Sessions flow.
+    page.get_by_role("button", name="Settings", exact=True).click()
+    org_section = page.get_by_role("region", name="Progress organizer", exact=True)
+    expect(org_section).to_be_visible()
+    assert_layout(org_section, f"task-board-organizer-settings-{width}", Path(output_path))
 
-    moving_tile = overview_region.get_by_role("button", name=re.compile(r"^Moving 0"))
-    moving_tile.click()
-    expect(moving_tile).to_have_attribute("aria-pressed", "true")
-    moving_region = overview_region.get_by_role("region", name="Moving")
-    expect(moving_region).to_be_visible()
-    expect(overview_region).to_be_visible()
-    moving_region.get_by_role("button", name="View in Sessions", exact=True).click()
+    tabs.get_by_role("radio", name="Overview", exact=True).click()
+    progress_panel = overview_region.get_by_test_id("overview-project-progress")
+    progress_panel.get_by_role("button", name=re.compile(r"^Running · 4")).click()
+    progress_panel.get_by_role("button", name="View in Sessions", exact=True).click()
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     scopes = sessions_region.get_by_role("group", name="Session scope")
     expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
@@ -946,10 +1407,11 @@ def test_task_board_status_and_detail_layout(
     expect(sessions_region.get_by_text("Newest archive first")).to_be_visible()
     expect(sessions_region.get_by_role("combobox", name="Sort sessions")).to_have_count(0)
 
-    # Switch to Tasks (S7 project -> series tree) and check layout contract at both widths.
+    # Switch to Tasks -> Task library (S7 project -> series tree) and verify both widths.
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Tasks", exact=True
     ).click()
+    page.get_by_role("radio", name="Task library", exact=True).click()
     tasks_region = page.get_by_role("region", name="Tasks", exact=True)
     expect(tasks_region).to_be_visible()
     expect(tasks_region.get_by_text(title, exact=True)).to_be_visible()

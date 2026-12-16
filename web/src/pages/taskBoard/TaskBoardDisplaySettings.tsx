@@ -30,9 +30,11 @@ import {
 } from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
+import { TaskBoardOrganizerSettings } from "./TaskBoardOrganizerSettings";
 
 type Update = (change: BoardPreferenceChange) => boolean | void;
 const EMPTY_HOSTS: SystemStatusHost[] = [];
+const EMPTY_PROJECTS: { key: string; name: string }[] = [];
 export function useBoardAppearance(preferences: BoardPreferences) {
   const [systemDark, setDark] = useState(
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
@@ -216,6 +218,8 @@ export function TaskBoardDisplaySettings({
   sources,
   accounts,
   hosts = EMPTY_HOSTS,
+  projects = EMPTY_PROJECTS,
+  digestAvailable = false,
 }: {
   preferences: BoardPreferences;
   update: Update;
@@ -223,7 +227,14 @@ export function TaskBoardDisplaySettings({
   sources: TaskSource[];
   accounts: UsageAccountView[];
   hosts?: SystemStatusHost[];
+  projects?: { key: string; name: string }[];
+  digestAvailable?: boolean;
 }) {
+  useEffect(() => {
+    if (!digestAvailable || typeof window === "undefined") return;
+    if (!window.location.hash.includes("section=organizer")) return;
+    document.getElementById("organizer-settings")?.scrollIntoView?.({ block: "start" });
+  }, [digestAvailable]);
   const usageBoard = useUsageContextPreferences().board;
   const ordered = quotaAccounts(railEligibleAccounts(accounts, usageBoard), preferences.quotaOrder);
   const orderedIds = ordered.map((account) => account.id);
@@ -362,6 +373,7 @@ export function TaskBoardDisplaySettings({
           </Row>
         </section>
         <PersonalAttentionSettingsSection />
+        {digestAvailable && <TaskBoardOrganizerSettings projects={projects} />}
         <section>
           <h2>{t("band.quota")}</h2>
           <Row label={t("display.quotaOrder")} hint={t("display.quotaOrderHint")}>

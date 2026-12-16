@@ -1959,28 +1959,22 @@ it("opens the same stopped list from the Overview and the header on another tab"
         )
       : original(path, ...args),
   );
-  const scroll = vi.fn();
-  const originalScroll = Element.prototype.scrollIntoView;
-  Element.prototype.scrollIntoView = scroll;
   renderBoard();
   const overview = await screen.findByRole("region", { name: "Overview" });
-  const status = within(overview).getByRole("group", { name: "Status" });
-  expect(within(status).getAllByRole("button")).toHaveLength(3);
-  fireEvent.click(await within(status).findByRole("button", { name: /^Stopped 1/ }));
-  expect(scroll).toHaveBeenCalled();
-  Element.prototype.scrollIntoView = originalScroll;
-  expect(await within(overview).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
-  expect(within(overview).getByText("Review could not finish")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Stopped 1" })).toBeNull();
+  const progress = within(overview).getByTestId("overview-project-progress");
+  const filterGroup = within(progress).getByRole("group", { name: "Project progress filter" });
+  expect(within(filterGroup).getAllByRole("button")).toHaveLength(4);
+  fireEvent.click(await within(filterGroup).findByRole("button", { name: /^Stopped · 1/ }));
+  expect(await within(progress).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
   const query = clients
     .at(-1)!
     .getQueryCache()
     .find({ queryKey: ["taskBoard", "stoppedSessions"], exact: false });
   expect(query?.getObserversCount()).toBe(1);
   expect(query?.options).not.toHaveProperty("refetchInterval", expect.any(Number));
-  expect(within(overview).queryByText("Internal mirror")).toBeNull();
-  expect(within(overview).queryByText("Past 0")).toBeNull();
-  fireEvent.click(within(overview).getByText(/Stopped history/));
-  expect(await within(overview).findByText("Past 0")).toBeVisible();
+  expect(within(progress).queryByText("Internal mirror")).toBeNull();
+  expect(within(progress).queryByText("Past 0")).toBeNull();
 
   fireEvent.click(screen.getByRole("radio", { name: "History" }));
   fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));

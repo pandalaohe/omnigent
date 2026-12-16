@@ -457,6 +457,46 @@ class _History(_Object):
     note: str | None = Field(default=None, max_length=2_000)
 
 
+_ASK_ID_PATTERN = r"^[A-Za-z0-9:_-]{1,128}$"
+_DIGEST_READ_ONLY_PROPS = (
+    "digestStatus",
+    "digestReason",
+    "acceptanceOutcome",
+)
+
+
+class _AskMetadata(_Object):
+    """External or native user Ask metadata linking tasks to an origin request."""
+
+    id: str = Field(min_length=1, max_length=128, pattern=_ASK_ID_PATTERN)
+    title: str = Field(min_length=1, max_length=200)
+    quote: str | None = Field(default=None, max_length=2_000)
+    originSessionId: str | None = Field(default=None, min_length=1, max_length=128)
+    originMessageId: str | None = Field(default=None, min_length=1, max_length=128)
+    originSpan: str | None = Field(default=None, max_length=64)
+    createdAt: UTCDateTime | None = None
+    reopenedFromAskId: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=_ASK_ID_PATTERN
+    )
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_title(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Ask title must not be blank")
+        return value
+
+
+class _AcceptanceOffer(_Object):
+    """Feed-writable acceptance offer payload; server owns deadlines and outcomes."""
+
+    offerId: str = Field(min_length=1, max_length=128, pattern=_ASK_ID_PATTERN)
+    state: Literal["pending", "withdrawn"]
+    offeredAt: UTCDateTime
+    deliverySummary: str | None = Field(default=None, max_length=500)
+    deliveryRef: str | None = Field(default=None, max_length=255)
+
+
 class _Task(_CalendarObject):
     object_type: Literal["Task"] = Field(alias="@type")
     sequence: int = Field(default=0, ge=0, le=9_007_199_254_740_991)
@@ -493,6 +533,9 @@ class _Task(_CalendarObject):
         default_factory=dict, alias="omnigent.ai:sourceFields"
     )
     history: list[_History] = Field(default_factory=list, alias="omnigent.ai:history")
+    ask: _AskMetadata | None = Field(default=None, alias="omnigent.ai:ask")
+    acceptance: _AcceptanceOffer | None = Field(default=None, alias="omnigent.ai:acceptance")
+    shelved_at: UTCDateTime | None = Field(default=None, alias="omnigent.ai:shelvedAt")
 
     @field_validator("timeZone")
     @classmethod
@@ -624,6 +667,18 @@ def _validate_task_display_widths(
                 )
 
 
+def _reject_read_only_props(
+    task: Mapping[str, Any], names: tuple[str, ...], prefix: str = ""
+) -> None:
+    """Reject client writes to server-derived read-only ``omnigent.ai:*`` fields."""
+    for read_only in names:
+        key = "omnigent.ai:" + read_only
+        if key in task:
+            raise ReportError(
+                "bad_value", f"{prefix}." + key if prefix else key, "Read-only property"
+            )
+
+
 def validate_native_task(
     value: dict[str, Any],
     *,
@@ -632,6 +687,7 @@ def validate_native_task(
     check_key_width: bool | None = None,
     check_group_name_width: bool | None = None,
 ) -> None:
+    _reject_read_only_props(value, _DIGEST_READ_ONLY_PROPS)
     key_check = check_display_width if check_key_width is None else check_key_width
     group_check = check_display_width if check_group_name_width is None else check_group_name_width
     if key_check or group_check:
@@ -698,23 +754,23 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             )
         _validate(_Task, task, prefix)
         validate_planned_times_in_utc_range(task, prefix)
-        for read_only in (
-            "source",
-            "gone",
-            "closedSeen",
-            "unresolved",
-            "relatedTargets",
-            "relatedSessions",
-            "relationStates",
-            "project",
-            "sessionWork",
-            "workedByDigest",
-        ):
-            key = "omnigent.ai:" + read_only
-            if key in task:
-                raise ReportError(
-                    "bad_value", f"{prefix}." + key if prefix else key, "Read-only property"
-                )
+        _reject_read_only_props(
+            task,
+            (
+                "source",
+                "gone",
+                "closedSeen",
+                "unresolved",
+                "relatedTargets",
+                "relatedSessions",
+                "relationStates",
+                "project",
+                "sessionWork",
+                "workedByDigest",
+                *_DIGEST_READ_ONLY_PROPS,
+            ),
+            prefix,
+        )
         for span_index, span in enumerate(task.get("omnigent.ai:workedBy", [])):
             if "\x00" in span["session"]:
                 span_path = (

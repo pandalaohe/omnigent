@@ -78,7 +78,9 @@ from omnigent.server.task_board.settings import (
     _validate_partial_cutoffs,
     canonicalize_digest_target,
     digest_config_snapshot,
+    merge_and_validate_organizer_settings,
     normalize_stored_attention,
+    parse_organizer_settings,
     parse_runnable_attention,
     parse_stored_attention,
     personal_delivery_snapshot,
@@ -101,6 +103,7 @@ _TERMINAL_KEYBOARD_BINDINGS = {
 }
 _SHORTCUT_MODIFIERS = ("primary", "control", "meta", "alt", "shift")
 TASK_BOARD_NAMESPACE = "task_board"
+TASK_BOARD_ORGANIZER_NAMESPACE = "task_board_organizer"
 USER_PREFERENCE_NAMESPACES = frozenset(
     {
         "keyboard_shortcuts",
@@ -131,6 +134,7 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "voice_input",
         "mobile_menu_pins",
         "agent_controls",
+        TASK_BOARD_ORGANIZER_NAMESPACE,
         ALIASES_NAMESPACE,
     }
 )
@@ -2478,6 +2482,11 @@ def validate_preferences_envelope(
             VoiceInputSettings.model_validate(settings["voice_input"])
         except ValueError as exc:
             raise UserPreferencesValidationError("Invalid voice input settings") from exc
+    if TASK_BOARD_ORGANIZER_NAMESPACE in settings:
+        try:
+            parse_organizer_settings(settings[TASK_BOARD_ORGANIZER_NAMESPACE])
+        except ValidationError as exc:
+            raise UserPreferencesValidationError("Invalid task board organizer settings") from exc
     from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
     from omnigent.server.builtin_agent_prompts import NAMESPACE, validate_prompt_preferences
 
@@ -3445,6 +3454,11 @@ class SqlAlchemyUserPreferencesStore:
                     value = validate_agent_controls(value)
                 except ValueError as exc:
                     raise UserPreferencesValidationError(str(exc)) from exc
+            if namespace == TASK_BOARD_ORGANIZER_NAMESPACE:
+                try:
+                    merge_and_validate_organizer_settings({}, value)
+                except (ValueError, ValidationError) as exc:
+                    raise UserPreferencesValidationError(str(exc)) from exc
 
         def write(session: Session) -> PreferencesEnvelope:
             _require_user_row(session, user_id, create_if_missing)
@@ -3513,6 +3527,11 @@ class SqlAlchemyUserPreferencesStore:
                 settings[namespace] = _merge_task_board(
                     existing, value, task_board_import or {}, task_board_host_aliases
                 )
+            elif namespace == TASK_BOARD_ORGANIZER_NAMESPACE and isinstance(value, dict):
+                try:
+                    settings[namespace] = merge_and_validate_organizer_settings(existing, value)
+                except (ValueError, ValidationError) as exc:
+                    raise UserPreferencesValidationError(str(exc)) from exc
             elif namespace == "attention" and isinstance(value, dict):
                 prior = existing if isinstance(existing, dict) else {}
                 next_attention = {**prior, **deepcopy(value)}

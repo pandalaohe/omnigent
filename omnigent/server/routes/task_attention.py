@@ -9,11 +9,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import normalize_uuid
+from omnigent.db.db_models import current_workspace_id, normalize_uuid
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -21,12 +22,29 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import is_session_owner, require_user
 from omnigent.server.routes._origin import require_trusted_origin
-from omnigent.server.task_board.models import ReportError
-from omnigent.server.task_board.references import ItemRef, parse_ref
+from omnigent.server.task_board.models import NATIVE_SOURCE, SOURCE_ID_RE, ReportError
+from omnigent.server.task_board.organizer import (
+    list_organizer_agent_options,
+    resolve_organizer_target,
+    run_organizer_batch,
+)
+from omnigent.server.task_board.references import BareUid, ItemRef, parse_ref
 from omnigent.server.task_board.settings import (
+    DEFAULT_ORGANIZER_INJECTIONS,
+    DEFAULT_ORGANIZER_PROMPT,
+    OrganizerCadence,
+    OrganizerProjectCadence,
     ProjectAttentionSettings,
     StoredPersonalAttentionSettings,
+    effective_organizer_cadence_seconds,
+    merge_and_validate_organizer_settings,
+    parse_organizer_settings,
     parse_stored_attention,
+    read_user_organizer_settings,
+)
+from omnigent.server.user_preferences_store import (
+    TASK_BOARD_ORGANIZER_NAMESPACE,
+    UserPreferencesValidationError,
 )
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.task_board_attention_store import AttentionStore
@@ -55,6 +73,9 @@ class NativeFields(_Body):
     owner: str | None = None
     waiting: dict[str, Any] | None = None
     shelved: bool | None = None
+    ask_id: str | None = Field(default=None, max_length=128)
+    shelved_at: str | None = Field(default=None, max_length=64)
+    ask: dict[str, Any] | None = Field(default=None, alias="omnigent.ai:ask")
 
 
 class NativePatch(NativeFields):
@@ -74,6 +95,88 @@ class CommentBody(_Body):
 class CloseBody(_Body):
     disposition: Literal["done", "cancelled", "duplicate"]
     reason: str | None = Field(default=None, max_length=2000)
+    offer_acceptance: bool = False
+    delivery_summary: str | None = Field(default=None, max_length=500)
+    delivery_ref: str | None = Field(default=None, max_length=255)
+
+
+class AskCreateBody(_Body):
+    project: str = Field(default="", max_length=72)
+    title: str = Field(min_length=1, max_length=500)
+    quote: str | None = Field(default=None, max_length=2000)
+    origin_session_id: str | None = Field(default=None, max_length=128)
+    origin_message_id: str | None = Field(default=None, max_length=128)
+    origin_url: str | None = Field(default=None, max_length=500)
+    origin_span: str | None = Field(default=None, max_length=64)
+    reopened_from_ask_id: str | None = Field(default=None, max_length=128)
+
+
+class AskLinkBody(_Body):
+    ref: str | None = Field(default=None, max_length=320)
+    source_id: str | None = Field(default=None, max_length=64)
+    uid: str | None = Field(default=None, max_length=255)
+    action: Literal["confirm", "reject", "unlink"]
+
+
+class AskConfirmGroupBody(_Body):
+    project: str = Field(default="", max_length=72)
+    title: str | None = Field(default=None, max_length=500)
+    item_refs: list[str] = Field(min_length=1, max_length=200)
+    ask_id: str | None = Field(default=None, max_length=128)
+
+
+class AskShelveBody(_Body):
+    shelved: bool
+
+
+class AskReopenBody(_Body):
+    title: str | None = Field(default=None, max_length=500)
+
+
+class OfferCreateBody(_Body):
+    ask_id: str | None = Field(default=None, max_length=128)
+    ref: str | None = Field(default=None, max_length=320)
+    source_id: str = Field(default=NATIVE_SOURCE, max_length=64)
+    uid: str | None = Field(default=None, max_length=255)
+    project: str | None = Field(default=None, max_length=72)
+    delivery_summary: str | None = Field(default=None, max_length=500)
+    delivery_ref: str | None = Field(default=None, max_length=255)
+    offer_id: str | None = Field(default=None, max_length=128)
+
+
+class OfferRespondBody(_Body):
+    decision: Literal["accept", "reject"]
+    feedback: str | None = Field(default=None, max_length=1000)
+    source: str | None = Field(default=None, max_length=64)
+    expected_rev: int | None = Field(default=None, ge=0)
+    tz_offset_minutes: int = Field(default=0, ge=-1439, le=1439)
+
+
+class OfferUndoBody(_Body):
+    source: str | None = Field(default=None, max_length=64)
+    expected_rev: int = Field(ge=0)
+
+
+class OrganizerSettingsPatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["builtin", "custom"] | None = None
+    agent_id: str | None = Field(default=None, max_length=128)
+    connection: str | None = Field(default=None, max_length=48)
+    model_row: str | None = Field(default=None, max_length=200)
+    model: str | None = Field(default=None, max_length=200)
+    cadence: OrganizerCadence | None = None
+    project_cadences: dict[str, OrganizerProjectCadence] | None = None
+    auto_accept_days: Literal[0, 3, 7] | None = None
+    backfill_days: Literal[0, 7, 30] | None = None
+    prompt: str | None = Field(default=None, max_length=4000)
+    injections: str | None = Field(default=None, max_length=4000)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=300)
+
+
+class OrganizerRunBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str = Field(default="", max_length=72)
+    settings: OrganizerSettingsPatchBody | None = None
 
 
 class AttentionPatch(_Body):
@@ -306,8 +409,34 @@ def add_task_attention_routes(
     async def create_native(request: Request, body: NativeFields) -> dict[str, Any]:
         owner, actor = await mutation(request)
         fields = await asyncio.to_thread(
-            _native_fields, request, owner, body.model_dump(exclude_unset=True), auth_provider
+            _native_fields,
+            request,
+            owner,
+            body.model_dump(exclude_unset=True, by_alias=True),
+            auth_provider,
         )
+        if (
+            "ask_id" not in fields
+            and "omnigent.ai:ask" not in fields
+            and actor.session is not None
+        ):
+            candidate_ids = [
+                cid
+                for cid in (
+                    actor.session.id,
+                    actor.session.parent_conversation_id,
+                    actor.session.root_conversation_id,
+                )
+                if isinstance(cid, str) and cid
+            ]
+            active_ask_id = await asyncio.to_thread(
+                store.resolve_session_active_ask,
+                owner,
+                candidate_ids,
+                project_key=fields.get("project"),
+            )
+            if active_ask_id is not None:
+                fields["ask_id"] = active_ask_id
         settings = await asyncio.to_thread(personal_settings, request, owner)
         return await asyncio.to_thread(
             store.native_create,
@@ -372,7 +501,9 @@ def add_task_attention_routes(
         request: Request, body: NativePatch, uid: str = Query(max_length=255)
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
-        raw_fields = body.model_dump(exclude={"expected_sequence"}, exclude_unset=True)
+        raw_fields = body.model_dump(
+            exclude={"expected_sequence"}, exclude_unset=True, by_alias=True
+        )
         existing_scope = (
             await asyncio.to_thread(store.get_native_scope, owner, uid)
             if "group" in raw_fields and "project" not in raw_fields
@@ -443,6 +574,14 @@ def add_task_attention_routes(
             if exc.status != 404:
                 raise
             settings = ProjectAttentionSettings()
+        auto_accept_days = 3
+        if body.disposition == "done" and body.offer_acceptance:
+            organizer_settings = await asyncio.to_thread(
+                read_user_organizer_settings,
+                getattr(request.app.state, "user_preferences_store", None),
+                owner,
+            )
+            auto_accept_days = organizer_settings.auto_accept_days
         closed = await asyncio.to_thread(
             store.native_close,
             owner,
@@ -452,6 +591,10 @@ def add_task_attention_routes(
             body.reason,
             close_gate=settings.close_gate,
             expected_sequence=item["sequence"],
+            offer_acceptance=body.offer_acceptance,
+            delivery_summary=body.delivery_summary,
+            delivery_ref=body.delivery_ref,
+            auto_accept_days=auto_accept_days,
             **actor.native_args(),
         )
         await asyncio.to_thread(
@@ -804,3 +947,407 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
             )
 
         return await asyncio.to_thread(change)
+
+
+def _resolve_project_key(
+    request: Request,
+    owner: str,
+    raw_project: str,
+    auth_provider: AuthProvider | None,
+) -> str:
+    cleaned = raw_project.strip()
+    if not cleaned:
+        return ""
+    if (
+        getattr(request.app.state, "project_store", None) is not None
+        and parse_uuid(cleaned) is not None
+    ):
+        return _project(request, owner, cleaned, auth_provider).id
+    return cleaned[:72]
+
+
+def _resolve_item_ref(
+    ref: str | None,
+    source_id: str | None,
+    uid: str | None,
+) -> tuple[str, str]:
+    if ref is not None:
+        parsed = parse_ref(ref)
+        if isinstance(parsed, ItemRef):
+            return parsed.source_id, parsed.uid
+        if isinstance(parsed, BareUid):
+            return NATIVE_SOURCE, parsed.uid
+        raise ReportError("bad_value", "ref", "Task reference cannot target a session")
+    clean_source = (source_id or "").strip()
+    clean_uid = (uid or "").strip()
+    if not clean_source or not clean_uid or SOURCE_ID_RE.fullmatch(clean_source) is None:
+        raise ReportError("bad_value", "ref", "Expected ref or valid source_id + uid")
+    return clean_source, clean_uid
+
+
+def add_task_digest_routes(
+    router: APIRouter,
+    store: TaskBoardStore,
+    auth_provider: AuthProvider | None,
+) -> None:
+    """Register Ask capture/link/shelve/reopen and Acceptance Offer routes (S1)."""
+
+    def owner_of(request: Request) -> str:
+        return require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+    async def mutation(request: Request) -> tuple[str, Actor]:
+        owner = owner_of(request)
+        require_trusted_origin(request)
+        return owner, await asyncio.to_thread(get_attention_actor, request, owner, auth_provider)
+
+    @router.post("/asks")
+    async def create_ask(
+        request: Request, response: Response, body: AskCreateBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        project_key = await asyncio.to_thread(
+            _resolve_project_key, request, owner, body.project, auth_provider
+        )
+        payload = await asyncio.to_thread(
+            store.create_ask,
+            owner,
+            actor=actor.id,
+            project_key=project_key,
+            title=body.title,
+            quote=body.quote,
+            origin_session_id=body.origin_session_id,
+            origin_message_id=body.origin_message_id,
+            origin_url=body.origin_url,
+            origin_span=body.origin_span,
+            reopened_from_ask_id=body.reopened_from_ask_id,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/asks/confirm-group")
+    async def confirm_ask_group_global(
+        request: Request, response: Response, body: AskConfirmGroupBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        project_key = await asyncio.to_thread(
+            _resolve_project_key, request, owner, body.project, auth_provider
+        )
+        refs = [_resolve_item_ref(raw, None, None) for raw in body.item_refs]
+        payload = await asyncio.to_thread(
+            store.confirm_ask_group,
+            owner,
+            actor=actor.id,
+            project_key=project_key,
+            title=body.title,
+            item_refs=refs,
+            ask_id=body.ask_id,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.get("/asks/{ask_id}")
+    async def get_ask(request: Request, response: Response, ask_id: str) -> dict[str, Any]:
+        owner = owner_of(request)
+        payload = await asyncio.to_thread(store.get_ask, owner, ask_id)
+        if payload is None:
+            raise ReportError("not_found", "ask_id", "Ask not found", status=404)
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/asks/{ask_id}/links")
+    async def update_ask_link(
+        request: Request, response: Response, ask_id: str, body: AskLinkBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        source_id, uid = _resolve_item_ref(body.ref, body.source_id, body.uid)
+        payload = await asyncio.to_thread(
+            store.update_ask_link,
+            owner,
+            ask_id,
+            actor=actor.id,
+            source_id=source_id,
+            uid=uid,
+            action=body.action,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/asks/{ask_id}/confirm-group")
+    async def confirm_ask_group_for_ask(
+        request: Request, response: Response, ask_id: str, body: AskConfirmGroupBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        project_key = await asyncio.to_thread(
+            _resolve_project_key, request, owner, body.project, auth_provider
+        )
+        refs = [_resolve_item_ref(raw, None, None) for raw in body.item_refs]
+        payload = await asyncio.to_thread(
+            store.confirm_ask_group,
+            owner,
+            actor=actor.id,
+            project_key=project_key,
+            title=body.title,
+            item_refs=refs,
+            ask_id=ask_id,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.patch("/asks/{ask_id}/shelve")
+    async def shelve_ask(
+        request: Request, response: Response, ask_id: str, body: AskShelveBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        payload = await asyncio.to_thread(
+            store.shelve_ask, owner, ask_id, actor=actor.id, shelved=body.shelved
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/asks/{ask_id}/reopen")
+    async def reopen_ask(
+        request: Request, response: Response, ask_id: str, body: AskReopenBody | None = None
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        payload = await asyncio.to_thread(
+            store.reopen_ask,
+            owner,
+            ask_id,
+            actor=actor.id,
+            title=body.title if body is not None else None,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/offers")
+    async def create_offer(
+        request: Request, response: Response, body: OfferCreateBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        source_id = body.source_id
+        uid = body.uid
+        if body.ref is not None:
+            source_id, uid = _resolve_item_ref(body.ref, None, None)
+        elif SOURCE_ID_RE.fullmatch(source_id) is None:
+            raise ReportError("bad_value", "source_id", "Invalid source id")
+        project_key: str | None = None
+        if body.project is not None:
+            project_key = await asyncio.to_thread(
+                _resolve_project_key, request, owner, body.project, auth_provider
+            )
+        organizer_settings = await asyncio.to_thread(
+            read_user_organizer_settings,
+            getattr(request.app.state, "user_preferences_store", None),
+            owner,
+        )
+        offer = await asyncio.to_thread(
+            store.create_acceptance_offer,
+            owner,
+            actor=actor.id,
+            source_id=source_id,
+            ask_id=body.ask_id,
+            uid=uid,
+            project_key=project_key,
+            delivery_summary=body.delivery_summary,
+            delivery_ref=body.delivery_ref,
+            offer_id=body.offer_id,
+            auto_accept_days=organizer_settings.auto_accept_days,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {"offer": offer}
+
+    @router.post("/offers/{offer_id}/respond")
+    async def respond_offer(
+        request: Request, offer_id: str, body: OfferRespondBody
+    ) -> JSONResponse:
+        owner, actor = await mutation(request)
+        if body.source is not None and SOURCE_ID_RE.fullmatch(body.source) is None:
+            raise ReportError("bad_value", "source", "Invalid source id")
+        result = await asyncio.to_thread(
+            store.respond_acceptance_offer,
+            owner,
+            offer_id,
+            decision=body.decision,
+            feedback=body.feedback,
+            source_id=body.source,
+            expected_rev=body.expected_rev,
+            tz_offset_minutes=body.tz_offset_minutes,
+            actor=actor.id,
+        )
+        return JSONResponse(
+            result,
+            status_code=409 if result.get("conflict") else 200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.post("/offers/{offer_id}/undo")
+    async def undo_offer(request: Request, offer_id: str, body: OfferUndoBody) -> JSONResponse:
+        owner, actor = await mutation(request)
+        if body.source is not None and SOURCE_ID_RE.fullmatch(body.source) is None:
+            raise ReportError("bad_value", "source", "Invalid source id")
+        result = await asyncio.to_thread(
+            store.undo_acceptance_offer,
+            owner,
+            offer_id,
+            source_id=body.source,
+            expected_rev=body.expected_rev,
+            actor=actor.id,
+        )
+        return JSONResponse(
+            result,
+            status_code=409 if result.get("conflict") else 200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/organizer/settings")
+    async def get_organizer_settings(request: Request, response: Response) -> dict[str, Any]:
+        owner = owner_of(request)
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        custom_agents_store = getattr(request.app.state, "custom_agents_store", None)
+
+        def read() -> dict[str, Any]:
+            settings = read_user_organizer_settings(prefs_store, owner)
+            agent_options = list_organizer_agent_options(custom_agents_store, owner)
+            queues = store.read_organizer_queue_statuses(owner)
+            return {
+                "settings": settings.model_dump(),
+                "defaults": {
+                    "prompt": DEFAULT_ORGANIZER_PROMPT,
+                    "injections": DEFAULT_ORGANIZER_INJECTIONS,
+                },
+                "agent_options": agent_options,
+                "queues": queues,
+            }
+
+        payload = await asyncio.to_thread(read)
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.patch("/organizer/settings")
+    async def patch_organizer_settings(
+        request: Request, response: Response, body: OrganizerSettingsPatchBody
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        if prefs_store is None:
+            raise ReportError(
+                "unavailable", "preferences", "User preferences store unavailable", status=503
+            )
+        patch = body.model_dump(exclude_unset=True)
+        existing_envelope = await asyncio.to_thread(prefs_store.get, owner)
+        existing_raw = (
+            (existing_envelope or {}).get("settings", {}).get(TASK_BOARD_ORGANIZER_NAMESPACE, {})
+        )
+        try:
+            prior = parse_organizer_settings(existing_raw)
+        except ValidationError:
+            prior = parse_organizer_settings({})
+        try:
+            merged = merge_and_validate_organizer_settings(existing_raw, patch)
+            candidate = parse_organizer_settings(merged)
+        except (ValueError, ValidationError) as exc:
+            raise ReportError("bad_value", "organizer", str(exc)) from None
+
+        model_keys = {"mode", "agent_id", "connection", "model_row", "model"}
+        if candidate.cadence != "off" and (
+            bool(model_keys.intersection(patch))
+            or (prior.cadence == "off" and candidate.mode == "custom")
+        ):
+            await resolve_organizer_target(
+                candidate,
+                owner=owner,
+                custom_agents_store=getattr(request.app.state, "custom_agents_store", None),
+                artifact_store=getattr(request.app.state, "artifact_store", None),
+                preferences_store=prefs_store,
+                catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            )
+
+        try:
+            await asyncio.to_thread(
+                prefs_store.patch_namespace,
+                owner,
+                TASK_BOARD_ORGANIZER_NAMESPACE,
+                merged,
+            )
+        except UserPreferencesValidationError as exc:
+            raise ReportError("bad_value", "organizer", str(exc)) from None
+
+        cadence_map = {
+            pk: effective_organizer_cadence_seconds(candidate, pk)
+            for pk in candidate.project_cadences
+        }
+        default_s = effective_organizer_cadence_seconds(candidate, "")
+        await asyncio.to_thread(
+            store.sync_organizer_schedule,
+            owner,
+            cadence_seconds_by_project=cadence_map,
+            default_cadence_seconds=default_s,
+            actor=actor.id,
+        )
+        agent_options = await asyncio.to_thread(
+            list_organizer_agent_options,
+            getattr(request.app.state, "custom_agents_store", None),
+            owner,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "settings": candidate.model_dump(),
+            "defaults": {
+                "prompt": DEFAULT_ORGANIZER_PROMPT,
+                "injections": DEFAULT_ORGANIZER_INJECTIONS,
+            },
+            "agent_options": agent_options,
+        }
+
+    async def _run_organizer(
+        request: Request,
+        body: OrganizerRunBody,
+        *,
+        dry_run: bool,
+    ) -> dict[str, Any]:
+        owner, _actor = await mutation(request)
+        project_key = await asyncio.to_thread(
+            _resolve_project_key, request, owner, body.project, auth_provider
+        )
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        base = await asyncio.to_thread(read_user_organizer_settings, prefs_store, owner)
+        if body.settings is not None:
+            patch = body.settings.model_dump(exclude_unset=True)
+            try:
+                merged = merge_and_validate_organizer_settings(base.model_dump(), patch)
+                effective = parse_organizer_settings(merged)
+            except (ValueError, ValidationError) as exc:
+                raise ReportError("bad_value", "settings", str(exc)) from None
+        else:
+            effective = base
+
+        return await run_organizer_batch(
+            store=store,
+            workspace_id=current_workspace_id(),
+            owner=owner,
+            project=project_key,
+            settings=effective,
+            dry_run=dry_run,
+            force=True,
+            custom_agents_store=getattr(request.app.state, "custom_agents_store", None),
+            artifact_store=getattr(request.app.state, "artifact_store", None),
+            preferences_store=prefs_store,
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            llm_client=getattr(request.app.state, "organizer_llm_client", None),
+        )
+
+    @router.post("/organizer/preview")
+    async def preview_organizer(
+        request: Request, response: Response, body: OrganizerRunBody
+    ) -> dict[str, Any]:
+        payload = await _run_organizer(request, body, dry_run=True)
+        response.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @router.post("/organizer/run")
+    async def trigger_organizer(
+        request: Request, response: Response, body: OrganizerRunBody
+    ) -> dict[str, Any]:
+        payload = await _run_organizer(request, body, dry_run=False)
+        response.headers["Cache-Control"] = "no-store"
+        return payload

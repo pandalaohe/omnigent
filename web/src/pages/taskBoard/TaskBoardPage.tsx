@@ -17,7 +17,7 @@ import {
   SettingsIcon,
   SquareIcon,
 } from "lucide-react";
-import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { taskBoardDigestAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
@@ -85,16 +85,15 @@ import {
   parseTimelineHash,
   useTaskBoardItem,
   useTaskBoardOverview,
-  type WaitKindId,
   type OverviewTaskItem,
 } from "./taskBoardOverviewData";
 import {
   TaskBoardOverview,
-  TaskBoardOverviewWaitDrawer,
-  TaskBoardUnattendedList,
   unattendedTaskRevision,
   type MovingListProps,
 } from "./TaskBoardOverview";
+import { TaskBoardProjectDigest } from "./TaskBoardProjectDigest";
+import { TaskBoardAskDetail } from "./TaskBoardAskDetail";
 import {
   TaskBoardStoppedList,
   useBoardSessionActions,
@@ -130,7 +129,7 @@ const BOARD_VIEW_ICONS: Record<BoardView, typeof LayoutDashboardIcon> = {
 };
 
 function parseTaskIdentityRef(item: string | null): TimelineTarget | null {
-  if (!item || sessionIdForPanel(item)) return null;
+  if (!item || sessionIdForPanel(item) || item.startsWith("ask:")) return null;
   try {
     const parsed = JSON.parse(item) as unknown;
     if (
@@ -145,6 +144,10 @@ function parseTaskIdentityRef(item: string | null): TimelineTarget | null {
     return null;
   }
   return null;
+}
+
+function askIdForPanel(item: string | null): string | null {
+  return item?.startsWith("ask:") ? item.slice(4) : null;
 }
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
@@ -196,6 +199,21 @@ function TaskBoardContent({
     () => new Map(),
   );
   const view = boardPageFromHash(location.hash) ?? preferences.view;
+  const routesHashParams = new URLSearchParams(location.hash.slice(1));
+  const routesSubParam = routesHashParams.get("sub");
+  const routesHashProject = routesHashParams.has("project")
+    ? (routesHashParams.get("project") ?? "")
+    : null;
+  const [rememberedRoutesSub, setRememberedRoutesSub] = useBoardTabState<"digest" | "library">(
+    "routes.sub",
+    "library",
+  );
+  const routesSub: "digest" | "library" =
+    routesSubParam === "digest"
+      ? "digest"
+      : routesSubParam === "library"
+        ? "library"
+        : rememberedRoutesSub;
   const timelineRoute = useMemo(() => parseTimelineHash(location.hash), [location.hash]);
   const isTimeline = view === "timeline";
   const isOverviewSurface = isTimeline || view === "overview";
@@ -302,10 +320,7 @@ function TaskBoardContent({
       : sidePanel.item === "attention:exceptions"
         ? "exceptions"
         : null;
-  const waitPrefix = "overview:waiting:";
-  const overviewWaitKind = sidePanel.item?.startsWith(waitPrefix)
-    ? (sidePanel.item.slice(waitPrefix.length) as WaitKindId | "all")
-    : null;
+  const panelAskId = askIdForPanel(sidePanel.item);
   const liveTasks = tasksQuery.data?.tasks;
   const tasks = liveTasks ?? EMPTY_TASKS;
   const activeBoardTasks = isTreeSurface ? treeScopeTasks : tasks;
@@ -372,7 +387,7 @@ function TaskBoardContent({
   const singleItemQuery = useTaskBoardItem(
     sidePanelTaskRef?.source ?? null,
     sidePanelTaskRef?.uid ?? null,
-    !panelSessionId && !linkedFromList && Boolean(sidePanelTaskRef),
+    !panelSessionId && !panelAskId && !linkedFromList && Boolean(sidePanelTaskRef),
   );
   const linkedTask = linkedFromList ?? singleItemQuery.data;
   const activeCardTask = linkedTask;
@@ -421,6 +436,8 @@ function TaskBoardContent({
   const prompts = useBoardPromptSessions(sessions);
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
+  const digestAvailable = taskBoardDigestAvailable(info);
+  const askPanelBlocked = !digestAvailable && panelAskId !== null;
   const attentionList = useAttentionList(
     undefined,
     undefined,
@@ -670,11 +687,44 @@ function TaskBoardContent({
 
   const handleSelectProject = useCallback(
     (projectKey: string) => {
-      switchTab("routes", {
-        project: projectKey || undefined,
-      });
+      setRememberedRoutesSub("digest");
+      switchTab(
+        "routes",
+        {
+          project: projectKey || undefined,
+        },
+        `#tab=routes&sub=digest&project=${encodeURIComponent(projectKey)}`,
+      );
     },
-    [switchTab],
+    [setRememberedRoutesSub, switchTab],
+  );
+
+  const switchRoutesSub = useCallback(
+    (nextSub: "digest" | "library", projectKey?: string) => {
+      setRememberedRoutesSub(nextSub);
+      const effectiveProject =
+        projectKey !== undefined ? projectKey : (routesHashProject ?? boardFilters.filters.project);
+      switchTab(
+        "routes",
+        projectKey !== undefined
+          ? { ...boardFilters.filters, project: projectKey || undefined }
+          : boardFilters.filters,
+        effectiveProject !== undefined
+          ? `#tab=routes&sub=${nextSub}&project=${encodeURIComponent(effectiveProject)}`
+          : `#tab=routes&sub=${nextSub}`,
+      );
+    },
+    [boardFilters.filters, routesHashProject, setRememberedRoutesSub, switchTab],
+  );
+
+  const openAskInPanel = useCallback(
+    (askId: string) => {
+      sidePanel.open(
+        `ask:${askId}`,
+        document.activeElement instanceof HTMLElement ? document.activeElement : undefined,
+      );
+    },
+    [sidePanel],
   );
 
   const handleOpenHistory = useCallback(
@@ -761,6 +811,7 @@ function TaskBoardContent({
                 void overviewQuery.refetch();
                 void sessionsQuery.refetch();
                 void stoppedQuery.refetch();
+                void queryClient.invalidateQueries({ queryKey: ["taskBoard", "progress"] });
                 if (isTimeline)
                   void queryClient.invalidateQueries({ queryKey: ["taskBoard", "routeTasks"] });
               }}
@@ -768,7 +819,7 @@ function TaskBoardContent({
               <RefreshCwIcon className="size-3.5" aria-hidden="true" />
             </button>
           )}
-          {sessionCounts && (
+          {!isOverviewSurface && sessionCounts && (
             <button
               type="button"
               hidden={stoppedRows.length === 0}
@@ -789,26 +840,22 @@ function TaskBoardContent({
               )}
             </button>
           )}
-          {!sessionCounts && (
+          {!isOverviewSurface && !sessionCounts && (
             <button
               type="button"
               className={`tb-ov-wait-chip ${waiting === 0 ? "calm" : ""}`}
               aria-label={t("band.count", { count: waiting, label: t("band.waiting") })}
-              aria-expanded={isOverviewSurface ? overviewWaitKind !== null : panel === "waiting"}
+              aria-expanded={panel === "waiting"}
               onClick={(event) => {
-                if (overviewWaitKind || panel === "waiting") sidePanel.close();
-                else
-                  sidePanel.open(
-                    isOverviewSurface && mergedOverview ? `${waitPrefix}all` : "attention:waiting",
-                    event.currentTarget,
-                  );
+                if (panel === "waiting") sidePanel.close();
+                else sidePanel.open("attention:waiting", event.currentTarget);
               }}
             >
               <HandIcon className="size-3.5" aria-hidden="true" />
               {t("overview.waitChip", { count: waiting })}
             </button>
           )}
-          {!sessionCounts && exceptions > 0 && (
+          {!isOverviewSurface && !sessionCounts && exceptions > 0 && (
             <button
               type="button"
               className="tb-ov-wait-chip tb-ov-exc-chip"
@@ -923,11 +970,15 @@ function TaskBoardContent({
             unattendedTasks={visibleUnattended}
             renderUnattendedActions={renderUnattendedActions}
             hiddenUnattended={unattended.length - visibleUnattended.length}
+            digestAvailable={digestAvailable}
             updatePreferences={updatePreferences}
             saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
             onSelectTask={openTaskRefInPanel}
             onSelectProject={handleSelectProject}
+            onSelectAsk={openAskInPanel}
+            onSelectSession={openSessionInPanel}
+            onOpenSessions={openSessionScope}
             onOpenDocuments={documentsAvailable ? openDocuments : undefined}
           />
         ) : null
@@ -995,6 +1046,11 @@ function TaskBoardContent({
           sources={sources}
           accounts={quota.data?.accounts ?? []}
           hosts={system.data?.hosts ?? []}
+          projects={(overviewQuery.data?.projects ?? []).map((proj) => ({
+            key: proj.key,
+            name: proj.name ?? proj.key,
+          }))}
+          digestAvailable={digestAvailable}
         />
       )}
       {(view === "sessions" || view === "routes") &&
@@ -1017,23 +1073,61 @@ function TaskBoardContent({
             />
           )
         ) : (
-          <TaskBoardRoutes
-            boardControls={boardControls}
-            taskHiddenByMark={taskHiddenByMark}
-            sessions={sessions}
-            sources={sources.filter((source) => !preferences.hiddenSources.includes(source.id))}
-            hiddenSources={preferences.hiddenSources}
-            scheduled={scheduledTasks}
-            attentionByRef={attentionByRef}
-            onSelect={(task, contextTasks) => {
-              if (contextTasks?.length) setSidePanelContextTasks(contextTasks);
-              else setSidePanelContextTasks([task]);
-            }}
-            onSelectTaskRef={openTaskRefInPanel}
-            onScopeTasksChange={updateTreeScope}
-            onExpandTimeline={openTimelinePage}
-            onOpenHistory={handleOpenHistory}
-          />
+          <>
+            {digestAvailable && (
+              <div className="tb-dg-subnav">
+                <Segmented
+                  label={t("routes.sub.label")}
+                  value={routesSub}
+                  onChange={(nextSub) => switchRoutesSub(nextSub)}
+                  options={[
+                    { value: "digest", label: t("routes.sub.digest") },
+                    { value: "library", label: t("routes.sub.library") },
+                  ]}
+                />
+              </div>
+            )}
+            {digestAvailable && routesSub === "digest" ? (
+              <TaskBoardProjectDigest
+                projectKey={
+                  routesHashProject ??
+                  boardFilters.filters.project ??
+                  overviewQuery.data?.projects?.[0]?.key ??
+                  ""
+                }
+                projects={(overviewQuery.data?.projects ?? []).map((proj) => ({
+                  key: proj.key,
+                  name: proj.name ?? proj.key,
+                }))}
+                onChangeProject={(nextProject) => switchRoutesSub("digest", nextProject)}
+                onOpenLibrary={(nextProject) => switchRoutesSub("library", nextProject)}
+                onOpenOrganizerSettings={() =>
+                  switchTab("settings", undefined, "#tab=settings&section=organizer")
+                }
+                onSelectTask={openTaskRefInPanel}
+                onSelectAsk={openAskInPanel}
+                onSelectSession={openSessionInPanel}
+              />
+            ) : (
+              <TaskBoardRoutes
+                boardControls={boardControls}
+                taskHiddenByMark={taskHiddenByMark}
+                sessions={sessions}
+                sources={sources.filter((source) => !preferences.hiddenSources.includes(source.id))}
+                hiddenSources={preferences.hiddenSources}
+                scheduled={scheduledTasks}
+                attentionByRef={attentionByRef}
+                onSelect={(task, contextTasks) => {
+                  if (contextTasks?.length) setSidePanelContextTasks(contextTasks);
+                  else setSidePanelContextTasks([task]);
+                }}
+                onSelectTaskRef={openTaskRefInPanel}
+                onScopeTasksChange={updateTreeScope}
+                onExpandTimeline={openTimelinePage}
+                onOpenHistory={handleOpenHistory}
+              />
+            )}
+          </>
         ))}
     </div>
   );
@@ -1046,7 +1140,7 @@ function TaskBoardContent({
       >
         <RouteHubContext.Provider value={routeHub}>{board}</RouteHubContext.Provider>
         <SidePanel
-          controller={sidePanel}
+          controller={askPanelBlocked ? { ...sidePanel, item: null } : sidePanel}
           title={t("sidePanel.title")}
           onStep={(direction) => {
             if (routeHub.active) return;
@@ -1080,24 +1174,14 @@ function TaskBoardContent({
               }
               onSelectSession={(id) => sidePanel.openNested(sessionPanelId(id))}
             />
-          ) : sidePanel.item === "overview:unattended" && mergedOverview ? (
-            <TaskBoardUnattendedList
-              tasks={visibleUnattended}
-              onSelectTask={({ source, uid }) =>
-                sidePanel.openNested(JSON.stringify([source, uid]))
-              }
-              renderActions={renderUnattendedActions}
-            />
-          ) : overviewWaitKind && mergedOverview ? (
-            <TaskBoardOverviewWaitDrawer
-              merged={mergedOverview}
-              filterKind={overviewWaitKind}
-              nativeAttentionOn={nativeAttentionOn}
-              onClose={sidePanel.close}
+          ) : digestAvailable && panelAskId ? (
+            <TaskBoardAskDetail
+              askId={panelAskId}
               onSelectTask={({ source, uid }) =>
                 sidePanel.openNested(JSON.stringify([source, uid]))
               }
               onSelectSession={(sessionId) => sidePanel.openNested(sessionPanelId(sessionId))}
+              onClose={sidePanel.close}
             />
           ) : panel ? (
             <section className="tb-attention" aria-label={t(`band.${panel}`)}>

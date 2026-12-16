@@ -9,7 +9,7 @@ import math
 import re
 import secrets
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -38,12 +38,16 @@ from sqlalchemy.sql.selectable import Join
 
 from omnigent.db.db_models import (
     SqlProject,
+    SqlTaskBoardAcceptanceOffer,
+    SqlTaskBoardAsk,
+    SqlTaskBoardAskLink,
     SqlTaskBoardAttention,
     SqlTaskBoardAttentionEvent,
     SqlTaskBoardCloseHour,
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
     SqlTaskBoardItemWorkLabel,
+    SqlTaskBoardOrganizerQueue,
     SqlTaskBoardProjectCount,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSessionTask,
@@ -88,6 +92,37 @@ from omnigent.server.task_board.models import (
     validate_native_task,
 )
 from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
+from omnigent.stores.task_board_digest_ops import (
+    LinkAction,
+    bind_confirmed_link_in_tx,
+    bump_item_asks_in_tx,
+    bump_items_asks_in_tx,
+    claim_organizer_lease_in_tx,
+    cleanup_deleted_source_digest_in_tx,
+    commit_organizer_result_in_tx,
+    compute_item_digest_sha,
+    confirm_ask_group_in_tx,
+    create_acceptance_offer_in_tx,
+    create_ask_in_tx,
+    disable_organizer_queue_in_tx,
+    get_ask_in_tx,
+    mark_project_dirty_in_tx,
+    native_close_offer_id,
+    now_ts,
+    read_organizer_inputs_in_tx,
+    release_organizer_lease_in_tx,
+    reopen_ask_in_tx,
+    resolve_session_active_ask_in_tx,
+    respond_acceptance_offer_in_tx,
+    serialize_offer,
+    settle_expired_offers_in_tx,
+    shelve_ask_in_tx,
+    sync_item_ask_and_offer_from_body_in_tx,
+    sync_organizer_schedule_in_tx,
+    undo_acceptance_offer_in_tx,
+    update_ask_link_in_tx,
+    withdraw_for_gone_items_in_tx,
+)
 from omnigent.stores.task_board_snapshots import (
     apply_snapshot,
     digest,
@@ -397,6 +432,8 @@ _NATIVE_FIELDS = {
     "omnigent.ai:group",
     "omnigent.ai:owner",
     "omnigent.ai:waiting",
+    "omnigent.ai:ask",
+    "omnigent.ai:shelvedAt",
 }
 
 
@@ -749,6 +786,102 @@ def _pop_snapshot_follow_pending(
             if sep and isinstance(value, str) and value:
                 labels[(pk, gid)] = value
     return opened, closed, labels, bool(raw.get("reassigned"))
+
+
+def _merge_digest_flags(
+    current: tuple[bool, bool, bool] | None,
+    nxt: tuple[bool, bool, bool],
+) -> tuple[bool, bool, bool]:
+    if current is None:
+        return nxt
+    return (
+        current[0] or nxt[0],
+        current[1] or nxt[1],
+        current[2] or nxt[2],
+    )
+
+
+def _decode_digest_flags(raw: Any) -> tuple[bool, bool, bool]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        return (bool(raw[0]), bool(raw[1]), bool(raw[2]))
+    return (bool(raw), True, True)
+
+
+def _native_close_marker(row: SqlTaskBoardItem) -> str:
+    """Return the persisted close-transition marker, invariant across post-close edits."""
+    progress_updated = row.body.get("progressUpdated")
+    if isinstance(progress_updated, str) and progress_updated:
+        return progress_updated
+    if row.closed_at is not None:
+        return utc_text(row.closed_at)
+    return f"seq:{row.sequence}"
+
+
+def _merge_snapshot_digest_pending(
+    source: SqlTaskBoardSource,
+    digest_candidates: Mapping[str, tuple[bool, bool, bool]],
+    gone_rows: Sequence[SqlTaskBoardItem],
+    *,
+    full_resync: bool = False,
+    dirty_projects: Sequence[str] = (),
+) -> None:
+    """Accumulate per-item digest/offer change flags across staging snapshot writes."""
+    state = dict(source.snapshot_state or {})
+    existing = state.get("_digest_pending")
+    pending_full = bool(full_resync)
+    uids: dict[str, tuple[bool, bool, bool]] = {}
+    gone_uids: set[str] = set()
+    pending_dirty_projects: set[str] = {str(p) for p in dirty_projects}
+    if isinstance(existing, dict):
+        pending_full = pending_full or bool(existing.get("full_resync"))
+        raw_uids = existing.get("uids")
+        if isinstance(raw_uids, dict):
+            for uid, sub in raw_uids.items():
+                uids[str(uid)] = _decode_digest_flags(sub)
+        raw_gone = existing.get("gone_uids")
+        if isinstance(raw_gone, list):
+            gone_uids.update(str(uid) for uid in raw_gone)
+        raw_dirty_projects = existing.get("dirty_projects")
+        if isinstance(raw_dirty_projects, list):
+            pending_dirty_projects.update(str(p) for p in raw_dirty_projects)
+    for uid, flags in digest_candidates.items():
+        uids[uid] = _merge_digest_flags(uids.get(uid), flags)
+    for row in gone_rows:
+        gone_uids.add(row.uid)
+    state["_digest_pending"] = {
+        "full_resync": pending_full,
+        "uids": {uid: list(flags) for uid, flags in uids.items()},
+        "gone_uids": sorted(gone_uids),
+        "dirty_projects": sorted(pending_dirty_projects),
+    }
+    source.snapshot_state = state
+
+
+def _pop_snapshot_digest_pending(
+    source: SqlTaskBoardSource,
+) -> tuple[bool, dict[str, tuple[bool, bool, bool]], list[str], list[str]]:
+    """Pop staged digest/offer deltas on publish; defaults to full resync if missing."""
+    state = source.snapshot_state
+    if not isinstance(state, dict) or "_digest_pending" not in state:
+        return True, {}, [], []
+    updated = dict(state)
+    raw = updated.pop("_digest_pending", None)
+    source.snapshot_state = updated or None
+    if not isinstance(raw, dict):
+        return True, {}, [], []
+    raw_uids = raw.get("uids")
+    uids = (
+        {str(uid): _decode_digest_flags(sub) for uid, sub in raw_uids.items()}
+        if isinstance(raw_uids, dict)
+        else {}
+    )
+    raw_gone = raw.get("gone_uids")
+    gone_uids = [str(uid) for uid in raw_gone] if isinstance(raw_gone, list) else []
+    raw_dirty_projects = raw.get("dirty_projects")
+    dirty_projects = (
+        [str(p) for p in raw_dirty_projects] if isinstance(raw_dirty_projects, list) else []
+    )
+    return bool(raw.get("full_resync")), uids, gone_uids, dirty_projects
 
 
 def _apply_counter_deltas(
@@ -1279,6 +1412,31 @@ class TaskBoardStore:
                 )
         else:
             _reassign_snapshot_follow_pending(source, old_key, new_key)
+            if (source.snapshot_state or {}).get("phase") == "staging":
+                _merge_snapshot_digest_pending(source, {}, (), dirty_projects=(old_key, new_key))
+        ws = current_workspace_id()
+        now = now_ts()
+        session.execute(
+            update(SqlTaskBoardAsk)
+            .where(
+                SqlTaskBoardAsk.workspace_id == ws,
+                SqlTaskBoardAsk.owner_id == owner,
+                SqlTaskBoardAsk.source_id == source.source_id,
+            )
+            .values(project_key=new_key, updated_at=now)
+        )
+        session.execute(
+            update(SqlTaskBoardAcceptanceOffer)
+            .where(
+                SqlTaskBoardAcceptanceOffer.workspace_id == ws,
+                SqlTaskBoardAcceptanceOffer.owner_id == owner,
+                SqlTaskBoardAcceptanceOffer.source_id == source.source_id,
+            )
+            .values(project_key=new_key)
+        )
+        if visible:
+            mark_project_dirty_in_tx(session, ws, owner, old_key, now)
+            mark_project_dirty_in_tx(session, ws, owner, new_key, now, reset_item_cursor=True)
 
     def _adjust_source_visibility_counters(
         self,
@@ -1362,6 +1520,7 @@ class TaskBoardStore:
         now: datetime | None = None,
         *,
         project_owner: str | None = None,
+        auto_accept_days: int = 3,
     ) -> WriteOutcome:
 
         reject_reserved_source(source_id)
@@ -1402,8 +1561,12 @@ class TaskBoardStore:
             timestamp = now.timestamp() if now is not None else datetime.now(UTC).timestamp()
             staged_items: _StagedItemTransitions = {}
             staged_labels: dict[tuple[str, str], str] = {}
+            digest_candidates: dict[str, tuple[bool, bool, bool]] = {}
+            digest_items: dict[str, SqlTaskBoardItem] = {}
+            gone_rows: list[SqlTaskBoardItem] = []
 
             def remove_items(rows: list[SqlTaskBoardItem], as_of: float) -> None:
+                gone_rows.extend(rows)
                 scope_deltas: dict[tuple[str, str], int] = {}
                 hour_deltas: dict[tuple[str, int], list[int]] = {}
                 project_deltas: dict[str, _ProjectDelta] = {}
@@ -1456,6 +1619,9 @@ class TaskBoardStore:
                     visible=was_visible,
                     staged_follow=(staged_items, staged_labels),
                     work_labels_out=pending_work_labels,
+                    digest_candidates=digest_candidates,
+                    digest_items=digest_items,
+                    gone_rows=gone_rows,
                 ),
                 remove_items=remove_items,
                 timestamp=timestamp,
@@ -1464,6 +1630,13 @@ class TaskBoardStore:
             now_shadow = bool((source.snapshot_state or {}).get("shadow"))
             if not now_visible and (source.snapshot_state or {}).get("phase") == "staging":
                 _merge_snapshot_follow_pending(source, staged_items, staged_labels)
+                stage_op = header.get("operation") if isinstance(header, Mapping) else None
+                _merge_snapshot_digest_pending(
+                    source,
+                    digest_candidates,
+                    gone_rows,
+                    full_resync=(now_shadow or (stage_op == "begin" and not was_visible)),
+                )
             if was_visible != now_visible:
                 session.flush()
                 vis_deltas = self._adjust_source_visibility_counters(
@@ -1491,6 +1664,148 @@ class TaskBoardStore:
                         )
             elif now_visible and pending_work_labels:
                 _record_work_labels(session, owner, pending_work_labels)
+            if now_visible:
+                ws = current_workspace_id()
+                dirty_uids: set[str] = set()
+                dirty_projects: set[str] = set()
+                if not was_visible:
+                    session.flush()
+                    (
+                        full_resync,
+                        pending_uids,
+                        pending_gone_uids,
+                        pending_dirty_projects,
+                    ) = _pop_snapshot_digest_pending(source)
+                    dirty_projects.update(pending_dirty_projects)
+                    unshadowed = was_shadow and not now_shadow
+                    if full_resync or unshadowed:
+                        all_rows = list(
+                            session.scalars(
+                                select(SqlTaskBoardItem)
+                                .where(
+                                    *self._scope(SqlTaskBoardItem, owner),
+                                    SqlTaskBoardItem.source_id == source_id,
+                                )
+                                .order_by(SqlTaskBoardItem.uid)
+                            )
+                        )
+                        gone_from_publish: list[SqlTaskBoardItem] = []
+                        for row in all_rows:
+                            if row.gone_at is not None:
+                                gone_from_publish.append(row)
+                            else:
+                                flags = (
+                                    (True, True, True)
+                                    if unshadowed
+                                    else pending_uids.get(row.uid, (True, True, True))
+                                )
+                                if sync_item_ask_and_offer_from_body_in_tx(
+                                    session,
+                                    ws,
+                                    owner,
+                                    row,
+                                    auto_accept_days=auto_accept_days,
+                                    now=timestamp,
+                                    mark_dirty=flags[0],
+                                    sync_ask=flags[1],
+                                    sync_acceptance=flags[2],
+                                    defer_dirty=True,
+                                ):
+                                    dirty_uids.add(row.uid)
+                                    dirty_projects.add(row.project_key)
+                        withdraw_for_gone_items_in_tx(
+                            session, ws, owner, gone_from_publish, timestamp
+                        )
+                    else:
+                        sorted_pending_uids = sorted(pending_uids)
+                        for offset in range(0, len(sorted_pending_uids), 500):
+                            chunk = sorted_pending_uids[offset : offset + 500]
+                            for row in session.scalars(
+                                select(SqlTaskBoardItem).where(
+                                    *self._scope(SqlTaskBoardItem, owner),
+                                    SqlTaskBoardItem.source_id == source_id,
+                                    SqlTaskBoardItem.uid.in_(chunk),
+                                )
+                            ):
+                                flags = pending_uids[row.uid]
+                                if (
+                                    any(flags)
+                                    and row.gone_at is None
+                                    and sync_item_ask_and_offer_from_body_in_tx(
+                                        session,
+                                        ws,
+                                        owner,
+                                        row,
+                                        auto_accept_days=auto_accept_days,
+                                        now=timestamp,
+                                        mark_dirty=flags[0],
+                                        sync_ask=flags[1],
+                                        sync_acceptance=flags[2],
+                                        defer_dirty=True,
+                                    )
+                                ):
+                                    dirty_uids.add(row.uid)
+                                    dirty_projects.add(row.project_key)
+                        if pending_gone_uids:
+                            gone_rows_pub: list[SqlTaskBoardItem] = []
+                            sorted_gone_uids = sorted(pending_gone_uids)
+                            for offset in range(0, len(sorted_gone_uids), 500):
+                                chunk = sorted_gone_uids[offset : offset + 500]
+                                for row in session.scalars(
+                                    select(SqlTaskBoardItem).where(
+                                        *self._scope(SqlTaskBoardItem, owner),
+                                        SqlTaskBoardItem.source_id == source_id,
+                                        SqlTaskBoardItem.uid.in_(chunk),
+                                        SqlTaskBoardItem.gone_at.is_not(None),
+                                    )
+                                ):
+                                    gone_rows_pub.append(row)
+                            withdraw_for_gone_items_in_tx(
+                                session, ws, owner, gone_rows_pub, timestamp
+                            )
+                else:
+                    if digest_candidates:
+                        for uid, flags in sorted(digest_candidates.items()):
+                            if not any(flags):
+                                continue
+                            row = digest_items.get(uid) or session.get(
+                                SqlTaskBoardItem,
+                                (ws, owner, source_id, uid),
+                                populate_existing=True,
+                            )
+                            if (
+                                row is not None
+                                and row.gone_at is None
+                                and sync_item_ask_and_offer_from_body_in_tx(
+                                    session,
+                                    ws,
+                                    owner,
+                                    row,
+                                    auto_accept_days=auto_accept_days,
+                                    now=timestamp,
+                                    mark_dirty=flags[0],
+                                    sync_ask=flags[1],
+                                    sync_acceptance=flags[2],
+                                    defer_dirty=True,
+                                )
+                            ):
+                                dirty_uids.add(row.uid)
+                                dirty_projects.add(row.project_key)
+                    if gone_rows:
+                        withdraw_for_gone_items_in_tx(session, ws, owner, gone_rows, timestamp)
+                if dirty_uids:
+                    bump_items_asks_in_tx(
+                        session, ws, owner, source_id, sorted(dirty_uids), timestamp
+                    )
+                for dirty_project in sorted(dirty_projects):
+                    mark_project_dirty_in_tx(
+                        session,
+                        ws,
+                        owner,
+                        dirty_project,
+                        timestamp,
+                        reset_item_cursor=(not was_visible and now_visible),
+                    )
             return outcome
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -1507,6 +1822,9 @@ class TaskBoardStore:
         visible: bool = True,
         staged_follow: tuple[_StagedItemTransitions, dict[tuple[str, str], str]] | None = None,
         work_labels_out: set[tuple[str, str]] | None = None,
+        digest_candidates: dict[str, tuple[bool, bool, bool]] | None = None,
+        digest_items: dict[str, SqlTaskBoardItem] | None = None,
+        gone_rows: list[SqlTaskBoardItem] | None = None,
     ) -> WriteOutcome:
         if report.group is not None:
             if "title" in report.group:
@@ -1577,6 +1895,12 @@ class TaskBoardStore:
                 (utc_sort_key(item.body["updated"]), item.sequence) if item else ("", -1)
             )
             if item is None or incoming_version > stored_version:
+                was_new = item is None
+                prev_digest_sha = "" if item is None else compute_item_digest_sha(item.body)
+                prev_ask_payload = None if item is None else item.body.get("omnigent.ai:ask")
+                prev_acc_payload = (
+                    None if item is None else item.body.get("omnigent.ai:acceptance")
+                )
                 if item is None:
                     item = SqlTaskBoardItem(
                         workspace_id=current_workspace_id(),
@@ -1622,6 +1946,26 @@ class TaskBoardStore:
                 outcome.applied += 1
                 file_items[uid] = item
                 changed_reported_uids.add(uid)
+                if digest_candidates is not None:
+                    new_digest_sha = compute_item_digest_sha(body)
+                    new_ask_payload = body.get("omnigent.ai:ask")
+                    new_acc_payload = body.get("omnigent.ai:acceptance")
+                    sync_ask = (was_new and new_ask_payload is not None) or (
+                        not was_new and prev_ask_payload != new_ask_payload
+                    )
+                    sync_acceptance = (was_new and new_acc_payload is not None) or (
+                        not was_new and prev_acc_payload != new_acc_payload
+                    )
+                    substantive = (
+                        was_new or prev_digest_sha != new_digest_sha or sync_ask or sync_acceptance
+                    )
+                    flags = (substantive, sync_ask, sync_acceptance)
+                    if any(flags):
+                        digest_candidates[uid] = _merge_digest_flags(
+                            digest_candidates.get(uid), flags
+                        )
+                        if digest_items is not None:
+                            digest_items[uid] = item
             elif incoming_version == stored_version and body == item.body:
                 outcome.unchanged += 1
             else:
@@ -1631,6 +1975,13 @@ class TaskBoardStore:
                 outcome.returned += 1
                 file_items[uid] = item
                 changed_reported_uids.add(uid)
+                if digest_candidates is not None:
+                    # Visibility return marks Ask/project dirty without stale payload replay.
+                    digest_candidates[uid] = _merge_digest_flags(
+                        digest_candidates.get(uid), (True, False, False)
+                    )
+                    if digest_items is not None:
+                        digest_items[uid] = item
             item.planned_key = (
                 planned_timestamp(item.body)
                 if (item.progress in OPEN_PROGRESS and item.gone_at is None)
@@ -1675,6 +2026,12 @@ class TaskBoardStore:
                 outcome.history_added += 1
                 item.changed_at = timestamp
                 changed_reported_uids.add(uid)
+                if digest_candidates is not None and (
+                    entry["kind"] != "field" or entry.get("field") != "omnigent.ai:workedBy"
+                ):
+                    digest_candidates[uid] = _merge_digest_flags(
+                        digest_candidates.get(uid), (True, False, False)
+                    )
         if session_updates:
             self._sync_report_session_tasks(
                 session, owner, source_id, session_updates, preexisting_uids
@@ -1705,6 +2062,8 @@ class TaskBoardStore:
                         item.gone_at = item.changed_at = timestamp
                         item.planned_key = None
                         file_items[item.uid] = item
+                        if gone_rows is not None:
+                            gone_rows.append(item)
                         after_state = _counter_state(item, visible=visible)
                         _record_counter_delta(
                             scope_deltas, hour_deltas, project_deltas, before_state, after_state
@@ -1991,6 +2350,10 @@ class TaskBoardStore:
         expected_sequence: int | None = None,
         label: str | None = None,
         host: str | None = None,
+        offer_acceptance: bool = False,
+        delivery_summary: str | None = None,
+        delivery_ref: str | None = None,
+        auto_accept_days: int = 3,
     ) -> dict[str, Any]:
         if disposition not in {"done", "cancelled", "duplicate"}:
             raise ReportError("bad_value", "disposition", "Invalid disposition")
@@ -1998,6 +2361,10 @@ class TaskBoardStore:
             raise ReportError("bad_value", "close_gate", "Invalid close gate")
         if reason is not None and (not isinstance(reason, str) or len(reason) > 2000):
             raise ReportError("bad_value", "reason", "Reason exceeds the length limit")
+        if offer_acceptance and disposition != "done":
+            raise ReportError(
+                "bad_value", "offer_acceptance", "Acceptance offer requires disposition=done"
+            )
         return self._native_write(
             owner,
             actor,
@@ -2009,6 +2376,10 @@ class TaskBoardStore:
             expected_sequence=expected_sequence,
             label=label,
             host=host,
+            offer_acceptance=offer_acceptance,
+            delivery_summary=delivery_summary,
+            delivery_ref=delivery_ref,
+            auto_accept_days=auto_accept_days,
         )
 
     def native_reopen(
@@ -2401,6 +2772,10 @@ class TaskBoardStore:
         label: str | None = None,
         host: str | None = None,
         watch_reason: str | None = None,
+        offer_acceptance: bool = False,
+        delivery_summary: str | None = None,
+        delivery_ref: str | None = None,
+        auto_accept_days: int = 3,
     ) -> dict[str, Any]:
         changes = dict(fields or {})
         series_provided = "series" in changes
@@ -2413,9 +2788,20 @@ class TaskBoardStore:
             ("project", "omnigent.ai:project"),
             ("key", "omnigent.ai:key"),
             ("waiting", "omnigent.ai:waiting"),
+            ("shelved_at", "omnigent.ai:shelvedAt"),
         ):
             if alias in changes:
                 changes[key] = changes.pop(alias)
+        ask_id_provided = "ask_id" in changes
+        requested_ask_id = changes.pop("ask_id", None) if ask_id_provided else None
+        if requested_ask_id is not None:
+            if (
+                not isinstance(requested_ask_id, str)
+                or not requested_ask_id.strip()
+                or len(requested_ask_id) > 128
+            ):
+                raise ReportError("bad_value", "ask_id", "Ask id must contain 1–128 characters")
+            requested_ask_id = requested_ask_id.strip()
         shelved_provided = "shelved" in changes
         shelved_flag = changes.pop("shelved", None)
         if shelved_provided:
@@ -2490,7 +2876,12 @@ class TaskBoardStore:
             )
             row = session.scalar(select(SqlTaskBoardItem).where(*item_scope))
             creating = kind == "created"
+            ws = current_workspace_id()
+            if ask_id_provided and requested_ask_id is not None:
+                if session.get(SqlTaskBoardAsk, (ws, owner, requested_ask_id)) is None:
+                    raise ReportError("not_found", "ask_id", "Ask not found", status=404)
             native_item_count = 0
+            old_digest_sha = ""
             if creating:
                 raw_count = (source.snapshot_state or {}).get("item_count")
                 if (
@@ -2537,11 +2928,59 @@ class TaskBoardStore:
                         row.body.get("progress") == target_progress
                         and row.body.get("omnigent.ai:resolution") == target_resolution
                     ):
-                        return self._entries(session, owner, [row], history=True)[0]
+                        entry_payload = self._entries(session, owner, [row], history=True)[0]
+                        if disposition == "done" and offer_acceptance:
+                            close_offer_id = native_close_offer_id(
+                                item_id, _native_close_marker(row)
+                            )
+                            existing_offer = session.get(
+                                SqlTaskBoardAcceptanceOffer,
+                                (ws, owner, NATIVE_SOURCE, close_offer_id),
+                                with_for_update=True,
+                                populate_existing=True,
+                            )
+                            if existing_offer is not None:
+                                if existing_offer.uid != item_id:
+                                    raise ReportError(
+                                        "bad_value",
+                                        "offer_id",
+                                        "Offer conflicts with another task",
+                                        status=422,
+                                    )
+                                entry_payload["acceptance_offer"] = serialize_offer(existing_offer)
+                            else:
+                                confirmed_ask_id = session.scalar(
+                                    select(SqlTaskBoardAskLink.ask_id).where(
+                                        SqlTaskBoardAskLink.workspace_id == ws,
+                                        SqlTaskBoardAskLink.owner_id == owner,
+                                        SqlTaskBoardAskLink.source_id == NATIVE_SOURCE,
+                                        SqlTaskBoardAskLink.uid == item_id,
+                                        SqlTaskBoardAskLink.link_state == "confirmed",
+                                    )
+                                )
+                                offer_row = create_acceptance_offer_in_tx(
+                                    session,
+                                    ws,
+                                    owner,
+                                    source_id=NATIVE_SOURCE,
+                                    ask_id=confirmed_ask_id,
+                                    uid=item_id,
+                                    project_key=row.project_key,
+                                    delivery_summary=delivery_summary,
+                                    delivery_ref=delivery_ref,
+                                    offer_id=close_offer_id,
+                                    auto_accept_days=auto_accept_days,
+                                    now=now,
+                                    supersede_pending=True,
+                                    allow_reserved_prefix=True,
+                                )
+                                entry_payload["acceptance_offer"] = serialize_offer(offer_row)
+                        return entry_payload
                 if expected_sequence is not None and row.sequence != expected_sequence:
                     raise ReportError(
                         "sequence_conflict", "expected_sequence", "Task changed", status=409
                     )
+                old_digest_sha = compute_item_digest_sha(row.body)
                 now = max(now, row.changed_at + 0.000001)
                 body = dict(row.body)
                 body.pop(WORKED_BY_DIGEST_KEY, None)
@@ -2882,7 +3321,85 @@ class TaskBoardStore:
                     )
             source.last_write = {"time": stamp, **asdict(WriteOutcome(applied=1, history_added=1))}
             session.flush()
-            return self._entries(session, owner, [row], history=True)[0]
+            if ask_id_provided:
+                if requested_ask_id is not None:
+                    bind_confirmed_link_in_tx(
+                        session,
+                        ws,
+                        owner,
+                        requested_ask_id,
+                        NATIVE_SOURCE,
+                        item_id,
+                        link_origin="native",
+                        user_locked=False,
+                        now=now,
+                        force_override=True,
+                    )
+                elif not creating:
+                    session.execute(
+                        delete(SqlTaskBoardAskLink).where(
+                            SqlTaskBoardAskLink.workspace_id == ws,
+                            SqlTaskBoardAskLink.owner_id == owner,
+                            SqlTaskBoardAskLink.source_id == NATIVE_SOURCE,
+                            SqlTaskBoardAskLink.uid == item_id,
+                            SqlTaskBoardAskLink.link_state == "confirmed",
+                        )
+                    )
+            elif "omnigent.ai:ask" in body and (creating or "omnigent.ai:ask" in changes):
+                sync_item_ask_and_offer_from_body_in_tx(
+                    session,
+                    ws,
+                    owner,
+                    row,
+                    auto_accept_days=auto_accept_days,
+                    now=now,
+                    mark_dirty=False,
+                )
+
+            new_digest_sha = compute_item_digest_sha(row.body)
+            if (
+                creating
+                or kind in ("closed", "reopened", "comment")
+                or ask_id_provided
+                or old_digest_sha != new_digest_sha
+            ):
+                bump_item_asks_in_tx(session, ws, owner, NATIVE_SOURCE, item_id, now)
+                mark_project_dirty_in_tx(session, ws, owner, row.project_key, now)
+
+            offer_payload: dict[str, Any] | None = None
+            if kind == "closed" and disposition == "done" and offer_acceptance:
+                confirmed_ask_id = session.scalar(
+                    select(SqlTaskBoardAskLink.ask_id).where(
+                        SqlTaskBoardAskLink.workspace_id == ws,
+                        SqlTaskBoardAskLink.owner_id == owner,
+                        SqlTaskBoardAskLink.source_id == NATIVE_SOURCE,
+                        SqlTaskBoardAskLink.uid == item_id,
+                        SqlTaskBoardAskLink.link_state == "confirmed",
+                    )
+                )
+                offer_row = create_acceptance_offer_in_tx(
+                    session,
+                    ws,
+                    owner,
+                    source_id=NATIVE_SOURCE,
+                    ask_id=confirmed_ask_id,
+                    uid=item_id,
+                    project_key=row.project_key,
+                    delivery_summary=delivery_summary,
+                    delivery_ref=delivery_ref,
+                    offer_id=native_close_offer_id(item_id, _native_close_marker(row)),
+                    auto_accept_days=auto_accept_days,
+                    now=now,
+                    supersede_pending=True,
+                    allow_reserved_prefix=True,
+                )
+                offer_payload = serialize_offer(offer_row)
+
+            session.flush()
+            result_entry = self._entries(session, owner, [row], history=True)[0]
+            if offer_payload is not None:
+                result_entry["acceptance_offer"] = offer_payload
+            return result_entry
 
         result = self._run_fenced_write("write_native_task", actor, write)
         if result is _QUOTA_EXCEEDED:
@@ -3788,6 +4305,9 @@ class TaskBoardStore:
                 return False
             if is_counter_visible(source):
                 self._adjust_source_visibility_counters(session, owner, source_id, add=False)
+            cleanup_deleted_source_digest_in_tx(
+                session, current_workspace_id(), owner, source_id, now_ts()
+            )
             for model in (
                 SqlTaskBoardItemWorkLabel,
                 SqlTaskBoardSessionTask,
@@ -4711,3 +5231,615 @@ class TaskBoardStore:
             ][-20:]
 
         run_write_transaction(self._writes, "record_report_issue", record)
+
+    def create_ask(
+        self,
+        owner: str,
+        *,
+        actor: str = "",
+        project_key: str,
+        title: str,
+        quote: str | None = None,
+        origin_session_id: str | None = None,
+        origin_message_id: str | None = None,
+        origin_url: str | None = None,
+        origin_span: str | None = None,
+        reopened_from_ask_id: str | None = None,
+        source_kind: str = "native",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return create_ask_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key=project_key,
+                title=title,
+                quote=quote,
+                origin_session_id=origin_session_id,
+                origin_message_id=origin_message_id,
+                origin_url=origin_url,
+                origin_span=origin_span,
+                reopened_from_ask_id=reopened_from_ask_id,
+                source_kind=source_kind,
+                now=ts,
+            )
+
+        return self._run_fenced_write("create_task_board_ask", actor, write)
+
+    def get_ask(self, owner: str, ask_id: str) -> dict[str, Any] | None:
+        def read(session: Session) -> dict[str, Any] | None:
+            return get_ask_in_tx(session, current_workspace_id(), owner, ask_id)
+
+        return self._read("get_task_board_ask", read)
+
+    def update_ask_link(
+        self,
+        owner: str,
+        ask_id: str,
+        *,
+        actor: str = "",
+        source_id: str,
+        uid: str,
+        action: LinkAction,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return update_ask_link_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                ask_id,
+                source_id=source_id,
+                uid=uid,
+                action=action,
+                now=ts,
+            )
+
+        return self._run_fenced_write("update_task_board_ask_link", actor, write)
+
+    def confirm_ask_group(
+        self,
+        owner: str,
+        *,
+        actor: str = "",
+        project_key: str,
+        title: str | None = None,
+        item_refs: Sequence[tuple[str, str]],
+        ask_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return confirm_ask_group_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key=project_key,
+                title=title,
+                item_refs=item_refs,
+                ask_id=ask_id,
+                now=ts,
+            )
+
+        return self._run_fenced_write("confirm_task_board_ask_group", actor, write)
+
+    def shelve_ask(
+        self,
+        owner: str,
+        ask_id: str,
+        *,
+        actor: str = "",
+        shelved: bool,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return shelve_ask_in_tx(
+                session, current_workspace_id(), owner, ask_id, shelved=shelved, now=ts
+            )
+
+        return self._run_fenced_write("shelve_task_board_ask", actor, write)
+
+    def reopen_ask(
+        self,
+        owner: str,
+        ask_id: str,
+        *,
+        actor: str = "",
+        title: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return reopen_ask_in_tx(
+                session, current_workspace_id(), owner, ask_id, title=title, now=ts
+            )
+
+        return self._run_fenced_write("reopen_task_board_ask", actor, write)
+
+    def create_acceptance_offer(
+        self,
+        owner: str,
+        *,
+        actor: str = "",
+        source_id: str = NATIVE_SOURCE,
+        ask_id: str | None = None,
+        uid: str | None = None,
+        project_key: str | None = None,
+        delivery_summary: str | None = None,
+        delivery_ref: str | None = None,
+        offer_id: str | None = None,
+        auto_accept_days: int = 3,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            offer = create_acceptance_offer_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                source_id=source_id,
+                ask_id=ask_id,
+                uid=uid,
+                project_key=project_key,
+                delivery_summary=delivery_summary,
+                delivery_ref=delivery_ref,
+                offer_id=offer_id,
+                auto_accept_days=auto_accept_days,
+                now=ts,
+            )
+            session.flush()
+            return serialize_offer(offer)
+
+        return self._run_fenced_write("create_task_board_offer", actor, write)
+
+    def resolve_session_active_ask(
+        self,
+        owner: str,
+        session_ids: Sequence[str],
+        *,
+        project_key: str | None = None,
+    ) -> str | None:
+        def read(session: Session) -> str | None:
+            return resolve_session_active_ask_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                session_ids,
+                project_key=project_key,
+            )
+
+        return self._read("resolve_session_active_ask", read)
+
+    def settle_expired_offers(
+        self,
+        owner: str,
+        *,
+        actor: str = "",
+        tz_offset_minutes: int = 0,
+        now: datetime | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Transition expired pending acceptance offers for *owner* to ``auto_accepted``."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> list[dict[str, Any]]:
+            self._lock_owner(session, owner)
+            return settle_expired_offers_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                now=ts,
+                limit=limit,
+                tz_offset_minutes=tz_offset_minutes,
+            )
+
+        return self._run_fenced_write("settle_expired_offers", actor, write)
+
+    def list_expired_offer_owners(
+        self, *, now: datetime | None = None, limit: int = 100
+    ) -> list[str]:
+        """List distinct owners in the active workspace holding expired pending offers."""
+        ts = now_ts(now)
+        ws = current_workspace_id()
+
+        def read(session: Session) -> list[str]:
+            rows = session.scalars(
+                select(SqlTaskBoardAcceptanceOffer.owner_id)
+                .where(
+                    SqlTaskBoardAcceptanceOffer.state == "pending",
+                    SqlTaskBoardAcceptanceOffer.expires_at.is_not(None),
+                    SqlTaskBoardAcceptanceOffer.expires_at <= ts,
+                    SqlTaskBoardAcceptanceOffer.workspace_id == ws,
+                )
+                .distinct()
+                .limit(limit)
+            )
+            return [str(owner_id) for owner_id in rows]
+
+        return self._read("list_expired_offer_owners", read)
+
+    def settle_expired_offers_for_workspace(
+        self,
+        *,
+        now: datetime | None = None,
+        limit_owners: int = 100,
+        limit_per_owner: int = 200,
+        tz_offset_minutes: int = 0,
+    ) -> int:
+        """Sweep expired pending offers across owners in the active workspace."""
+        ts = now_ts(now)
+        dt = datetime.fromtimestamp(ts, tz=UTC)
+        owners = self.list_expired_offer_owners(now=dt, limit=limit_owners)
+        total = 0
+        for owner in owners:
+            total += len(
+                self.settle_expired_offers(
+                    owner,
+                    now=dt,
+                    limit=limit_per_owner,
+                    tz_offset_minutes=tz_offset_minutes,
+                )
+            )
+        return total
+
+    def respond_acceptance_offer(
+        self,
+        owner: str,
+        offer_id: str,
+        *,
+        decision: Literal["accept", "reject"],
+        feedback: str | None = None,
+        source_id: str | None = None,
+        expected_rev: int | None = None,
+        tz_offset_minutes: int = 0,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically accept or reject a pending acceptance offer under owner CAS."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return respond_acceptance_offer_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                offer_id,
+                decision=decision,
+                feedback=feedback,
+                source_id=source_id,
+                expected_rev=expected_rev,
+                tz_offset_minutes=tz_offset_minutes,
+                now=ts,
+            )
+
+        return self._run_fenced_write("respond_acceptance_offer", actor, write)
+
+    def undo_acceptance_offer(
+        self,
+        owner: str,
+        offer_id: str,
+        *,
+        source_id: str | None = None,
+        expected_rev: int | None = None,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Revert an offer's recent accept/reject decision within the 30-second undo window."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return undo_acceptance_offer_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                offer_id,
+                source_id=source_id,
+                expected_rev=expected_rev,
+                now=ts,
+            )
+
+        return self._run_fenced_write("undo_acceptance_offer", actor, write)
+
+    def list_organizer_workspaces(self) -> list[int]:
+        """Return workspace ids that currently hold organizer queue or pending offer rows."""
+
+        def read(session: Session) -> list[int]:
+            queue_ws = {
+                int(ws)
+                for ws in session.scalars(
+                    select(SqlTaskBoardOrganizerQueue.workspace_id).distinct()
+                )
+            }
+            offer_ws = {
+                int(ws)
+                for ws in session.scalars(
+                    select(SqlTaskBoardAcceptanceOffer.workspace_id)
+                    .where(SqlTaskBoardAcceptanceOffer.state == "pending")
+                    .distinct()
+                )
+            }
+            return sorted(queue_ws | offer_ws)
+
+        return self._read("list_organizer_workspaces", read)
+
+    def list_due_organizer_queues(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 50,
+        exclude: Collection[tuple[str, str]] = (),
+    ) -> list[tuple[str, str]]:
+        """List ``(owner_id, project_key)`` pairs due for organizer processing."""
+        ts = now_ts(now)
+        ws = current_workspace_id()
+
+        def read(session: Session) -> list[tuple[str, str]]:
+            stmt = select(
+                SqlTaskBoardOrganizerQueue.owner_id,
+                SqlTaskBoardOrganizerQueue.project_key,
+            ).where(
+                SqlTaskBoardOrganizerQueue.workspace_id == ws,
+                or_(
+                    SqlTaskBoardOrganizerQueue.dirty_rev
+                    > SqlTaskBoardOrganizerQueue.processed_rev,
+                    SqlTaskBoardOrganizerQueue.remaining_backlog > 0,
+                ),
+                SqlTaskBoardOrganizerQueue.next_due_at.is_not(None),
+                SqlTaskBoardOrganizerQueue.next_due_at <= ts,
+                or_(
+                    SqlTaskBoardOrganizerQueue.lease_until.is_(None),
+                    SqlTaskBoardOrganizerQueue.lease_until <= ts,
+                ),
+            )
+            if exclude:
+                stmt = stmt.where(
+                    ~or_(
+                        *(
+                            and_(
+                                SqlTaskBoardOrganizerQueue.owner_id == own,
+                                SqlTaskBoardOrganizerQueue.project_key == pk,
+                            )
+                            for own, pk in exclude
+                        )
+                    )
+                )
+            rows = session.execute(
+                stmt.order_by(
+                    SqlTaskBoardOrganizerQueue.next_due_at.asc(),
+                    SqlTaskBoardOrganizerQueue.updated_at.asc(),
+                    SqlTaskBoardOrganizerQueue.owner_id.asc(),
+                    SqlTaskBoardOrganizerQueue.project_key.asc(),
+                ).limit(limit)
+            ).all()
+            return [(str(owner_id), str(proj_key)) for owner_id, proj_key in rows]
+
+        return self._read("list_due_organizer_queues", read)
+
+    def claim_organizer_lease(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        lease_seconds: float = 120.0,
+        force: bool = False,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Acquire a lease on *(owner, project_key)* before running the organizer model."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any] | None:
+            self._lock_owner(session, owner)
+            return claim_organizer_lease_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                lease_seconds=lease_seconds,
+                force=force,
+                now=ts,
+            )
+
+        return self._run_fenced_write("claim_organizer_lease", actor, write)
+
+    def read_organizer_inputs(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        project_owner: str | None = None,
+        include_unowned_projects: bool = False,
+        max_items: int = 30,
+        max_asks: int = 20,
+        backfill_days: int = 7,
+        ignore_item_cursor: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Read bounded Ask, unlinked item, and rejection-history inputs for a project."""
+        ts = now_ts(now)
+
+        def read(session: Session) -> dict[str, Any]:
+            return read_organizer_inputs_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                project_owner=project_owner,
+                include_unowned_projects=include_unowned_projects,
+                max_items=max_items,
+                max_asks=max_asks,
+                backfill_days=backfill_days,
+                ignore_item_cursor=ignore_item_cursor,
+                now=ts,
+            )
+
+        return self._read("read_organizer_inputs", read)
+
+    def release_organizer_lease(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        lease_id: str,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> bool:
+        """Release an organizer lease on abort without advancing ``processed_rev``."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> bool:
+            self._lock_owner(session, owner)
+            return release_organizer_lease_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                lease_id=lease_id,
+                now=ts,
+            )
+
+        return self._run_fenced_write("release_organizer_lease", actor, write)
+
+    def commit_organizer_result(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        lease_id: str,
+        base_dirty_rev: int,
+        next_due_at: float | None,
+        summary_updates: Sequence[Mapping[str, Any]] = (),
+        candidate_links: Sequence[Mapping[str, Any]] = (),
+        candidate_groups: Sequence[Mapping[str, Any]] = (),
+        project_summary: str | None = None,
+        remaining_backlog: int = 0,
+        item_cursor: str | None = None,
+        error: str | None = None,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Commit organizer summaries and candidate suggestions under lease fencing."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> dict[str, Any]:
+            self._lock_owner(session, owner)
+            return commit_organizer_result_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                lease_id=lease_id,
+                base_dirty_rev=base_dirty_rev,
+                next_due_at=next_due_at,
+                summary_updates=summary_updates,
+                candidate_links=candidate_links,
+                candidate_groups=candidate_groups,
+                project_summary=project_summary,
+                remaining_backlog=remaining_backlog,
+                item_cursor=item_cursor,
+                error=error,
+                now=ts,
+            )
+
+        return self._run_fenced_write("commit_organizer_result", actor, write)
+
+    def disable_organizer_queue(
+        self,
+        owner: str,
+        project_key: str,
+        *,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> bool:
+        """Disable ``next_due_at`` on a single queue row without shifting sibling schedules."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> bool:
+            self._lock_owner(session, owner)
+            return disable_organizer_queue_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                project_key,
+                now=ts,
+            )
+
+        return self._run_fenced_write("disable_organizer_queue", actor, write)
+
+    def sync_organizer_schedule(
+        self,
+        owner: str,
+        *,
+        cadence_seconds_by_project: Mapping[str, int | None],
+        default_cadence_seconds: int | None,
+        actor: str = "",
+        now: datetime | None = None,
+    ) -> int:
+        """Recompute organizer ``next_due_at`` across *owner*'s queued projects."""
+        ts = now_ts(now)
+
+        def write(session: Session) -> int:
+            self._lock_owner(session, owner)
+            return sync_organizer_schedule_in_tx(
+                session,
+                current_workspace_id(),
+                owner,
+                cadence_seconds_by_project=cadence_seconds_by_project,
+                default_cadence_seconds=default_cadence_seconds,
+                now=ts,
+            )
+
+        return self._run_fenced_write("sync_organizer_schedule", actor, write)
+
+    def read_organizer_queue_statuses(self, owner: str) -> list[dict[str, Any]]:
+        """Read per-project organizer queue status rows for settings inspection."""
+        ws = current_workspace_id()
+
+        def read(session: Session) -> list[dict[str, Any]]:
+            rows = list(
+                session.scalars(
+                    select(SqlTaskBoardOrganizerQueue)
+                    .where(
+                        SqlTaskBoardOrganizerQueue.workspace_id == ws,
+                        SqlTaskBoardOrganizerQueue.owner_id == owner,
+                    )
+                    .order_by(SqlTaskBoardOrganizerQueue.project_key.asc())
+                )
+            )
+            return [
+                {
+                    "project_key": row.project_key,
+                    "dirty_rev": int(row.dirty_rev),
+                    "processed_rev": int(row.processed_rev),
+                    "remaining_backlog": int(row.remaining_backlog),
+                    "last_run_at": utc_text(row.last_run_at)
+                    if row.last_run_at is not None
+                    else None,
+                    "next_due_at": utc_text(row.next_due_at)
+                    if row.next_due_at is not None
+                    else None,
+                    "last_error": row.last_error,
+                    "last_summary": row.last_summary,
+                }
+                for row in rows
+            ]
+
+        return self._read("read_organizer_queue_statuses", read)

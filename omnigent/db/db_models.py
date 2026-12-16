@@ -4154,6 +4154,229 @@ class SqlTaskBoardFollow(OmnigentBase):
     )
 
 
+class SqlTaskBoardAsk(OmnigentBase):
+    """User Ask grouping native/external tasks with origin transcript provenance."""
+
+    __tablename__ = "task_board_asks"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    ask_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str | None] = mapped_column(_task_board_key(64))
+    external_ask_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    project_key: Mapped[str] = mapped_column(
+        _task_board_key(72), nullable=False, default="", server_default=""
+    )
+    source_kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="native", server_default="native"
+    )
+    title: Mapped[str] = mapped_column(String(500), nullable=False)
+    quote: Mapped[str | None] = mapped_column(Text)
+    origin_session_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    origin_message_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    origin_url: Mapped[str | None] = mapped_column(String(500))
+    origin_dedupe_key: Mapped[str | None] = mapped_column(_task_board_key(128))
+    reopened_from_ask_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    shelved_at: Mapped[float | None] = mapped_column(Double)
+    closed_at: Mapped[float | None] = mapped_column(Double)
+    evidence_rev: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default="1"
+    )
+    summary_text: Mapped[str | None] = mapped_column(String(600))
+    summary_evidence_rev: Mapped[int | None] = mapped_column(BigInteger)
+    summary_updated_at: Mapped[float | None] = mapped_column(Double)
+    content_sha: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    updated_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_task_board_asks_source_ext",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "external_ask_id",
+            unique=True,
+        ),
+        Index(
+            "uq_task_board_asks_origin_dedupe",
+            "workspace_id",
+            "owner_id",
+            "origin_dedupe_key",
+            unique=True,
+        ),
+        Index(
+            "ix_task_board_asks_project_updated",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "updated_at",
+            "ask_id",
+        ),
+        Index(
+            "ix_task_board_asks_origin_session",
+            "workspace_id",
+            "owner_id",
+            "origin_session_id",
+            "updated_at",
+            "ask_id",
+        ),
+    )
+
+
+class SqlTaskBoardAskLink(OmnigentBase):
+    """Link between an Ask and a board task item with single-confirmed invariant."""
+
+    __tablename__ = "task_board_ask_links"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    ask_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    link_state: Mapped[str] = mapped_column(String(16), nullable=False)
+    link_origin: Mapped[str] = mapped_column(String(16), nullable=False)
+    user_locked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    suggested_group_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    confirmed_item_key: Mapped[str | None] = mapped_column(_task_board_key(320))
+    confidence: Mapped[float | None] = mapped_column(Double)
+    reason: Mapped[str | None] = mapped_column(String(255))
+    updated_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_task_board_ask_links_confirmed_item",
+            "workspace_id",
+            "owner_id",
+            "confirmed_item_key",
+            unique=True,
+        ),
+        Index(
+            "ix_task_board_ask_links_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+            "ask_id",
+        ),
+        Index(
+            "ix_task_board_ask_links_state",
+            "workspace_id",
+            "owner_id",
+            "ask_id",
+            "link_state",
+            "source_id",
+            "uid",
+        ),
+    )
+
+
+class SqlTaskBoardAcceptanceOffer(OmnigentBase):
+    """Acceptance offer awaiting user confirmation, rejection, or server auto-accept."""
+
+    __tablename__ = "task_board_acceptance_offers"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    offer_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    ask_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    uid: Mapped[str | None] = mapped_column(_task_board_key(255))
+    project_key: Mapped[str] = mapped_column(
+        _task_board_key(72), nullable=False, default="", server_default=""
+    )
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    offered_at: Mapped[float] = mapped_column(Double, nullable=False)
+    expires_at: Mapped[float | None] = mapped_column(Double)
+    decided_at: Mapped[float | None] = mapped_column(Double)
+    delivery_summary: Mapped[str | None] = mapped_column(String(500))
+    delivery_ref: Mapped[str | None] = mapped_column(String(255))
+    feedback_text: Mapped[str | None] = mapped_column(String(1000))
+    followup_ask_id: Mapped[str | None] = mapped_column(_task_board_key(128))
+    undo_until: Mapped[float | None] = mapped_column(Double)
+    daily_notice_date: Mapped[str | None] = mapped_column(String(10))
+    ask_closed_by_offer: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    ask_prior_shelved_at: Mapped[float | None] = mapped_column(Double)
+    responded_rev: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    __table_args__ = (
+        Index(
+            "ix_task_board_offers_project_state",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "state",
+            "expires_at",
+            "source_id",
+            "offer_id",
+        ),
+        Index(
+            "ix_task_board_offers_ask",
+            "workspace_id",
+            "owner_id",
+            "ask_id",
+            "state",
+            "source_id",
+            "offer_id",
+        ),
+        Index(
+            "ix_task_board_offers_expiry",
+            "state",
+            "expires_at",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "offer_id",
+        ),
+    )
+
+
+class SqlTaskBoardOrganizerQueue(OmnigentBase):
+    """Per-project dirty counter, lease fencing, and last published digest summary."""
+
+    __tablename__ = "task_board_organizer_queue"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    dirty_rev: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    processed_rev: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    remaining_backlog: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_run_at: Mapped[float | None] = mapped_column(Double)
+    next_due_at: Mapped[float | None] = mapped_column(Double)
+    lease_id: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[float | None] = mapped_column(Double)
+    last_error: Mapped[str | None] = mapped_column(String(255))
+    last_summary: Mapped[str | None] = mapped_column(String(500))
+    last_summary_rev: Mapped[int | None] = mapped_column(BigInteger)
+    item_cursor: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "ix_task_board_organizer_queue_due",
+            "next_due_at",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+        ),
+    )
+
+
 class SqlAttentionReminder(OmnigentBase):
     __tablename__ = "attention_reminders"
     workspace_id: Mapped[int] = mapped_column(
