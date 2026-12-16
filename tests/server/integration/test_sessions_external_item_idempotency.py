@@ -208,6 +208,49 @@ async def test_duplicate_repost_restores_the_drained_pending_input(
     assert await _message_texts(client, session_id) == ["first msg"]
 
 
+async def test_clear_recovery_notice_only_appears_in_committed_history(
+    client: httpx.AsyncClient,
+) -> None:
+    session_id = await _create_session(client, "clear-recovery")
+    notice = "[System: Clear accepted. Session handover is continuing in this session.]"
+    await _post_item(
+        client, session_id, text="Before rotation", source_id="rec-1:0:message", role="assistant"
+    )
+    notice_id = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": notice}], runtime_notice=True
+    )
+    user_id = pending_inputs.record(session_id, [{"type": "input_text", "text": "User follow-up"}])
+    try:
+        snapshot = await client.get(f"/v1/sessions/{session_id}")
+        assert snapshot.status_code == 200, snapshot.text
+        assert [entry["pending_id"] for entry in snapshot.json()["pending_inputs"]] == [user_id]
+        assert pending_inputs.pending_ids(session_id) == [notice_id, user_id]
+
+        first = await _post_item(client, session_id, text=notice, source_id="rec-2:0:message")
+        await _post_item(
+            client,
+            session_id,
+            text="After rotation",
+            source_id="rec-3:0:message",
+            role="assistant",
+        )
+        retry = await _post_item(client, session_id, text=notice, source_id="rec-2:0:message")
+
+        assert first["item_id"] == retry["item_id"]
+        assert await _message_texts(client, session_id) == [
+            "Before rotation",
+            notice,
+            "After rotation",
+        ]
+        snapshot = await client.get(f"/v1/sessions/{session_id}")
+        assert snapshot.status_code == 200, snapshot.text
+        assert [entry["pending_id"] for entry in snapshot.json()["pending_inputs"]] == [user_id]
+        assert pending_inputs.pending_ids(session_id) == [user_id]
+    finally:
+        pending_inputs.resolve(session_id, notice_id)
+        pending_inputs.resolve(session_id, user_id)
+
+
 async def test_mirror_of_a_runtime_notice_keeps_the_mark(
     client: httpx.AsyncClient,
 ) -> None:
