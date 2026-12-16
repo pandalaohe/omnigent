@@ -6325,6 +6325,7 @@ def test_tasks_tab_mother_plan_child_status_layout(
     expect(page).to_have_url(f"{chat.base_url}/c/{waiting_child_id}")
 
 
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_sidebar_worktree_mark_layout(
     page: Page,
     appearance_url: str,
