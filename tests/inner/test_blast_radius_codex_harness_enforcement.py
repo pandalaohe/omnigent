@@ -47,13 +47,17 @@ durable guard.
 from __future__ import annotations
 
 import asyncio
+import subprocess
+from pathlib import Path
 
 import pytest
 
 from omnigent.inner.codex_executor import _codex_builtin_tool_request
 from omnigent.policies import resolve_function_policy
 from omnigent.policies.builtins._shell import SHELL_TOOLS
+from omnigent.policies.builtins.orchestration import blast_radius
 from omnigent.runner.policy import RunnerToolPolicyGate, _GatedPolicy
+from omnigent.server.child_approvals import _git_user_only
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef, Phase
 
 # The genuinely-irreversible operation from the ticket's minimal reproduction.
@@ -208,3 +212,309 @@ def test_gate_pushes_false_allows_recoverable_commands_on_gated_harnesses(
         return (await gate.evaluate_tool_call("Bash", {"command": recoverable_command})).action
 
     assert asyncio.run(_verdict()) == "allow"
+
+
+_CREATE_ONLY_LEASE_ALLOWED = [
+    (
+        "git push --porcelain --force-with-lease=refs/heads/fix/new-branch: "
+        "origin deadbeef01234567:refs/heads/fix/new-branch"
+    ),
+    (
+        "git push --porcelain --no-follow-tags "
+        "--force-with-lease=refs/heads/fix/new-branch: "
+        "origin deadbeef01234567:refs/heads/fix/new-branch"
+    ),
+    "git push --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature",
+    (
+        "git -C /opt/work/repo push -u -o ci.skip "
+        "--force-with-lease=refs/heads/feature: origin deadbeef:refs/heads/feature"
+    ),
+    "git push -o=fast --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: -- origin HEAD:refs/heads/feature",
+    "git push origin HEAD:refs/heads/feature --force-with-lease=refs/heads/feature:",
+    (
+        "git push --force-with-lease=refs/heads/a: --force-with-lease=refs/heads/b: "
+        "origin HEAD:refs/heads/a HEAD:refs/heads/b"
+    ),
+]
+
+_LEASE_AND_FORCE_DENIED = [
+    # Bare or non-create-only --force-with-lease forms.
+    "git push --force-with-lease origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature:deadbeef origin HEAD:refs/heads/feature",
+    (
+        "git push --force-with-lease=refs/heads/feature:"
+        "0000000000000000000000000000000000000000 origin HEAD:refs/heads/feature"
+    ),
+    "git push '--force-with-lease=refs/heads/feature: ' origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=feature origin feature",
+    "git push --force-with-lease=: origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature:: origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=HEAD: origin HEAD",
+    "git push --force-with-lease=refs/heads/*: origin refs/heads/*:refs/heads/*",
+    # Source-only or short (non-fully-qualified) refspecs are denied because Git
+    # can remap source-only pushes via remote.<name>.push or resolve short refs
+    # outside refs/heads/.
+    "git push --force-with-lease=feature: origin feature",
+    "git push --force-with-lease=refs/heads/feature: origin feature",
+    "git push --force-with-lease=feature: origin HEAD:feature",
+    "git push --force-with-lease=feature: origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: origin HEAD:feature",
+    # Canceling the create-only lease turns it back into an unleased push.
+    (
+        "git push --force-with-lease=refs/heads/feature: --no-force-with-lease "
+        "origin HEAD:refs/heads/feature"
+    ),
+    # Quoted separator smuggling, unclosed quotes, substitutions, or shell vars.
+    (
+        "git push --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature "
+        '-o "a;b" --force'
+    ),
+    (
+        'git push --force-with-lease=refs/heads/feature: -o "unclosed '
+        "origin HEAD:refs/heads/feature"
+    ),
+    (
+        'git push --force-with-lease=refs/heads/feature: -o "$(echo x)" '
+        "origin HEAD:refs/heads/feature"
+    ),
+    "git push --force-with-lease=refs/heads/feature: $EXTRA origin HEAD:refs/heads/feature",
+    # Brace expansion, process substitution, line continuation, unclosed quote
+    # before the lease, unsafe global options, and recursive/receive-pack flags.
+    (
+        "git push --force-with-lease=refs/heads/feature: -o {a,--force} "
+        "origin HEAD:refs/heads/feature"
+    ),
+    (
+        "git push --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature "
+        "-o <(echo x) --force"
+    ),
+    "git push \\\n --force-with-lease=refs/heads/feature: --force origin HEAD:refs/heads/feature",
+    (
+        'git push -o "unclosed; --force-with-lease=refs/heads/feature: '
+        "origin HEAD:refs/heads/feature"
+    ),
+    ("git -C $DIR push --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature"),
+    ("git --config-env remote.origin.push=VAR push --force origin HEAD:refs/heads/feature"),
+    (
+        "git -c remote.origin.push=+refs/heads/a:refs/heads/main push "
+        "--force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature"
+    ),
+    (
+        "git push --recurse-submodules=only --force-with-lease=refs/heads/feature: "
+        "origin HEAD:refs/heads/feature"
+    ),
+    (
+        "git push --receive-pack=/opt/bin/rp --force-with-lease=refs/heads/feature: "
+        "origin HEAD:refs/heads/feature"
+    ),
+    (
+        "git push --exec=/opt/bin/rp --force-with-lease=refs/heads/feature: "
+        "origin HEAD:refs/heads/feature"
+    ),
+    # Destination mismatch, missing refspec, or broad/ambiguous push flags.
+    "git push --force-with-lease=refs/heads/other: origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/a: origin HEAD:refs/heads/a HEAD:refs/heads/b",
+    (
+        "git push --force-with-lease=refs/heads/a: --force-with-lease=refs/heads/b: "
+        "origin HEAD:refs/heads/a"
+    ),
+    "git push --force-with-lease=refs/heads/feature: origin",
+    "git push --force-with-lease=refs/heads/feature: --all origin",
+    "git push --force-with-lease=refs/heads/feature: --branches origin",
+    "git push --force-with-lease=refs/heads/feature: --tags origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: --follow-tags origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: --repo=origin HEAD:refs/heads/feature",
+    (
+        "git push --force-with-lease=refs/heads/feature: --unknown-flag "
+        "origin HEAD:refs/heads/feature"
+    ),
+    "git push --force-with-lease=refs/heads/feature: origin HEAD:",
+    # Create-only lease combined with any destructive or force indicator.
+    "git push --force-with-lease=refs/heads/feature: --force origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: -f origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: -uf origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: origin +HEAD:refs/heads/feature",
+    (
+        "git push --force-with-lease=refs/heads/feature: --force-if-includes "
+        "origin HEAD:refs/heads/feature"
+    ),
+    "git push --force-with-lease=refs/heads/feature: --mirror origin",
+    "git push --force-with-lease=refs/heads/feature: --delete origin feature",
+    "git push --force-with-lease=refs/heads/feature: -d origin feature",
+    "git push --force-with-lease=refs/heads/feature: --prune origin HEAD:refs/heads/feature",
+    "git push --force-with-lease=refs/heads/feature: origin :refs/heads/feature",
+    (
+        "git push --force-with-lease=refs/heads/feature: "
+        "--force-with-lease=refs/heads/feature:abc origin HEAD:refs/heads/feature"
+    ),
+    (
+        "git push --force-with-lease=refs/heads/feature: --force-with-lease "
+        "origin HEAD:refs/heads/feature"
+    ),
+    # Compound command containing a destructive push alongside a create-only lease.
+    (
+        "git push --force-with-lease=refs/heads/feature: origin HEAD:refs/heads/feature "
+        "&& git push --force origin main"
+    ),
+]
+
+
+@pytest.mark.parametrize("command", _CREATE_ONLY_LEASE_ALLOWED)
+def test_blast_radius_allows_create_only_lease_push_when_pushes_ungated(command: str) -> None:
+    """Create-only ``--force-with-lease=<ref>:`` pushes are not force-pushes."""
+    gate = _blast_radius_gate()
+
+    async def _verdicts() -> tuple[str, str]:
+        return (
+            (await gate.evaluate_tool_call("shell", {"command": command})).action,
+            (await gate.evaluate_tool_call("Bash", {"command": command})).action,
+        )
+
+    codex_action, bash_action = asyncio.run(_verdicts())
+    assert codex_action == "allow", f"codex shell create-only lease must ALLOW: {command}"
+    assert bash_action == "allow", f"Bash create-only lease must ALLOW: {command}"
+
+    # When gate_pushes=True (default), a create-only lease push stays at the ordinary ASK tier.
+    gated = blast_radius()(
+        {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}, {}
+    )
+    assert gated["result"] == "ASK", f"gate_pushes=True must ASK, not DENY: {command}"
+
+
+@pytest.mark.parametrize("command", _LEASE_AND_FORCE_DENIED)
+def test_blast_radius_denies_non_create_only_lease_and_force_pushes(command: str) -> None:
+    """Non-create-only leases, mismatches, and any force/delete push stay DENIED."""
+    gate = _blast_radius_gate()
+
+    async def _verdicts() -> tuple[str, str]:
+        return (
+            (await gate.evaluate_tool_call("shell", {"command": command})).action,
+            (await gate.evaluate_tool_call("Bash", {"command": command})).action,
+        )
+
+    codex_action, bash_action = asyncio.run(_verdicts())
+    assert codex_action == "deny", f"codex shell must DENY: {command}"
+    assert bash_action == "deny", f"Bash must DENY: {command}"
+
+    gated = blast_radius()(
+        {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}, {}
+    )
+    assert gated["result"] == "DENY", f"gate_pushes=True must DENY: {command}"
+
+
+def test_child_approvals_git_user_only_exempts_create_only_lease_only() -> None:
+    """child_approvals shares _push_severity: create-only lease is not user-only floor."""
+    assert not _git_user_only(
+        "git",
+        [
+            "push",
+            "--porcelain",
+            "--no-follow-tags",
+            "--force-with-lease=refs/heads/fix/b:",
+            "origin",
+            "deadbeef:refs/heads/fix/b",
+        ],
+        False,
+    )
+    assert _git_user_only(
+        "git", ["push", "--force-with-lease", "origin", "HEAD:refs/heads/fix/b"], False
+    )
+    assert _git_user_only(
+        "git",
+        ["push", "--force-with-lease=refs/heads/fix/b:abc123", "origin", "HEAD:refs/heads/fix/b"],
+        False,
+    )
+
+
+def test_legacy_nessie_blast_radius_shim_allows_create_only_lease() -> None:
+    """The legacy ``omnigent.inner.nessie.policies.blast_radius`` path shares the exemption."""
+    ps = FunctionPolicySpec(
+        name="blast_radius",
+        on=[Phase.TOOL_CALL],
+        function=FunctionRef(
+            path="omnigent.inner.nessie.policies.blast_radius",
+            arguments={"gate_pushes": False},
+        ),
+    )
+    gate = RunnerToolPolicyGate(
+        [
+            _GatedPolicy(
+                name="blast_radius",
+                policy=resolve_function_policy(ps),
+                phases=frozenset({Phase.TOOL_CALL}),
+            )
+        ]
+    )
+    cmd = (
+        "git push --porcelain --force-with-lease=refs/heads/fix/b: "
+        "origin deadbeef:refs/heads/fix/b"
+    )
+    action = asyncio.run(gate.evaluate_tool_call("shell", {"command": cmd})).action
+    assert action == "allow"
+
+
+def test_create_only_lease_creates_missing_ref_and_refuses_overwrite_in_git(
+    tmp_path: Path,
+) -> None:
+    """Real Git proof: the exempted command creates a new ref and refuses to update it."""
+    bare = tmp_path / "bare.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", str(work)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.name", "Tester"], check=True)
+    subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True)
+
+    (work / "file.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "file.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(work), "commit", "-m", "first"], check=True, capture_output=True
+    )
+    first_sha = subprocess.check_output(
+        ["git", "-C", str(work), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    gate = _blast_radius_gate()
+    first_args = [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--force-with-lease=refs/heads/fix/new-branch:",
+        "origin",
+        f"{first_sha}:refs/heads/fix/new-branch",
+    ]
+    first_cmd = "git " + " ".join(first_args)
+    assert asyncio.run(gate.evaluate_tool_call("shell", {"command": first_cmd})).action == "allow"
+    created = subprocess.run(
+        ["git", "-C", str(work), *first_args], check=False, capture_output=True, text=True
+    )
+    assert created.returncode == 0, created.stderr
+
+    # A second commit pushed with the same create-only lease must be rejected by Git
+    # without overwriting the existing remote branch.
+    (work / "file.txt").write_text("two\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(work), "commit", "-am", "second"], check=True, capture_output=True
+    )
+    second_sha = subprocess.check_output(
+        ["git", "-C", str(work), "rev-parse", "HEAD"], text=True
+    ).strip()
+    second_args = [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--force-with-lease=refs/heads/fix/new-branch:",
+        "origin",
+        f"{second_sha}:refs/heads/fix/new-branch",
+    ]
+    rejected = subprocess.run(
+        ["git", "-C", str(work), *second_args], check=False, capture_output=True, text=True
+    )
+    assert rejected.returncode != 0
+    assert "stale info" in rejected.stdout or "stale info" in rejected.stderr
+    remote_sha = subprocess.check_output(
+        ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/fix/new-branch"], text=True
+    ).strip()
+    assert remote_sha == first_sha
