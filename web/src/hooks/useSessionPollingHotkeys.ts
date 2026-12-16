@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 
 import type { Conversation } from "@/hooks/useConversations";
+import { isPhoneViewport } from "@/hooks/useIsPhone";
 import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPreferences";
 import { getConversationForegroundStatus } from "@/hooks/useSessionState";
 import { isConversationUnseen, seedReadState } from "@/hooks/useUnseenConversations";
@@ -9,10 +10,21 @@ import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
 import { useNavigate } from "@/lib/routing";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { getSessionSlim } from "@/lib/sessionsApi";
-import { isSessionInsidePollingWindow } from "@/lib/sessionNavigationPreferences";
+import {
+  isSessionInsidePollingWindow,
+  shouldAdvanceAfterSend,
+} from "@/lib/sessionNavigationPreferences";
 
 export const POLL_SESSIONS_ACTION_EVENT = "omnigent:action:poll-sessions";
 export const ARCHIVE_SESSION_ACTION_EVENT = "omnigent:action:archive-session";
+export const SEND_ADVANCE_ACTION_EVENT = "omnigent:action:send-advance";
+export const SEND_ADVANCE_TOAST_ID = "send-advance";
+export const SEND_ADVANCE_TOAST_DURATION_MS = 3000;
+const SEND_ADVANCE_TITLE_MAX_CHARS = 48;
+
+export interface SendAdvanceEventDetail {
+  fromSessionId: string;
+}
 
 export function dispatchPollSessions(): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(POLL_SESSIONS_ACTION_EVENT));
@@ -20,6 +32,26 @@ export function dispatchPollSessions(): void {
 
 export function dispatchArchiveSession(): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(ARCHIVE_SESSION_ACTION_EVENT));
+}
+
+export function dispatchSendAdvance(fromSessionId: string): void {
+  if (typeof window === "undefined" || !fromSessionId) return;
+  window.dispatchEvent(
+    new CustomEvent<SendAdvanceEventDetail>(SEND_ADVANCE_ACTION_EVENT, {
+      detail: { fromSessionId },
+    }),
+  );
+}
+
+function formatAdvanceTargetTitle(title: string | null | undefined): string {
+  const trimmed = title?.trim();
+  if (!trimmed) return "Untitled session";
+  const points = Array.from(trimmed);
+  if (points.length <= SEND_ADVANCE_TITLE_MAX_CHARS) return trimmed;
+  return `${points
+    .slice(0, SEND_ADVANCE_TITLE_MAX_CHARS - 1)
+    .join("")
+    .trimEnd()}…`;
 }
 
 /** B/G rows: background activity or an active/paused goal. A foreground spinner is neither. */
@@ -52,6 +84,8 @@ export interface PollingChoice {
   deprioritizeBackgroundSessions?: boolean;
   /** Rows already visited this round; only the plain cycle consults it. */
   visited?: ReadonlySet<string>;
+  /** When true, stop after Tier 0/1 (needs-response and unread); never fall through to circular cycling. */
+  attentionOnly?: boolean;
 }
 
 /**
@@ -83,6 +117,7 @@ export function choosePolledConversation(
       (!choice.deprioritizeBackgroundSessions || !isBackgroundSession(row)),
   );
   if (unread.length > 0) return oldestFirst(unread);
+  if (choice.attentionOnly) return null;
 
   const cyclable = new Set(
     others
@@ -112,14 +147,20 @@ export interface SessionPollingHotkeysOptions {
 
 export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions): void {
   const navigate = useNavigate();
-  const { pollingActiveWindowHours, deprioritizeBackgroundSessions } =
+  const { pollingActiveWindowHours, deprioritizeBackgroundSessions, advanceAfterSend } =
     useSessionNavigationPreferences();
   const latest = useRef({
     ...options,
     pollingActiveWindowHours,
     deprioritizeBackgroundSessions,
+    advanceAfterSend,
   });
-  latest.current = { ...options, pollingActiveWindowHours, deprioritizeBackgroundSessions };
+  latest.current = {
+    ...options,
+    pollingActiveWindowHours,
+    deprioritizeBackgroundSessions,
+    advanceAfterSend,
+  };
   const busy = useRef(false);
   const pollCycle = useRef<{
     /** Route a Poll action most recently selected; a different route means manual navigation. */
@@ -157,7 +198,7 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
         isSessionInsidePollingWindow(row.updated_at, operation.pollingActiveWindowHours),
       );
       const eligibleIds = new Set(eligibleRows.map((row) => row.id));
-      const choose = (visited?: ReadonlySet<string>) =>
+      const choose = (visited?: ReadonlySet<string>, attentionOnly = false) =>
         choosePolledConversation(allRows, operation.activeId, {
           isUnread: unread,
           needsResponse: (row) => (row.pending_elicitations_count ?? 0) > 0,
@@ -165,6 +206,7 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
           isInsideWindow: (row) => eligibleIds.has(row.id),
           deprioritizeBackgroundSessions: operation.deprioritizeBackgroundSessions,
           visited,
+          attentionOnly,
         });
       return { allRows, eligibleRows, choose };
     };
@@ -256,6 +298,37 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
       }
     };
 
+    const advanceAfterSendHandler = async (fromSessionId: string) => {
+      if (busy.current || !fromSessionId) return;
+      const operation = latest.current;
+      if (operation.activeId !== fromSessionId) return;
+      if (!shouldAdvanceAfterSend(operation.advanceAfterSend, isPhoneViewport())) return;
+      busy.current = true;
+      try {
+        const { choose } = await loadRows(operation);
+        if (latest.current.activeId !== fromSessionId) return;
+        if (!shouldAdvanceAfterSend(latest.current.advanceAfterSend, isPhoneViewport())) return;
+        const target = choose(undefined, true);
+        if (!target) return;
+        const cycle = pollCycle.current;
+        cycle.visited.add(fromSessionId);
+        cycle.visited.add(target.id);
+        cycle.expectedActiveId = target.id;
+        navigate(`/c/${target.id}`);
+        toast(`Moved to ${formatAdvanceTargetTitle(target.title)}`, {
+          id: SEND_ADVANCE_TOAST_ID,
+          duration: SEND_ADVANCE_TOAST_DURATION_MS,
+          action: {
+            label: "Back",
+            onClick: () => navigate(`/c/${fromSessionId}`),
+          },
+          testId: "send-advance-toast-item",
+        });
+      } finally {
+        busy.current = false;
+      }
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.isComposing || event.defaultPrevented) return;
       if (eventMatchesShortcutAction(event, "pollSessions")) {
@@ -270,13 +343,22 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
     };
     const onPoll = () => void poll();
     const onArchive = () => void archive();
+    const onSendAdvance = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return;
+      const detail = event.detail as Partial<SendAdvanceEventDetail> | undefined;
+      if (typeof detail?.fromSessionId === "string" && detail.fromSessionId) {
+        void advanceAfterSendHandler(detail.fromSessionId);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener(POLL_SESSIONS_ACTION_EVENT, onPoll);
     window.addEventListener(ARCHIVE_SESSION_ACTION_EVENT, onArchive);
+    window.addEventListener(SEND_ADVANCE_ACTION_EVENT, onSendAdvance);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener(POLL_SESSIONS_ACTION_EVENT, onPoll);
       window.removeEventListener(ARCHIVE_SESSION_ACTION_EVENT, onArchive);
+      window.removeEventListener(SEND_ADVANCE_ACTION_EVENT, onSendAdvance);
     };
   }, [navigate]);
 }

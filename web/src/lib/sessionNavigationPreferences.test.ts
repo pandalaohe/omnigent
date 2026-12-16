@@ -4,6 +4,7 @@ import {
   MAX_SESSION_POLLING_WINDOW_HOURS,
   readSessionNavigationPreferences,
   SESSION_NAVIGATION_STORAGE_KEY,
+  shouldAdvanceAfterSend,
   shouldHideNativeServerSwitcher,
   isSessionInsidePollingWindow,
   writeSessionNavigationPreferences,
@@ -20,6 +21,7 @@ describe("sessionNavigationPreferences", () => {
       nativeMobileHeaderMode: "server",
       showGoalSessionMarkers: true,
       showTaskBoard: true,
+      advanceAfterSend: "off",
     });
     localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, "{broken");
     expect(readSessionNavigationPreferences()).toEqual({
@@ -29,6 +31,7 @@ describe("sessionNavigationPreferences", () => {
       nativeMobileHeaderMode: "server",
       showGoalSessionMarkers: true,
       showTaskBoard: true,
+      advanceAfterSend: "off",
     });
   });
 
@@ -41,6 +44,7 @@ describe("sessionNavigationPreferences", () => {
         scrollToBottomOnSessionOpen: false,
         nativeMobileHeaderMode: "conversation-title",
         showGoalSessionMarkers: false,
+        advanceAfterSend: "phone",
       }),
     );
     expect(readSessionNavigationPreferences()).toEqual({
@@ -50,7 +54,29 @@ describe("sessionNavigationPreferences", () => {
       nativeMobileHeaderMode: "conversation-title",
       showGoalSessionMarkers: false,
       showTaskBoard: true,
+      advanceAfterSend: "phone",
     });
+  });
+
+  it("normalizes unknown advanceAfterSend values to off and removes storage when back to default", () => {
+    localStorage.setItem(
+      SESSION_NAVIGATION_STORAGE_KEY,
+      JSON.stringify({ advanceAfterSend: "desktop-only" }),
+    );
+    expect(readSessionNavigationPreferences().advanceAfterSend).toBe("off");
+
+    writeSessionNavigationPreferences({
+      ...readSessionNavigationPreferences(),
+      advanceAfterSend: "everywhere",
+    });
+    expect(localStorage.getItem(SESSION_NAVIGATION_STORAGE_KEY)).not.toBeNull();
+    expect(readSessionNavigationPreferences().advanceAfterSend).toBe("everywhere");
+
+    writeSessionNavigationPreferences({
+      ...readSessionNavigationPreferences(),
+      advanceAfterSend: "off",
+    });
+    expect(localStorage.getItem(SESSION_NAVIGATION_STORAGE_KEY)).toBeNull();
   });
 
   it("removes storage when preferences return to official defaults", () => {
@@ -80,6 +106,19 @@ describe("sessionNavigationPreferences", () => {
     writeSessionNavigationPreferences(preferences);
     expect(localStorage.getItem(SESSION_NAVIGATION_STORAGE_KEY)).not.toBeNull();
     expect(readSessionNavigationPreferences().showTaskBoard).toBe(false);
+  });
+});
+
+describe("shouldAdvanceAfterSend", () => {
+  it("matches off, phone-only, and everywhere levels against device type", () => {
+    expect(shouldAdvanceAfterSend(undefined, false)).toBe(false);
+    expect(shouldAdvanceAfterSend(undefined, true)).toBe(false);
+    expect(shouldAdvanceAfterSend("off", false)).toBe(false);
+    expect(shouldAdvanceAfterSend("off", true)).toBe(false);
+    expect(shouldAdvanceAfterSend("phone", false)).toBe(false);
+    expect(shouldAdvanceAfterSend("phone", true)).toBe(true);
+    expect(shouldAdvanceAfterSend("everywhere", false)).toBe(true);
+    expect(shouldAdvanceAfterSend("everywhere", true)).toBe(true);
   });
 });
 

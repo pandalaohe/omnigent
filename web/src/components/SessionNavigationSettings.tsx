@@ -3,14 +3,27 @@ import { useEffect, useId, useState } from "react";
 import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPreferences";
 import {
   MAX_SESSION_POLLING_WINDOW_HOURS,
+  type AdvanceAfterSendMode,
   writeSessionNavigationPreferences,
 } from "@/lib/sessionNavigationPreferences";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow, SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
 import { GOAL_MARKERS_ENTRY, MOBILE_TITLE_ENTRY } from "@/pages/settings/search/catalog/appearance";
-import { OPEN_AT_LATEST_ENTRY } from "@/pages/settings/search/catalog/general";
+import {
+  ADVANCE_AFTER_SEND_ENTRY,
+  OPEN_AT_LATEST_ENTRY,
+} from "@/pages/settings/search/catalog/general";
+import { SettingsEntryLabel } from "@/pages/settings/search/SettingsItem";
 import { settingsControlId, settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 import type { SettingsEntry } from "@/pages/settings/search/catalog/types";
 
 export function SessionNavigationSettings({ entry }: { entry?: SettingsEntry }) {
@@ -115,6 +128,46 @@ export function OpenAtLatestSetting() {
         }
       />
     </SettingRow>
+  );
+}
+
+export function AdvanceAfterSendSetting() {
+  const preferences = useSessionNavigationPreferences();
+  const mode: AdvanceAfterSendMode = preferences.advanceAfterSend ?? "off";
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+      <div className="min-w-0 flex-1">
+        <SettingsEntryLabel
+          entry={ADVANCE_AFTER_SEND_ENTRY}
+          note="Jump to the next session needing attention after you send, using Poll order."
+        />
+      </div>
+      <Select
+        value={mode}
+        onValueChange={(value) => {
+          if (value !== "off" && value !== "phone" && value !== "everywhere") return;
+          writeSessionNavigationPreferences({
+            ...preferences,
+            advanceAfterSend: value,
+          });
+        }}
+        componentId="settings.general.advance_after_send"
+        valueHasNoPii
+      >
+        <SelectTrigger
+          {...settingsControlProps(ADVANCE_AFTER_SEND_ENTRY)}
+          data-testid="advance-after-send-select"
+          className="w-40 shrink-0"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent {...settingsOverlayProps(ADVANCE_AFTER_SEND_ENTRY)}>
+          <SelectItem value="off">Off</SelectItem>
+          <SelectItem value="phone">Phone only</SelectItem>
+          <SelectItem value="everywhere">Everywhere</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
   );
 }
 

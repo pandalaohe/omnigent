@@ -156,6 +156,7 @@ import {
 } from "@/pages/settings/search/settingsOwnership";
 import {
   ADMIN_VIEW_ENTRY,
+  ADVANCE_AFTER_SEND_ENTRY,
   ALWAYS_STEER_ENTRY,
   APPROVAL_TIMEOUT_ENTRY,
   AUTO_REVIEWER_ENTRY,
@@ -274,6 +275,7 @@ import { SessionChoiceSettings } from "@/pages/settings/sessionChoice/SessionCho
 import { HostColorsSettings, SessionCollabSettings } from "@/components/SessionCollabSettings";
 import { SoundAlertSettings } from "@/components/SoundAlertSettings";
 import {
+  AdvanceAfterSendSetting,
   MobileSessionTitleSetting,
   GoalMarkersSetting,
   OpenAtLatestSetting,
@@ -2913,6 +2915,12 @@ function GeneralSection() {
           )}
           <SettingsItem entry={OPEN_AT_LATEST_ENTRY} className="mt-4 border-t border-border pt-4">
             <OpenAtLatestSetting />
+          </SettingsItem>
+          <SettingsItem
+            entry={ADVANCE_AFTER_SEND_ENTRY}
+            className="mt-4 border-t border-border pt-4"
+          >
+            <AdvanceAfterSendSetting />
           </SettingsItem>
           <ExpandableSettings
             id={SESSION_CHOICE_ENTRY.id}

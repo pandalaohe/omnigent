@@ -127,6 +127,7 @@ import {
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { useReplyDraft } from "@/hooks/useReplyDraft";
 import { useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
+import { dispatchSendAdvance } from "@/hooks/useSessionPollingHotkeys";
 import { useFocusComposerHotkey } from "@/hooks/useFocusComposerHotkey";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
@@ -1247,14 +1248,23 @@ export function ChatPage() {
       // it must POST now even mid-turn rather than park in the queue (see the
       // matching gate in the store's send()). Only the native-fork harness
       // routes /side through send; generic /side is intercepted in the composer.
+      const rawMessageText = baseParts ? composerPartsToText(baseParts) : baseText;
+      const hasSendAttachments = baseParts
+        ? baseParts.some((part) => part.type === "attachment")
+        : (baseFiles?.length ?? 0) > 0;
       const opensSideChat =
         usesNativeSideChatFork(chat.sessionHarness) &&
-        isSideChatCommand(
-          baseParts ? composerPartsToText(baseParts) : baseText,
-          baseParts
-            ? baseParts.some((part) => part.type === "attachment")
-            : (baseFiles?.length ?? 0) > 0,
-        );
+        isSideChatCommand(rawMessageText, hasSendAttachments);
+      const isClaudeBtw =
+        chat.sessionHarness === "claude-native" &&
+        !hasSendAttachments &&
+        /^\s*\/btw(?:\s|$)/.test(rawMessageText);
+      const canAdvanceAfterSend =
+        Boolean(effectiveConvId) &&
+        !isCanvasPathname(pathname, rebasePath("/canvas")) &&
+        !opensSideChat &&
+        !isCompactControl(chat.sessionHarness, rawMessageText, baseFiles) &&
+        !isClaudeBtw;
       if (
         shouldQueueSend(
           chat.conversationId,
@@ -1274,6 +1284,9 @@ export function ChatPage() {
           effectiveConvId,
           viewingMeta,
         );
+        if (canAdvanceAfterSend && effectiveConvId) {
+          dispatchSendAdvance(effectiveConvId);
+        }
         return;
       }
       let sendText = text;
@@ -1298,7 +1311,7 @@ export function ChatPage() {
           sendReplyDraft = submission.base.replyDraft;
         }
       }
-      void useChatStore.getState().send(sendText, agentId, baseFiles, {
+      const sendPromise = useChatStore.getState().send(sendText, agentId, baseFiles, {
         ...(sendParts ? { composerParts: sendParts } : {}),
         replyDraft: sendReplyDraft,
         pinnedConversationId: effectiveConvId,
@@ -1312,10 +1325,21 @@ export function ChatPage() {
           navigate(`/c/${newId}`, { replace: true });
         },
       });
+      if (canAdvanceAfterSend && effectiveConvId) {
+        const sentFromId = effectiveConvId;
+        void sendPromise.then(
+          (accepted) => {
+            if (accepted) dispatchSendAdvance(sentFromId);
+          },
+          () => {},
+        );
+      }
     },
     [
       agentId,
       effectiveConvId,
+      pathname,
+      rebasePath,
       runnerOnline,
       routesToResumePicker,
       isUnreachable,
