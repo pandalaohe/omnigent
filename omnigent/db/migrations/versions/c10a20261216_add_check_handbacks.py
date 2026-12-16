@@ -1,7 +1,7 @@
 """Add a durable project check inbox and its handoff receipts.
 
 Revision ID: c10a20261216
-Revises: a99c20261214
+Revises: a9bc20261215
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_colu
 )
 
 revision = "c10a20261216"
-down_revision = "a99c20261214"
+down_revision = "a9bc20261215"
 branch_labels = None
 depends_on = None
 

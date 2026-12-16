@@ -12,7 +12,7 @@ def test_check_handback_migration_roundtrip(db_uri: str) -> None:
     migration_engine = _migration_engine(engine)
     tables = {f"check_handback_{name}" for name in ("cases", "defaults", "watches", "deliveries")}
     try:
-        _alembic_command(db_uri, migration_engine, "downgrade", "a99c20261214")
+        _alembic_command(db_uri, migration_engine, "downgrade", "a9bc20261215")
         assert tables.isdisjoint(sa.inspect(engine).get_table_names())
         _alembic_command(db_uri, migration_engine, "upgrade", "head")
         with engine.connect() as connection:
