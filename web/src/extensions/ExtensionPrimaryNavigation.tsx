@@ -5,9 +5,8 @@ import {
   SearchIcon,
   type LucideIcon,
 } from "lucide-react";
-import type { MouseEvent } from "react";
-import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
-import { useExtensions } from "./ExtensionProvider";
+import type { PrimaryNavLinkProps } from "@/shell/PrimaryNavLink";
+import type { ExtensionCatalogItem } from "./types";
 
 const ICONS: Record<string, LucideIcon> = {
   dashboard: LayoutDashboardIcon,
@@ -16,16 +15,13 @@ const ICONS: Record<string, LucideIcon> = {
   search: SearchIcon,
 };
 
-export function ExtensionPrimaryNavigation({
-  activePageId,
-  onNavigate,
-}: {
-  activePageId: string | null;
-  onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
-}) {
+export function extensionNavItems(
+  extensions: ExtensionCatalogItem[],
+  activePageId: string | null,
+): PrimaryNavLinkProps[] {
   // V1 owns one slot between Inbox and Usage. `order` is deterministic within
   // that extension-owned slot; it does not reorder core navigation rows.
-  const entries = useExtensions()
+  const entries = extensions
     .flatMap((extension) =>
       extension.primary_navigation.map((navigation) => ({ extension, navigation })),
     )
@@ -35,20 +31,18 @@ export function ExtensionPrimaryNavigation({
         left.navigation.id.localeCompare(right.navigation.id),
     );
 
-  return entries.map(({ extension, navigation }) => {
+  return entries.flatMap(({ extension, navigation }) => {
     const page = extension.pages.find((item) => item.id === navigation.page);
-    if (!page) return null;
-    return (
-      <PrimaryNavLink
-        key={navigation.id}
-        to={`/extensions/${extension.id}/${page.route}`}
-        label={navigation.label}
-        icon={ICONS[navigation.icon ?? ""] ?? PuzzleIcon}
-        active={activePageId === page.id}
-        onClick={onNavigate}
-        componentId={`sidebar.extension.${navigation.id}`}
-        testId={`extension-nav-${navigation.id}`}
-      />
-    );
+    if (!page) return [];
+    return [
+      {
+        to: `/extensions/${extension.id}/${page.route}`,
+        label: navigation.label,
+        icon: ICONS[navigation.icon ?? ""] ?? PuzzleIcon,
+        active: activePageId === page.id,
+        componentId: `sidebar.extension.${navigation.id}`,
+        testId: `extension-nav-${navigation.id}`,
+      },
+    ];
   });
 }

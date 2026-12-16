@@ -24,6 +24,7 @@ def pages_url(appearance_url: str, browser_contract: BrowserContract) -> str:
             "accounts_enabled": False,
             "single_user": True,
             "task_board_enabled": True,
+            "usage_board_enabled": True,
             "features": {
                 "usage_page": True,
                 "canvas": True,
@@ -174,7 +175,57 @@ def test_usage_clears_mobile_sidebar_control(
     page.screenshot(path=str(output / f"usage-mobile-{suffix}.png"))
     assert title_box["y"] >= menu_box["y"] + menu_box["height"], geometry
     menu.click()
+    more = page.get_by_test_id("sidebar-primary-nav").locator("button[aria-expanded]")
+    expect(more).to_have_attribute("aria-expanded", "false")
+    expect(more).to_contain_text("Usage")
+    more.click()
     expect(page.get_by_test_id("usage-nav")).to_be_visible()
+
+
+@pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
+def test_sidebar_primary_menu(
+    page: Page, pages_url: str, request: pytest.FixtureRequest, width: int, height: int
+) -> None:
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'zh-CN')")
+    page.goto(f"{pages_url}/usage")
+    if width == 390:
+        page.get_by_role("button", name="Open sidebar", exact=True).click()
+    primary = page.get_by_test_id("sidebar-primary-nav")
+    more = primary.get_by_role("button", name="更多菜单")
+    usage = primary.get_by_test_id("usage-nav")
+    expect(more).to_have_attribute("aria-expanded", "false" if width == 390 else "true")
+    if width != 390:
+        more.click()
+    expect(more).to_contain_text("Usage")
+    expect(usage).to_be_hidden()
+    expect(primary.get_by_test_id("inbox-button")).to_be_visible()
+    expect(primary.get_by_role("link", name="新建会话")).to_be_visible()
+    shots = Path(request.config.getoption("output"))
+    shots.mkdir(parents=True, exist_ok=True)
+    drawer = page.locator("aside.conversations-sidebar").first
+    sessions = drawer.locator("nav").first
+    collapsed = sessions.evaluate("el => el.clientHeight")
+    page.screenshot(path=shots / f"primary-collapsed-{width}.png", animations="disabled")
+    more.click()
+    expect(usage).to_be_visible()
+    expect(primary.get_by_test_id("usage-settings-nav")).to_have_attribute("href", "/usage/board")
+    assert sessions.evaluate("el => el.clientHeight") < collapsed
+    assert primary.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.screenshot(path=shots / f"primary-expanded-{width}.png", animations="disabled")
+    primary.get_by_role("button", name="菜单设置").click()
+    primary.get_by_role("checkbox", name="Usage", exact=True).uncheck()
+    page.screenshot(path=shots / f"primary-settings-{width}.png", animations="disabled")
+    primary.get_by_role("button", name="完成").click()
+    more.click()
+    expect(usage).to_be_visible()
+    expect(primary.get_by_test_id("system-status-nav")).to_be_hidden()
+    expect(more).not_to_contain_text("Usage")
+    more.click()
+    primary.get_by_test_id("system-status-nav").click()
+    expect(page).to_have_url(f"{pages_url}/system")
+    if width == 390:
+        expect(drawer).to_have_attribute("aria-hidden", "true")
 
 
 @pytest.mark.parametrize(

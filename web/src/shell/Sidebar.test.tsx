@@ -1793,7 +1793,37 @@ describe("Sidebar session list", () => {
     expect(usage).toHaveClass("bg-[var(--sidebar-active)]");
   });
 
-  it("shows Usage navigation when the Usage module is enabled and hides it when user disables sidebar entry", () => {
+  it.each(["/usage", "/usage/board", "/usage/board/example/models"])(
+    "offers both Usage destinations and highlights the right one at %s",
+    (route) => {
+      mockConversations(THREE_TYPE_CONVERSATIONS);
+      renderSidebar(true, route, undefined, {
+        ...FALLBACK_SERVER_INFO,
+        features: { usage_page: true },
+        usage_board_enabled: true,
+      });
+      const nav = within(screen.getByTestId("sidebar-primary-nav"));
+      const usage = nav.getByRole("link", { name: "Usage" });
+      const board = nav.getByRole("link", { name: "Usage board" });
+      expect(usage).toHaveAttribute("href", "/usage");
+      expect(board).toHaveAttribute("href", "/usage/board");
+      expect(route === "/usage" ? usage : board).toHaveAttribute("aria-current", "page");
+      expect(route === "/usage" ? board : usage).not.toHaveAttribute("aria-current");
+    },
+  );
+
+  it("leaves the settings sidebar in place on account settings routes", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/usage/board/example/settings", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      features: { usage_page: true },
+      usage_board_enabled: true,
+    });
+    expect(screen.getByTestId("settings-nav-appearance")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-primary-nav")).toBeNull();
+  });
+
+  it("gates the board separately from the upstream usage page", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     const first = renderSidebar(true, "/usage/board", undefined, {
       ...FALLBACK_SERVER_INFO,
@@ -1801,6 +1831,7 @@ describe("Sidebar session list", () => {
     });
 
     const boardNav = screen.getByTestId("usage-settings-nav");
+    expect(screen.queryByTestId("usage-nav")).toBeNull();
     expect(boardNav).toHaveAttribute("href", "/usage/board");
     expect(boardNav).toHaveTextContent("Usage");
     first.unmount();
@@ -1810,8 +1841,10 @@ describe("Sidebar session list", () => {
       renderSidebar(true, "/usage/board", undefined, {
         ...FALLBACK_SERVER_INFO,
         usage_board_enabled: true,
+        features: { usage_page: true },
       });
       expect(screen.queryByTestId("usage-settings-nav")).toBeNull();
+      expect(screen.getByTestId("usage-nav")).toHaveAttribute("href", "/usage");
     } finally {
       window.localStorage.removeItem(USAGE_CONTEXT_STORAGE_KEY);
     }
@@ -1949,29 +1982,48 @@ describe("Sidebar session list", () => {
     expect(within(sessionsSection!).queryByRole("link", { name: "New session" })).toBeNull();
   });
 
-  it("renders the 'Automations' nav row directly under 'New session' and routes to /tasks", () => {
+  it("keeps Inbox above More menus and Automations inside the group", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
-
-    const scheduled = screen.getByTestId("scheduled-tasks-nav");
-    // Full-width nav ROW (a link), labeled "Automations", pointing at /tasks —
-    // not the old top-right icon button.
+    const nav = within(screen.getByTestId("sidebar-primary-nav"));
+    const more = nav.getByRole("button", { name: /More menus/ });
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    const scheduled = nav.getByRole("link", { name: "Automations" });
     expect(scheduled).toHaveAttribute("href", "/tasks");
-    expect(scheduled).toHaveTextContent("Automations");
-    // The removed icon-button version must be gone.
-    expect(screen.queryByTestId("scheduled-tasks-button")).toBeNull();
+    expect(
+      nav.getByTestId("inbox-button").compareDocumentPosition(more) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.click(more);
+    expect(scheduled).not.toBeVisible();
+    expect(nav.getByTestId("new-chat-button")).toBeVisible();
+    expect(nav.getByTestId("inbox-button")).toBeVisible();
+  });
 
-    // It sits in the primary nav group right after "New session" and before
-    // the "Inbox" row. Compare document order. (The search box now renders
-    // above this nav group upstream, so we anchor to New session + Inbox — the
-    // two items actually adjacent to Scheduled — rather than the search box.)
-    const newSession = screen.getByTestId("new-chat-button");
-    const inbox = screen.getByTestId("inbox-button");
-    expect(newSession.compareDocumentPosition(scheduled) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
+  it("remembers a folded active extension and lets it be kept visible across remounts", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const open = () =>
+      renderSidebar(true, "/extensions/acme.review/inbox", undefined, undefined, [TEST_EXTENSION]);
+    const first = open();
+    fireEvent.click(screen.getByRole("button", { name: /More menus/ }));
+    first.unmount();
+    const second = open();
+    const toggle = screen.getByRole("button", { name: /More menus/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent(/Extension Inbox\d+/);
+    const adjust = screen.getByRole("button", { name: "Desktop menu settings" });
+    fireEvent.click(adjust);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Extension Inbox" }));
+    fireEvent.keyDown(screen.getByRole("button", { name: "Done" }), { key: "Escape" });
+    expect(adjust).toHaveFocus();
+    second.unmount();
+    open();
+    expect(screen.getByRole("link", { name: "Extension Inbox" })).toHaveAttribute(
+      "aria-current",
+      "page",
     );
-    expect(scheduled.compareDocumentPosition(inbox) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
+    expect(screen.getByRole("button", { name: /More menus/ })).not.toHaveTextContent(
+      "Extension Inbox",
     );
   });
 
