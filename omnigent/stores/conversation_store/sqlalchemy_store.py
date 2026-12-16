@@ -151,7 +151,7 @@ from omnigent.server.annotation_batch import (
     render_annotation_batch,
 )
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
-from omnigent.session_liveness import Liveness, StoredState
+from omnigent.session_liveness import Liveness, StoredState, derive_liveness
 from omnigent.session_recovery import (
     RECOVERY_LABEL_PREFIX,
     SessionRecovery,
@@ -11350,6 +11350,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         reverse_of: bool = False,
         allow_empty: bool = False,
         extractive_handover: bool = False,
+        require_stopped: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Move old's still-unarchived direct children and their subtrees under new.
 
@@ -11400,6 +11401,23 @@ class SqlAlchemyConversationStore(ConversationStore):
             if existing is not None:
                 return json.loads(existing.direct_ids), json.loads(existing.moved_ids)
             old_labels = _fetch_labels(ap_sess, old_id)
+            if require_stopped:
+                # Check after the AP locks, before any move or forward pointer. In a
+                # split deployment the activity snapshot lives on the metadata engine.
+                meta = (meta_guard if meta_guard is not None else ap_sess).get(
+                    SqlConversationMetadata,
+                    (workspace_id, old_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                source = _to_conversation(old_row, meta, old_labels)
+                if (
+                    source.archived
+                    or source.live_status in ("running", "waiting")
+                    or source.task_board_liveness is None
+                    or derive_liveness(source.task_board_liveness, now=now_epoch(), online=True)
+                    not in ("stopped", "failed")
+                ):
+                    raise SuccessionRefusedError("source_active", "Session is no longer stopped")
             successor_id = old_labels.get(SUCCEEDED_BY_LABEL_KEY)
             competing = ap_sess.scalar(
                 select(SqlSessionSuccession.new_id)
@@ -11593,11 +11611,18 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return (kept_ids, moved_ids)
 
-        direct_ids, moved_ids = run_write_transaction(
-            self._conv_session_immediate,
-            "reassign_live_children",
-            move,
-        )
+        # Keep the split database's activity lock until the AP transaction commits.
+        with ExitStack() as locks:
+            meta_guard = (
+                locks.enter_context(self._session_immediate("guard_stopped_succession"))
+                if require_stopped and self._conv_engine is not self._engine
+                else None
+            )
+            direct_ids, moved_ids = run_write_transaction(
+                self._conv_session_immediate,
+                "reassign_live_children",
+                move,
+            )
         if moved_ids:
             from omnigent.server.session_live_state import note_liveness_edge
 

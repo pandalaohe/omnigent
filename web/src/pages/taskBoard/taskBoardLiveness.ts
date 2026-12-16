@@ -1,12 +1,12 @@
 import { useEffect, useReducer } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import type { OverviewProgressResponse, OverviewRecoveryRowDto } from "./taskBoardDigestApi";
 import type { BoardLiveness, BoardSession } from "./taskBoardNative";
 import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { useRestartOnStaleCursor } from "@/lib/staleCursor";
 
-import { hasSeenSince, isConversationUnread } from "@/hooks/useUnseenConversations";
 import { nativeCodingAgentForSubagentWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 
@@ -71,39 +71,84 @@ export function useSessionHoldClock(rows: BoardSession[], enabled: boolean) {
   return now;
 }
 
-// The owner-scoped list includes children with only a root grant and linked task context.
-export function useStoppedSessions(enabled: boolean) {
+export function recoverySession(row: OverviewRecoveryRowDto): BoardSession {
+  const failed = row.reason_code === "session_failed";
+  return {
+    id: row.session_id,
+    title: row.session_title ?? row.title,
+    agent_id: row.agent_id,
+    host_id: row.host_id,
+    project_id: row.project_key,
+    updated_at: row.session_updated_at,
+    idle_since: row.idle_since,
+    status: failed ? "failed" : "idle",
+    liveness: row.liveness ?? (failed ? "failed" : "stopped"),
+    warm_state: row.warm_state,
+    recovery: row,
+    linked_task:
+      row.source && row.uid
+        ? {
+            source: row.source,
+            uid: row.uid,
+            key: row.task_key ?? null,
+            title: row.title,
+            waitingNote: row.waiting_note,
+          }
+        : null,
+  };
+}
+
+interface StoppedPage {
+  items: BoardSession[];
+  next_cursor?: string | null;
+  total?: number;
+}
+
+export function useStoppedSessions(enabled: boolean, digest: boolean) {
   const scope = useBoardReadScope();
-  return useQuery({
-    queryKey: ["taskBoard", "stoppedSessions", scope],
+  return useInfiniteQuery({
+    queryKey: ["taskBoard", "stoppedSessions", scope, digest],
     enabled,
+    initialPageParam: undefined as string | undefined,
     staleTime: 60_000,
+    refetchInterval: () => 60_000,
     refetchOnWindowFocus: false,
     retry: false,
-    queryFn: async ({ signal }) => {
-      const params = new URLSearchParams({ liveness: "stopped", limit: "50" });
-      const cursors = new Set<string>();
-      const items: BoardSession[] = [];
-      for (;;) {
-        // eslint-disable-next-line no-await-in-loop
-        const page = await readBoardJson<{ items: BoardSession[]; next_cursor?: string | null }>(
-          `/v1/me/sessions?${params}`,
+    queryFn: async ({ signal, pageParam }): Promise<StoppedPage> => {
+      if (digest) {
+        const params = new URLSearchParams({ filter: "stopped", page_size: "50" });
+        if (pageParam) params.set("cursor", pageParam);
+        const page = await readBoardJson<OverviewProgressResponse>(
+          `/v1/me/tasks/progress/overview?${params}`,
           signal,
         );
-        items.push(...page.items);
-        const cursor = page.next_cursor;
-        if (!cursor) return items;
-        if (cursors.has(cursor)) throw new Error("Repeated stopped session cursor");
-        cursors.add(cursor);
-        params.set("cursor", cursor);
+        return {
+          items: page.rows.flatMap((row) =>
+            row.kind === "session_recovery" && row.category ? [recoverySession(row)] : [],
+          ),
+          next_cursor: page.next_cursor,
+          total: page.filter_counts.stopped,
+        };
       }
+      const params = new URLSearchParams({
+        liveness: "stopped",
+        limit: "50",
+        top_level_only: "true",
+      });
+      if (pageParam) params.set("cursor", pageParam);
+      return readBoardJson<StoppedPage>(`/v1/me/sessions?${params}`, signal);
     },
+    getNextPageParam: (page: StoppedPage) => page.next_cursor ?? undefined,
   });
 }
 
 export function visibleStoppedSession(row: BoardSession, now: number) {
   return (
-    isStoppedState(sessionActivityState(row, now)) &&
+    !row.parent_session_id &&
+    !row.labels?.["omnigent.succeeded_by"] &&
+    (isStoppedState(sessionActivityState(row, now)) ||
+      (row.recovery?.liveness === "background" &&
+        sessionActivityState(row, now) === "background")) &&
     !row.labels?.["omnigent.side_chat"] &&
     !row.labels?.["omnigent.acp.subagent_id"] &&
     !nativeCodingAgentForSubagentWrapper(row.labels?.[WRAPPER_LABEL_KEY])
@@ -122,7 +167,7 @@ export function splitStoppedSessions(
   for (const latest of updates) {
     const previous = unique.get(latest.id);
     if (previous && (latest.updated_at ?? 0) < (previous.updated_at ?? 0)) continue;
-    if (!previous && !visibleStoppedSession(latest, now)) continue;
+    if (!previous) continue;
     unique.set(latest.id, {
       ...previous,
       ...latest,
@@ -139,23 +184,16 @@ export function splitStoppedSessions(
     )
       continue;
     const failed = row.liveness === "failed" || row.status === "failed";
-    const at = row.updated_at;
-    // Missing read state is not evidence that a failure was acknowledged.
-    const unhandled =
-      failed &&
-      (at == null ||
-        isConversationUnread(row.id, at, row.status, {
-          lastSeen: row.viewer_last_seen ?? null,
-          unread: row.viewer_unread ?? null,
-        }) ||
-        (!hasSeenSince(row.id, at) && (row.viewer_last_seen == null || row.viewer_last_seen < at)));
-    const reply =
-      row.reply_state === "needs_reply" &&
-      !row.parent_session_id &&
-      row.status === "idle" &&
-      !row.pending_elicitations_count &&
-      !row.pending_approval_ids?.length;
-    (unhandled || reply ? attention : history).push(row);
+    const labels = row.labels;
+    const actionable =
+      row.recovery ||
+      failed ||
+      row.linked_task ||
+      labels?.["omnigent.run_interrupted_at"] ||
+      labels?.["omnigent.quota_stopped_at"] ||
+      /^[0-9a-f]{32}$/i.test(labels?.["omnigent.interrupted_turn.recovery_id"] ?? "") ||
+      Number(labels?.["omnigent.open_user_terminals"]) > 0;
+    (actionable ? attention : history).push(row);
   }
   return { attention, history };
 }

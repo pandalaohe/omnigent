@@ -40,6 +40,7 @@ from omnigent.server.task_board.progress_projection import (
     read_overview_progress,
     read_project_digest,
 )
+from omnigent.server.task_board.recovery import load_recovery_signals, window_cursor
 from omnigent.server.task_board.settings import read_user_organizer_settings
 from omnigent.server.task_board.tree import read_task_board_tree
 from omnigent.stores.task_board_store import (
@@ -480,15 +481,34 @@ def create_task_board_router(
         host_store = getattr(request.app.state, "host_store", None)
         prefs_store = getattr(request.app.state, "user_preferences_store", None)
 
-        def read() -> dict[str, Any]:
-            online_hosts = (
-                session_live_state.online_liveness_hosts(host_store)
-                if liveness_store is not None
-                else set()
+        now = time.time()
+        online_hosts = (
+            await asyncio.to_thread(session_live_state.online_liveness_hosts, host_store)
+            if liveness_store is not None
+            else set()
+        )
+        after, _ = window_cursor(cursor) if filter_mode == "stopped" else (None, None)
+        signals, next_root = (
+            await load_recovery_signals(
+                liveness_store,
+                owner,
+                online_hosts,
+                now,
+                request.app.state,
+                after,
+                show_stopped=filter_mode == "stopped",
             )
+            if liveness_store is not None
+            else ({}, None)
+        )
+
+        def read() -> dict[str, Any]:
             return read_overview_progress(
                 store,
                 owner,
+                now=now,
+                recovery_signals=signals,
+                next_root=next_root,
                 filter_mode=filter_mode,
                 cursor=cursor,
                 page_size=page_size,

@@ -147,6 +147,7 @@ async def commit_succession_move(
     reverse_of: bool,
     allow_empty: bool,
     extractive_handover: bool = False,
+    require_stopped: bool = False,
 ) -> None:
     async def move() -> None:
         async with AsyncExitStack() as locks:
@@ -161,6 +162,7 @@ async def commit_succession_move(
                 reverse_of=reverse_of,
                 allow_empty=allow_empty,
                 extractive_handover=extractive_handover,
+                require_stopped=require_stopped,
             )
 
     # Cancelling the HTTP waiter cannot stop a move already running in a thread.

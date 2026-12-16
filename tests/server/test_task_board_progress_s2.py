@@ -36,7 +36,7 @@ from omnigent.server.task_board.progress_projection import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_liveness_store import SessionLivenessStore
-from omnigent.stores.task_board_snapshots import digest
+from omnigent.stores.task_board_snapshots import SnapshotOutcome, digest
 from omnigent.stores.task_board_store import TaskBoardStore
 
 OWNER = "alice@example.test"
@@ -140,6 +140,7 @@ def _publish_snapshot(
         )
 
     receipt = store.write(OWNER, source_id, _op("begin", []), now=updated)
+    assert isinstance(receipt, SnapshotOutcome)
     generation = receipt.snapshot["sourceGeneration"]
     store.write(
         OWNER,
@@ -1320,6 +1321,92 @@ async def test_overview_stopped_recovery_rows_dedupe_by_session_and_include_bloc
     assert by_sid[sid_shared]["affected_count"] == 2
     assert by_sid[sid_blocked]["affected_count"] == 1
     assert set(by_sid[sid_blocked]["actions"]) >= {"resume", "close_session"}
+
+
+async def test_recovery_filter_includes_only_actionable_top_level_sessions(
+    db_uri: str,
+    progress_env: tuple[httpx.AsyncClient, TaskBoardStore, SessionLivenessStore, str],
+) -> None:
+    import time
+
+    from omnigent.db.db_models import SqlConversationLabel
+
+    client, _, _, _ = progress_env
+    idle = time.time() - 900
+    failed = _seed_session(db_uri, state="failed")
+    _seed_session(db_uri, state="failed", parent_id=failed)
+    _seed_session(db_uri, idle_since=idle)
+    _seed_session(db_uri, state="keep_warm", idle_since=idle)
+    quota, lost, interrupted, cancelled, terminal, rotated, mirror = [
+        _seed_session(db_uri, idle_since=idle) for _ in range(7)
+    ]
+    with Session(get_or_create_engine(db_uri)) as db, db.begin():
+        for sid, key, value in (
+            (quota, "quota_stopped_at", "10"),
+            (quota, "last_context_tokens", "107000"),
+            (quota, "last_context_window", "1000000"),
+            (lost, "run_interrupted_at", "10"),
+            (interrupted, "interrupted_turn.recovery_id", uuid4().hex),
+            (cancelled, "interrupted_turn.recovery_id", "cancelled:" + uuid4().hex),
+            (terminal, "open_user_terminals", "2"),
+            (rotated, "succeeded_by", failed),
+            (rotated, "quota_stopped_at", "10"),
+            (mirror, "wrapper", "codex-native-ui-subagent"),
+            (mirror, "quota_stopped_at", "10"),
+        ):
+            db.add(
+                SqlConversationLabel(
+                    conversation_id=sid, key="omnigent." + key, value=value, updated_at=int(idle)
+                )
+            )
+
+    path = "/v1/me/tasks/progress/overview"
+    assert (await client.get(path)).json()["filter_counts"]["stopped"] == 5
+    params = {"filter": "stopped", "page_size": "2"}
+    rows = []
+    for _ in range(3):
+        page = (await client.get(path, params=params)).json()
+        rows.extend(page["rows"])
+        if not page["has_more"]:
+            break
+        params["cursor"] = page["next_cursor"]
+    assert len(rows) == 5
+    by_id = {row["session_id"]: row for row in rows}
+    assert {sid: row["category"] for sid, row in by_id.items()} == {
+        failed: "failed_unowned",
+        lost: "interrupted_mid_turn",
+        quota: "interrupted_mid_turn",
+        interrupted: "interrupted_mid_turn",
+        terminal: "leftover_resources",
+    }
+    assert by_id[terminal]["held_terminal_count"] == 2
+    assert by_id[quota]["context_tokens"] == 107000
+    assert by_id[quota]["context_window"] == 1000000
+    assert all("resume" in row["actions"] and "handover" not in row["actions"] for row in rows)
+
+
+async def test_sparse_stopped_window_advances_even_without_matches(
+    db_uri: str,
+    progress_env: tuple[httpx.AsyncClient, TaskBoardStore, SessionLivenessStore, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from omnigent.server.task_board import recovery
+
+    monkeypatch.setattr(recovery, "_BATCH", 2)
+    client, _, _, _ = progress_env
+    for index in range(2):
+        _seed_session(db_uri, sid=f"{index + 1:032x}", idle_since=time.time() - 900)
+    last = _seed_session(db_uri, sid="f" * 32, state="failed")
+    path = "/v1/me/tasks/progress/overview"
+    first = (await client.get(path, params={"filter": "stopped"})).json()
+    assert first["rows"] == [] and first["has_more"] and first["folded_count"] == 2
+    second = (
+        await client.get(path, params={"filter": "stopped", "cursor": first["next_cursor"]})
+    ).json()
+    assert [row["session_id"] for row in second["rows"]] == [last]
+    assert not second["has_more"]
 
 
 async def test_shelved_within_7d_can_restore_reflects_actual_shelving_signal(

@@ -911,13 +911,20 @@ def test_task_board_status_and_detail_layout(
                 "rows": [
                     {
                         "session_id": "stopped-review",
+                        "category": "unfinished_work_idle",
+                        "liveness": "stopped",
+                        "task_key": "ENG-1",
+                        "session_title": "Stopped retry review",
+                        "context_tokens": 107000,
+                        "context_window": 1000000,
+                        "warm_state": "cold",
                         "project_key": "proj-alpha",
                         "project_name": "File Transfers",
                         "kind": "session_recovery",
                         "ask_id": None,
                         "source": "example",
                         "uid": "retry",
-                        "title": "Stopped retry review",
+                        "title": title,
                         "status": "not_moving",
                         "reason_code": "session_stopped",
                         "reason_text": "Session stopped",
@@ -926,7 +933,7 @@ def test_task_board_status_and_detail_layout(
                         "current_sessions": ["stopped-review"],
                         "pending_offer": None,
                         "affected_count": 1,
-                        "actions": ["resume", "shelve", "close_session"],
+                        "actions": ["resume", "handover", "shelve", "close_session"],
                         "updated_at": now_iso,
                     }
                 ],
@@ -1327,6 +1334,11 @@ def test_task_board_status_and_detail_layout(
     progress_panel.get_by_role("button", name=re.compile(r"^Stopped · 1")).click()
     expect(progress_panel.get_by_text("Stopped retry review", exact=True)).to_be_visible()
     vp_stopped = progress_viewport.bounding_box()
+    expect(progress_panel.get_by_text("Cold", exact=True)).to_be_visible()
+    expect(progress_panel.get_by_text("107k / 1M", exact=True)).to_be_visible()
+    expect(progress_panel.get_by_role("button", name="Hand over to new session")).to_be_enabled()
+    assert_layout(progress_panel, f"task-board-recovery-{width}", Path(output_path))
+    progress_panel.screenshot(path=Path(output_path) / f"task-board-recovery-{width}.png")
     tl_stopped = timeline_panel.bounding_box()
     assert vp_stopped and abs(vp_stopped["height"] - 248) <= 2
     assert tl_stopped and abs(tl_stopped["y"] - tl_box_initial["y"]) <= 1.5
@@ -1400,6 +1412,8 @@ def test_task_board_status_and_detail_layout(
         sessions_region.get_by_role("button", name="Session details: Stopped retry review")
     ).to_be_visible()
     assert_layout(sessions_region, f"task-board-stopped-sessions-{width}", Path(output_path))
+    expect(sessions_region.get_by_text("107k / 1M", exact=True)).to_be_visible()
+    expect(sessions_region.get_by_role("button", name="Hand over to new session")).to_be_enabled()
     page.screenshot(
         path=str(Path(output_path) / f"task-board-stopped-sessions-{width}.png"), full_page=True
     )

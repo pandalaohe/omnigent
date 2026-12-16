@@ -43,6 +43,7 @@ from omnigent.server.task_board.overview import (
     _summarize_open_row,
     active_board_marks,
 )
+from omnigent.server.task_board.recovery import recovery_candidates, recovery_rows, window_cursor
 from omnigent.server.task_board.references import BareUid, ItemRef, parse_ref
 from omnigent.server.task_board.settings import (
     TaskBoardOrganizerSettings,
@@ -798,6 +799,8 @@ def read_overview_progress(
     owner: str,
     *,
     filter_mode: OverviewFilterMode = "all",
+    recovery_signals: dict[str, dict[str, Any]] | None = None,
+    next_root: str | None = None,
     cursor: str | None = None,
     page_size: int = 4,
     backfill_days: int | None = None,
@@ -813,6 +816,13 @@ def read_overview_progress(
 ) -> dict[str, Any]:
     """Query indexed SQL directly for fixed-page Overview cards and deduplicated filter counts."""
     as_of = float(now) if now is not None else time.time()
+    after, cursor = window_cursor(cursor) if filter_mode == "stopped" else (None, cursor)
+    if recovery_signals is None:
+        recovery_signals, _, next_root = (
+            recovery_candidates(liveness_store, owner, online_hosts, as_of, after=after)
+            if liveness_store is not None
+            else ({}, [], None)
+        )
     if settle_expired:
         store.settle_expired_offers(
             owner,
@@ -1371,9 +1381,15 @@ def read_overview_progress(
             if project is None or pk == project:
                 _bucket(pk)
 
+        recoveries = recovery_rows(recovery_signals, stopped_sessions, project)
+        for recovery in recoveries:
+            summary = open_sum_by_key.get((recovery["source"], recovery["uid"]))
+            if summary is not None:
+                recovery["task_key"] = summary.key
+                recovery["waiting_note"] = summary.waiting_note
         resolved_names = _resolve_project_names(
             session,
-            list(projects.keys()),
+            list(projects.keys() | {row["project_key"] for row in recoveries}),
             project_owner=owner if project_owner is None else project_owner,
             include_unowned_projects=include_unowned_projects,
         )
@@ -1389,7 +1405,7 @@ def read_overview_progress(
             "possible_related": 0,
         }
         stopped_rows_entries: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
-        for entry in stopped_sessions.values():
+        for entry in recoveries:
             ts = float(entry.pop("_ts"))
             entry["updated_at"] = utc_text(ts)
             stop_rank = 0 if entry["reason_code"] == "session_failed" else 1
@@ -1456,6 +1472,12 @@ def read_overview_progress(
                 param_name="cursor",
                 limit=bounded_size,
             )
+            if filter_mode == "stopped":
+                if next_cursor and after:
+                    next_cursor = f"roots:{after}:{next_cursor}"
+                elif not next_cursor and next_root:
+                    has_more = True
+                    next_cursor = f"roots:{next_root}:"
             for row_item in row_page:
                 rpk = str(row_item.get("project_key") or "")
                 row_item["project_name"] = resolved_names.get(rpk) or rpk or "未归类项目"
@@ -1476,6 +1498,8 @@ def read_overview_progress(
             "view_kind": view_kind,
             "backfill_days": effective_backfill,
             "filter_counts": filter_counts,
+            "stopped_partial": bool(after or next_root),
+            "folded_count": len(recovery_signals) - len(recoveries),
             "totals": {
                 **totals,
                 "active_projects": filter_counts["all"],

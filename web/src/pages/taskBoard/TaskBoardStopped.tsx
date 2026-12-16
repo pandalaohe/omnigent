@@ -9,6 +9,11 @@ import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { useArchiveConversation } from "@/hooks/useConversations";
 import { isConversationUnread, useReadStateSnapshot } from "@/hooks/useUnseenConversations";
 import type { BoardSession } from "./taskBoardNative";
+import {
+  DigestApiError,
+  handOverStoppedSession,
+  type OverviewRecoveryRowDto,
+} from "./taskBoardDigestApi";
 import { isStoppedState, sessionActivityState } from "./taskBoardLiveness";
 import { boardSessionLink } from "./TaskBoardActions";
 import { activityAgentName, boardDuration } from "./taskBoardPresentation";
@@ -62,13 +67,14 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
     await Promise.all([
       client.invalidateQueries({ queryKey: ["taskBoard", "archivedSessions"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "stoppedSessions"] }),
+      client.invalidateQueries({ queryKey: ["taskBoard", "progress"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "overview"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "session"] }),
     ]);
   }
 
-  function continueSession(id: string) {
+  function continueSession(id: string, snapshot?: BoardSession) {
     if (continuing.current.has(id) || archiving.current.has(id)) return;
     continuing.current.add(id);
     markPending(id, true);
@@ -80,9 +86,10 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
       timers.current.delete(id);
       toast.dismiss(toastId);
       void (async () => {
-        const latest = sessionsRef.current.get(id);
+        const latest = sessionsRef.current.get(id) ?? snapshot;
         if (
           !isStoppedState(sessionActivityState(latest)) ||
+          latest?.parent_session_id ||
           !isEditorLevel(latest?.permission_level ?? null)
         ) {
           toast.info(t("stopped.continueSkipped"));
@@ -95,6 +102,7 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
         toast.success(
           t(result.forwarded === false ? "stopped.continueQueued" : "stopped.continueSent"),
         );
+        await invalidateSessions();
       })()
         .catch(() => toast.error(t("stopped.continueFailed")))
         .finally(() => {
@@ -103,6 +111,40 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
         });
     }, CONTINUE_DELAY);
     timers.current.set(id, { timer, toastId });
+  }
+
+  async function handOver(snapshot: BoardSession) {
+    const id = snapshot.id;
+    const latest = sessionsRef.current.get(id) ?? snapshot;
+    if (continuing.current.has(id) || archiving.current.has(id)) return;
+    if (
+      !isStoppedState(sessionActivityState(latest)) ||
+      latest.parent_session_id ||
+      !isOwnerLevel(latest.permission_level ?? null)
+    ) {
+      toast.info(t("stopped.continueSkipped"));
+      return;
+    }
+    continuing.current.add(id);
+    markPending(id, true);
+    try {
+      const next = await handOverStoppedSession(id);
+      toast.success(t(next.pending ? "stopped.handoverPending" : "stopped.handoverDone"), {
+        description: (
+          <Link {...boardExitProps()} to={boardSessionLink(next.id)}>
+            {t("stopped.open")}
+          </Link>
+        ),
+      });
+    } catch (error) {
+      toast.error(t("stopped.handoverFailed"), {
+        description: error instanceof DigestApiError ? error.message : undefined,
+      });
+    } finally {
+      continuing.current.delete(id);
+      markPending(id, false);
+      await invalidateSessions();
+    }
   }
 
   async function setArchived(id: string, archived: boolean) {
@@ -130,6 +172,7 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
   return {
     pending,
     continueSession,
+    handOver,
     setArchived,
     archivePendingId: archive.isPending ? archive.variables.id : undefined,
   };
@@ -216,6 +259,39 @@ function StoppedRow({
   );
 }
 
+export function recoveryReason(row: OverviewRecoveryRowDto) {
+  if (row.category === "leftover_resources") {
+    return [
+      row.has_dirty_worktree && t("stopped.dirty"),
+      row.held_terminal_count ? t("stopped.terminals", { count: row.held_terminal_count }) : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return row.category ? t(`stopped.${row.category}`) : row.reason_text;
+}
+
+function compactTokens(value: number) {
+  return formatNumber(value, { notation: "compact", maximumFractionDigits: 1 }).replace("K", "k");
+}
+
+export function RecoveryContext({ row }: { row: BoardSession }) {
+  const tokens =
+    row.recovery?.context_tokens ?? Number(row.labels?.["omnigent.last_context_tokens"]);
+  const windowSize =
+    row.recovery?.context_window ?? Number(row.labels?.["omnigent.last_context_window"]);
+  return (
+    <>
+      {row.warm_state === "cold" && <span className="tb-recovery-cold">{t("stopped.cold")}</span>}
+      {tokens >= 0 && windowSize > 0 && (
+        <span className="tb-recovery-size">
+          {compactTokens(tokens)} / {compactTokens(windowSize)}
+        </span>
+      )}
+    </>
+  );
+}
+
 export function StoppedSessionTags({ row }: { row: BoardSession }) {
   const tokens = Number(row.labels?.["omnigent.last_context_tokens"]);
   const contextWindow = Number(row.labels?.["omnigent.last_context_window"]);
@@ -223,11 +299,13 @@ export function StoppedSessionTags({ row }: { row: BoardSession }) {
   const failed = row.liveness === "failed" || row.status === "failed";
   return (
     <span className="tb-stopped-tags">
+      {row.recovery && <span>{recoveryReason(row.recovery)}</span>}
+      {row.recovery && <RecoveryContext row={row} />}
       {row.reply_state === "needs_reply" && (
         <span data-tone="warning">{t("sessions.badge.reply")}</span>
       )}
-      {failed && <span data-tone="failed">{t("stopped.failed")}</span>}
-      {context >= 90 && (
+      {!row.recovery && failed && <span data-tone="failed">{t("stopped.failed")}</span>}
+      {!row.recovery && context >= 90 && (
         <span data-tone="warning">{t("stopped.context", { percent: formatNumber(context) })}</span>
       )}
       {row.linked_task?.waitingNote && (
@@ -412,17 +490,32 @@ export function StoppedSessionActions({
           {t("stopped.archive")}
         </button>
       )}
-      {isEditorLevel(level) && (
-        <button
-          type="button"
-          className={primary ? "tb-ov-btn tb-stopped-primary" : "tb-ov-btn"}
-          disabled={actions.pending.has(id) || actions.archivePendingId === id}
-          onClick={() => actions.continueSession(id)}
-        >
-          {!primary && <PlayIcon size={14} aria-hidden />}
-          {t("stopped.continue")}
-        </button>
-      )}
+      {!row.parent_session_id &&
+        isEditorLevel(level) &&
+        isStoppedState(sessionActivityState(row)) && (
+          <button
+            type="button"
+            className={primary ? "tb-ov-btn tb-stopped-primary" : "tb-ov-btn"}
+            disabled={actions.pending.has(id) || actions.archivePendingId === id}
+            onClick={() => actions.continueSession(id, row)}
+          >
+            {!primary && <PlayIcon size={14} aria-hidden />}
+            {t("stopped.continue")}
+          </button>
+        )}
+      {!row.parent_session_id &&
+        isOwnerLevel(level) &&
+        row.recovery?.actions.includes("handover") &&
+        isStoppedState(sessionActivityState(row)) && (
+          <button
+            type="button"
+            className="tb-ov-btn"
+            disabled={actions.pending.has(id) || actions.archivePendingId === id}
+            onClick={() => void actions.handOver(row)}
+          >
+            {t("stopped.handover")}
+          </button>
+        )}
     </>
   );
 }

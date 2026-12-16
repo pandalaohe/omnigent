@@ -2252,6 +2252,7 @@ class ConversationStore(ABC):
         reverse_of: bool = False,
         allow_empty: bool = False,
         extractive_handover: bool = False,
+        require_stopped: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Move old's still-unarchived direct children and their subtrees under new.
 
@@ -2266,6 +2267,7 @@ class ConversationStore(ABC):
         :param old_id: Top-level session whose children move.
         :param new_id: Top-level successor session.
         :param receipt_id: Pre-generated id for the receipt row.
+        :param require_stopped: Refuse a board recovery if the source resumed.
         :param allow_empty: Write a receipt even without live children, so
             the caller can finish succession and archive the old session.
         :param reverse_of: When ``True`` this move reverses an existing link

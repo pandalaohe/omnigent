@@ -4,10 +4,17 @@ import { useMemo, type PropsWithChildren } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as SessionsApi from "@/lib/sessionsApi";
+import * as identity from "@/lib/identity";
+import { handOverStoppedSession } from "./taskBoardDigestApi";
 import { TaskBoardOverview } from "./TaskBoardOverview";
 import { mergeOverviewWithSessions, type OverviewResponse } from "./taskBoardOverviewData";
 import { boardDefaults } from "./taskBoardPreferences";
-import { TaskBoardStoppedList, useBoardSessionActions } from "./TaskBoardStopped";
+import {
+  RecoveryContext,
+  StoppedSessionActions,
+  TaskBoardStoppedList,
+  useBoardSessionActions,
+} from "./TaskBoardStopped";
 import {
   sessionActivityState,
   splitStoppedSessions,
@@ -35,6 +42,7 @@ vi.mock("sonner", () => ({
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
   cleanup();
 });
@@ -69,8 +77,85 @@ it("separates visible actions from ordinary history without counting mirrors or 
     reply,
   ];
   const { attention, history } = splitStoppedSessions(rows, 200000, "viewer");
-  expect(attention.map((row) => row.id)).toEqual(["failure", "reply"]);
-  expect(history.map((row) => row.id)).toEqual(["idle", "seen", "child"]);
+  expect(attention.map((row) => row.id)).toEqual(["failure", "seen"]);
+  expect(history.map((row) => row.id)).toEqual(["idle", "reply"]);
+});
+
+it.each([107000, 320000])(
+  "keeps both actions available on cold sessions at %i tokens",
+  (tokens) => {
+    const row: BoardSession = {
+      id: "root",
+      title: "Interrupted",
+      status: "idle",
+      liveness: "stopped",
+      warm_state: "cold",
+      recovery: {
+        session_id: "root",
+        kind: "session_recovery",
+        title: "Interrupted",
+        category: "interrupted_mid_turn",
+        project_key: "",
+        project_name: "",
+        ask_id: null,
+        source: null,
+        uid: null,
+        status: "not_moving",
+        reason_code: "session_stopped",
+        reason_text: "",
+        waiting_note: null,
+        blocker_title: null,
+        current_sessions: ["root"],
+        pending_offer: null,
+        affected_count: 0,
+        actions: ["resume", "handover"],
+        updated_at: "",
+        context_tokens: tokens,
+        context_window: 1000000,
+      },
+    };
+    const actions = {
+      pending: new Set<string>(),
+      continueSession: vi.fn(),
+      handOver: vi.fn(),
+      setArchived: vi.fn(),
+      archivePendingId: undefined,
+    };
+    render(
+      <>
+        <RecoveryContext row={row} />
+        <StoppedSessionActions actions={actions} row={row} />
+      </>,
+    );
+    expect(screen.getByText("Cold")).toBeVisible();
+    expect(screen.getByText(`${tokens / 1000}k / 1M`)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hand over to new session" }));
+    expect(actions.continueSession).toHaveBeenCalledWith("root", row);
+    expect(actions.handOver).toHaveBeenCalledWith(row);
+  },
+);
+
+it("requests extractive succession and reports pending separately from success", async () => {
+  const fetch = vi
+    .spyOn(identity, "authenticatedFetch")
+    .mockResolvedValueOnce(Response.json({ id: "new" }))
+    .mockResolvedValueOnce(Response.json({ status: "pending" }));
+  await expect(handOverStoppedSession("old")).resolves.toEqual({ id: "new", pending: true });
+  expect(fetch.mock.calls[0][0]).toBe("/v1/sessions/old/successor");
+  expect(fetch.mock.calls[1][0]).toBe("/v1/sessions/old/succession");
+  for (const [, options] of fetch.mock.calls)
+    expect(options?.headers).toMatchObject({ "X-Omnigent-If-Stopped": "1" });
+  expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toEqual({
+    target_session_id: "new",
+    allow_empty: true,
+    extractive_handover: true,
+  });
+  fetch.mockResolvedValueOnce(
+    Response.json({ error: { message: "Not available" } }, { status: 409 }),
+  );
+  await expect(handOverStoppedSession("old")).rejects.toThrow("Not available");
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
 
 it("holds a single Continue for four seconds and Undo cancels the actual send", async () => {
@@ -256,6 +341,7 @@ it("switches all three Overview KPI cards inline across Stopped, Moving, and Nob
   const actions = {
     pending: new Set<string>(),
     continueSession: vi.fn(),
+    handOver: vi.fn(),
     setArchived: vi.fn(),
     archivePendingId: undefined,
   };

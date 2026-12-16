@@ -1914,11 +1914,10 @@ it("offers a retry instead of an empty timeline for incomplete source snapshots"
 it("opens the same stopped list from the Overview and the header on another tab", async () => {
   enableBoard("overview");
   const stopped: BoardSession = {
-    id: "stopped-child",
-    title: "Stopped child",
+    id: "stopped-session",
+    title: "Stopped session",
     status: "failed",
     liveness: "failed",
-    parent_session_id: "parent",
     last_message_preview: "Review could not finish",
   };
   mocks.sessions = [
@@ -1951,11 +1950,10 @@ it("opens the same stopped list from the Overview and the header on another tab"
   mocks.fetch.mockImplementation((path: string, ...args: unknown[]) =>
     path.startsWith("/v1/me/sessions?liveness=stopped")
       ? Promise.resolve(
-          Response.json(
-            path.includes("cursor=next")
-              ? { items: [...mocks.sessions.slice(50), stopped], next_cursor: null }
-              : { items: mocks.sessions.slice(0, 50), next_cursor: "next" },
-          ),
+          Response.json({
+            items: [stopped, { ...stopped, id: "child", parent_session_id: stopped.id }],
+            next_cursor: null,
+          }),
         )
       : original(path, ...args),
   );
@@ -1966,7 +1964,10 @@ it("opens the same stopped list from the Overview and the header on another tab"
   const filterGroup = within(progress).getByRole("group", { name: "Project progress filter" });
   expect(within(filterGroup).getAllByRole("button")).toHaveLength(4);
   fireEvent.click(await within(filterGroup).findByRole("button", { name: /^Stopped · 1/ }));
-  expect(await within(progress).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
+  expect(await within(progress).findByRole("button", { name: /^Stopped session/ })).toBeVisible();
+  expect(
+    mocks.fetch.mock.calls.some(([path]) => String(path).includes("top_level_only=true")),
+  ).toBe(true);
   const query = clients
     .at(-1)!
     .getQueryCache()
@@ -1979,11 +1980,11 @@ it("opens the same stopped list from the Overview and the header on another tab"
   fireEvent.click(screen.getByRole("radio", { name: "History" }));
   fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));
   const panel = screen.getByRole("complementary", { name: "Selected item details" });
-  expect(await within(panel).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
-  fireEvent.click(within(panel).getByRole("button", { name: /^Stopped child/ }));
+  expect(await within(panel).findByRole("button", { name: /^Stopped session/ })).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: /^Stopped session/ }));
   expect(await within(panel).findByText("What determines this status")).toBeVisible();
   fireEvent.click(within(panel).getByRole("button", { name: "Back in details" }));
-  expect(await within(panel).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
+  expect(await within(panel).findByRole("button", { name: /^Stopped session/ })).toBeVisible();
 });
 
 it("opens only the archived keyset on demand and shows its read-only card", async () => {

@@ -39,6 +39,39 @@ def store(omnigent_db: Path, conv_db: Path) -> SqlAlchemyConversationStore:
     )
 
 
+def test_board_succession_holds_activity_lock_through_move(
+    store: SqlAlchemyConversationStore,
+    omnigent_db: Path,
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    source = store.create_conversation()
+    target = store.create_conversation()
+    with store._session_immediate("seed_failed") as session:
+        meta = session.get(SqlConversationMetadata, (0, source.id))
+        assert meta is not None
+        meta.liveness_state = "failed"
+    observed = []
+
+    def attempt_resume(_connection: Any) -> None:
+        with sqlite3.connect(str(omnigent_db), timeout=0) as concurrent:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                concurrent.execute("BEGIN IMMEDIATE")
+            observed.append(True)
+
+    event.listen(store._conv_engine, "commit", attempt_resume)
+    try:
+        store.reassign_live_children(
+            source.id, target.id, "board-move", allow_empty=True, require_stopped=True
+        )
+    finally:
+        event.remove(store._conv_engine, "commit", attempt_resume)
+    assert observed
+    assert store.get_succession(source.id, target.id) is not None
+
+
 def _tables(db: Path) -> set[str]:
     with sqlite3.connect(str(db)) as conn:
         return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}

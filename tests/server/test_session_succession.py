@@ -3013,6 +3013,29 @@ async def test_successor_refusal_exposes_store_reason(
     assert f"session={source.id} reason=archived" in caplog.text
 
 
+async def test_board_succession_refuses_a_resumed_source_without_moving_children(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+) -> None:
+    old, new = _create(store), _create(store)
+    child = _create(store, parent=old, title="Worker")
+    store.set_session_live_status(old, "running")
+    headers = {"X-Omnigent-If-Stopped": "1"}
+    response = await client.post(f"/v1/sessions/{old}/successor", headers=headers)
+    assert response.status_code == 409
+    response = await client.post(
+        f"/v1/sessions/{old}/succession",
+        headers=headers,
+        json={"target_session_id": new, "allow_empty": True, "extractive_handover": True},
+    )
+    assert response.status_code == 409
+    assert store.get_succession(old, new) is None
+    original = store.get_conversation(old)
+    worker = store.get_conversation(child)
+    assert original and not original.archived and SUCCEEDED_BY_LABEL_KEY not in original.labels
+    assert worker and worker.parent_conversation_id == old
+
+
 async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_note(
     client: httpx.AsyncClient,
     succession_app: FastAPI,

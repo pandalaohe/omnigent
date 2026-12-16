@@ -402,6 +402,7 @@ export function sessionActivityTimestamp(row: SessionRow): number {
 }
 
 export interface SessionFilterOptions {
+  stoppedIds?: ReadonlyMap<string, BoardSession>;
   scope: SessionScope | LegacySessionScope;
   query: string;
   hostFilter: string;
@@ -458,6 +459,7 @@ export function sessionFamilyView(
   };
   const stopped = (row: SessionRow) =>
     belongsToViewer(row) &&
+    (!options.stoppedIds || options.stoppedIds.has(row.session.id)) &&
     !!row.native &&
     visibleStoppedSession(row.native, options.now ?? Date.now());
   const archived = (row: SessionRow) => !unarchivedIds.has(row.session.id);
