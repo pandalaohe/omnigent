@@ -1,0 +1,774 @@
+"""Server tests for approval expiry outcomes, C1-C5 hard locks, and async parity."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
+from omnigent.permission_tiers import Verdict
+from omnigent.runtime import pending_elicitations
+from omnigent.runtime.harnesses._scaffold import TurnContext
+from omnigent.server import permission_gate as gate
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.permission_tiers import (
+    PERMISSION_CAPABILITY_LABEL_KEY,
+    PERMISSION_CAPABILITY_VALUE,
+    BoundToolCall,
+    ConfirmedPermissionState,
+)
+from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.approval_grants import approval_grants
+from omnigent.server.routes.sessions import routes_hooks as hooks_routes
+from omnigent.server.schemas import ElicitationRequestParams
+from omnigent.server.user_preferences_store import (
+    ApprovalTimeout,
+    SqlAlchemyUserPreferencesStore,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    SqlAlchemyConversationStore,
+)
+from tests.budgets import budget
+from tests.server.helpers import create_session_for_agent, create_test_agent
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def _clear_grants() -> None:
+    approval_grants.clear()
+    yield
+    approval_grants.clear()
+
+
+def _patch_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timeout_s: float = 0.08,
+    stop_turn: bool = False,
+    async_approvals: bool = False,
+) -> None:
+    monkeypatch.setattr(
+        sessions_route,
+        "read_approval_timeout",
+        lambda *_args, **_kwargs: ApprovalTimeout(
+            timeout_s=timeout_s,
+            stop_turn=stop_turn,
+            async_approvals=async_approvals,
+        ),
+    )
+
+
+def _set_advanced_policy(
+    app: FastAPI,
+    approval_class: str,
+    *,
+    timeout_minutes: int = 30,
+    timeout_action: str = "deny",
+    async_approvals: bool = False,
+) -> None:
+    prefs_store: SqlAlchemyUserPreferencesStore = app.state.user_preferences_store
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "mode": "advanced",
+            "timeout_minutes": timeout_minutes,
+            "async_approvals": async_approvals,
+            "classes": {
+                approval_class: {
+                    "degree": "advise",
+                    "advice_source": "inherit",
+                    "timeout_action": timeout_action,
+                }
+            },
+        },
+    )
+
+
+async def test_blocking_hooks_deny_on_expiry_with_clear_reason(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude, Codex command/fileChange, Cursor, Native, and Pi UI all deny on expiry."""
+    _patch_timeout(monkeypatch, timeout_s=0.06, stop_turn=False, async_approvals=False)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.02)
+
+    interrupts: list[str] = []
+
+    async def _fake_forward(session_id: str, *_args: Any, **_kwargs: Any) -> Any:
+        interrupts.append(session_id)
+        return None
+
+    monkeypatch.setattr(hooks_routes, "_forward_session_change_to_runner", _fake_forward)
+    monkeypatch.setattr(hooks_routes, "_forward_codex_elicitation_interrupt", _fake_forward)
+
+    agent = await create_test_agent(client, "test-blocking-expiry-deny")
+
+    # 1. Claude PermissionRequest
+    claude_sid = await create_session_for_agent(client, agent["id"])
+    claude_resp = await client.post(
+        f"/v1/sessions/{claude_sid}/hooks/permission-request",
+        json={
+            "session_id": "claude-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+        },
+    )
+    assert claude_resp.status_code == 200
+    claude_decision = claude_resp.json()["hookSpecificOutput"]["decision"]
+    assert claude_decision["behavior"] == "deny"
+    assert "expired" in claude_decision["message"].lower()
+
+    # 2. Codex blocking command + fileChange
+    codex_sid = await create_session_for_agent(client, agent["id"])
+    codex_resp = await client.post(
+        f"/v1/sessions/{codex_sid}/hooks/codex-elicitation-request",
+        json={
+            "id": 101,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"command": "ls -la", "cwd": "/opt/work/project"},
+        },
+    )
+    assert codex_resp.status_code == 200
+    assert codex_resp.json() == {"decision": "decline"}
+
+    # 3. Cursor permission request (timeout decline without runner interrupt when stop_turn=False)
+    cursor_sid = await create_session_for_agent(client, agent["id"])
+    cursor_resp = await client.post(
+        f"/v1/sessions/{cursor_sid}/hooks/cursor-permission-request",
+        json={
+            "elicitation_id": f"elicit_cursor_{uuid.uuid4().hex}",
+            "operation_type": "shell",
+            "message": "Cursor wants approval to run echo ok",
+            "content_preview": "echo ok",
+        },
+    )
+    assert cursor_resp.status_code == 200
+    cursor_json = cursor_resp.json()
+    assert cursor_json["action"] == "decline"
+    assert "expired" in cursor_json["content"]["reason"].lower()
+
+    # 4. Native permission request (timeout decline without runner interrupt)
+    native_sid = await create_session_for_agent(client, agent["id"])
+    native_resp = await client.post(
+        f"/v1/sessions/{native_sid}/hooks/native-permission-request",
+        json={
+            "elicitation_id": f"elicit_native_{uuid.uuid4().hex}",
+            "agent": "goose",
+            "operation_type": "shell",
+            "message": "Run echo ok",
+        },
+    )
+    assert native_resp.status_code == 200
+    native_json = native_resp.json()
+    assert native_json["action"] == "decline"
+    assert "expired" in native_json["content"]["reason"].lower()
+
+    # 5. Pi Extension UI confirm
+    pi_sid = await create_session_for_agent(client, agent["id"])
+    pi_resp = await client.post(
+        f"/v1/sessions/{pi_sid}/hooks/pi-extension-ui",
+        json={
+            "elicitation_id": f"elicit_pi_{uuid.uuid4().hex}",
+            "request": {
+                "id": "pi-ui-1",
+                "method": "confirm",
+                "title": "Run tool?",
+                "message": "Confirm Bash tool execution",
+            },
+        },
+    )
+    assert pi_resp.status_code == 200
+    assert pi_resp.json() == {"type": "extension_ui_response", "id": "pi-ui-1", "confirmed": False}
+    assert interrupts == []
+
+
+async def test_antigravity_blocking_policy_expiry_denies(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Antigravity WAITING elicitation denies cleanly when user policy budget expires."""
+    _patch_timeout(monkeypatch, timeout_s=0.06, stop_turn=False, async_approvals=False)
+    agent = await create_test_agent(client, "test-agy-policy-expiry")
+    session_id = await create_session_for_agent(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+        json={
+            "elicitation_id": "elicit_agy_00000000000000000000000000000123",
+            "params": {
+                "mode": "form",
+                "message": "Approve command execution: echo hello",
+            },
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["action"] == "decline"
+    assert "expired" in body["content"]["reason"].lower()
+
+
+async def test_scaffold_evaluate_policy_and_elicit_fail_closed_on_timeout() -> None:
+    """TurnContext.evaluate_policy and TurnContext.elicit both deny/decline on TimeoutError."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    cancelled = asyncio.Event()
+    ctx = TurnContext("resp_1", queue, cancelled, session_id="conv_1")
+
+    elicit_res = await ctx.elicit(
+        "elicit_timeout_1",
+        ElicitationRequestParams(mode="form", message="Approve tool", requestedSchema=None),
+        timeout_s=0.01,
+    )
+    assert elicit_res.action == "decline"
+    assert "expired" in (elicit_res.content or {}).get("reason", "").lower()
+
+    # Wait briefly via asyncio.wait_for monkeypatched TimeoutError in evaluate_policy.
+    real_wait_for = asyncio.wait_for
+
+    async def _raise_timeout(aw: Any, *_args: Any, **_kwargs: Any) -> Any:
+        coro_task = asyncio.ensure_future(aw)
+        coro_task.cancel()
+        await asyncio.gather(coro_task, return_exceptions=True)
+        raise TimeoutError()
+
+    import omnigent.runtime.harnesses._scaffold as scaffold_mod
+
+    orig_wait_for = scaffold_mod.asyncio.wait_for
+    scaffold_mod.asyncio.wait_for = _raise_timeout  # type: ignore[assignment]
+    try:
+        verdict = await ctx.evaluate_policy("poleval_1", "TOOL_CALL", {"name": "Bash"})
+    finally:
+        scaffold_mod.asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+        _ = real_wait_for
+    assert verdict.action == "POLICY_ACTION_DENY"
+    assert "expired" in (verdict.reason or "").lower()
+
+
+async def test_advanced_timeout_approve_for_c1_c3_and_hard_lock_for_c4_c5(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Advanced timeout_action='approve' works on C1-C3 with audit notice; C4/C5 stay deny."""
+    from dataclasses import replace as dc_replace
+
+    from omnigent.server import approval_card_policy, user_preferences_store
+
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.02)
+    orig_resolve = approval_card_policy.resolve_class_decision
+
+    def _fast_decision(*args: Any, **kwargs: Any) -> Any:
+        return dc_replace(orig_resolve(*args, **kwargs), timeout_s=0.06)
+
+    monkeypatch.setattr(hooks_routes, "resolve_class_decision", _fast_decision)
+
+    agent = await create_test_agent(client, "test-adv-timeout-actions")
+
+    # C1 auto-approve on timeout
+    monkeypatch.setattr(
+        user_preferences_store,
+        "read_approval_timeout_raw",
+        lambda *_a, **_kw: {
+            "timeoutMinutes": 30,
+            "stopTurn": False,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 30,
+                "async_approvals": False,
+                "classes": {
+                    "C1": {
+                        "degree": "advise",
+                        "advice_source": "inherit",
+                        "timeout_action": "approve",
+                    },
+                },
+            },
+        },
+    )
+    c1_sid = await create_session_for_agent(client, agent["id"])
+    c1_resp = await client.post(
+        f"/v1/sessions/{c1_sid}/hooks/permission-request",
+        json={
+            "session_id": "claude-c1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo c1"},
+        },
+    )
+    assert c1_resp.status_code == 200
+    assert c1_resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    c1_items = (await client.get(f"/v1/sessions/{c1_sid}/items")).json()["data"]
+    assert any(item.get("code") == "approval_timed_out_approved" for item in c1_items)
+
+    # C4 hard lock even if tampered raw namespace sets timeout_action='approve'
+    monkeypatch.setattr(
+        user_preferences_store,
+        "read_approval_timeout_raw",
+        lambda *_a, **_kw: {
+            "timeoutMinutes": 30,
+            "stopTurn": False,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 30,
+                "async_approvals": False,
+                "classes": {
+                    "C4": {
+                        "degree": "advise",
+                        "advice_source": "inherit",
+                        "timeout_action": "approve",
+                    },
+                    "C5": {
+                        "degree": "advise",
+                        "advice_source": "inherit",
+                        "timeout_action": "approve",
+                    },
+                },
+            },
+        },
+    )
+
+    c4_sid = await create_session_for_agent(client, agent["id"])
+    c4_resp = await client.post(
+        f"/v1/sessions/{c4_sid}/hooks/permission-request",
+        json={
+            "session_id": "claude-c4",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/opt/work/project/.env"},
+        },
+    )
+    assert c4_resp.status_code == 200
+    assert c4_resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+    # C5 hard lock on sys_host_restart
+    c5_sid = await create_session_for_agent(client, agent["id"])
+    c5_resp = await client.post(
+        f"/v1/sessions/{c5_sid}/hooks/permission-request",
+        json={
+            "session_id": "claude-c5",
+            "tool_name": "mcp__omnigent__sys_host_restart",
+            "tool_input": {},
+        },
+    )
+    assert c5_resp.status_code == 200
+    assert c5_resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+    _ = db_uri
+
+
+async def test_detached_async_expiry_delivers_denial_and_hints_on_rerequest(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async detached card expiry notifies the session, records notice, and hints on retry."""
+    _patch_timeout(monkeypatch, timeout_s=0.06, stop_turn=False, async_approvals=True)
+    delivered: list[tuple[str, str]] = []
+
+    async def _fake_deliver(session_id: str, text: str, **_kwargs: Any) -> bool:
+        delivered.append((session_id, text))
+        return True
+
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _fake_deliver)
+
+    agent = await create_test_agent(client, "test-detached-expiry")
+    session_id = await create_session_for_agent(client, agent["id"])
+    payload = {
+        "session_id": "claude-async",
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm -rf /tmp/nonexistent-test"},
+        "cwd": "/opt/work/project",
+    }
+
+    first = await client.post(
+        f"/v1/sessions/{session_id}/hooks/permission-request",
+        json=payload,
+    )
+    assert first.status_code == 200
+    assert first.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+    deadline = time.monotonic() + budget(3.0)
+    while not delivered and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+    assert delivered
+    assert "expired after" in delivered[0][1]
+    assert "automatically denied" in delivered[0][1]
+
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert any(item.get("code") == "approval_timed_out" for item in items)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    assert [c for c in store.list_detached_cards() if c.session_id == session_id] == []
+
+    # Re-issue after expiry notes the lapsed/expired prior ref.
+    second = await client.post(
+        f"/v1/sessions/{session_id}/hooks/permission-request",
+        json=payload,
+    )
+    assert second.status_code == 200
+    second_msg = second.json()["hookSpecificOutput"]["decision"]["message"]
+    assert "expired before re-issue" in second_msg
+
+    # Clean up second detached task
+    await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_restore_detached_cards_fails_closed_on_expired_pending_approval(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold restart with an expired pending approval card denies instead of resurrecting."""
+    from omnigent.stores.conversation_store import DetachedCard
+
+    delivered: list[tuple[str, str]] = []
+
+    async def _fake_deliver(session_id: str, text: str, **_kwargs: Any) -> bool:
+        delivered.append((session_id, text))
+        return True
+
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _fake_deliver)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        conversation_id=f"conv_{uuid.uuid4().hex}",
+        title="Restart test",
+    )
+    now = int(time.time())
+    card = DetachedCard(
+        elicitation_id="elicit_expired_restart_1",
+        session_id=conv.id,
+        kind="approval",
+        state="pending",
+        mirror=True,
+        params=ElicitationRequestParams(
+            mode="form",
+            message="Approve Bash?",
+            phase="pre_tool_use",
+            tool_name="Bash",
+        ).model_dump(mode="json"),
+        payload={
+            "aid": "aexpire1",
+            "action": "Bash(echo hi)",
+            "timeout_action": "approve",
+            "window_label": "30m",
+        },
+        grant_key=["claude", "Bash", "echo hi"],
+        verdict=None,
+        delivery_text=None,
+        created_at=now - 2000,
+        expires_at=now - 10,
+    )
+    store.add_detached_card(card)
+
+    await hooks_routes.restore_detached_cards(store, runner_router=None)
+    deadline = time.monotonic() + budget(3.0)
+    while not delivered and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+    assert delivered and "automatically denied" in delivered[0][1]
+    remaining = [c for c in store.list_detached_cards() if c.elicitation_id == card.elicitation_id]
+    assert remaining == []
+
+
+async def test_pi_native_async_defer_grant_and_tier_revision_invalidation(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pi native /policies/evaluate defers async, grants once, and invalidates on tier_revision."""
+    pending_elicitations.reset_for_tests()
+    store = SqlAlchemyConversationStore(db_uri)
+    state_v2 = ConfirmedPermissionState("ask", 2, "ready")
+    conv = store.create_conversation(
+        conversation_id=f"conv_{uuid.uuid4().hex}",
+        title="Pi native session",
+        host_id=None,
+        workspace="/opt/work/project",
+        labels={
+            **state_v2.labels("pi-native"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+
+    monkeypatch.setattr(
+        sessions_route,
+        "read_approval_timeout",
+        lambda *_a, **_kw: ApprovalTimeout(timeout_s=1800, stop_turn=False, async_approvals=True),
+    )
+
+    async def _fake_deliver(*_a: Any, **_kw: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _fake_deliver)
+
+    arguments = {"path": "/opt/work/project/app.py", "content": "print(1)"}
+    binding_v2 = BoundToolCall.bind(
+        session_id=conv.id,
+        host_id="local",
+        tier_revision=2,
+        name="write",
+        arguments=arguments,
+        call_id="call_1",
+    )
+    inspection_v2 = gate.InspectedPermissionCall(
+        binding=binding_v2,
+        decision=gate.TierDecision(Verdict.ASK, "Approve write once", rule_id=None),
+    )
+
+    # First call defers asynchronously and returns DENY with deferred_approval rule_id
+    first_decision = await gate.authorize_permission_call(
+        inspection_v2,
+        request=None,
+        harness="pi-native",
+        arguments=arguments,
+        conversation_store=store,
+        runner_router=None,
+        can_approve=True,
+    )
+    assert first_decision.action == Verdict.DENY
+    assert first_decision.rule_id == "deferred_approval"
+    assert "Approval pending" in first_decision.reason
+
+    # Approve the detached card -> arms one-shot grant for tier_revision=2
+    cards = store.list_detached_cards()
+    assert len(cards) == 1
+    eid = cards[0].elicitation_id
+    await orchestration._resolve_elicitation_locked(
+        conv.id,
+        {"elicitation_id": eid, "action": "accept"},
+        runner_router=None,
+        conversation_store=store,
+        file_store=None,
+    )
+    deadline = time.monotonic() + budget(3.0)
+    while not approval_grants._grants and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+    # Bump conversation tier_revision to 3 -> stale rev=2 grant must NOT allow!
+    state_v3 = ConfirmedPermissionState("ask", 3, "ready")
+    store.set_labels(conv.id, {**conv.labels, **state_v3.labels("pi-native")})
+    binding_v3 = BoundToolCall.bind(
+        session_id=conv.id,
+        host_id="local",
+        tier_revision=3,
+        name="write",
+        arguments=arguments,
+        call_id="call_2",
+    )
+    inspection_v3 = gate.InspectedPermissionCall(
+        binding=binding_v3,
+        decision=gate.TierDecision(Verdict.ASK, "Approve write once", rule_id=None),
+    )
+    rev3_decision = await gate.authorize_permission_call(
+        inspection_v3,
+        request=None,
+        harness="pi-native",
+        arguments=arguments,
+        conversation_store=store,
+        runner_router=None,
+        can_approve=True,
+    )
+    assert rev3_decision.action == Verdict.DENY
+    assert rev3_decision.rule_id == "deferred_approval"
+
+    # Now approve rev=3 card and re-run at rev=3 -> allowed once!
+    rev3_card = next(c for c in store.list_detached_cards() if c.elicitation_id != eid)
+    await orchestration._resolve_elicitation_locked(
+        conv.id,
+        {"elicitation_id": rev3_card.elicitation_id, "action": "accept"},
+        runner_router=None,
+        conversation_store=store,
+        file_store=None,
+    )
+    deadline_rev3 = time.monotonic() + budget(3.0)
+    while (
+        not any(entry[2] == rev3_card.elicitation_id for entry in approval_grants._grants.values())
+        and time.monotonic() < deadline_rev3
+    ):
+        await asyncio.sleep(0.02)
+
+    binding_v3_rerun = BoundToolCall.bind(
+        session_id=conv.id,
+        host_id="local",
+        tier_revision=3,
+        name="write",
+        arguments=arguments,
+        call_id="call_3",
+    )
+    inspection_v3_rerun = gate.InspectedPermissionCall(
+        binding=binding_v3_rerun,
+        decision=gate.TierDecision(Verdict.ASK, "Approve write once", rule_id=None),
+    )
+    allowed = await gate.authorize_permission_call(
+        inspection_v3_rerun,
+        request=None,
+        harness="pi-native",
+        arguments=arguments,
+        conversation_store=store,
+        runner_router=None,
+        can_approve=True,
+    )
+    assert allowed.action == Verdict.ALLOW
+    await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_opencode_native_async_defer_and_forwarder_message_gating(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenCode /policies/evaluate defers ASK; forwarder sends message only when deferred."""
+    _patch_timeout(monkeypatch, timeout_s=1800, stop_turn=False, async_approvals=True)
+
+    async def _fake_deliver(*_a: Any, **_kw: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _fake_deliver)
+
+    agent = await create_test_agent(
+        client,
+        "test-opencode-async-agent",
+        guardrails={
+            "policies": {
+                "ask_os": {
+                    "type": "function",
+                    "on": ["tool_call"],
+                    "function": "omnigent.policies.builtins.safety.ask_on_os_tools",
+                }
+            }
+        },
+    )
+    session_id = await create_session_for_agent(client, agent["id"])
+    eval_payload = {
+        "event": {
+            "type": "PHASE_TOOL_CALL",
+            "target": "",
+            "data": {"name": "Bash", "arguments": {"command": "echo hi"}},
+            "context": {"harness": "opencode-native"},
+        }
+    }
+
+    collector = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=eval_payload,
+    )
+    assert collector.status_code == 200
+    body = collector.json()
+    assert body["result"] == "POLICY_ACTION_DENY"
+    assert body["deferred"] is True
+    assert "Approval pending" in body["reason"]
+
+    # Approve the detached card and re-issue -> ALLOW
+    store = SqlAlchemyConversationStore(db_uri)
+    cards = [c for c in store.list_detached_cards() if c.session_id == session_id]
+    assert len(cards) == 1
+    await orchestration._resolve_elicitation_locked(
+        session_id,
+        {"elicitation_id": cards[0].elicitation_id, "action": "accept"},
+        runner_router=None,
+        conversation_store=store,
+        file_store=None,
+    )
+    deadline = time.monotonic() + budget(3.0)
+    while not approval_grants._grants and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+    rerun = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=eval_payload,
+    )
+    assert rerun.status_code == 200
+    assert rerun.json()["result"] == "POLICY_ACTION_ALLOW"
+
+    # Verify OpenCodeNativeForwarder passes message ONLY when deferred=True
+    from omnigent.harnesses.opencode_native.permissions import OpenCodePermissionRequest
+
+    req = OpenCodePermissionRequest(
+        request_id="perm_1",
+        session_id="oc_1",
+        action="shell",
+        resources=["echo hi"],
+        metadata={"command": "echo hi"},
+    )
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeOC:
+        async def reply_permission(
+            self,
+            sid: str,
+            req_id: str,
+            reply: str,
+            *,
+            message: str | None = None,
+        ) -> None:
+            calls.append({"sid": sid, "req_id": req_id, "reply": reply, "message": message})
+
+    class _DummyServerClient(httpx.AsyncClient):
+        pass
+
+    deferred_eval = AsyncMock(
+        return_value={"decision": "deny", "reason": "wait", "deferred": True}
+    )
+    deferred_fwd = OpenCodeNativeForwarder(
+        session_id=session_id,
+        opencode_session_id="oc_1",
+        opencode_client=_FakeOC(),  # type: ignore[arg-type]
+        server_client=_DummyServerClient(base_url="http://test"),
+        policy_evaluator=deferred_eval,
+    )
+    await deferred_fwd._answer_permission(req, None)
+    assert calls[-1]["reply"] == "reject"
+    assert calls[-1]["message"] == "wait"
+
+    hard_fwd = OpenCodeNativeForwarder(
+        session_id=session_id,
+        opencode_session_id="oc_1",
+        opencode_client=_FakeOC(),  # type: ignore[arg-type]
+        server_client=_DummyServerClient(base_url="http://test"),
+        policy_evaluator=AsyncMock(return_value={"decision": "deny", "reason": "blocked"}),
+    )
+    await hard_fwd._answer_permission(req, None)
+    assert calls[-1]["reply"] == "reject"
+    assert calls[-1]["message"] is None
+
+    await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_proxy_disconnect_grace_preserved_without_false_expiry(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disconnect triggers proxy repark grace (empty 200, no timed_out notice)."""
+    _patch_timeout(monkeypatch, timeout_s=30.0, stop_turn=False, async_approvals=False)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.05)
+
+    async def _disconnect(_request: Any) -> None:
+        return
+
+    monkeypatch.setattr(sessions_route, "_poll_request_disconnect", _disconnect)
+    agent = await create_test_agent(client, "test-disconnect-grace")
+    session_id = await create_session_for_agent(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/hooks/permission-request",
+        json={
+            "session_id": "claude-disc",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.content == b""
+
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert not any(item.get("code") == "approval_timed_out" for item in items)

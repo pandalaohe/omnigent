@@ -60,6 +60,66 @@ def codex_command_grant_key(
     return ("codex_command", json.dumps(raw_command), cwd or "")
 
 
+def permission_gate_grant_key(
+    harness: str | None,
+    tool_name: str,
+    arguments: dict[str, Any] | None,
+    tier_revision: int | None,
+    cwd: str | None,
+) -> tuple[str, ...]:
+    """Build a single-use grant key for Pi permission-gate deferred approvals.
+
+    Includes ``tier_revision`` so any mid-session tier switch immediately
+    invalidates previously granted re-runs, and ignores volatile shell
+    description/timeout fields (matching :func:`claude_grant_key`).
+    """
+    rev = str(tier_revision or 0)
+    normalized_harness = harness or "pi-native"
+    lower_tool = tool_name.lower()
+    if lower_tool in {"bash", "shell", "powershell"} and isinstance(arguments, dict):
+        cmd = (
+            arguments.get("command")
+            or arguments.get("cmd")
+            or arguments.get("CommandLine")
+            or arguments.get("script")
+        )
+        cmd_or_args = (
+            cmd
+            if isinstance(cmd, str)
+            else json.dumps(_canonical_tool_input(arguments), sort_keys=True)
+        )
+        return (
+            "permission_gate",
+            normalized_harness,
+            lower_tool,
+            cmd_or_args,
+            rev,
+            cwd or "",
+        )
+    return (
+        "permission_gate",
+        normalized_harness,
+        tool_name,
+        json.dumps(_canonical_tool_input(arguments), sort_keys=True),
+        rev,
+        cwd or "",
+    )
+
+
+def opencode_grant_key(
+    action: str,
+    arguments: dict[str, Any] | None,
+    cwd: str | None,
+) -> tuple[str, ...]:
+    """Build a single-use grant key for OpenCode deferred policy ASK approvals."""
+    return (
+        "opencode",
+        action,
+        json.dumps(_canonical_tool_input(arguments), sort_keys=True),
+        cwd or "",
+    )
+
+
 class ApprovalGrants:
     """
     In-memory single-use grants, keyed by ``(session_id, key)``.
@@ -78,6 +138,7 @@ class ApprovalGrants:
         self._grants: dict[
             tuple[str, tuple[str, ...]], tuple[ElicitationResult, float, str | None, int]
         ] = {}
+        self._recently_expired: dict[tuple[str, tuple[str, ...]], tuple[str, float]] = {}
 
     def put(
         self,
@@ -151,9 +212,37 @@ class ApprovalGrants:
         entry = self.consume_with_source(session_id, key)
         return entry[0] if entry is not None else None
 
+    def note_expired(self, session_id: str, key: tuple[str, ...], aid: str) -> None:
+        """Record a recently expired deferred approval or lapsed grant (bounded)."""
+        now = self._clock()
+        self._prune_recently_expired(now)
+        if len(self._recently_expired) >= 512:
+            oldest_key = next(iter(self._recently_expired))
+            self._recently_expired.pop(oldest_key, None)
+        self._recently_expired[(session_id, key)] = (aid, now + 3600.0)
+
+    def peek_recently_expired(self, session_id: str, key: tuple[str, ...]) -> str | None:
+        """Return an aid note if this call key recently expired, without consuming."""
+        now = self._clock()
+        self._prune_recently_expired(now)
+        entry = self._recently_expired.get((session_id, key))
+        if entry is None:
+            return None
+        aid, expires_at = entry
+        if expires_at <= now:
+            self._recently_expired.pop((session_id, key), None)
+            return None
+        return aid
+
+    def _prune_recently_expired(self, now: float) -> None:
+        expired = [k for k, (_aid, exp) in self._recently_expired.items() if exp <= now]
+        for k in expired:
+            del self._recently_expired[k]
+
     def clear(self) -> None:
         """Drop every grant; test isolation."""
         self._grants.clear()
+        self._recently_expired.clear()
 
     def _prune(self) -> None:
         """Drop every expired grant; called on each access."""

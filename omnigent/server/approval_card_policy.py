@@ -104,6 +104,7 @@ _GOVERNANCE_POLICY_NAMES: frozenset[str] = frozenset(
         "host_restart",
         "terminal_agent_access",
         "standing_approval",
+        "ask_on_standing_approval_grant",
         "permission_tier_governance",
     }
 )
@@ -930,7 +931,18 @@ def classify_approval_class(
             return "C4"
 
     # ── 3. C3: External side effects & billing/identity ──────────────────────
-    if phase == "mcp_elicitation" or raw_params.get("url"):
+    raw_meta = raw_params.get("_meta")
+    is_mcp_tool_call = isinstance(raw_meta, Mapping) and (
+        raw_meta.get("codex_approval_kind") == "mcp_tool_call"
+    )
+    if phase in {"mcp_elicitation", "codex_mcp_elicitation"}:
+        if raw_params.get("url") or raw_params.get("mode") == "url" or is_mcp_tool_call:
+            return "C3"
+        # Non-URL MCP form prompts with requestedSchema are user input questions.
+        if raw_params.get("requestedSchema") is not None:
+            return None
+        return "C3"
+    if raw_params.get("url"):
         return "C3"
     if base_tool.lower() in _EXTERNAL_URL_TOOLS or effective_tool.lower().startswith("mcp__"):
         return "C3"

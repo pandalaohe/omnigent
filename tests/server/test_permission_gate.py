@@ -199,9 +199,7 @@ async def test_authorize_prompts_on_ask_and_honors_user_verdict(
             runner_router=None,
             can_approve=outcome != "read-only",
         )
-        assert decision.action == (
-            Verdict.ALLOW if outcome in ("accept", "no-verdict") else Verdict.DENY
-        )
+        assert decision.action == (Verdict.ALLOW if outcome == "accept" else Verdict.DENY)
         if outcome == "accept":
             assert len(cards) == 1
             assert cards[0]["elicitation_id"] == inspection.binding.approval_id()

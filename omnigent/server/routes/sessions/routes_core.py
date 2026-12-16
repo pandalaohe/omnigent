@@ -1974,21 +1974,31 @@ def register_core_routes(
 
                 from omnigent.server.routes._sessions.orchestration import (
                     _publish_and_wait_for_harness_elicitation,
+                    _resolve_policy_ask_timeout_and_class,
                 )
                 from omnigent.server.schemas import ElicitationRequestParams
 
                 approval = f"elicit_{uuid4().hex}"
+                grant_params = ElicitationRequestParams(
+                    message=f"Grant these standing approval kinds: {json.dumps(kinds)}. Approve?",
+                    requestedSchema={},
+                    policy_name="ask_on_standing_approval_grant",
+                )
+                grant_timeout_s, grant_timeout_policy = await asyncio.to_thread(
+                    _resolve_policy_ask_timeout_and_class,
+                    request,
+                    session_id=session_id,
+                    params=grant_params,
+                    conversation_store=conversation_store,
+                )
                 verdict = await _publish_and_wait_for_harness_elicitation(
                     request,
                     session_id=session_id,
-                    params=ElicitationRequestParams(
-                        message=f"Grant these standing approval kinds: {json.dumps(kinds)}. Approve?",
-                        requestedSchema={},
-                        policy_name="ask_on_standing_approval_grant",
-                    ),
-                    timeout_s=300,
+                    params=grant_params,
+                    timeout_s=grant_timeout_s,
                     conversation_store=conversation_store,
                     elicitation_id=approval,
+                    timeout_policy=grant_timeout_policy,
                 )
                 if verdict is None or verdict.action != "accept":
                     raise OmnigentError(

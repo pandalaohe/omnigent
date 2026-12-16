@@ -730,7 +730,11 @@ class TurnContext:
             self._pending_tool_calls.pop(call_id, None)
 
     async def elicit(
-        self, elicitation_id: str, params: ElicitationRequestParams
+        self,
+        elicitation_id: str,
+        params: ElicitationRequestParams,
+        *,
+        timeout_s: float = 3600.0,
     ) -> ElicitationResult:
         """
         Emit an elicitation request and park until the reply.
@@ -761,10 +765,22 @@ class TurnContext:
                 params=params,
             )
         )
+        bounded_timeout = min(max(float(timeout_s), 1.0), 86400.0)
         result: ElicitationResult | None = None
         try:
-            result = await future
+            result = await asyncio.wait_for(future, timeout=bounded_timeout)
             return result
+        except TimeoutError:
+            _logger.warning(
+                "Elicitation %s timed out after %.1fs; denying",
+                elicitation_id,
+                bounded_timeout,
+            )
+            return ElicitationResult(
+                action="decline",
+                content={"reason": "Approval expired without an answer and was denied."},
+                _meta={"omnigent_timeout": True},
+            )
         finally:
             self._pending_elicitations.pop(elicitation_id, None)
             self._pending_human_waits -= 1
@@ -946,12 +962,15 @@ class TurnContext:
             return verdict
         except TimeoutError:
             _logger.warning(
-                "Policy evaluation %s timed out after %ds (phase=%s); allowing",
+                "Policy evaluation %s timed out after %ds (phase=%s); denying",
                 evaluation_id,
                 timeout_s,
                 phase,
             )
-            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason=None)
+            return PolicyVerdictPayload(
+                action="POLICY_ACTION_DENY",
+                reason="Approval expired without an answer and was denied.",
+            )
         finally:
             self._pending_policy_evaluations.pop(evaluation_id, None)
             if human_gated:

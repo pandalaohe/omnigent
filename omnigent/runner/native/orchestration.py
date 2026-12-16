@@ -3367,7 +3367,15 @@ def _build_opencode_policy_evaluator(
             )
             return {"decision": "deny"}
         action = result.get("result") if isinstance(result, Mapping) else None
-        return {"decision": _OPENCODE_POLICY_ACTION_TO_DECISION.get(str(action), "ask")}
+        verdict: dict[str, object] = {
+            "decision": _OPENCODE_POLICY_ACTION_TO_DECISION.get(str(action), "ask")
+        }
+        reason = result.get("reason") if isinstance(result, Mapping) else None
+        if isinstance(reason, str) and reason:
+            verdict["reason"] = reason
+        if isinstance(result, Mapping) and result.get("deferred") is True:
+            verdict["deferred"] = True
+        return verdict
 
     return _evaluate
 

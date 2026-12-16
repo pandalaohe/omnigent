@@ -1470,15 +1470,20 @@ class OpenCodeNativeForwarder:
         self, request: OpenCodePermissionRequest, turn_generation: int | None
     ) -> None:
         """Evaluate policy and send the reply; a failed reply surfaces ``blocked_on``."""
-        decision = await self._resolve_permission(request_dict=request)
+        decision, reply_message = await self._resolve_permission_with_message(request_dict=request)
         # ``ask`` means no human resolution was obtained upstream: fail closed.
         reply = decision_to_reply(decision) or "reject"
         # Marked before replying so our own ``permission.replied`` echo is ignored.
         self.state.mark(self._key("perm-replied", request.request_id))
         try:
-            # No reply message: in v2 a reject message tells the model to continue.
+            # Non-deferred denies omit ``message`` so OpenCode halts; deferred async
+            # approvals carry the pending prompt reason so the model can continue
+            # non-dependent work until the one-shot grant arrives.
             await self._opencode.reply_permission(
-                request.session_id or self._opencode_session_id, request.request_id, reply
+                request.session_id or self._opencode_session_id,
+                request.request_id,
+                reply,
+                message=reply_message if reply == "reject" else None,
             )
         except asyncio.CancelledError:
             raise
@@ -1524,17 +1529,12 @@ class OpenCodeNativeForwarder:
                 extra={"response_id": self._response_id(turn, turn.assistant_message_id)},
             )
 
-    async def _resolve_permission(
+    async def _resolve_permission_with_message(
         self, *, request_dict: OpenCodePermissionRequest
-    ) -> PolicyDecision:
-        """
-        Resolve a permission request to a normalized decision.
-
-        :param request_dict: The parsed permission request.
-        :returns: The normalized policy decision.
-        """
+    ) -> tuple[PolicyDecision, str | None]:
+        """Resolve a permission request plus an optional non-stopping deferred reason."""
         if self._policy_evaluator is None:
-            return self._default_decision
+            return self._default_decision, None
         normalized = normalize_for_policy(
             request_dict,
             omnigent_session_id=self._session_id,
@@ -1546,10 +1546,32 @@ class OpenCodeNativeForwarder:
             raise
         except Exception:
             _logger.warning("OpenCode policy evaluation failed", exc_info=True)
-            return "ask"
+            return "ask", None
         if verdict is None:
-            return self._default_decision
-        return map_verdict_to_decision(verdict)
+            return self._default_decision, None
+        decision = map_verdict_to_decision(verdict)
+        reply_message: str | None = None
+        if (
+            decision == "reject"
+            and isinstance(verdict, Mapping)
+            and verdict.get("deferred") is True
+        ):
+            raw_reason = verdict.get("reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                reply_message = raw_reason.strip()
+        return decision, reply_message
+
+    async def _resolve_permission(
+        self, *, request_dict: OpenCodePermissionRequest
+    ) -> PolicyDecision:
+        """
+        Resolve a permission request to a normalized decision.
+
+        :param request_dict: The parsed permission request.
+        :returns: The normalized policy decision.
+        """
+        decision, _message = await self._resolve_permission_with_message(request_dict=request_dict)
+        return decision
 
     async def _on_permission_replied(self, event: OpenCodeEvent) -> None:
         """Handle ``permission.replied`` — first answer wins.

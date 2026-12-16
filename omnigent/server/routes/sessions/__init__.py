@@ -1012,6 +1012,7 @@ def create_sessions_router(
         permission_store=permission_store,
         agent_cache=agent_cache,
         user_preferences_store=user_preferences_store,
+        project_store=project_store,
         runner_tunnel_tokens=runner_tunnel_tokens,
     )
 
