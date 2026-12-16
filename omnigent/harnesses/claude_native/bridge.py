@@ -6486,6 +6486,11 @@ def edit_queued_user_message(
     except OSError as exc:
         raise ClaudeQueuedMessageMissing("Claude Code's transcript is unreadable.") from exc
     _check_queued_edit_budget(deadline)
+    if has_pending_user_prompt(bridge_dir):
+        raise ClaudeUserPromptPending(
+            "Answer the pending Claude question or permission request before editing a message.",
+            nothing_typed=True,
+        )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Up")
     cancel_token = _INJECTION_CANCEL_EVENT.set(None)
     try:
@@ -6500,8 +6505,13 @@ def edit_queued_user_message(
             # Pop records written late mean the composer held queued prompts.
             popped = _popped_queue_prompts(transcript, offset)
             if not popped and clear_failure is not None:
-                # Up popped nothing, so retrying the whole edit loses no prompt.
-                raise clear_failure
+                # A delayed pop is still possible. The injection wrapper retries
+                # ClaudeComposerNotCleared for ordinary sends, but a second Up
+                # here could remove prompts the user just queued.
+                raise RuntimeError(
+                    "Claude Code could not verify its queue after Up. "
+                    "Check the terminal before retrying."
+                ) from clear_failure
             if not popped:
                 raise ClaudeQueuedMessageMissing("Claude Code has no queued message to edit.")
         target = " ".join(original.split())

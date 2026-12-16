@@ -1660,16 +1660,20 @@ def build_native_controls(
         except ClaudeQueuedMessageAmbiguous:
             return JSONResponse(status_code=409, content={"error": "queued_message_ambiguous"})
         except ClaudeQueuedEditIncomplete as exc:
+            count = len(exc.unsent)
             _logger.warning(
                 "claude-native queued message edit left %d prompt(s) unqueued for session=%s",
-                len(exc.unsent),
+                count,
                 conv_id,
             )
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "claude_native_queued_message_edit_incomplete",
-                    "detail": str(exc),
+                    "detail": (
+                        f"Claude Code couldn't put {count} message(s) back in its queue. "
+                        "Check the terminal and resend any missing messages."
+                    ),
                 },
             )
         except (RuntimeError, ValueError, OSError) as exc:

@@ -10690,6 +10690,8 @@ async def _forward_session_change_to_runner_impl(
             return _RunnerForwardResult(409, '{"error":"session_cold"}')
         if event.get("type") in {"interrupt", "stop_session"}:
             control_not_sent()
+        if event_type == "queued_message_edit":
+            return _RunnerForwardResult(503, '{"error":"queued_message_edit_not_dispatched"}')
         return None
     try:
         from omnigent.server.subagent_retry_admission import control_transport_event

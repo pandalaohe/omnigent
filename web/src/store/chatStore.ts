@@ -5201,7 +5201,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     } catch (error) {
       // An edit event already confirmed this text, so only the response was lost.
       const state = setterForState(conversationId);
-      if (state !== null && queuedEditConfirmed(state, pendingId, text)) return;
+      if (state !== null && queuedEditConfirmed(state, pendingId, text)) {
+        if (
+          error instanceof ApiError &&
+          error.code === "claude_native_queued_message_edit_incomplete"
+        ) {
+          toast.warning(error.message);
+        }
+        return;
+      }
       setterFor(conversationId)((s) => {
         // Keep newer text that a session.input.edited event wrote meanwhile.
         const current = s.pendingUserMessages.find((p) => isPendingInput(p, pendingId));

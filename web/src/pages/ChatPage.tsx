@@ -4639,6 +4639,9 @@ function ComposerImpl(
   });
   const hasDraft =
     fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
+  const queuedEditHasContextRef = useRef(false);
+  queuedEditHasContextRef.current =
+    draft.quotes.length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
   useEffect(() => {
     if (settledConversationId === conversationId && !hasDraft)
       queuedViewingDismissed.current = undefined;
@@ -5384,7 +5387,7 @@ function ComposerImpl(
     if (restored === null) return;
     if (!queuedEditConfirmed({ queuedInputEdits }, restored.pendingId, restored.text)) return;
     restoredQueuedEditRef.current = null;
-    if (valueRef.current !== restored.text || filesRef.current.length > 0) return;
+    if (valueRef.current !== restored.text || queuedEditHasContextRef.current) return;
     replaceText("");
     toast.success("Claude Code applied your edit.");
   }, [queuedInputEdits, replaceText]);
@@ -5654,16 +5657,11 @@ function ComposerImpl(
     restoredQueuedEditRef.current = null;
     const queuedEditId =
       editingQueuedId !== null &&
-      trimmed &&
-      !trimmed.startsWith("!") &&
-      !isSlashCommandText(trimmed) &&
+      isClaudeQueueEditText(trimmed) &&
       useChatStore.getState().pendingUserMessages.some((m) => isPendingInput(m, editingQueuedId))
         ? editingQueuedId
         : null;
-    if (
-      queuedEditId !== null &&
-      (files.length > 0 || mentionedItems.length > 0 || draft.quotes.length > 0)
-    ) {
+    if (queuedEditId !== null && queuedEditHasContextRef.current) {
       editingQueuedIdRef.current = queuedEditId;
       setCommandError(
         "A queued message can only be edited as text. Remove the attachments, mentions and quotes, or clear the composer to send a new message.",
@@ -5687,7 +5685,10 @@ function ComposerImpl(
         const refusal = error instanceof ApiError && error.code !== null;
         // Restore the edit to resend it, unless the user has moved on.
         const restored =
-          useChatStore.getState().conversationId === editedIn && !tailTextareaRef.current?.value;
+          useChatStore.getState().conversationId === editedIn &&
+          !valueRef.current &&
+          !tailTextareaRef.current?.value &&
+          !queuedEditHasContextRef.current;
         const unsupported = refusal && error.code === "runner_capability_mismatch";
         if (unsupported && editedIn) queuedEditUnsupportedRef.current.add(editedIn);
         const reason = refusal ? error.message : "Couldn't edit the queued message.";
@@ -7153,14 +7154,14 @@ export function editableQueuedInput(
   viewer: string | null,
 ): { pendingId: string; text: string } | null {
   const message = pendingUserMessages.at(-1);
-  if (message === undefined || message.initialDraft !== undefined) return null;
+  if (message === undefined || message.initialDraft !== undefined || !message.received) return null;
   if ((message.author ?? null) !== viewer) return null;
   const pendingId =
     message.pendingId ?? (message.tempId.startsWith("pending_") ? message.tempId : null);
   if (pendingId === null || message.content.length === 0) return null;
   if (!message.content.every((block) => block.type === "input_text")) return null;
   const text = message.content.map((block) => block.text).join("\n");
-  if (!text.trim() || text.startsWith("!")) return null;
+  if (!isClaudeQueueEditText(text)) return null;
   // Claude Code's queue holds only text, so it can't tell identical messages apart.
   const collapsed = collapseWhitespace(text);
   const duplicated = pendingUserMessages.some(
@@ -7174,6 +7175,16 @@ export function editableQueuedInput(
       ) === collapsed,
   );
   return duplicated ? null : { pendingId, text };
+}
+
+function isClaudeQueueEditText(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.length > 0 &&
+    !trimmed.startsWith("!") &&
+    !isSlashCommandText(trimmed) &&
+    !["exit", "quit", ":q", ":q!", ":wq", ":wq!"].includes(trimmed.toLowerCase())
+  );
 }
 
 function collapseWhitespace(text: string): string {

@@ -649,7 +649,13 @@ describe("editableQueuedInput", () => {
       const author = viewer === null ? {} : { author: viewer };
       const pending = [
         { tempId: "tmp_1", pendingId: "pending_1", content: text("first") },
-        { tempId: "tmp_2", pendingId: "pending_2", content: text("Then summarize"), ...author },
+        {
+          tempId: "tmp_2",
+          pendingId: "pending_2",
+          received: true,
+          content: text("Then summarize"),
+          ...author,
+        },
       ];
       expect(editableQueuedInput(pending, viewer)).toEqual({
         pendingId: "pending_2",
@@ -659,7 +665,7 @@ describe("editableQueuedInput", () => {
   );
 
   it("reads the pending id of a snapshot-replayed bubble from its temp id", () => {
-    const pending = [{ tempId: "pending_abc", content: text("replayed") }];
+    const pending = [{ tempId: "pending_abc", received: true, content: text("replayed") }];
     expect(editableQueuedInput(pending, null)).toEqual({
       pendingId: "pending_abc",
       text: "replayed",
@@ -691,17 +697,28 @@ describe("editableQueuedInput", () => {
         },
       ],
     ],
-    ["it is a shell command", [{ tempId: "pending_1", content: text("!ls") }]],
-    ["it is blank", [{ tempId: "pending_1", content: text("  ") }]],
+    [
+      "the agent hasn't received it",
+      [{ tempId: "pending_1", content: text("Waiting at the runner") }],
+    ],
+    ["it is a shell command", [{ tempId: "pending_1", received: true, content: text("!ls") }]],
+    ["it is blank", [{ tempId: "pending_1", received: true, content: text("  ") }]],
     [
       "someone else sent it",
-      [{ tempId: "pending_1", content: text("Then summarize"), author: "bob@example.com" }],
+      [
+        {
+          tempId: "pending_1",
+          content: text("Then summarize"),
+          received: true,
+          author: "bob@example.com",
+        },
+      ],
     ],
     [
       "another queued message has the same text",
       [
         { tempId: "pending_1", content: text("Then  summarize") },
-        { tempId: "pending_2", content: text("Then summarize") },
+        { tempId: "pending_2", received: true, content: text("Then summarize") },
       ],
     ],
   ])("returns null when %s", (_case, pending) => {

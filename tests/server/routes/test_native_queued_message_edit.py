@@ -200,33 +200,14 @@ async def test_refused_web_edit_keeps_the_queued_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("runner_status", "runner_reply", "message"),
-    [
-        (None, None, "may still apply"),
-        (
-            503,
-            {
-                "error": "claude_native_queued_message_edit_incomplete",
-                "detail": 'Claude Code could not queue 1 message(s) again: "Last". Resend them.',
-            },
-            'Claude Code could not queue 1 message(s) again: "Last". Resend them.',
-        ),
-    ],
-    ids=["unconfirmed", "prompts-unqueued"],
-)
 async def test_unconfirmed_web_edit_still_applies_to_its_own_message(
     monkeypatch: pytest.MonkeyPatch,
     published: list[dict[str, Any]],
-    runner_status: int | None,
-    runner_reply: dict[str, str] | None,
-    message: str,
 ) -> None:
     forwarded = _route_to_runner(
         monkeypatch,
         harness="claude-native",
-        runner_status=runner_status,
-        runner_reply=runner_reply,
+        runner_status=None,
     )
     pending_inputs.record(_SESSION_ID, [{"type": "input_text", "text": "First"}])
     pending_id = pending_inputs.record(
@@ -239,7 +220,7 @@ async def test_unconfirmed_web_edit_still_applies_to_its_own_message(
         await _edit(pending_id, "Then summarize everything")
 
     assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
-    assert message in raised.value.message
+    assert "may still apply" in raised.value.message
     assert overlapping.value.code == ErrorCode.RUNNER_UNAVAILABLE
     assert len(forwarded) == 1
     # The pane's late records still give the edit to this message, not the oldest popped one.
@@ -258,15 +239,61 @@ async def test_unconfirmed_web_edit_still_applies_to_its_own_message(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("runner_error", "api_error"),
+    [
+        (
+            "claude_native_queued_message_edit_incomplete",
+            ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE,
+        ),
+        ("queued_message_edit_not_dispatched", ErrorCode.RUNNER_UNAVAILABLE),
+    ],
+)
+async def test_incomplete_or_unsent_edit_reports_its_outcome_and_releases_the_plan(
+    monkeypatch: pytest.MonkeyPatch, runner_error: str, api_error: str
+) -> None:
+    detail = "Claude Code couldn't put 1 message back in its queue."
+    forwarded = _route_to_runner(
+        monkeypatch,
+        harness="claude-native",
+        runner_status=503,
+        runner_reply={"error": runner_error, "detail": detail},
+    )
+    pending_id = pending_inputs.record(_SESSION_ID, [{"type": "input_text", "text": "First"}])
+
+    expected_detail = detail if runner_error.endswith("_incomplete") else "unreachable"
+    for replacement in ("Edited", "Edited again"):
+        with pytest.raises(OmnigentError) as exc:
+            await _edit(pending_id, replacement)
+        assert exc.value.code == api_error
+        assert expected_detail in exc.value.message
+    assert [event["replacement"] for event in forwarded] == ["Edited", "Edited again"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("harness", "queue", "content", "error_code", "refusal"),
     [
         ("codex-native", "queued", "edited", ErrorCode.INVALID_INPUT, "Claude Code sessions"),
-        ("claude-native", "queued", "  ", ErrorCode.INVALID_INPUT, "non-empty data.content"),
-        ("claude-native", "queued", ["edited"], ErrorCode.INVALID_INPUT, "non-empty data.content"),
+        ("claude-native", "queued", "  ", ErrorCode.INVALID_INPUT, "plain-text prompt"),
+        ("claude-native", "queued", ["edited"], ErrorCode.INVALID_INPUT, "plain-text prompt"),
+        ("claude-native", "queued", "  /clear", ErrorCode.INVALID_INPUT, "plain-text prompt"),
+        ("claude-native", "queued", "  !echo hello", ErrorCode.INVALID_INPUT, "plain-text prompt"),
+        ("claude-native", "queued", "  :q!", ErrorCode.INVALID_INPUT, "plain-text prompt"),
+        ("claude-native", "not-received", "edited", ErrorCode.CONFLICT, "no longer queued"),
         ("claude-native", "consumed", "edited", ErrorCode.CONFLICT, "no longer queued"),
         ("claude-native", "queued-twice", "edited", ErrorCode.CONFLICT, "same text"),
     ],
-    ids=["other-harness", "blank-text", "non-string-text", "already-consumed", "same-text"],
+    ids=[
+        "other-harness",
+        "blank-text",
+        "non-string-text",
+        "slash",
+        "shell",
+        "exit",
+        "not-received",
+        "already-consumed",
+        "same-text",
+    ],
 )
 async def test_web_edit_is_refused_before_reaching_the_runner(
     monkeypatch: pytest.MonkeyPatch,
@@ -278,7 +305,11 @@ async def test_web_edit_is_refused_before_reaching_the_runner(
     refusal: str,
 ) -> None:
     forwarded = _route_to_runner(monkeypatch, harness=harness, runner_status=200)
-    pending_id = pending_inputs.record(_SESSION_ID, [{"type": "input_text", "text": "original"}])
+    pending_id = pending_inputs.record(
+        _SESSION_ID,
+        [{"type": "input_text", "text": "original"}],
+        native_harness="claude-native" if queue == "not-received" else None,
+    )
     if queue == "consumed":
         pending_inputs.resolve_matching_text(_SESSION_ID, "original")
     elif queue == "queued-twice":

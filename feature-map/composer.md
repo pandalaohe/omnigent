@@ -400,9 +400,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
   for editing remain drafts. In a Claude Code session, Up recalls the latest
-  queued message when you sent it and no other queued message has its text, and
-  Enter edits it in the chat and the terminal; Up in the terminal updates the
-  chat's queued messages too.
+  plain-text follow-up once Claude has accepted it into its queue, if you sent
+  it and no other queued message has its text. Enter edits it in both Chat and
+  the terminal. Up in the terminal updates Chat's queued messages too.
 - `edit-sent-message`: Edit and resend (pencil) on your own sent message copies
   its text and "@"-mentions into that pane's composer; attachments stay with the
   original message, which the agent already has. The transcript is unchanged.

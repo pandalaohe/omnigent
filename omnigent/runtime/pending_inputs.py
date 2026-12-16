@@ -1971,6 +1971,17 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ]
 
 
+def is_claude_queue_edit_text(text: str) -> bool:
+    """The edit is for a prompt, not a native command or an empty draft."""
+    trimmed = text.strip()
+    return bool(
+        trimmed
+        and not trimmed.startswith("!")
+        and not re.match(r"^/[A-Za-z0-9][A-Za-z0-9_:-]*(?:\s|$)", trimmed)
+        and trimmed.lower() not in _CLAUDE_EXIT_WORDS
+    )
+
+
 def plan_queued_edit(
     conversation_id: str, pending_id: str, replacement: str, *, author: str | None
 ) -> str | None:
@@ -1998,10 +2009,20 @@ def plan_queued_edit(
         _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id, {})
         entry = entries.get(pending_id)
-        if entry is None or entry.held or entry.interrupted or _attachment_count(entry.content):
+        if (
+            entry is None
+            or entry.held
+            or entry.interrupted
+            or entry.dismissed
+            or entry.retired
+            or entry.runtime_notice
+            or entry.notice_item
+            or (entry.native_harness == "claude-native" and not _agent_received(entry))
+            or _attachment_count(entry.content)
+        ):
             return None
         text = _content_text(entry.content)
-        if not text.strip():
+        if not is_claude_queue_edit_text(text):
             return None
         if entry.created_by != author:
             raise QueuedEditForbidden(pending_id)

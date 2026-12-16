@@ -1374,7 +1374,10 @@ def _queue_operations_from_event(data: Mapping[str, Any]) -> list[pending_inputs
 
 
 _PANE_EDIT_ERRORS = frozenset(
-    {"claude_native_queued_message_edit_failed", "claude_native_queued_message_edit_incomplete"}
+    {
+        "claude_native_queued_message_edit_failed",
+        ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE,
+    }
 )
 # Runners built before queued edits hand the event to the harness, which refuses it.
 _PRE_EDIT_RUNNER_ERRORS = frozenset({"no_live_harness", "no_harness"})
@@ -1422,9 +1425,13 @@ async def _edit_queued_native_message(
 
     pending_id = data.get("pending_id")
     content = data.get("content")
-    if not isinstance(pending_id, str) or not isinstance(content, str) or not content.strip():
+    if (
+        not isinstance(pending_id, str)
+        or not isinstance(content, str)
+        or not pending_inputs.is_claude_queue_edit_text(content)
+    ):
         raise OmnigentError(
-            "queued_message_edit requires string data.pending_id and non-empty data.content",
+            "queued_message_edit requires string data.pending_id and a plain-text prompt.",
             code=ErrorCode.INVALID_INPUT,
         )
     harness = await asyncio.to_thread(
@@ -1456,6 +1463,7 @@ async def _edit_queued_native_message(
         runner_router,
         {"type": _QUEUED_MESSAGE_EDIT_TYPE, "original": original, "replacement": content},
         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
+        conversation=conv,
     )
     if result is not None and result.status_code == 200:
         edit = pending_inputs.confirm_queued_edit(session_id, pending_id)
@@ -1468,13 +1476,15 @@ async def _edit_queued_native_message(
             "Couldn't confirm the edit with the terminal. It may still apply.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
-    error = _runner_reply_field(result.body, "error")
+    runner_error = _runner_reply_field(result.body, "error")
+    error = runner_error if isinstance(runner_error, str) else None
     old_runner = result.status_code == 422 or error in _PRE_EDIT_RUNNER_ERRORS
     # A 204 is a runner without this claude-native session, which never touched the pane.
     if (
         old_runner
         or result.status_code < 500
-        or error == "claude_native_queued_message_edit_failed"
+        or error in _PANE_EDIT_ERRORS
+        or error == "queued_message_edit_not_dispatched"
     ):
         pending_inputs.cancel_queued_edit(session_id, pending_id)
     if old_runner:
@@ -1487,12 +1497,22 @@ async def _edit_queued_native_message(
         raise OmnigentError("This message is no longer queued.", code=ErrorCode.CONFLICT)
     if error == "queued_message_ambiguous":
         raise OmnigentError(_AMBIGUOUS_EDIT_MESSAGE, code=ErrorCode.CONFLICT)
+    if error == "queued_message_edit_not_dispatched":
+        raise OmnigentError(
+            "The terminal was unreachable. Try editing the queued message again.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
     message = "Couldn't edit the queued message in the terminal."
     # Only the pane edit's own errors carry a detail written for the person.
     detail = _runner_reply_field(result.body, "detail") if error in _PANE_EDIT_ERRORS else None
     if isinstance(detail, str) and detail.strip():
         message = f"{message} {detail.strip()}"
-    raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE)
+    code = (
+        ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE
+        if error == ErrorCode.CLAUDE_NATIVE_QUEUED_MESSAGE_EDIT_INCOMPLETE
+        else ErrorCode.RUNNER_UNAVAILABLE
+    )
+    raise OmnigentError(message, code=code)
 
 
 async def _recover_retry_session(

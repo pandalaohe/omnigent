@@ -10939,6 +10939,7 @@ describe("Composer — editing Claude Code's queued messages", () => {
           tempId: "tmp_1",
           pendingId: "pending_1",
           posted: true,
+          received: true,
           content: [{ type: "input_text", text: QUEUED_TEXT }],
         },
       ],
@@ -10963,14 +10964,15 @@ describe("Composer — editing Claude Code's queued messages", () => {
     const editQueuedMessage = vi.fn<ChatState["editQueuedMessage"]>().mockResolvedValue();
     useChatStore.setState({ editQueuedMessage });
     const props = composerProps({ isNativeWrapper: true });
+    const ref = createRef<ComponentRef<typeof Composer>>();
     renderWithTooltips(
       <CapabilitiesProvider
         info={{ ...FALLBACK_SERVER_INFO, session_event_types: sessionEventTypes }}
       >
-        <Composer {...props} />
+        <Composer {...props} ref={ref} />
       </CapabilitiesProvider>,
     );
-    return { editQueuedMessage, onSend: props.onSend };
+    return { editQueuedMessage, onSend: props.onSend, ref };
   }
 
   function recallAndSubmit(text: string) {
@@ -11040,35 +11042,52 @@ describe("Composer — editing Claude Code's queued messages", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("treats an edit Claude Code applied before its request failed as done", async () => {
-    const toastError = vi.spyOn(toast, "error");
-    const { onSend } = renderComposer();
-    let request: Promise<void> | undefined;
-    act(() =>
-      useChatStore.setState({
-        editQueuedMessage: (pendingId, text) =>
-          (request = initial.editQueuedMessage(pendingId, text)),
-      }),
-    );
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      editApplied(EDITED_TEXT);
-      return new Response(
-        JSON.stringify({ error: { code: "runner_unavailable", message: "It may still apply." } }),
-        { status: 503, headers: { "Content-Type": "application/json" } },
+  it.each([false, true])(
+    "keeps an edit the pane confirmed before failure (partial = %s)",
+    async (partial) => {
+      const toastError = vi.spyOn(toast, "error");
+      const toastWarning = vi.spyOn(toast, "warning");
+      const { onSend } = renderComposer();
+      let request: Promise<void> | undefined;
+      act(() =>
+        useChatStore.setState({
+          editQueuedMessage: (pendingId, text) =>
+            (request = initial.editQueuedMessage(pendingId, text)),
+        }),
       );
-    });
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        editApplied(EDITED_TEXT);
+        const error = partial
+          ? {
+              code: "claude_native_queued_message_edit_incomplete",
+              message: "One other message could not be requeued.",
+            }
+          : { code: "runner_unavailable", message: "It may still apply." };
+        return new Response(JSON.stringify({ error }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
 
-    recallAndSubmit(EDITED_TEXT);
-    await act(() => request?.catch(() => {}));
+      recallAndSubmit(EDITED_TEXT);
+      await act(() => request?.catch(() => {}));
 
-    expect(fetchSpy).toHaveBeenCalledOnce();
-    expect(toastError).not.toHaveBeenCalled();
-    expect(textarea()).toHaveValue("");
-    expect(useChatStore.getState().pendingUserMessages[0]?.content).toEqual([
-      { type: "input_text", text: EDITED_TEXT },
-    ]);
-    expect(onSend).not.toHaveBeenCalled();
-  });
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      expect(toastError).not.toHaveBeenCalled();
+      if (partial) {
+        expect(toastWarning).toHaveBeenCalledExactlyOnceWith(
+          "One other message could not be requeued.",
+        );
+      } else {
+        expect(toastWarning).not.toHaveBeenCalled();
+      }
+      expect(textarea()).toHaveValue("");
+      expect(useChatStore.getState().pendingUserMessages[0]?.content).toEqual([
+        { type: "input_text", text: EDITED_TEXT },
+      ]);
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
 
   it("clears a restored edit once Claude Code applies it", async () => {
     const toastSuccess = vi.spyOn(toast, "success");
@@ -11100,23 +11119,35 @@ describe("Composer — editing Claude Code's queued messages", () => {
     expect(onSend).toHaveBeenCalledExactlyOnceWith("A new question", undefined);
   });
 
-  it("keeps a draft typed while an edit was failing and does not claim to restore the edit", async () => {
-    const toastError = vi.spyOn(toast, "error");
-    const { editQueuedMessage } = renderComposer();
-    let fail: (error: unknown) => void = () => {};
-    editQueuedMessage.mockReturnValueOnce(
-      new Promise((_resolve, reject) => {
-        fail = reject;
-      }),
-    );
+  it.each([false, true])(
+    "keeps the new draft when an edit fails (quote-only = %s)",
+    async (quoteOnly) => {
+      const toastError = vi.spyOn(toast, "error");
+      const { editQueuedMessage, ref } = renderComposer();
+      let fail: (error: unknown) => void = () => {};
+      editQueuedMessage.mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+      );
 
-    recallAndSubmit(EDITED_TEXT);
-    fireEvent.change(textarea(), { target: { value: "A new draft" } });
-    await act(async () => fail(new TypeError("Failed to fetch")));
+      recallAndSubmit(EDITED_TEXT);
+      if (quoteOnly) {
+        act(() => ref.current?.appendReplyQuote("Keep this newer quote"));
+      } else {
+        fireEvent.change(textarea(), { target: { value: "A new draft" } });
+      }
+      await act(async () => fail(new TypeError("Failed to fetch")));
 
-    expect(toastError).toHaveBeenCalledExactlyOnceWith("Couldn't edit the queued message.");
-    expect(textarea()).toHaveValue("A new draft");
-  });
+      expect(toastError).toHaveBeenCalledExactlyOnceWith("Couldn't edit the queued message.");
+      expect(textarea()).toHaveValue(quoteOnly ? "" : "A new draft");
+      if (quoteOnly) {
+        expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent(
+          "Keep this newer quote",
+        );
+      }
+    },
+  );
 
   it.each([
     new ApiError("This message is no longer queued.", 409, "conflict"),

@@ -696,7 +696,13 @@ _EDIT = {"original": "Then summarize", "replacement": "Then list"}
             _EDIT,
             claude_native_bridge.ClaudeQueuedEditIncomplete('Resend "Last".', unsent=["Last"]),
             503,
-            {"error": "claude_native_queued_message_edit_incomplete", "detail": 'Resend "Last".'},
+            {
+                "error": "claude_native_queued_message_edit_incomplete",
+                "detail": (
+                    "Claude Code couldn't put 1 message(s) back in its queue. "
+                    "Check the terminal and resend any missing messages."
+                ),
+            },
         ),
         (
             "claude-native",
@@ -769,6 +775,7 @@ async def test_events_queued_message_edit_drives_the_claude_native_pane(
     if isinstance(pane_error, claude_native_bridge.ClaudeQueuedEditIncomplete):
         assert "1 prompt(s) unqueued" in caplog.text
         assert "Last" not in caplog.text
+        assert "Last" not in resp.text
 
 
 @pytest.mark.asyncio

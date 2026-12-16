@@ -1019,6 +1019,13 @@ documented in [codex-API.md](codex-API.md).
 
 ### Post Event
 
+When `/v1/info` advertises `queued_message_edit`, the sender can edit an
+accepted, unconsumed Claude Code follow-up through this endpoint. Supply
+`data.pending_id` and plain-text `data.content`. The runner can report
+`claude_native_queued_message_edit_incomplete` (HTTP 503) if any popped messages
+could not be put back. A matching `session.input.edited` still confirms the
+intended replacement.
+
 ```
 POST /v1/sessions/{session_id}/events
 Content-Type: application/json

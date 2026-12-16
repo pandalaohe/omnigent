@@ -4029,6 +4029,27 @@ def test_edit_queued_user_message_clears_the_recalled_prompt_without_a_queue(
     assert pane.submitted == []
 
 
+def test_edit_never_retries_up_after_uncertain_pop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, [])
+    clear = pane._clear_composer
+
+    def clear_before_up_only(*args: object, **kwargs: object) -> None:
+        if pane.up_presses:
+            raise claude_native_bridge.ClaudeComposerNotCleared("Still waiting for the pane.")
+        clear(*args, **kwargs)
+
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", clear_before_up_only)
+    with pytest.raises(RuntimeError, match="verify its queue after Up"):
+        claude_native_bridge.edit_queued_user_message(
+            bridge_dir, original="Then summarize", replacement="Then list"
+        )
+
+    assert pane.up_presses == 1
+    assert pane.submitted == []
+
+
 def test_read_transcript_items_since_parses_interruption_queued_prompt(tmp_path: Path) -> None:
     """
     Queued prompt attachments become user messages in the transcript.
