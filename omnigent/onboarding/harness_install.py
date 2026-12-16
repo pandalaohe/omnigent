@@ -1490,12 +1490,12 @@ def harness_cli_logged_in(
     if spec is None or spec.status_args is None:
         return False
     resolved_env = effective_env(env)
-    path_value = resolved_env.get("PATH")
-    binary = (
-        resolve_cli_binary(spec.binary)
-        if (key == GEMINI_FAMILY or IS_WINDOWS)
-        else shutil.which(spec.binary, path=path_value if resolved_env is not os.environ else None)
-    )
+    if key == GEMINI_FAMILY or IS_WINDOWS:
+        binary = resolve_cli_binary(spec.binary)
+    elif resolved_env is os.environ:
+        binary = shutil.which(spec.binary)
+    else:
+        binary = shutil.which(spec.binary, path=resolved_env.get("PATH"))
     if binary is None:
         return False
     probe_cwd = _cli_probe_cwd()

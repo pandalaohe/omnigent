@@ -312,6 +312,9 @@ def test_preflight_readiness_honors_configured_runner_env(
     )
     monkeypatch.setenv("OMNIGENT_CLI_FALLBACK_DIRS", "")
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_readiness._kimi_auth.kimi_auth_configured", lambda: True
+    )
 
     assert harness_cli_binary("kimi") is None
     preflight_env = build_env_with_runner_env(os.environ, config)
@@ -577,18 +580,17 @@ def test_windows_launch_sites_use_create_no_window(
         "omnigent._windows_launcher.windows_launch_spec",
         lambda binary_path, **_kw: ([binary_path], {}),
     )
+    qwen = qwen_executor.QwenExecutor(
+        gateway_base_url="https://gateway.example.com",
+        gateway_auth_command="echo tok",
+    )
     monkeypatch.setattr(
         qwen_executor,
         "asyncio",
         SimpleNamespace(
             subprocess=asyncio.subprocess,
             create_subprocess_exec=_fake_qwen_exec,
-            Lock=asyncio.Lock,
         ),
-    )
-    qwen = qwen_executor.QwenExecutor(
-        gateway_base_url="https://gateway.example.com",
-        gateway_auth_command="echo tok",
     )
     assert asyncio.run(qwen._resolve_gateway_env())["OPENAI_API_KEY"] == "tok"
     assert qwen_argv == [(r"C:\Windows\System32\cmd.exe", "/c", "echo tok")]
