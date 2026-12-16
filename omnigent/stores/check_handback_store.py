@@ -581,6 +581,9 @@ class CheckHandbackStore:
                 _schedule(row, Arrangement.model_validate(row.arrangement), now)
             if not selected:
                 return None
+            # The database can reorder object keys. Use case ID order for the
+            # prompt and receipt while still choosing overflow by age.
+            selected.sort(key=lambda row: row.id)
             delivery = Delivery(
                 project_id=project_id,
                 owner_id=owner,
@@ -621,7 +624,7 @@ class CheckHandbackStore:
             delivery.lease,
             delivery.owner_id,
             delivery.project_id,
-            [cases[key] for key in delivery.members if key in cases],
+            [cases[key] for key in sorted(delivery.members) if key in cases],
             delivery.admitted,
         )
 

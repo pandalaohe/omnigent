@@ -74,7 +74,7 @@ def test_project_check_arrangement_and_receipt(
             },
         }
         check.update(
-            status="delivered",
+            status="queued",
             target_session_id="receiver",
             version=2,
             arrangement=request.post_data_json["arrangement"],
@@ -98,7 +98,7 @@ def test_project_check_arrangement_and_receipt(
     page.screenshot(path=str(Path(output_path) / f"project-checks-daily-{width}.png"))
     row.get_by_label("When").select_option("now")
     row.get_by_role("button", name="Save arrangement").click()
-    expect(row.get_by_test_id("check-status-build-check")).to_have_text("Delivered")
+    expect(row.get_by_test_id("check-status-build-check")).to_have_text("Input saved")
     expect(row.get_by_role("link", name="Open receiving session")).to_have_attribute(
         "href", "/c/receiver"
     )

@@ -82,7 +82,7 @@ def test_daily_group_claims_once_and_leaves_overflow(
     route = Arrangement(mode="daily", target="new_session", local_time="09:00", timezone="UTC")
     store.set_default(project, None, "ci", route)
     for index in range(7):
-        _observe(store, project, _receipt(1, check_key=f"job-{index}"), start)
+        _observe(store, project, _receipt(1, check_key=f"job-{index}"), start + index)
     due = start + 3600
     assert store.due_deliveries(due - 1) == []
     ((_, _, _, key),) = store.due_deliveries(due)
@@ -90,10 +90,13 @@ def test_daily_group_claims_once_and_leaves_overflow(
         claims = list(threads.map(lambda _: store.claim(project, None, key, due), range(2)))
     (claim,) = [claim for claim in claims if claim is not None]
     assert len(claim.checks) == 5
+    ids = [row["id"] for row in claim.checks]
+    assert ids == sorted(ids)
     assert store.admit(claim, due)
     assert not store.admit(claim, due)
     recovered = store.claim(project, None, key, due + 121)
     assert recovered is not None and recovered.recovering and recovered.id == claim.id
+    assert [row["id"] for row in recovered.checks] == ids
     assert not store.admit(claim, due + 121)
     store.finish(recovered, "delivered", None, "f" * 32, due + 122)
     rows = store.inbox(project, None)["checks"]
