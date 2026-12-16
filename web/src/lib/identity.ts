@@ -81,6 +81,7 @@ export const WRONG_REPLICA_CODE = "wrong_replica";
  *   for a specific session); a wrong_replica miss resolves the host and
  *   re-addresses.
  * - ``/v1/skills`` → the query's ``host_id`` or the host for ``session_id``.
+ * - ``/v1/skill-inventory`` → the query's ``host_id``.
  * - everything else (session lists, ``/v1/sessions/projects``,
  *   ``/v1/sessions/updates``, ``/health``) is a cross-host / DB-backed read →
  *   ``{scoped: false}``, which any replica can serve.
@@ -103,6 +104,11 @@ function skillsParamsForUrl(url: string): URLSearchParams | null {
 }
 
 function hostScopeForUrl(url: string): UrlHostScope {
+  const inventoryMatch = url.match(/\/v1\/skill-inventory(?:\?([^#]*))?(?:#.*)?$/);
+  if (inventoryMatch) {
+    const params = new URLSearchParams(inventoryMatch[1] ?? "");
+    return { scoped: true, hostId: params.get("host_id") || null };
+  }
   const skills = skillsParamsForUrl(url);
   if (skills) {
     const sessionId = skills.get("session_id");

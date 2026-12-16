@@ -746,12 +746,14 @@ class ToolManager:
     def _register_session_tools(self) -> None:
         """Register framework-owned tools for the current session."""
         from omnigent.tools.builtins.session_wait import SysSessionWaitTool
+        from omnigent.tools.builtins.skill_inventory import SysSkillInventoryListTool
         from omnigent.tools.builtins.ui import UiOpenFileTool
 
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[SysSessionHandoverTool.name()] = SysSessionHandoverTool()
         self._tools[SysSessionWaitTool.name()] = SysSessionWaitTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
+        self._tools[SysSkillInventoryListTool.name()] = SysSkillInventoryListTool()
 
     def _register_agent_mgmt_tools(self) -> None:
         """

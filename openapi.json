@@ -8566,6 +8566,24 @@
         "title": "IncompleteEvent",
         "type": "object"
       },
+      "InventoryProject": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "InventoryProject",
+        "type": "object"
+      },
       "JsonValue": {},
       "KeepWarmEpisode": {
         "description": "Keep-warm ping counters for the episode since the last real turn.",
@@ -24870,6 +24888,131 @@
           "truncated"
         ],
         "title": "SkillContentResponse",
+        "type": "object"
+      },
+      "SkillInstallation": {
+        "description": "Observed metadata only. A reader is associated with the native search path.",
+        "properties": {
+          "generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Project Ids",
+            "type": "array"
+          },
+          "readers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Readers",
+            "type": "array"
+          },
+          "scope": {
+            "enum": [
+              "user",
+              "project"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "source": {
+            "default": "Native",
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ready",
+              "dangling",
+              "unreadable"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "readers",
+          "scope",
+          "project_ids",
+          "status"
+        ],
+        "title": "SkillInstallation",
+        "type": "object"
+      },
+      "SkillInventoryResponse": {
+        "description": "Owner-visible native skill inventory and the project filters it covers.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SkillInstallation"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/InventoryProject"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "projects",
+          "warnings"
+        ],
+        "title": "SkillInventoryResponse",
         "type": "object"
       },
       "SkillSummary": {
@@ -59323,6 +59466,77 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/skill-inventory": {
+      "get": {
+        "operationId": "get_session_skill_inventory_v1_sessions__session_id__skill_inventory_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "harness",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Harness"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillInventoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Skill Inventory",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/startup-observation/v1": {
       "get": {
         "operationId": "get_permission_startup_observation_v1_v1_sessions__session_id__startup_observation_v1_get",
@@ -60256,6 +60470,102 @@
         "summary": "Set Sharing",
         "tags": [
           "sharing"
+        ]
+      }
+    },
+    "/v1/skill-inventory": {
+      "get": {
+        "description": "Read an owned host's user skills and known project workspaces.",
+        "operationId": "get_skill_inventory_v1_skill_inventory_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "harness",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Harness"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 1500,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillInventoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Skill Inventory",
+        "tags": [
+          "skills"
         ]
       }
     },

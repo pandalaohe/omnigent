@@ -15,17 +15,20 @@ from omnigent.acp_cli_harnesses import is_acp_harness
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_SKILL_INVENTORY,
     CAP_WORKFLOWS,
     HostSkillsFrame,
     HostSkillsResultFrame,
     encode_host_frame,
 )
+from omnigent.host.skill_inventory import SkillInstallation
 from omnigent.memory_availability import without_memory_tools
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_session_scope import require_session_scope
-from omnigent.server.auth import LEVEL_EDIT, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.routes._agent_origin import is_agent_connection, require_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import validate_session_agent
@@ -38,10 +41,14 @@ from omnigent.stores.permission_store import PermissionStore
 
 if TYPE_CHECKING:
     from omnigent.runner.routing import RunnerRouter
+    from omnigent.stores.project_host_binding_store import ProjectHostBindingStore
+    from omnigent.stores.project_store import ProjectStore
 
 _logger = logging.getLogger(__name__)
 _SKILLS_TIMEOUT_S = 15.0
 _AGENT_COMMANDS_TIMEOUT_S = 3.0
+_INVENTORY_PROJECT_LIMIT = 64
+_UNFILED_WORKSPACES = "unfiled-workspaces"
 
 
 class SkillsResponse(BaseModel):
@@ -57,6 +64,19 @@ class SkillsResponse(BaseModel):
     )
 
 
+class InventoryProject(BaseModel):
+    id: str
+    name: str
+
+
+class SkillInventoryResponse(BaseModel):
+    """Owner-visible native skill inventory and the project filters it covers."""
+
+    items: list[SkillInstallation]
+    projects: list[InventoryProject]
+    warnings: list[str]
+
+
 def create_skills_router(
     host_registry: HostRegistry,
     host_store: HostStore,
@@ -67,9 +87,121 @@ def create_skills_router(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     runner_router: RunnerRouter | None = None,
+    project_store: ProjectStore | None = None,
+    project_binding_store: ProjectHostBindingStore | None = None,
 ) -> APIRouter:
     """Build the discovery route, mounted under ``/v1``."""
     router = APIRouter()
+
+    async def read_inventory(
+        conn: HostConnection,
+        paths: dict[str, list[str]],
+        projects: list[InventoryProject],
+        warnings: list[str],
+        *,
+        project_id: str | None,
+        harness: str | None,
+        limit: int | None,
+    ) -> SkillInventoryResponse:
+        if CAP_SKILL_INVENTORY not in conn.hello.capabilities:
+            raise HTTPException(426, detail="Update the host to view its skill inventory")
+        result = await request_host_skills(
+            host_registry=host_registry,
+            host_conn=conn,
+            harness="",
+            path="",
+            inventory_projects=paths,
+        )
+        if result.status != "ok" or result.inventory is None:
+            raise HTTPException(502, detail="Host skill inventory could not be read")
+        try:
+            items = [SkillInstallation.model_validate(item) for item in result.inventory]
+        except ValueError as exc:
+            raise HTTPException(502, detail="Host sent an invalid skill inventory") from exc
+        if project_id is not None:
+            items = [item for item in items if project_id in item.project_ids]
+        if harness is not None:
+            reader = canonicalize_harness(harness) or harness
+            reader = {"agy": "antigravity", "claude-code": "claude"}.get(
+                reader.removesuffix("-native"), reader.removesuffix("-native")
+            )
+            items = [item for item in items if reader in item.readers]
+        if limit is not None and len(items) > limit:
+            warnings.append(f"Showing the first {limit} matching skills.")
+            items = items[:limit]
+        return SkillInventoryResponse(
+            items=items, projects=projects, warnings=[*warnings, *result.warnings]
+        )
+
+    async def owned_inventory_host(user_id: str | None, host_id: str) -> HostConnection:
+        host = await asyncio.to_thread(
+            resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
+        )
+        conn = host_registry.get(host_id)
+        if conn is None:
+            raise host_absent_error(host)
+        return conn
+
+    @router.get("/skill-inventory")
+    async def get_skill_inventory(
+        request: Request,
+        host_id: str = Query(min_length=1),
+        project_id: str | None = Query(None, min_length=1),
+        harness: str | None = Query(None, min_length=1),
+        limit: int | None = Query(None, ge=1, le=1500),
+    ) -> SkillInventoryResponse:
+        """Read an owned host's user skills and known project workspaces."""
+        user_id = require_user(request, auth_provider)
+        if (
+            is_agent_connection(request)
+            or getattr(request.state, "auth_purpose", None) == "runner"
+        ):
+            raise HTTPException(403, detail="Agent inventory requires its source session")
+        conn = await owned_inventory_host(user_id, host_id)
+        paths, projects, warnings = await asyncio.to_thread(
+            inventory_projects,
+            project_store,
+            project_binding_store,
+            conversation_store,
+            user_id=user_id,
+            host_id=host_id,
+            project_id=project_id,
+        )
+        return await read_inventory(
+            conn, paths, projects, warnings, project_id=project_id, harness=harness, limit=limit
+        )
+
+    @router.get("/sessions/{session_id}/skill-inventory")
+    async def get_session_skill_inventory(
+        request: Request,
+        session_id: str,
+        harness: str | None = Query(None, min_length=1),
+        limit: int = Query(50, ge=1, le=200),
+    ) -> SkillInventoryResponse:
+        user_id = require_user(request, auth_provider)
+        source = await asyncio.to_thread(
+            require_agent_origin,
+            request,
+            action="Skill inventory requests",
+            owner=user_id or RESERVED_USER_LOCAL,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            required=True,
+            private=True,
+        )
+        if source != session_id:
+            raise HTTPException(403, detail="Skill inventory requires the calling session")
+        await require_session_scope(request, session_id, "read")
+        session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if session is None or session.host_id is None:
+            raise HTTPException(409, detail="Session host is not ready")
+        conn = await owned_inventory_host(user_id, session.host_id)
+        project_key = session.project_id or "session-workspace"
+        paths = {project_key: [session.workspace]} if session.workspace else {}
+        return await read_inventory(
+            conn, paths, [], [], project_id=None, harness=harness, limit=limit
+        )
 
     @router.get("/skills")
     async def get_skills(
@@ -317,6 +449,7 @@ async def request_host_skills(
     skills_filter: str | list[str] = "all",
     allow_pending: bool = False,
     workflows_enabled: bool = False,
+    inventory_projects: dict[str, list[str]] | None = None,
 ) -> HostSkillsResultFrame:
     """Request skill metadata over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -337,6 +470,7 @@ async def request_host_skills(
                     skills_filter=skills_filter,
                     allow_pending=allow_pending,
                     workflows_enabled=workflows_enabled,
+                    inventory_projects=inventory_projects,
                 )
             ),
         )
@@ -356,3 +490,60 @@ async def request_host_skills(
         ) from exc
     finally:
         host_conn.pending_skills.pop(request_id, None)
+
+
+def inventory_projects(
+    project_store: ProjectStore | None,
+    binding_store: ProjectHostBindingStore | None,
+    conversation_store: ConversationStore,
+    *,
+    user_id: str | None,
+    host_id: str,
+    project_id: str | None,
+) -> tuple[dict[str, list[str]], list[InventoryProject], list[str]]:
+    """Only send host paths that this owner registered or opened through a session."""
+    owned = project_store.list(user_id=user_id) if project_store is not None else []
+    if project_id == _UNFILED_WORKSPACES:
+        owned = []
+    elif project_id is not None:
+        owned = [project for project in owned if project.id == project_id]
+        if not owned:
+            raise HTTPException(404, detail="Project not found")
+    warnings: list[str] = []
+    if len(owned) > _INVENTORY_PROJECT_LIMIT:
+        warnings.append("Only the first 64 registered projects were scanned.")
+        owned = owned[:_INVENTORY_PROJECT_LIMIT]
+    recent = conversation_store.list_conversations(
+        limit=128,
+        host_id=host_id,
+        owned_by=user_id,
+        project_id=None if project_id == _UNFILED_WORKSPACES else project_id,
+        sort_by="updated_at",
+        include_search_match=False,
+    )
+    paths: dict[str, set[str]] = {project.id: set() for project in owned}
+    if project_id in (None, _UNFILED_WORKSPACES):
+        paths[_UNFILED_WORKSPACES] = set()
+    for conversation in recent.data:
+        key = conversation.project_id or _UNFILED_WORKSPACES
+        if key in paths and conversation.workspace:
+            paths[key].add(conversation.workspace)
+    if recent.has_more:
+        warnings.append("Skill inventory includes workspaces from up to 128 recent sessions.")
+    if binding_store is not None:
+        for project in owned:
+            entered = {
+                entry.workspace
+                for entry in binding_store.list_entries(project.id)
+                if entry.host_id == host_id
+            }
+            if entered:
+                paths[project.id] = entered
+    projects = [
+        InventoryProject(id=project.id, name=project.name)
+        for project in owned
+        if paths[project.id]
+    ]
+    if paths.get(_UNFILED_WORKSPACES):
+        projects.append(InventoryProject(id=_UNFILED_WORKSPACES, name="Unfiled workspaces"))
+    return {key: sorted(value) for key, value in paths.items() if value}, projects, warnings

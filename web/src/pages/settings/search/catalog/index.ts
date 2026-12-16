@@ -20,12 +20,14 @@ import { MEMBERS_SETTINGS } from "./members";
 import { POLICIES_SETTINGS } from "./policies";
 import { SHARING_SETTINGS } from "./sharing";
 import { SHORTCUTS_SETTINGS } from "./shortcuts";
+import { SKILL_INVENTORY_ENTRY } from "./skills";
 import type { SettingsEntry } from "./types";
 import { UPDATES_SETTINGS } from "./updates";
 
 export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly SettingsEntry[]>> = {
   appearance: APPEARANCE_SETTINGS,
   agents: [...HARNESS_SETTINGS, ...CUSTOM_AGENTS_SETTINGS, HIDE_UNCONFIGURED_HARNESSES_ENTRY],
+  skills: [SKILL_INVENTORY_ENTRY],
   general: GENERAL_SETTINGS,
   system: [],
   git: GIT_SETTINGS,

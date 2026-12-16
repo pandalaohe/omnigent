@@ -4654,6 +4654,26 @@ class HostProcess:
         """Discover directory or session skills with a bounded picker wait."""
         from pathlib import Path
 
+        if frame.inventory_projects is not None:
+            from omnigent.host.skill_inventory import scan_skill_inventory
+
+            try:
+                installations, warnings = await asyncio.to_thread(
+                    scan_skill_inventory, frame.inventory_projects
+                )
+            except (OSError, RuntimeError, ValueError):
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="Host skill inventory could not be read",
+                )
+            return HostSkillsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                inventory=[installation.model_dump(mode="json") for installation in installations],
+                warnings=warnings,
+            )
+
         def resolve_root() -> Path | HostSkillsResultFrame:
             try:
                 if not frame.path or "\x00" in frame.path:

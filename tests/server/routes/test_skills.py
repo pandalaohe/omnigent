@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_SKILL_INVENTORY,
     CAP_WORKFLOWS,
     HostHelloFrame,
     HostSkillsFrame,
@@ -26,6 +27,7 @@ from omnigent.host.frames import (
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.skills import HostSkillDiscovery
 from omnigent.memory_availability import without_memory_tools
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -45,6 +47,8 @@ from tests.server.helpers import build_agent_bundle
 
 class _Auth:
     def get_user_id(self, request: Request) -> str | None:
+        if request.headers.get("x-test-purpose") == "runner":
+            request.state.auth_purpose = "runner"
         return request.headers.get("x-test-user")
 
 
@@ -118,6 +122,60 @@ def presession_app(skills_app):
     _, _, conn, _, _, hosts = skills_app
     hosts.upsert_on_connect(conn.host_id, "host", "owner")
     return skills_app
+
+
+async def test_skill_inventory_authorizes_the_owned_host_and_session(presession_app, db_uri):
+    app, _, conn, session, _, _ = presession_app
+    conn.hello.capabilities = [CAP_SKILL_INVENTORY]
+    app.state.runner_tunnel_tokens = None
+    SqlAlchemyConversationStore(db_uri).set_runner_id(session.id, "test-runner")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        endpoint = f"/v1/sessions/{session.id}/skill-inventory"
+        params = {"harness": "codex-native"}
+        headers = {"x-test-user": "owner", ORCHESTRATION_SOURCE_HEADER: session.id}
+        shared = await client.get(endpoint, params=params, headers=headers)
+        assert shared.status_code == 403
+        SqlAlchemyPermissionStore(db_uri).revoke("editor", session.id)
+        forbidden = await client.get(
+            "/v1/skill-inventory", params={"host_id": conn.host_id}, headers=headers
+        )
+        assert forbidden.status_code == 403
+        runner = await client.get(
+            "/v1/skill-inventory",
+            params={"host_id": conn.host_id},
+            headers={"x-test-user": "owner", "x-test-purpose": "runner"},
+        )
+        assert runner.status_code == 403
+        switched = await client.get("/v1/sessions/other/skill-inventory", headers=headers)
+        assert switched.status_code == 403
+        assert conn.outbound_queue.empty()
+        task = asyncio.create_task(client.get(endpoint, params=params, headers=headers))
+        frame = decode_host_frame(
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+        )
+        assert isinstance(frame, HostSkillsFrame)
+        assert frame.inventory_projects == {"session-workspace": [session.workspace]}
+        conn.pending_skills[frame.request_id].set_result(
+            HostSkillsResultFrame(
+                frame.request_id,
+                "ok",
+                inventory=[
+                    {
+                        "name": name,
+                        "path": f"/opt/work/fixture/{name}",
+                        "readers": readers,
+                        "scope": "project",
+                        "project_ids": ["session-workspace"],
+                        "status": "ready",
+                    }
+                    for name, readers in (("shared", ["codex", "pi"]), ("other", ["pi"]))
+                ],
+            )
+        )
+        assert [item["name"] for item in (await task).json()["items"]] == ["shared"]
+    assert not conn.pending_skills
 
 
 @pytest.mark.parametrize("user", ["owner", "editor"])

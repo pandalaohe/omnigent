@@ -102,7 +102,7 @@ describe("settingsNavGroups", () => {
       settingsNavGroups(false, false, false, false, false, true)
         .find((group) => group.title === "Customize")
         ?.items.map((item) => item.id),
-    ).toEqual(["agents", "instructions"]);
+    ).toEqual(["agents", "skills", "instructions"]);
   });
 
   it("keeps Keyboard shortcuts reachable on mobile for floating-assistant setup", () => {
@@ -481,6 +481,18 @@ describe("SettingsSidebarBody", () => {
 });
 
 describe("useSettingsRoute", () => {
+  it("opens the standalone Skills page from Customize", () => {
+    renderBody({ harnessesOffered: false });
+    const customize = screen.getByRole("heading", { name: "Customize" });
+    const skills = screen.getByRole("link", { name: "Skills" });
+    expect(customize.parentElement).toContainElement(skills);
+    expect(skills).toHaveAttribute("href", "/settings/skills");
+    expect(routeHook("/ml/omnigent-embed/settings/skills")).toEqual({
+      inSettings: true,
+      section: "skills",
+    });
+  });
+
   it.each([false, true])("gates the admin general route on nesting=%s", (enabled) => {
     mocks.nestedAgents = enabled;
     expect(routeHook("/settings/admin")).toEqual({
@@ -759,7 +771,7 @@ describe("custom agent settings availability", () => {
     ]);
     expect(
       groups.find((group) => group.title === "Customize")?.items.map((item) => item.id),
-    ).toEqual(["agents", "instructions"]);
+    ).toEqual(["agents", "skills", "instructions"]);
     expect(
       groups.flatMap((group) => group.items).filter((item) => item.id === "agents"),
     ).toHaveLength(1);

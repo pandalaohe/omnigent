@@ -11,6 +11,7 @@ import {
   ArchiveIcon,
   ArrowLeftIcon,
   BlocksIcon,
+  BookOpenIcon,
   DownloadIcon,
   FileTextIcon,
   GitBranchIcon,
@@ -46,6 +47,7 @@ import { SIDEBAR_ROW } from "./sidebarStyles";
 export type SettingsSectionId =
   | "appearance"
   | "agents"
+  | "skills"
   | "general"
   | "system"
   | "git"
@@ -70,6 +72,7 @@ export type SettingsSectionId =
 const SECTION_IDS: readonly SettingsSectionId[] = [
   "appearance",
   "agents",
+  "skills",
   "general",
   "system",
   "git",
@@ -176,8 +179,14 @@ export function settingsNavGroups(
     });
   }
   const groups: SettingsNavGroup[] = [{ title: "General", items: general }];
-  const customize = [...(harnessesOffered ? [harnesses] : []), ...(!isAdmin ? [instructions] : [])];
-  if (customize.length) groups.push({ title: "Customize", items: customize });
+  groups.push({
+    title: "Customize",
+    items: [
+      ...(harnessesOffered ? [harnesses] : []),
+      { id: "skills", label: "Skills", icon: BookOpenIcon },
+      ...(!isAdmin ? [instructions] : []),
+    ],
+  });
   // Keep shell-specific settings directly after the cross-platform preferences.
   if (isDesktop) {
     groups.push({

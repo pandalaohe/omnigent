@@ -795,6 +795,35 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: ["Session picker", { label: "Search agents" }],
     hides: HARNESS_PAGE_HIDES,
   },
+  {
+    section: "skills",
+    scenario: "web › host skill inventory",
+    ready: [{ label: "Host" }, { label: "Project" }, { label: "Agent" }],
+    states: { "skill-inventory": ["has hosts", "has projects", "has agents"] },
+    routes: [
+      {
+        url: "/v1/skill-inventory?host_id=host_1",
+        body: {
+          items: [
+            {
+              name: "review",
+              path: "/opt/work/docs/.agents/skills/review",
+              target: null,
+              readers: ["codex"],
+              scope: "project",
+              project_ids: ["docs"],
+              source: "Native",
+              version: null,
+              generation: null,
+              status: "ready",
+            },
+          ],
+          projects: [{ id: "docs", name: "Docs" }],
+          warnings: [],
+        },
+      },
+    ],
+  },
   ...NATIVE_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
     harnessPageScenario,
   ),

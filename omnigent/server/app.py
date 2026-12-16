@@ -8695,6 +8695,8 @@ def create_app(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 runner_router=runner_router,
+                project_store=project_store,
+                project_binding_store=project_host_binding_store,
             ),
             prefix="/v1",
             tags=["skills"],

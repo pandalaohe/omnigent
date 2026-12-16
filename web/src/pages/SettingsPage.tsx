@@ -547,6 +547,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsAgentsSection } from "./settings/SettingsAgentsSection";
+import { SettingsSkillsSection } from "./settings/SettingsSkillsSection";
 import { ApiKeysSettings } from "@/components/ApiKeysSettings";
 import { ConnectedAppsSettings } from "@/components/ConnectedAppsSettings";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -692,6 +693,11 @@ export function SettingsPage() {
       {section === "model-providers" && <ModelProvidersSection />}
       {section === "browser" && <BrowserSection />}
       {section === "agents" && <SettingsAgentsSection />}
+      {section === "skills" && (
+        <Section title="Skills">
+          <SettingsSkillsSection />
+        </Section>
+      )}
       {section === "git" && <GitSection />}
       {section === "integrations" && <IntegrationsSection />}
       {section === "mcp" && (
