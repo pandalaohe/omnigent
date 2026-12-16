@@ -5,6 +5,10 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // What's left out, and why, is listed below rather than skipped silently.
 
 import { writeRetentionDays } from "@/lib/retentionPreferences";
+import {
+  APPROVAL_TIMEOUT_STORAGE_KEY,
+  createDefaultApprovalCardPolicy,
+} from "@/lib/approvalTimeoutPreferences";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { writeThemePalette } from "@/lib/themePalette";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
@@ -584,6 +588,7 @@ const GENERAL_WEB_HIDES = {
   "task-board-attention": TASK_BOARD_ATTENTION_OFF,
 };
 const GENERAL_STATES = {
+  "approval-timeout": ["simple mode"],
   "auto-reviewer": ["no providers"],
   "sound-alerts": ["secondary device"],
   "voice-input": ["separate cleanup"],
@@ -929,6 +934,27 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         status: 503,
       },
     ],
+  },
+  {
+    section: "general",
+    scenario: "web › advanced approval policy",
+    ready: [TITLES_LOADED],
+    hides: GENERAL_WEB_HIDES,
+    setup: () =>
+      localStorage.setItem(
+        APPROVAL_TIMEOUT_STORAGE_KEY,
+        JSON.stringify({
+          timeoutMinutes: 60,
+          stopTurn: true,
+          asyncApprovals: true,
+          policy: { ...createDefaultApprovalCardPolicy(), mode: "advanced" },
+        }),
+      ),
+    states: {
+      ...GENERAL_STATES,
+      "approval-timeout": ["advanced mode"],
+      "session-title-instructions": ["loaded"],
+    },
   },
   {
     section: "general",
@@ -1933,6 +1959,7 @@ const UNEXERCISED_GENERAL_PARTS: Readonly<Record<string, ReadonlySet<string>>> =
   // McpServiceForm's existing inputs aren't catalog-owned yet, so the Add service dialog isn't opened here.
   "mcp-services": new Set(["pasteCommand", "applyCommand"]),
   "session-choice": new Set(["refreshModel"]),
+  "standing-approval-defaults": new Set(["removeCustom"]),
 };
 /** An entry as coverage sees it: rows without dialog/conditional parts no scenario opens yet. */
 function auditedParts(entry: SettingsEntry): SettingsEntry {

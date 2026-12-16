@@ -39,7 +39,7 @@ _SETTINGS = {
     "archived": ("Archived sessions", "No archived sessions match."),
     "browser": ("Browser", "Your recently visited pages will appear here."),
     "cli": ("Local CLI", "CLI status is unavailable."),
-    "general": ("General", "Approvals & Questions"),
+    "general": ("General", "Permissions & Approvals"),
     "git": ("Git", "Worktrees"),
     "import": ("Import sessions", "Import from a machine"),
     "instructions": ("Startup prompts", "Route total"),
@@ -2955,6 +2955,23 @@ def test_settings_layout(
         assert_layout(recovery, f"quota-recovery-settings-{width}", Path(output_path))
         recovery.screenshot(path=str(Path(output_path) / f"quota-recovery-settings-{width}.png"))
         child_settings.click()
+        shot_dir = Path(output_path)
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        browser_contract.json(
+            "/v1/me/preferences/approval_timeout",
+            {"version": 1, "settings": {}},
+            method="PATCH",
+        )
+        approvals_group = main.get_by_test_id("settings-group-approvals")
+        approvals_group.scroll_into_view_if_needed()
+        assert_layout(main, f"settings-general-simple-{width}", shot_dir)
+        page.screenshot(path=str(shot_dir / f"settings-general-simple-{width}.png"))
+        main.get_by_test_id("approval-policy-mode-advanced").click()
+        matrix = main.get_by_test_id("approval-advanced-matrix")
+        expect(matrix).to_be_visible(timeout=5_000)
+        matrix.scroll_into_view_if_needed()
+        assert_layout(main, f"settings-general-advanced-{width}", shot_dir)
+        page.screenshot(path=str(shot_dir / f"settings-general-advanced-{width}.png"))
     if section == "agents":
         table = main.get_by_role("table", name="Model defaults")
         expect(main.get_by_role("textbox", name="Search agents")).to_have_count(1)
@@ -3417,6 +3434,9 @@ def test_session_approval_layout(
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Approve", exact=True)).to_be_visible()
     assert_layout(card, "session-approval", Path(output_path))
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(shot_dir / f"session-approval-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)

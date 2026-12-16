@@ -175,6 +175,7 @@ import {
   SEND_VIEWING_MARKER_ENTRY,
   SESSION_CHOICE_ENTRY,
   SOUND_ALERTS_ENTRY,
+  STANDING_APPROVAL_DEFAULTS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   VOICE_INPUT_ENTRY,
@@ -265,6 +266,7 @@ import {
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { KeyboardShortcutEditor } from "@/components/KeyboardShortcutEditor";
 import { ApprovalTimeoutSettings } from "@/components/ApprovalTimeoutSettings";
+import { StandingApprovalDefaults } from "@/components/StandingApprovalDefaults";
 import { ArtifactSharingSettings } from "@/components/ArtifactSharingSettings";
 import { ContextUsageSettings } from "@/components/ContextUsageSettings";
 import { KeepWarmSettings } from "@/components/KeepWarmSettings";
@@ -2880,9 +2882,18 @@ function GeneralSection() {
             <ProjectKanbanBoardControl />
           </SettingsGroup>
         )}
-        <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
+        <SettingsGroup
+          title={interfaceText("approvalSettingsGroupTitle")}
+          testId="settings-group-approvals"
+        >
           <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY}>
             <ApprovalTimeoutSettings />
+          </SettingsItem>
+          <SettingsItem
+            entry={STANDING_APPROVAL_DEFAULTS_ENTRY}
+            className="mt-5 border-t border-border pt-5"
+          >
+            <StandingApprovalDefaults />
           </SettingsItem>
           <SettingsItem entry={AUTO_REVIEWER_ENTRY} className="mt-5 border-t border-border pt-5">
             <PermissionReviewerSettings />

@@ -61,7 +61,7 @@ REVIEWER_MAX_BUDGET_S = 7.0
 REVIEWER_PRIMARY_TIMEOUT_S = 5.0
 REVIEWER_FALLBACK_MIN_REMAINING_S = 4.0
 REVIEWER_CALLER_RESERVE_S = 10.0
-PI_NATIVE_PARK_WAIT_S = 3600.0
+PI_NATIVE_PARK_WAIT_S = 86400.0
 DEFAULT_CARD_WAIT_S = 86400.0
 BREAKER_TURN_CONSECUTIVE_LIMIT = 3
 BREAKER_SESSION_TOTAL_LIMIT = 20
@@ -1055,7 +1055,7 @@ class _GatewayCallError(Exception):
         self.kind = kind
 
 
-async def _call_gateway_once(
+async def _post_gateway_text(
     client: httpx.AsyncClient,
     connection: ResolvedConnection,
     *,
@@ -1065,7 +1065,7 @@ async def _call_gateway_once(
     effort: ReviewerEffort,
     is_fallback: bool,
     timeout_s: float,
-) -> tuple[Literal["allow", "block", "ask"], str]:
+) -> str:
     headers = {
         "Authorization": f"Bearer {connection.api_key}",
         "Content-Type": "application/json",
@@ -1119,10 +1119,33 @@ async def _call_gateway_once(
     except ValueError as exc:
         raise _GatewayCallError("bad_response") from exc
 
-    raw_text = (
+    return (
         _extract_responses_text(payload)
         if connection.wire_api == "responses"
         else _extract_chat_text(payload)
+    )
+
+
+async def _call_gateway_once(
+    client: httpx.AsyncClient,
+    connection: ResolvedConnection,
+    *,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    effort: ReviewerEffort,
+    is_fallback: bool,
+    timeout_s: float,
+) -> tuple[Literal["allow", "block", "ask"], str]:
+    raw_text = await _post_gateway_text(
+        client,
+        connection,
+        model_id=model_id,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        effort=effort,
+        is_fallback=is_fallback,
+        timeout_s=timeout_s,
     )
     parsed = parse_reviewer_response(raw_text)
     if parsed is None:
@@ -1800,3 +1823,160 @@ async def answer_with_reviewer(
             0,
             compute_prompt_digest(settings_override or ReviewerSettings()),
         )
+
+
+def _parse_advice_response(raw_text: str) -> tuple[Literal["approve", "decline"], str] | None:
+    """Parse strict JSON advice requiring a valid recommendation and non-empty explanation."""
+    text = raw_text.strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            inner = lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+            text = "\n".join(inner).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        text = text[start : end + 1]
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    rec = parsed.get("recommendation")
+    if rec not in ("approve", "decline"):
+        return None
+    explanation = parsed.get("explanation")
+    if not isinstance(explanation, str) or not explanation.strip():
+        return None
+    return rec, " ".join(explanation.split())[:400]
+
+
+async def _call_advice_gateway_once(
+    client: httpx.AsyncClient,
+    connection: ResolvedConnection,
+    *,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    effort: ReviewerEffort,
+    is_fallback: bool,
+    timeout_s: float,
+) -> tuple[Literal["approve", "decline"], str]:
+    raw_text = await _post_gateway_text(
+        client,
+        connection,
+        model_id=model_id,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        effort=effort,
+        is_fallback=is_fallback,
+        timeout_s=timeout_s,
+    )
+    parsed = _parse_advice_response(raw_text)
+    if parsed is None:
+        raise _GatewayCallError("bad_response")
+    return parsed
+
+
+async def advise_with_model(
+    *,
+    prefs_store: SqlAlchemyUserPreferencesStore | None,
+    owner_id: str,
+    params: Mapping[str, Any],
+    approval_class: str | None = None,
+    c4_redacted: bool = False,
+    timeout_s: float = 15.0,
+    http_client: httpx.AsyncClient | None = None,
+    settings_override: ReviewerSettings | None = None,
+) -> dict[str, Any]:
+    """Generate one non-blocking card advice entry via the configured reviewer model."""
+    from omnigent.server.approval_advice import build_advice_unavailable, redact_for_c4_advice
+
+    settings = settings_override or await asyncio.to_thread(
+        read_owner_reviewer_settings, prefs_store, owner_id
+    )
+
+    def _resolve_target() -> tuple[ResolvedConnection | None, str | None, str | None, str | None]:
+        if not settings.connection or settings.connection == "server-llm":
+            return None, None, None, "No advice model connection is configured."
+        loaded = _load_model_connections()
+        if settings.connection not in loaded:
+            return None, None, None, "Configured advice model connection is unavailable."
+        _, primary, _, fallback = resolve_reviewer_models(settings, entries=loaded)
+        if not primary:
+            return None, None, None, "No advice model is selected."
+        try:
+            conn = resolve_connection(settings.connection)
+        except ConnectionUnavailable:
+            return None, primary, fallback, "Configured advice model connection is unavailable."
+        return conn, primary, fallback, None
+
+    conn, primary_model, fallback_model, resolve_err = await asyncio.to_thread(_resolve_target)
+    if conn is None or primary_model is None:
+        return build_advice_unavailable(
+            "model",
+            resolve_err or "No advice model is configured.",
+            c4_redacted=c4_redacted,
+        )
+
+    raw_message = str(params.get("message") or "")
+    raw_preview = str(params.get("content_preview") or "")
+    raw_tool = str(params.get("tool_name") or "")
+    if c4_redacted:
+        raw_message = redact_for_c4_advice(raw_message)
+        raw_preview = redact_for_c4_advice(raw_preview)
+
+    system_prompt = (
+        "You advise a human user reviewing an AI agent's approval card. "
+        "Respond ONLY with strict JSON: "
+        '{"recommendation": "approve" or "decline", '
+        '"explanation": "<1-2 concise plain sentences>"}. '
+        "Never return an empty explanation."
+    )
+    user_payload = json.dumps(
+        {
+            "approval_class": approval_class or "C1",
+            "tool": raw_tool,
+            "message": raw_message[:400],
+            "preview": raw_preview[:1024],
+            "c4_redacted": c4_redacted,
+        },
+        ensure_ascii=False,
+    )
+    client = http_client or _get_shared_http_client()
+    candidates: list[tuple[str, bool]] = [(primary_model, False)]
+    if fallback_model and fallback_model != primary_model:
+        candidates.append((fallback_model, True))
+
+    last_error = "Model advisor failed."
+    for model_id, is_fb in candidates:
+        try:
+            rec, explanation = await _call_advice_gateway_once(
+                client,
+                conn,
+                model_id=model_id,
+                system_prompt=system_prompt,
+                user_prompt=user_payload,
+                effort=settings.effort,
+                is_fallback=is_fb,
+                timeout_s=timeout_s,
+            )
+            return {
+                "source": "model",
+                "status": "ready",
+                "recommendation": rec,
+                "explanation": explanation,
+                "model": model_id,
+                "c4_redacted": c4_redacted,
+                "updated_at": int(time.time()),
+            }
+        except _GatewayCallError as exc:
+            last_error = f"Model advisor error ({exc.kind})."
+        except Exception:
+            _logger.warning("advise_with_model call failed for %s", model_id, exc_info=True)
+            last_error = "Model advisor unavailable."
+
+    return build_advice_unavailable("model", last_error, c4_redacted=c4_redacted)

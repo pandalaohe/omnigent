@@ -237,6 +237,24 @@ _KEEP_WARM_UPDATE_APPROVAL_SPEC = FunctionPolicySpec(
     ),
 )
 
+MANDATORY_GOVERNANCE_POLICY_NAMES: frozenset[str] = frozenset(
+    {
+        *(spec.name for spec in _REQUIRED_APPROVAL_SPECS if spec.name),
+        *(
+            spec.name
+            for spec in (
+                _ASK_ON_ADD_POLICY_SPEC,
+                _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+                _INSTRUCTION_UPDATE_APPROVAL_SPEC,
+                _PROJECT_SETTINGS_UPDATE_APPROVAL_SPEC,
+                _SESSION_CHOICE_UPDATE_APPROVAL_SPEC,
+                _KEEP_WARM_UPDATE_APPROVAL_SPEC,
+            )
+            if spec.name
+        ),
+    }
+)
+
 # The policy caches below are pure caches over the DB and are reached from
 # ``asyncio.to_thread`` workers, so they reset themselves if the backing
 # cache ever raises instead of turning every evaluation into a deny.

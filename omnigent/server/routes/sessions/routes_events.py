@@ -4530,6 +4530,17 @@ def register_events_routes(
                 pass
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
+            from omnigent.server.approval_advice import is_agent_http_request
+
+            req_obj = request if isinstance(request, Request) else None
+            if (
+                req_obj is not None
+                and _has_runner_tunnel_authority(req_obj, conv, runner_tunnel_tokens)
+            ) or is_agent_http_request(req_obj):
+                raise OmnigentError(
+                    "Only a human user may resolve this approval card.",
+                    code=ErrorCode.FORBIDDEN,
+                )
             from omnigent.server.host_restart_approval import authorize_restart_resolution
 
             authorize_restart_resolution(

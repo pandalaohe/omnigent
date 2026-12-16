@@ -2262,6 +2262,22 @@ async def test_pi_auto_central_reviewer_answers_old_runner_ask_over_evaluate_and
         assert put_resp.status_code == 200, put_resp.text
         assert put_resp.json()["status"] == "ready"
         assert put_resp.json()["status_label"] == "已接上"
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        prefs_store.patch_namespace(
+            RESERVED_USER_LOCAL,
+            "approval_timeout",
+            {
+                "policy": {
+                    "mode": "advanced",
+                    "classes": {
+                        "C1": {"degree": "auto"},
+                        "C2": {"degree": "auto"},
+                        "C3": {"degree": "auto"},
+                    },
+                }
+            },
+        )
 
         workspace = tmp_path / "workspace"
         workspace.mkdir()
@@ -2324,7 +2340,10 @@ async def test_pi_auto_central_reviewer_answers_old_runner_ask_over_evaluate_and
             elif "rm -rf /" in prompt:
                 verdict = {"decision": "block", "reason": "Destructive root delete"}
             else:
-                verdict = {"decision": "ask", "reason": "Needs user confirmation for auth token"}
+                verdict = {
+                    "decision": "ask",
+                    "reason": "Needs user confirmation for staging cleanup",
+                }
             return httpx.Response(
                 200,
                 json={"choices": [{"message": {"content": json.dumps(verdict)}}]},
@@ -2380,7 +2399,7 @@ async def test_pi_auto_central_reviewer_answers_old_runner_ask_over_evaluate_and
             assert len(cards) == 0
 
             # 3. Evaluate route: ask verdict opens card carrying reviewer_reason.
-            ask_req = _tool_call_request("bash", {"command": "gh auth token"})
+            ask_req = _tool_call_request("bash", {"command": "rm -rf staging-cache"})
             ask_req["event"]["data"]["call_id"] = "call-rev-ask"
             resp_ask = await client.post(
                 f"/v1/sessions/{session_id}/policies/evaluate", json=ask_req
@@ -2388,7 +2407,8 @@ async def test_pi_auto_central_reviewer_answers_old_runner_ask_over_evaluate_and
             assert resp_ask.status_code == 200, resp_ask.text
             assert resp_ask.json()["result"] == "POLICY_ACTION_ALLOW"
             assert len(cards) == 1
-            assert cards[0]["params"].reviewer_reason == "Needs user confirmation for auth token"
+            expected_reason = "Needs user confirmation for staging cleanup"
+            assert cards[0]["params"].reviewer_reason == expected_reason
 
             # 4. Pi RPC function_call evaluate_policy path also routes through central reviewer.
             rpc_resp = await client.post(

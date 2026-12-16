@@ -142,4 +142,48 @@ describe("ProjectOrchestrationView", () => {
     expect(input).toBeDisabled();
     expect(addButton).toBeDisabled();
   });
+
+  it("supports project approval_policy override with hard-locked C4/C5 and restore", () => {
+    const spy = vi.fn();
+    renderWithQuery(undefined, spy);
+    fireEvent.click(screen.getByTestId("project-orchestration-toggle"));
+
+    expect(screen.getByTestId("project-approval-policy-follow")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("project-approval-policy-custom"));
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        approval_policy: expect.objectContaining({
+          follow_account: false,
+          mode: "simple",
+          timeout_minutes: 60,
+        }),
+      }),
+    );
+
+    fireEvent.change(screen.getByTestId("project-approval-policy-mode"), {
+      target: { value: "advanced" },
+    });
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        approval_policy: expect.objectContaining({
+          follow_account: false,
+          mode: "advanced",
+        }),
+      }),
+    );
+    // C4 handling excludes "auto"; C1 handling includes "auto"
+    const c4Options = Array.from(
+      (screen.getByLabelText("Project C4 handling") as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(c4Options).toEqual(["advise", "blind"]);
+    expect(screen.getByTestId("project-orchestration-approval-chip")).toHaveTextContent(
+      "Approval policy: advanced · 60m",
+    );
+
+    fireEvent.click(screen.getByTestId("project-orchestration-restore-all"));
+    expect(spy).toHaveBeenLastCalledWith(undefined);
+  });
 });

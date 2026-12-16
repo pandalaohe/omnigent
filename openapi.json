@@ -4255,6 +4255,44 @@
         "title": "ChoicePreview",
         "type": "object"
       },
+      "ClassRule": {
+        "description": "Per-class approval handling, advice source, and timeout disposition.",
+        "properties": {
+          "advice_source": {
+            "default": "inherit",
+            "enum": [
+              "inherit",
+              "off",
+              "session_explanation",
+              "model"
+            ],
+            "title": "Advice Source",
+            "type": "string"
+          },
+          "degree": {
+            "default": "advise",
+            "enum": [
+              "auto",
+              "advise",
+              "blind"
+            ],
+            "title": "Degree",
+            "type": "string"
+          },
+          "timeout_action": {
+            "default": "deny",
+            "enum": [
+              "deny",
+              "keep_waiting",
+              "approve"
+            ],
+            "title": "Timeout Action",
+            "type": "string"
+          }
+        },
+        "title": "ClassRule",
+        "type": "object"
+      },
       "CleanupRequest": {
         "additionalProperties": false,
         "description": "Only a completed dictated segment, never the surrounding draft.",
@@ -6877,6 +6915,18 @@
       "ElicitationRequestEvent": {
         "description": "Synchronous request for a decision from upstream.\n\nEmitted by Omnigent (or, under the new contract, by a harness)\nwhen the LLM / a tool / a policy needs a verdict before\nproceeding. The consumer replies via\n`POST /v1/sessions/{session_id}/events` with\n`type == \"approval\"` and\n`omnigent.server.schemas.ElicitationResult` fields in\n`data`. This preserves MCP request/reply correlation by id\nwithout threading elicitations through PATCH.\n\nWire shape matches the existing emit at\n`omnigent/runtime/policies/approval.py:175`.",
         "properties": {
+          "advice_update": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Advice Update"
+          },
           "elicitation_id": {
             "description": "Unique correlation id for this request \u2014 appears in the consumer's approval event payload, e.g. `\"elicit_abc123\"`.",
             "title": "Elicitation Id",
@@ -6925,6 +6975,57 @@
         "additionalProperties": true,
         "description": "Inner `params` block of a `ElicitationRequestEvent`.\n\nThe standard fields (`mode`, `message`, `requestedSchema`,\n`url`) mirror MCP's `ElicitRequestFormParams` /\n`ElicitRequestUrlParams` byte-for-byte (Principle 8 \u2014 adopt\nMCP's wire shape verbatim where it overlaps). The\nAP-specific extensions (`phase`, `policy_name`,\n`content_preview`, `target_session_id`) carry policy-engine\ncontext and mirrored-child routing for the consumer's renderer;\nMCP's `extra=\"allow\"` config permits them under the same params\nblock. Wire shape matches\n`omnigent/runtime/policies/approval.py:175`.",
         "properties": {
+          "approval_advice": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval Advice"
+          },
+          "approval_blind": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval Blind"
+          },
+          "approval_class": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval Class"
+          },
+          "approval_expiry": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval Expiry"
+          },
           "content_preview": {
             "anyOf": [
               {
@@ -13717,6 +13818,146 @@
           "enabled"
         ],
         "title": "ProactiveAgentToggle",
+        "type": "object"
+      },
+      "ProjectApprovalPolicyOverride": {
+        "additionalProperties": false,
+        "description": "Optional project-level overrides; unset or follow_account inherits account.",
+        "properties": {
+          "advice_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "off",
+                  "session_explanation",
+                  "model"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advice Source"
+          },
+          "async_approvals": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Async Approvals"
+          },
+          "c4_redacted_advice": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "C4 Redacted Advice"
+          },
+          "classes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/ClassRule"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "C1",
+                    "C2",
+                    "C3",
+                    "C4",
+                    "C5"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classes"
+          },
+          "follow_account": {
+            "default": true,
+            "title": "Follow Account",
+            "type": "boolean"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "simple",
+                  "advanced"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "mother_first_for_children": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mother First For Children"
+          },
+          "simple_timeout_action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "deny",
+                  "keep_waiting"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simple Timeout Action"
+          },
+          "stop_turn": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Turn"
+          },
+          "timeout_minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 1440.0,
+                "minimum": 30.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Minutes"
+          }
+        },
+        "title": "ProjectApprovalPolicyOverride",
         "type": "object"
       },
       "ProjectAttentionSettings": {
@@ -32899,6 +33140,16 @@
       "_OrchestrationPatch": {
         "additionalProperties": false,
         "properties": {
+          "approval_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectApprovalPolicyOverride"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "attention": {
             "anyOf": [
               {

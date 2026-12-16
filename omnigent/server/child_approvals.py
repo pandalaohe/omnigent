@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import hashlib
 import json
@@ -15,6 +16,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from time import time as _wall_time
 from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
@@ -43,6 +45,17 @@ from omnigent.policies.builtins.orchestration import (
 )
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
+from omnigent.server.approval_advice import (
+    _same_detached_session,
+    build_advice_unavailable,
+    cancel_advice_task,
+    extract_call_fallback_explanation,
+    persist_advice_to_detached_card,
+    publish_advice_update,
+    redact_for_c4_advice,
+    start_advice_background_task,
+)
+from omnigent.server.approval_card_policy import USER_ONLY_TOOLS
 from omnigent.server.standing_approval import StandingApprovalService
 from omnigent.stores.conversation_store import (
     SUCCEEDED_BY_LABEL_KEY,
@@ -63,22 +76,6 @@ RECEIPT_TIMEOUT_S = 60.0
 _DETACHED_WRITE_TIMEOUT_S = 10.0
 _MIRROR_TIMEOUT_S = 10.0
 _ACTION_DISPLAY_LIMIT = 16 * 1024
-USER_ONLY_TOOLS = frozenset(
-    {
-        "AskUserQuestion",
-        "ExitPlanMode",
-        "EnterPlanMode",
-        "request_user_input",
-        "sys_standing_approval",
-        "sys_standing_pass",
-        "sys_add_policy",
-        "sys_scheduled_task_create",
-        "sys_scheduled_task_update",
-        "sys_scheduled_task_delete",
-        "sys_mcp_service_upsert",
-        "sys_mcp_service_delete",
-    }
-)
 
 
 @dataclass
@@ -2070,6 +2067,88 @@ def classify_card(params: Mapping[str, Any]) -> Literal["answer", "note_only"] |
     return "answer"
 
 
+def _is_c4_context(params: Mapping[str, Any]) -> bool:
+    cls_meta = params.get("approval_class")
+    if isinstance(cls_meta, Mapping) and cls_meta.get("code") == "C4":
+        return True
+    advice_meta = params.get("approval_advice")
+    return isinstance(advice_meta, Mapping) and advice_meta.get("c4_redacted") is True
+
+
+def _redact_c4_note(params: Mapping[str, Any], text: str) -> tuple[str, bool]:
+    is_c4 = _is_c4_context(params)
+    return (redact_for_c4_advice(text) if is_c4 else text), is_c4
+
+
+def _effective_offer_mode(params: Mapping[str, Any]) -> Literal["answer", "note_only"] | None:
+    """Resolve mother offer mode honoring C1-C5 policy degree and mother_first."""
+    base = classify_card(params)
+    if "approval_policy_degree" not in params:
+        return base
+    if params.get("approval_blind") is True:
+        return None
+    degree = params.get("approval_policy_degree")
+    if degree == "blind":
+        return None
+    cls_meta = params.get("approval_class")
+    cls_code = cls_meta.get("code") if isinstance(cls_meta, Mapping) else None
+    advice_source = params.get("approval_advice_source")
+    if degree == "advise" or cls_code in {"C4", "C5"}:
+        if advice_source == "off":
+            return None
+        if base is not None:
+            return "note_only"
+        if (
+            cls_code == "C5"
+            and not params.get("ask_user_question")
+            and params.get("native_delivery") is None
+        ):
+            return "note_only"
+        return None
+    return base
+
+
+def _find_eligible_root(
+    session_id: str,
+    store: ConversationStore,
+) -> tuple[Conversation, Conversation] | None:
+    child = store.get_conversation(session_id)
+    if child is None or child.parent_conversation_id is None:
+        return None
+    service = StandingApprovalService(store)
+    root = service.root(child)
+    if not _active_root(root) or APPROVAL_KIND not in service.resolve(root)["kinds"]:
+        return None
+    return child, root
+
+
+def will_offer_to_mother(
+    session_id: str,
+    params: Mapping[str, Any],
+    store: ConversationStore,
+    *,
+    raise_on_error: bool = False,
+) -> Literal["answer", "note_only"] | None:
+    """Return whether a card for *session_id* will be offered to an active mother session."""
+    if params.get("approval_blind") is True or params.get("approval_mother_first") is False:
+        return None
+    if params.get("target_session_id") not in (None, session_id):
+        return None
+    mode = _effective_offer_mode(params)
+    if mode is None:
+        return None
+    try:
+        eligible = _find_eligible_root(session_id, store)
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.warning(
+            "Child approval eligibility lookup failed for %s", session_id, exc_info=True
+        )
+        return None
+    return mode if eligible is not None else None
+
+
 def card_action(params: Mapping[str, Any]) -> tuple[str, bool]:
     shell, command = _shell_action(params)
     value = (
@@ -2305,6 +2384,8 @@ async def _persist_triage_state(
     session_id: str,
     elicitation_id: str,
     triage: Mapping[str, Any],
+    *,
+    advice: Mapping[str, Any] | None = None,
 ) -> bool:
     try:
         records = await asyncio.wait_for(
@@ -2314,15 +2395,19 @@ async def _persist_triage_state(
             (
                 c
                 for c in records
-                if c.elicitation_id == elicitation_id and c.session_id == session_id
+                if c.elicitation_id == elicitation_id
+                and _same_detached_session(c.session_id, session_id)
             ),
             None,
         )
         if card is not None:
+            patched_payload = {**card.payload, "triage": dict(triage)}
+            if advice is not None:
+                patched_payload["approval_advice"] = dict(advice)
             await _write_triage_payload(
                 store,
                 elicitation_id,
-                {**card.payload, "triage": dict(triage)},
+                patched_payload,
             )
         return True
     except Exception:
@@ -2339,6 +2424,7 @@ def _end_offer_and_publish_locked(
     note: str | None = None,
     recommend: str | None = None,
     force_revoke: bool = False,
+    clear_loading_advice: bool = False,
 ) -> dict[str, Any] | None:
     """Under card_lock, revoke delivery, republish user ownership, then disarm backstop."""
     event = _offered_entry(session_id, elicitation_id, offer_id)
@@ -2347,16 +2433,122 @@ def _end_offer_and_publish_locked(
             _revoke_delivery_authority(session_id, elicitation_id, offer_id=offer_id)
             cancel_deadline(session_id, elicitation_id, offer_id=offer_id)
         return None
-    triage = event["params"]["triage"]
+    params = event["params"]
+    triage = params["triage"]
     triage["state"] = state
+    advice_updated = False
     if note is not None:
-        triage["note"] = note
+        clean_note, is_c4 = _redact_c4_note(params, note)
+        triage["note"] = clean_note
+        params["approval_advice"] = {
+            "source": "mother",
+            "status": "ready",
+            "recommendation": recommend,
+            "explanation": clean_note,
+            "c4_redacted": is_c4,
+            "updated_at": int(_wall_time()),
+        }
+        advice_updated = True
+    elif clear_loading_advice:
+        cur_advice = params.get("approval_advice")
+        if isinstance(cur_advice, Mapping) and cur_advice.get("status") == "loading":
+            params["approval_advice"] = build_advice_unavailable(
+                "mother",
+                "Parent session did not provide advice in time.",
+                c4_redacted=_is_c4_context(params),
+            )
+            advice_updated = True
     if recommend is not None:
         triage["recommend"] = recommend
     _revoke_delivery_authority(session_id, elicitation_id, offer_id=offer_id)
-    session_stream.publish(session_id, event)
+    published_event = {**copy.deepcopy(event), "advice_update": True} if advice_updated else event
+    session_stream.publish(session_id, published_event)
     cancel_deadline(session_id, elicitation_id, offer_id=offer_id)
-    return event
+    return published_event
+
+
+async def _apply_mother_fallback_advice(
+    session_id: str,
+    elicitation_id: str,
+    restored_event: Mapping[str, Any],
+    store: ConversationStore,
+) -> None:
+    """Trigger configured fallback advice after a mother offer ends without a note."""
+    params = restored_event.get("params")
+    if not isinstance(params, Mapping):
+        return
+    advice = params.get("approval_advice")
+    if not isinstance(advice, Mapping) or advice.get("source") != "mother":
+        return
+    if advice.get("status") not in {"loading", "unavailable"}:
+        return
+    advice_source = params.get("approval_advice_source")
+    if advice_source == "off":
+        return
+    is_c4 = _is_c4_context(params)
+    if advice_source == "model":
+        from omnigent.server.routes._sessions.orchestration import (
+            _get_relay_auto_rotation_app_state,
+        )
+        from omnigent.server.session_collab import collab_owner_for
+
+        app_state = _get_relay_auto_rotation_app_state(store)
+        prefs_store = getattr(app_state, "user_preferences_store", None)
+        if prefs_store is None:
+            return
+        conv = await asyncio.to_thread(store.get_conversation, session_id)
+        owner_id = (
+            await asyncio.to_thread(
+                collab_owner_for, conv, store, getattr(app_state, "permission_store", None)
+            )
+            if conv is not None
+            else None
+        ) or "local"
+        cls_raw = params.get("approval_class")
+        cls_code = cls_raw.get("code") if isinstance(cls_raw, Mapping) else None
+        moved = await publish_advice_update(
+            session_id,
+            elicitation_id,
+            {"source": "model", "status": "loading", "c4_redacted": is_c4},
+            store,
+            only_if_status_in={"loading", "unavailable"},
+        )
+        if moved:
+            start_advice_background_task(
+                session_id=session_id,
+                elicitation_id=elicitation_id,
+                mode="model",
+                params=dict(params),
+                conversation_store=store,
+                prefs_store=prefs_store,
+                owner_id=owner_id,
+                approval_class=cls_code if isinstance(cls_code, str) else None,
+                c4_redacted=is_c4,
+            )
+        return
+
+    fallback = await asyncio.to_thread(
+        extract_call_fallback_explanation,
+        params,
+        store,
+        session_id,
+        redact=is_c4,
+    )
+    if not fallback:
+        return
+    await publish_advice_update(
+        session_id,
+        elicitation_id,
+        {
+            "source": "self",
+            "status": "fallback",
+            "explanation": fallback,
+            "c4_redacted": is_c4,
+            "updated_at": int(_wall_time()),
+        },
+        store,
+        only_if_status_in={"loading", "unavailable"},
+    )
 
 
 async def _return_to_user(
@@ -2365,25 +2557,42 @@ async def _return_to_user(
     restored_event: dict[str, Any] | None = None
     async with card_lock(session_id, elicitation_id):
         current = _offered_entry(session_id, elicitation_id, offer_id)
-        if current is not None and current["params"]["triage"]["state"] == "offered":
-            restored_event = _end_offer_and_publish_locked(
-                session_id, elicitation_id, offer_id, state="unanswered"
-            )
+        if current is not None:
+            triage = current["params"]["triage"]
+            cur_state = triage.get("state")
+            cur_mode = triage.get("mode")
+            if cur_state == "offered" or (cur_state == "unanswered" and cur_mode == "note_only"):
+                restored_event = _end_offer_and_publish_locked(
+                    session_id,
+                    elicitation_id,
+                    offer_id,
+                    state="unanswered",
+                    clear_loading_advice=True,
+                )
     if restored_event is not None:
         mirror_task = _schedule_mirror_to_ancestors(store, session_id, restored_event)
+        restored_advice = restored_event["params"].get("approval_advice")
         persist_task = asyncio.create_task(
             _persist_triage_state(
-                store, session_id, elicitation_id, restored_event["params"]["triage"]
+                store,
+                session_id,
+                elicitation_id,
+                restored_event["params"]["triage"],
+                advice=restored_advice if isinstance(restored_advice, Mapping) else None,
             )
         )
         await asyncio.gather(mirror_task, persist_task, return_exceptions=True)
+        await _apply_mother_fallback_advice(session_id, elicitation_id, restored_event, store)
 
 
 def offer_text(session_id: str, title: str, elicitation_id: str, params: Mapping[str, Any]) -> str:
     triage = params["triage"]
     action, truncated = card_action(params)
     approval = _pi_approval(params)
-    data = {
+    is_c4 = _is_c4_context(params)
+    if is_c4:
+        action = redact_for_c4_advice(action)
+    data: dict[str, Any] = {
         "session_id": session_id,
         "session_title": title,
         "elicitation_id": elicitation_id,
@@ -2394,9 +2603,14 @@ def offer_text(session_id: str, title: str, elicitation_id: str, params: Mapping
         "mode": triage["mode"],
         "truncated": truncated,
     }
+    if isinstance(params.get("approval_class"), Mapping):
+        data["approval_class"] = dict(params["approval_class"])
     reviewer_reason = params.get("reviewer_reason")
     if isinstance(reviewer_reason, str) and reviewer_reason.strip():
-        data["reviewer_reason"] = reviewer_reason.strip()
+        clean_reason = (
+            redact_for_c4_advice(reviewer_reason.strip()) if is_c4 else reviewer_reason.strip()
+        )
+        data["reviewer_reason"] = clean_reason
     instruction = (
         "A session in your tree is waiting on this prompt. Answer it with sys_approval_answer "
         "only if you are already authorized to decide it; otherwise pass it to the user with "
@@ -2427,9 +2641,14 @@ class OfferTicket:
 
     def _pending(self) -> dict[str, Any] | None:
         event = _offered_entry(self.session_id, self.elicitation_id, self.offer_id)
-        if event is None or event["params"]["triage"].get("state") != "offered":
+        if event is None:
             return None
-        return event
+        triage = event["params"]["triage"]
+        if triage.get("state") == "offered" or (
+            triage.get("state") == "unanswered" and triage.get("mode") == "note_only"
+        ):
+            return event
+        return None
 
     def _notice_text(self, attempt: int) -> str:
         if attempt <= 1:
@@ -2668,7 +2887,18 @@ async def prepare_offer(
     old_triage = entry[1].get("params", {}).get("triage") if entry is not None else None
     if entry is not None and isinstance(old_triage, dict):
         old_params = entry[1]["params"]
-        excluded_keys = {"triage", "reviewer_reason"}
+        excluded_keys = {
+            "triage",
+            "reviewer_reason",
+            "approval_class",
+            "approval_advice",
+            "approval_expiry",
+            "approval_blind",
+            "approval_mother_first",
+            "approval_policy_degree",
+            "approval_advice_source",
+            "advice_update",
+        }
         if {k: v for k, v in old_params.items() if k not in excluded_keys} == {
             k: v for k, v in params.items() if k not in excluded_keys
         }:
@@ -2691,24 +2921,17 @@ async def prepare_offer(
         if "offer_id" not in params["triage"]:
             params.pop("triage", None)
         return None
+    if params.get("approval_blind") is True or params.get("approval_mother_first") is False:
+        params.pop("triage", None)
+        return None
     # Runner-originated metadata cannot create an offer or select its answerer.
     params.pop("triage", None)
-    mode = classify_card(params)
+    mode = _effective_offer_mode(params)
     if mode is None:
         return None
 
-    def find_root() -> tuple[Conversation, Conversation] | None:
-        child = store.get_conversation(session_id)
-        if child is None or child.parent_conversation_id is None:
-            return None
-        service = StandingApprovalService(store)
-        root = service.root(child)
-        if not _active_root(root) or APPROVAL_KIND not in service.resolve(root)["kinds"]:
-            return None
-        return child, root
-
     try:
-        found = await asyncio.to_thread(find_root)
+        found = await asyncio.to_thread(_find_eligible_root, session_id, store)
     except Exception:
         logger.exception("Child approval eligibility lookup failed for %s", session_id)
         return None
@@ -2866,6 +3089,7 @@ async def answer(
     post_lock_kind: str | None = None
     post_lock_event: dict[str, Any] | None = None
     post_lock_triage: dict[str, Any] | None = None
+    post_lock_advice: dict[str, Any] | None = None
     post_lock_undelivered_ctx: tuple[Conversation, Conversation, dict[str, Any]] | None = None
 
     async with card_lock(target_id, elicitation_id):
@@ -2879,188 +3103,262 @@ async def answer(
             or _harness_elicitation_owners.get(elicitation_id, target_id) != target_id
         ):
             return refused("not_owner")
-        triage = params.get("triage")
-        if not isinstance(triage, dict):
-            return refused("not_offered")
-        # Refresh inside the lock: succession/revoke/archive can change while
-        # the runner is crossing HTTP, or while this answer waits on a human.
-        caller_now = await asyncio.to_thread(store.get_conversation, caller.id)
-        if caller_now is None or not await asyncio.to_thread(
-            holds_offer, caller_now, triage, store
-        ):
-            return refused("not_answerer")
-        if not _active_root(caller_now):
-            return refused("inactive_parent")
-        if (
-            APPROVAL_KIND
-            not in (await asyncio.to_thread(StandingApprovalService(store).resolve, caller_now))[
-                "kinds"
-            ]
-        ):
-            return refused("approval_revoked")
-        mode = classify_card(params)
-        if mode is None:
-            return refused("ineligible")
-        if triage.get("state") == "passed":
-            return refused("passed")
-        if triage.get("state") == "unanswered" and triage.get("mode") == "answer":
-            return {"status": "already_resolved"}
-        if body.decision != "pass_to_user" and (
-            mode == "note_only" or triage.get("mode") == "note_only"
-        ):
-            return refused("user_only")
-        target = await asyncio.to_thread(store.get_conversation, target_id)
-        if target is None:
-            return refused("not_owner")
-        future = _harness_elicitation_registry.get(elicitation_id)
-        parked = _harness_parked_elicitations.get(elicitation_id)
-        tombstone = _harness_pre_resolved_elicitations.get(elicitation_id)
-        if (
-            (future is not None and future.done())
-            or (
-                tombstone is not None and tombstone.session_id == target_id and tombstone.timed_out
-            )
-            or (parked is not None and parked.resolved_elsewhere.is_set())
-        ):
-            return {"status": "already_resolved"}
-        offer_id = triage["offer_id"]
-        if _offered_entry(target_id, elicitation_id, offer_id) is None:
-            return {"status": "already_resolved"}
-        if not await _receipt(store, caller_now, target, elicitation_id, body, params):
-            fallback_event = _end_offer_and_publish_locked(
-                target_id, elicitation_id, offer_id, state="unanswered", force_revoke=True
-            )
-            post_lock_kind = "receipt_failed"
-            post_lock_event = fallback_event
-            if fallback_event is not None:
-                post_lock_triage = dict(fallback_event["params"]["triage"])
-        elif _offered_entry(target_id, elicitation_id, offer_id) is None:
-            return {"status": "already_resolved"}
-        elif body.decision == "pass_to_user":
-            passed_event = _end_offer_and_publish_locked(
-                target_id,
-                elicitation_id,
-                offer_id,
-                state="passed",
-                note=body.note,
-                recommend=body.recommend,
-            )
-            if passed_event is None:
-                return {"status": "already_resolved"}
-            post_lock_kind = "passed"
-            post_lock_event = passed_event
-            post_lock_triage = dict(passed_event["params"]["triage"])
-        else:
-            actor: dict[str, str] = {
-                "session_id": caller_now.id,
-                "title": caller_now.title or caller_now.id,
-                "reason": body.reason,
-            }
-            data: dict[str, Any] = {
-                "elicitation_id": elicitation_id,
-                "action": "accept" if body.decision == "approve" else "decline",
-                "_meta": {"omnigent_answered_by": actor},
-            }
-            approval = _pi_approval(params)
-            if approval is not None:
-                data["content"] = {
-                    "0": approval["approve" if body.decision == "approve" else "deny"]
-                }
-            if params.get("phase") == "acp_permission" and body.decision == "approve":
-                acp_choice = params.get("acp_allow_once")
-                if not isinstance(acp_choice, str) or not acp_choice:
-                    schema = params.get("requestedSchema")
-                    props = schema.get("properties") if isinstance(schema, dict) else None
-                    ans = props.get("answer") if isinstance(props, dict) else None
-                    choices = ans.get("enum") if isinstance(ans, dict) else None
-                    if isinstance(choices, list) and choices and isinstance(choices[0], str):
-                        acp_choice = choices[0]
-                if isinstance(acp_choice, str) and acp_choice:
-                    data["content"] = {"answer": acp_choice}
-            fingerprint = params.get("approval_request_fingerprint")
-            if params.get("phase") == "codex_command_approval" and isinstance(fingerprint, str):
-                # Bind the single-use verdict to the exact offer rechecked under the card lock.
-                data["content"] = {"request_fingerprint": fingerprint}
-            parked = _harness_parked_elicitations.get(elicitation_id)
-            pending_policy = _pending_policy_ask_writes.get(elicitation_id)
-            server_owned = (
-                _harness_elicitation_owners.get(elicitation_id) == target_id and future is not None
-            ) or (parked is not None and parked.session_id == target_id)
+        if params.get("approval_blind") is True:
+            return refused("blind")
+        # Own-session self-explanation ("自问自答"): pass_to_user only.
+        if caller.id == target_id:
+            if body.decision != "pass_to_user":
+                return refused("not_answerer")
+            if (body.reason or "").strip() != "self-explanation":
+                return refused("invalid_reason")
+            if not (body.note or "").strip():
+                return refused("missing_note")
+            caller_now = await asyncio.to_thread(store.get_conversation, caller.id)
             if (
-                pending_policy is not None
-                and pending_policy.mcp_approval is not None
-                and pending_policy.mcp_call_identity is not None
-                and pending_policy.mcp_call_identity[0] == target_id
+                caller_now is None
+                or caller_now.archived
+                or is_session_closed(caller_now.labels, caller_now.title)
             ):
-                server_owned = True  # Record before delivery, as for a direct answer.
-            if not server_owned:
-                try:
-                    records = await asyncio.wait_for(
-                        asyncio.to_thread(store.list_detached_cards),
-                        timeout=_DETACHED_WRITE_TIMEOUT_S,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Detached card lookup failed while resolving %s/%s",
-                        target_id,
-                        elicitation_id,
-                        exc_info=True,
-                    )
-                    records = ()
-                card = next(
-                    (
-                        c
-                        for c in records
-                        if c.elicitation_id == elicitation_id and c.session_id == target_id
-                    ),
-                    None,
+                return refused("inactive_parent")
+            cur_advice = params.get("approval_advice")
+            if not isinstance(cur_advice, dict) or cur_advice.get("source") != "self":
+                return refused("not_offered")
+            cancel_advice_task(target_id, elicitation_id)
+            clean_note, is_c4 = _redact_c4_note(params, body.note or "")
+            new_advice = {
+                "source": "self",
+                "status": "ready",
+                "recommendation": body.recommend,
+                "explanation": clean_note,
+                "c4_redacted": is_c4,
+                "updated_at": int(_wall_time()),
+            }
+            params["approval_advice"] = new_advice
+            post_lock_kind = "advised"
+            post_lock_advice = dict(new_advice)
+            post_lock_event = {**copy.deepcopy(event), "advice_update": True}
+            session_stream.publish(target_id, post_lock_event)
+        else:
+            triage = params.get("triage")
+            if not isinstance(triage, dict):
+                return refused("not_offered")
+            # Refresh inside the lock: succession/revoke/archive can change while
+            # the runner is crossing HTTP, or while this answer waits on a human.
+            caller_now = await asyncio.to_thread(store.get_conversation, caller.id)
+            if caller_now is None or not await asyncio.to_thread(
+                holds_offer, caller_now, triage, store
+            ):
+                return refused("not_answerer")
+            if not _active_root(caller_now):
+                return refused("inactive_parent")
+            if (
+                APPROVAL_KIND
+                not in (
+                    await asyncio.to_thread(StandingApprovalService(store).resolve, caller_now)
+                )["kinds"]
+            ):
+                return refused("approval_revoked")
+            mode = _effective_offer_mode(params)
+            if mode is None:
+                return refused("ineligible")
+            if triage.get("state") == "passed":
+                return refused("passed")
+            if triage.get("state") == "unanswered" and triage.get("mode") == "answer":
+                return {"status": "already_resolved"}
+            if body.decision != "pass_to_user" and (
+                mode == "note_only" or triage.get("mode") == "note_only"
+            ):
+                return refused("user_only")
+            target = await asyncio.to_thread(store.get_conversation, target_id)
+            if target is None:
+                return refused("not_owner")
+            future = _harness_elicitation_registry.get(elicitation_id)
+            parked = _harness_parked_elicitations.get(elicitation_id)
+            tombstone = _harness_pre_resolved_elicitations.get(elicitation_id)
+            if (
+                (future is not None and future.done())
+                or (
+                    tombstone is not None
+                    and tombstone.session_id == target_id
+                    and tombstone.timed_out
                 )
-                server_owned = card is not None and card.state == "pending"
-            if not server_owned:
-                try:
-                    runner = await _get_runner_client(target_id, runner_router)
-                    if runner is None:
-                        raise ConnectionError("no runner")
-                    response = await runner.post(
-                        f"/v1/sessions/{target_id}/events",
-                        json={"type": "approval", "data": data},
-                        timeout=10.0,
+                or (parked is not None and parked.resolved_elsewhere.is_set())
+            ):
+                return {"status": "already_resolved"}
+            offer_id = triage["offer_id"]
+            if _offered_entry(target_id, elicitation_id, offer_id) is None:
+                return {"status": "already_resolved"}
+            if not await _receipt(store, caller_now, target, elicitation_id, body, params):
+                fallback_event = _end_offer_and_publish_locked(
+                    target_id,
+                    elicitation_id,
+                    offer_id,
+                    state="unanswered",
+                    force_revoke=True,
+                    clear_loading_advice=True,
+                )
+                post_lock_kind = "receipt_failed"
+                post_lock_event = fallback_event
+                if fallback_event is not None:
+                    post_lock_triage = dict(fallback_event["params"]["triage"])
+                    fa = fallback_event["params"].get("approval_advice")
+                    if isinstance(fa, dict):
+                        post_lock_advice = dict(fa)
+            elif _offered_entry(target_id, elicitation_id, offer_id) is None:
+                return {"status": "already_resolved"}
+            elif body.decision == "pass_to_user":
+                clean_pass_note = body.note if (body.note or "").strip() else None
+                passed_event = _end_offer_and_publish_locked(
+                    target_id,
+                    elicitation_id,
+                    offer_id,
+                    state="passed",
+                    note=clean_pass_note,
+                    recommend=body.recommend,
+                    clear_loading_advice=clean_pass_note is None,
+                )
+                if passed_event is None:
+                    return {"status": "already_resolved"}
+                post_lock_kind = "passed"
+                post_lock_event = passed_event
+                post_lock_triage = dict(passed_event["params"]["triage"])
+                passed_advice = passed_event["params"].get("approval_advice")
+                if isinstance(passed_advice, dict):
+                    post_lock_advice = dict(passed_advice)
+            else:
+                actor: dict[str, str] = {
+                    "session_id": caller_now.id,
+                    "title": caller_now.title or caller_now.id,
+                    "reason": body.reason,
+                }
+                data: dict[str, Any] = {
+                    "elicitation_id": elicitation_id,
+                    "action": "accept" if body.decision == "approve" else "decline",
+                    "_meta": {"omnigent_answered_by": actor},
+                }
+                approval = _pi_approval(params)
+                if approval is not None:
+                    data["content"] = {
+                        "0": approval["approve" if body.decision == "approve" else "deny"]
+                    }
+                if params.get("phase") == "acp_permission" and body.decision == "approve":
+                    acp_choice = params.get("acp_allow_once")
+                    if not isinstance(acp_choice, str) or not acp_choice:
+                        schema = params.get("requestedSchema")
+                        props = schema.get("properties") if isinstance(schema, dict) else None
+                        ans = props.get("answer") if isinstance(props, dict) else None
+                        choices = ans.get("enum") if isinstance(ans, dict) else None
+                        if isinstance(choices, list) and choices and isinstance(choices[0], str):
+                            acp_choice = choices[0]
+                    if isinstance(acp_choice, str) and acp_choice:
+                        data["content"] = {"answer": acp_choice}
+                fingerprint = params.get("approval_request_fingerprint")
+                if params.get("phase") == "codex_command_approval" and isinstance(
+                    fingerprint, str
+                ):
+                    # Bind the single-use verdict to the exact offer rechecked under the card lock.
+                    data["content"] = {"request_fingerprint": fingerprint}
+                parked = _harness_parked_elicitations.get(elicitation_id)
+                pending_policy = _pending_policy_ask_writes.get(elicitation_id)
+                server_owned = (
+                    _harness_elicitation_owners.get(elicitation_id) == target_id
+                    and future is not None
+                ) or (parked is not None and parked.session_id == target_id)
+                if (
+                    pending_policy is not None
+                    and pending_policy.mcp_approval is not None
+                    and pending_policy.mcp_call_identity is not None
+                    and pending_policy.mcp_call_identity[0] == target_id
+                ):
+                    server_owned = True  # Record before delivery, as for a direct answer.
+                if not server_owned:
+                    try:
+                        records = await asyncio.wait_for(
+                            asyncio.to_thread(store.list_detached_cards),
+                            timeout=_DETACHED_WRITE_TIMEOUT_S,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Detached card lookup failed while resolving %s/%s",
+                            target_id,
+                            elicitation_id,
+                            exc_info=True,
+                        )
+                        records = ()
+                    card = next(
+                        (
+                            c
+                            for c in records
+                            if c.elicitation_id == elicitation_id
+                            and _same_detached_session(c.session_id, target_id)
+                        ),
+                        None,
                     )
-                    response.raise_for_status()
-                except (httpx.HTTPError, ConnectionError):
-                    # A producer expiry may already have removed the pending entry.
-                    # Never resurrect it from the pre-forward snapshot.
-                    fallback_event = _end_offer_and_publish_locked(
-                        target_id, elicitation_id, offer_id, state="unanswered", force_revoke=True
-                    )
-                    post_lock_kind = "delivery_failed"
-                    post_lock_event = fallback_event
-                    if fallback_event is not None:
-                        post_lock_triage = dict(fallback_event["params"]["triage"])
-                    post_lock_undelivered_ctx = (caller_now, target, dict(params))
-            if post_lock_kind is None:
-                _revoke_delivery_authority(target_id, elicitation_id, offer_id=offer_id)
-                try:
-                    outcome = await _resolve_elicitation_locked(
-                        target_id,
-                        data,
-                        runner_router,
-                        store,
-                        file_store,
-                        answered_by=dict(actor),
-                        skip_runner_forward=not server_owned,
-                    )
-                except OmnigentError as exc:
-                    if exc.code != ErrorCode.ELICITATION_TIMED_OUT:
-                        raise
-                    outcome = "already_resolved"
-                cancel_deadline(target_id, elicitation_id, offer_id=offer_id)
-                return {"status": "answered" if outcome == "won" else "already_resolved"}
+                    server_owned = card is not None and card.state == "pending"
+                if not server_owned:
+                    try:
+                        runner = await _get_runner_client(target_id, runner_router)
+                        if runner is None:
+                            raise ConnectionError("no runner")
+                        response = await runner.post(
+                            f"/v1/sessions/{target_id}/events",
+                            json={"type": "approval", "data": data},
+                            timeout=10.0,
+                        )
+                        response.raise_for_status()
+                    except (httpx.HTTPError, ConnectionError):
+                        # A producer expiry may already have removed the pending entry.
+                        # Never resurrect it from the pre-forward snapshot.
+                        fallback_event = _end_offer_and_publish_locked(
+                            target_id,
+                            elicitation_id,
+                            offer_id,
+                            state="unanswered",
+                            force_revoke=True,
+                            clear_loading_advice=True,
+                        )
+                        post_lock_kind = "delivery_failed"
+                        post_lock_event = fallback_event
+                        if fallback_event is not None:
+                            post_lock_triage = dict(fallback_event["params"]["triage"])
+                            fa = fallback_event["params"].get("approval_advice")
+                            if isinstance(fa, dict):
+                                post_lock_advice = dict(fa)
+                        post_lock_undelivered_ctx = (caller_now, target, dict(params))
+                if post_lock_kind is None:
+                    _revoke_delivery_authority(target_id, elicitation_id, offer_id=offer_id)
+                    try:
+                        outcome = await _resolve_elicitation_locked(
+                            target_id,
+                            data,
+                            runner_router,
+                            store,
+                            file_store,
+                            answered_by=dict(actor),
+                            skip_runner_forward=not server_owned,
+                        )
+                    except OmnigentError as exc:
+                        if exc.code != ErrorCode.ELICITATION_TIMED_OUT:
+                            raise
+                        outcome = "already_resolved"
+                    cancel_deadline(target_id, elicitation_id, offer_id=offer_id)
+                    return {"status": "answered" if outcome == "won" else "already_resolved"}
 
     if post_lock_triage is not None:
-        await _persist_triage_state(store, target_id, elicitation_id, post_lock_triage)
+        await _persist_triage_state(
+            store, target_id, elicitation_id, post_lock_triage, advice=post_lock_advice
+        )
+    elif post_lock_advice is not None:
+        await persist_advice_to_detached_card(store, target_id, elicitation_id, post_lock_advice)
     if post_lock_event is not None:
         await _mirror_to_ancestors_best_effort(store, target_id, post_lock_event)
+        if post_lock_kind in {"receipt_failed", "delivery_failed"} or (
+            post_lock_kind == "passed"
+            and (post_lock_advice or {}).get("status") in {"loading", "unavailable"}
+        ):
+            await _apply_mother_fallback_advice(target_id, elicitation_id, post_lock_event, store)
+    if post_lock_kind == "advised":
+        return {"status": "advised"}
     if post_lock_kind == "receipt_failed":
         return refused("receipt_failed")
     if post_lock_kind == "passed":

@@ -736,7 +736,11 @@ class TurnContext:
             self._pending_tool_calls.pop(call_id, None)
 
     async def elicit(
-        self, elicitation_id: str, params: ElicitationRequestParams
+        self,
+        elicitation_id: str,
+        params: ElicitationRequestParams,
+        *,
+        timeout_s: float | None = 86400.0,
     ) -> ElicitationResult:
         """
         Emit an elicitation request and park until the reply.
@@ -768,9 +772,28 @@ class TurnContext:
             )
         )
         result: ElicitationResult | None = None
+        bounded_timeout: float | None = None
         try:
-            result = await future
+            if timeout_s is None:
+                result = await future
+            else:
+                bounded_timeout = min(max(float(timeout_s), 1.0), 86400.0)
+                result = await asyncio.wait_for(future, timeout=bounded_timeout)
             return result
+        except TimeoutError:
+            if bounded_timeout is not None:
+                _logger.warning(
+                    "Elicitation %s timed out after %.1fs; denying",
+                    elicitation_id,
+                    bounded_timeout,
+                )
+            else:
+                _logger.warning("Elicitation %s timed out; denying", elicitation_id)
+            return ElicitationResult(
+                action="decline",
+                content={"reason": "Approval expired without an answer and was denied."},
+                _meta={"omnigent_timeout": True},
+            )
         finally:
             self._pending_elicitations.pop(elicitation_id, None)
             self._pending_human_waits -= 1

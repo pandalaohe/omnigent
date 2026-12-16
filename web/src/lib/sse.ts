@@ -95,6 +95,9 @@ import { routingExtrasFromWire } from "./routingDecision";
 import { providerUsageLimitsFromWire } from "./providerUsageLimits";
 import type {
   AgyPermission,
+  ApprovalAdvice,
+  ApprovalClassStamp,
+  ApprovalExpiryStamp,
   ApprovalTriage,
   BackgroundTaskInfo,
   CodexPersistMode,
@@ -326,6 +329,87 @@ function parseApprovalTriage(raw: unknown): ApprovalTriage | undefined {
     ...(typeof value.note === "string" ? { note: value.note } : {}),
     ...(value.recommend === "approve" || value.recommend === "decline"
       ? { recommend: value.recommend }
+      : {}),
+  };
+}
+
+export function parseApprovalClassStamp(raw: unknown): ApprovalClassStamp | undefined {
+  const isCode = (v: unknown): v is ApprovalClassStamp["code"] =>
+    v === "C1" || v === "C2" || v === "C3" || v === "C4" || v === "C5";
+  if (isCode(raw)) return { code: raw };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (!isCode(value.code)) return undefined;
+  return {
+    code: value.code,
+    ...(typeof value.key === "string" && value.key ? { key: value.key } : {}),
+    ...(typeof value.hard_locked_no_auto === "boolean"
+      ? { hardLockedNoAuto: value.hard_locked_no_auto }
+      : {}),
+    ...(typeof value.hard_locked_no_timeout_approve === "boolean"
+      ? { hardLockedNoTimeoutApprove: value.hard_locked_no_timeout_approve }
+      : {}),
+  };
+}
+
+export function parseApprovalAdvice(raw: unknown): ApprovalAdvice | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const src = value.source;
+  const st = value.status;
+  if (src !== "mother" && src !== "self" && src !== "model" && src !== "off" && src !== "blind") {
+    return undefined;
+  }
+  if (
+    st !== "awaiting_self" &&
+    st !== "loading" &&
+    st !== "ready" &&
+    st !== "fallback" &&
+    st !== "unavailable" &&
+    st !== "off" &&
+    st !== "blind"
+  ) {
+    return undefined;
+  }
+  const recRaw = value.recommendation ?? value.recommend;
+  const recommendation = recRaw === "approve" || recRaw === "decline" ? recRaw : null;
+  const explanationRaw = value.explanation ?? value.note;
+  return {
+    source: src,
+    status: st,
+    ...(recommendation !== null ? { recommendation } : {}),
+    ...(typeof explanationRaw === "string" && explanationRaw.trim()
+      ? { explanation: explanationRaw.trim() }
+      : {}),
+    ...(typeof value.reason === "string" && value.reason.trim()
+      ? { reason: value.reason.trim() }
+      : {}),
+    ...(typeof value.c4_redacted === "boolean" ? { c4Redacted: value.c4_redacted } : {}),
+    ...(typeof value.model === "string" && value.model ? { model: value.model } : {}),
+    ...(typeof value.updated_at === "number" ? { updatedAt: value.updated_at } : {}),
+  };
+}
+
+export function parseApprovalExpiryStamp(raw: unknown): ApprovalExpiryStamp | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const action = value.timeout_action;
+  const timeoutAction =
+    action === "deny" || action === "approve" || action === "keep_waiting" ? action : undefined;
+  if (
+    typeof value.expires_at !== "number" &&
+    typeof value.timeout_s !== "number" &&
+    timeoutAction === undefined &&
+    typeof value.window_label !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    ...(typeof value.expires_at === "number" ? { expiresAt: value.expires_at } : {}),
+    ...(typeof value.timeout_s === "number" ? { timeoutS: value.timeout_s } : {}),
+    ...(timeoutAction ? { timeoutAction } : {}),
+    ...(typeof value.window_label === "string" && value.window_label
+      ? { windowLabel: value.window_label }
       : {}),
   };
 }
@@ -1438,9 +1522,19 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         ),
       ),
     ];
+    const approvalClass = parseApprovalClassStamp(p.approval_class);
+    const approvalAdvice = parseApprovalAdvice(p.approval_advice);
+    const approvalExpiry = parseApprovalExpiryStamp(p.approval_expiry);
+    const approvalBlind = p.approval_blind === true;
+    const adviceUpdate = data.advice_update === true;
     return {
       type: "elicitation_request",
       ...(triage ? { triage } : {}),
+      ...(approvalClass ? { approvalClass } : {}),
+      ...(approvalAdvice ? { approvalAdvice } : {}),
+      ...(approvalExpiry ? { approvalExpiry } : {}),
+      ...(approvalBlind ? { approvalBlind: true } : {}),
+      ...(adviceUpdate ? { adviceUpdate: true } : {}),
       ...(typeof p.reviewer_reason === "string" && p.reviewer_reason.trim()
         ? { reviewerReason: p.reviewer_reason.trim() }
         : {}),

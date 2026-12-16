@@ -13,13 +13,15 @@ class SysApprovalAnswerTool(Tool):
     @classmethod
     def description(cls) -> str:
         return (
-            "Answer an approval offered to this parent session. Approve or decline only "
-            "what you are already authorized to decide; give the authority in reason. "
-            "Approvals reserved for the user cannot be approved or declined here. "
-            "Otherwise pass_to_user with note: one plain sentence in the user's language "
-            "explaining what the child wants and why the user must decide, and recommend: "
-            "approve or decline. An answer is single-use, logged and attributed to this "
-            "session. A passed card cannot be taken back."
+            "Answer an approval offered to this parent session, or attach this "
+            "session's own explanation to its pending async approval card. As a parent, "
+            "approve or decline only what you are already authorized to decide (give "
+            "the authority in reason); approvals reserved for the user cannot be approved "
+            "or declined here, so pass_to_user with note and recommend (approve or decline). "
+            "For your own pending async card, only decision='pass_to_user' with note "
+            "(1-2 plain sentences explaining why you need the operation) and recommend is "
+            "accepted; self-approval or self-decline is always refused. Every answer is "
+            "single-use, logged and attributed to the calling session."
         )
 
     def get_schema(self) -> dict[str, Any]:

@@ -20,8 +20,11 @@ import type { CodexPermissionObservation } from "./codexApprovalMode";
 import type { ProviderUsageLimitsSnapshot } from "./providerUsageLimits";
 import type {
   AgyPermission,
-  ApprovalTriage,
+  ApprovalAdvice,
   ApprovalAnswerer,
+  ApprovalClassStamp,
+  ApprovalExpiryStamp,
+  ApprovalTriage,
   BackgroundTaskInfo,
   CodexPersistMode,
   ElicitationSource,
@@ -342,6 +345,16 @@ export interface ElicitationRequest {
   cwd?: string | null;
   /** Optional Antigravity action description and advertised persist pattern. */
   agyPermission?: AgyPermission | null;
+  /** Server-stamped approval risk class C1..C5. */
+  approvalClass?: ApprovalClassStamp | null;
+  /** Structured agent/parent/model advice attached to the card. */
+  approvalAdvice?: ApprovalAdvice | null;
+  /** Expiry deadline and configured timeout behavior. */
+  approvalExpiry?: ApprovalExpiryStamp | null;
+  /** True when agent visibility is stripped for this card. */
+  approvalBlind?: boolean;
+  /** True on a follow-up live SSE update carrying refreshed advice. */
+  adviceUpdate?: boolean;
 }
 
 /**

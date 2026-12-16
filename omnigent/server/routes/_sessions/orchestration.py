@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -631,7 +632,20 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
     """
     canonical = json.dumps(
         params.model_dump(
-            mode="json", exclude={"triage", "approval_owner_reason", "reviewer_reason"}
+            mode="json",
+            exclude={
+                "triage",
+                "approval_owner_reason",
+                "reviewer_reason",
+                "approval_class",
+                "approval_advice",
+                "approval_expiry",
+                "approval_blind",
+                "approval_mother_first",
+                "approval_policy_degree",
+                "approval_advice_source",
+                "advice_update",
+            },
         ),
         sort_keys=True,
         separators=(",", ":"),
@@ -650,10 +664,81 @@ class HarnessTimeoutPolicy:
         verdict to hand back, or ``None`` when the stop could not be
         delivered (the native timeout path then applies). ``None`` keeps
         the harness's native action at the deadline.
+    :param timeout_action: Disposition when an approval card expires
+        (``"deny"``, ``"keep_waiting"``, ``"approve"``, or ``None`` for
+        legacy non-permission prompts).
+    :param approval_class: Optional ``"C1".."C5"`` class for hard-lock enforcement.
+    :param window_label: Human-readable timeout window label (e.g. ``"1h"``).
     """
 
     timeout_s: float
     stop: Callable[[], Awaitable[ElicitationResult | None]] | None = None
+    timeout_action: str | None = None
+    approval_class: str | None = None
+    window_label: str | None = None
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- transient per-PolicyResult id handoff
+_native_ask_timeout_reasons: dict[int, str] = {}
+
+
+def _resolve_policy_ask_timeout_and_class(
+    request: Request | None,
+    *,
+    session_id: str,
+    params: ElicitationRequestParams,
+    conversation_store: ConversationStore,
+    engine: PolicyEngine | None = None,
+    result: PolicyResult | None = None,
+    tool_name: str | None = None,
+    tool_input: Mapping[str, Any] | None = None,
+) -> tuple[float, HarnessTimeoutPolicy | None]:
+    """Resolve session/project/account timeout policy for an ASK gate."""
+    from omnigent.server.approval_card_policy import (
+        classify_approval_class,
+        format_expiry_window,
+        resolve_class_decision,
+        resolve_session_approval_policy,
+    )
+    from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
+
+    approval_class = classify_approval_class(params, tool_name=tool_name, tool_input=tool_input)
+    if engine is not None and result is not None:
+        base_timeout_s = float(resolve_ask_timeout(engine, result))
+        deciding_spec = (
+            engine.spec_for(result.deciding_policy) if hasattr(engine, "spec_for") else None
+        )
+        has_explicit_policy_timeout = (
+            deciding_spec is not None and getattr(deciding_spec, "ask_timeout", None) is not None
+        ) or getattr(engine, "ask_timeout", DEFAULT_ASK_TIMEOUT) != DEFAULT_ASK_TIMEOUT
+    else:
+        base_timeout_s = 300.0
+        has_explicit_policy_timeout = False
+
+    if approval_class is None:
+        return base_timeout_s, None
+
+    app_state = getattr(getattr(request, "app", None), "state", None) or (
+        _get_relay_auto_rotation_app_state(conversation_store)
+        if conversation_store is not None
+        else None
+    )
+    policy, session_mode, _owner = resolve_session_approval_policy(
+        session_id,
+        conversation_store=conversation_store,
+        permission_store=getattr(app_state, "permission_store", None),
+        auth_provider=getattr(app_state, "auth_provider", None),
+        user_preferences_store=getattr(app_state, "user_preferences_store", None),
+        project_store=getattr(app_state, "project_store", None),
+    )
+    decision = resolve_class_decision(policy, approval_class, session_mode=session_mode)
+    timeout_s = base_timeout_s if has_explicit_policy_timeout else decision.timeout_s
+    return timeout_s, HarnessTimeoutPolicy(
+        timeout_s=timeout_s,
+        timeout_action=decision.timeout_action,
+        approval_class=decision.approval_class,
+        window_label=format_expiry_window(timeout_s),
+    )
 
 
 def _prune_harness_elicitation_timeouts(now: float | None = None) -> None:
@@ -708,6 +793,9 @@ def _harness_timeout_snapshot(
         stop_enabled=policy.stop is not None,
         stop=policy.stop,
         created_at=now,
+        timeout_action=policy.timeout_action or "none",
+        approval_class=policy.approval_class,
+        window_label=policy.window_label,
     )
     _harness_elicitation_timeouts[elicitation_id] = snapshot
     return snapshot
@@ -798,6 +886,9 @@ async def _persist_approval_timeout_notice(
     session_id: str,
     elicitation_id: str,
     conversation_store: ConversationStore | None,
+    *,
+    outcome: Literal["stopped", "denied", "approved"] = "stopped",
+    window_label: str | None = None,
 ) -> None:
     """
     Persist + publish the one-line notice replacing a timed-out card.
@@ -805,24 +896,36 @@ async def _persist_approval_timeout_notice(
     The id derives from the elicitation so a replay of the same stop
     cannot append a second notice. A deduplicated append is not
     re-published — the live item is already on the stream.
-
-    :param session_id: Session/conversation identifier.
-    :param elicitation_id: Elicitation whose card the notice replaces.
-    :param conversation_store: Store for the durable append, or ``None``
-        to skip (the resolved event still tells clients to drop the card).
     """
     if conversation_store is None:
         return
-    notice_key = f"{_APPROVAL_TIMED_OUT_CODE}:{elicitation_id}"
+    if outcome == "approved":
+        code = "approval_timed_out_approved"
+        message = (
+            f"Timed out after {window_label} · approved automatically"
+            if window_label
+            else "Timed out · approved automatically"
+        )
+    elif outcome == "denied":
+        code = _APPROVAL_TIMED_OUT_CODE
+        message = (
+            f"Timed out after {window_label} · denied automatically"
+            if window_label
+            else "Timed out · denied automatically"
+        )
+    else:
+        code = _APPROVAL_TIMED_OUT_CODE
+        message = _APPROVAL_TIMED_OUT_MESSAGE
+    notice_key = f"{code}:{elicitation_id}"
     stable_id = hashlib.sha256(notice_key.encode()).hexdigest()[:32]
     item = NewConversationItem(
         type="error",
         response_id=generate_task_id(),
         data=ErrorData(
             source="harness",
-            code=_APPROVAL_TIMED_OUT_CODE,
-            message=_APPROVAL_TIMED_OUT_MESSAGE,
-            level="info",
+            code=code,
+            message=message,
+            level="warning" if outcome == "approved" else "info",
         ),
         stable_id=stable_id,
     )
@@ -1186,6 +1289,8 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_input: dict[str, Any] | None = None,
     timeout_policy: HarnessTimeoutPolicy | None = None,
     published: asyncio.Event | None = None,
+    user_preferences_store: Any | None = None,
+    advice_owner_id: str | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -1247,6 +1352,29 @@ async def _publish_and_wait_for_harness_elicitation(
         stopped the turn; ``None`` on terminal-side resolution, native
         timeout, or disconnect.
     """
+    from omnigent.server.approval_advice import (
+        cancel_advice_task,
+        prepare_card_advice_for_decision,
+        start_advice_background_task,
+    )
+    from omnigent.server.approval_card_policy import (
+        classify_approval_class,
+        resolve_class_decision,
+        resolve_session_approval_policy,
+    )
+
+    app_state = getattr(getattr(request, "app", None), "state", None) or (
+        _get_relay_auto_rotation_app_state(conversation_store)
+        if conversation_store is not None
+        else None
+    )
+    resolved_prefs_store = user_preferences_store or getattr(
+        app_state, "user_preferences_store", None
+    )
+    resolved_owner_id = advice_owner_id
+    advice_bg_plan: tuple[Any, str | None] | None = None
+    advice_task: asyncio.Task[None] | None = None
+
     wait_started = time.monotonic()
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
@@ -1310,6 +1438,15 @@ async def _publish_and_wait_for_harness_elicitation(
 
     publication_lock = card_lock(session_id, elicitation_id)
     await publication_lock.acquire()
+    existing_owner = _harness_elicitation_owners.get(elicitation_id)
+    if existing_owner is not None and existing_owner != session_id:
+        publication_lock.release()
+        if published is not None:
+            published.set()
+        raise OmnigentError(
+            "Elicitation id belongs to a different session.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     publication_locked = True
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
@@ -1343,6 +1480,53 @@ async def _publish_and_wait_for_harness_elicitation(
             timeout_snapshot = _harness_timeout_snapshot(
                 elicitation_id, request_fingerprint, timeout_policy
             )
+        if params.approval_class is None:
+            raw_cls = (
+                getattr(timeout_policy, "approval_class", None)
+                if timeout_policy is not None
+                else None
+            ) or classify_approval_class(
+                params,
+                tool_name=tool_name,
+                tool_input=tool_input if isinstance(tool_input, dict) else None,
+            )
+            if raw_cls is not None and not getattr(params, "ask_user_question", None):
+
+                def _stamp_sync() -> tuple[Any, str | None]:
+                    policy, session_mode, owner_id = resolve_session_approval_policy(
+                        session_id,
+                        conversation_store=conversation_store,
+                        permission_store=getattr(app_state, "permission_store", None),
+                        auth_provider=getattr(app_state, "auth_provider", None),
+                        user_preferences_store=resolved_prefs_store,
+                        project_store=getattr(app_state, "project_store", None),
+                    )
+                    cls_decision = resolve_class_decision(
+                        policy, raw_cls, session_mode=session_mode
+                    )
+                    plan = prepare_card_advice_for_decision(
+                        params,
+                        session_id=session_id,
+                        decision=cls_decision,
+                        conversation_store=conversation_store,
+                        is_async=False,
+                        tool_input=tool_input,
+                    )
+                    return plan, owner_id
+
+                plan_res, resolved_owner_id = await asyncio.to_thread(_stamp_sync)
+                if plan_res.start_bg_mode == "model":
+                    advice_bg_plan = (plan_res, resolved_owner_id)
+        if (
+            advice_bg_plan is None
+            and isinstance(params.approval_advice, dict)
+            and params.approval_advice.get("source") == "model"
+            and params.approval_advice.get("status") == "loading"
+        ):
+            advice_bg_plan = (
+                None,
+                resolved_owner_id,
+            )
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
             elicitation_id=elicitation_id,
@@ -1370,6 +1554,28 @@ async def _publish_and_wait_for_harness_elicitation(
         publication_locked = False
         if published is not None:
             published.set()
+        if (
+            advice_bg_plan is not None
+            and isinstance(params.approval_advice, dict)
+            and params.approval_advice.get("source") == "model"
+            and params.approval_advice.get("status") == "loading"
+        ):
+            cls_code = (
+                params.approval_class.get("code")
+                if isinstance(params.approval_class, dict)
+                else None
+            )
+            advice_task = start_advice_background_task(
+                session_id=session_id,
+                elicitation_id=elicitation_id,
+                mode="model",
+                params=params.model_dump(mode="json"),
+                conversation_store=conversation_store,
+                prefs_store=resolved_prefs_store,
+                owner_id=advice_bg_plan[1],
+                approval_class=cls_code if isinstance(cls_code, str) else None,
+                c4_redacted=bool(params.approval_advice.get("c4_redacted")),
+            )
         if (
             mirror_event is not None
             and conversation_store is not None
@@ -1404,11 +1610,16 @@ async def _publish_and_wait_for_harness_elicitation(
                 timeout=wait_timeout_s,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            timeout_policy_action: str | None = None
+            timeout_window_label: str | None = None
+            timeout_approval_class: str | None = None
             if (
                 not done
                 and timeout_snapshot is not None
-                and timeout_snapshot.stop_enabled
-                and timeout_snapshot.stop is not None
+                and (
+                    (timeout_snapshot.stop_enabled and timeout_snapshot.stop is not None)
+                    or timeout_snapshot.timeout_action in {"deny", "approve", "keep_waiting"}
+                )
             ):
                 async with card_lock(session_id, elicitation_id):
                     # A receipt and verdict already holding the lock win;
@@ -1426,7 +1637,11 @@ async def _publish_and_wait_for_harness_elicitation(
                         _mark_harness_elicitation_timed_out(
                             session_id, elicitation_id, request_fingerprint
                         )
-                        stop_callback = timeout_snapshot.stop
+                        if timeout_snapshot.stop_enabled and timeout_snapshot.stop is not None:
+                            stop_callback = timeout_snapshot.stop
+                        timeout_policy_action = timeout_snapshot.timeout_action
+                        timeout_window_label = timeout_snapshot.window_label
+                        timeout_approval_class = timeout_snapshot.approval_class
         finally:
             for race_task in race_tasks:
                 if not race_task.done():
@@ -1453,6 +1668,35 @@ async def _publish_and_wait_for_harness_elicitation(
                             race_task.get_coro(),
                             elicitation_id,
                         )
+        from omnigent.server.approval_card_policy import HARD_LOCKED_NO_TIMEOUT_APPROVE
+
+        effective_timeout_action = timeout_policy_action
+        if (
+            effective_timeout_action == "approve"
+            and timeout_approval_class in HARD_LOCKED_NO_TIMEOUT_APPROVE
+        ):
+            effective_timeout_action = "deny"
+
+        if effective_timeout_action == "approve":
+            approve_verdict = ElicitationResult(
+                action="accept",
+                _meta={"omnigent_timeout": True, "omnigent_timeout_approved": True},
+            )
+            _write_timed_out_harness_elicitation(
+                session_id, elicitation_id, request_fingerprint, approve_verdict
+            )
+            _drop_harness_elicitation_timeout(elicitation_id)
+            await _persist_approval_timeout_notice(
+                session_id,
+                elicitation_id,
+                conversation_store,
+                outcome="approved",
+                window_label=timeout_window_label,
+            )
+            settled = True
+            settled_reason = "timed_out_approved"
+            return approve_verdict
+
         if stop_callback is not None:
             try:
                 stop_verdict = await stop_callback()
@@ -1477,8 +1721,42 @@ async def _publish_and_wait_for_harness_elicitation(
                 settled_reason = "timed_out"
                 return stop_verdict
             # The stop could not be delivered — clear the placeholder and
-            # fall through to the native timeout path.
+            # fall through to the policy-deny / native timeout path.
             _clear_timed_out_harness_elicitation(session_id, elicitation_id)
+
+        if effective_timeout_action in {"deny", "keep_waiting"}:
+            deny_reason = (
+                "Approval reached the 24h maximum wait without an answer and was denied."
+                if effective_timeout_action == "keep_waiting"
+                else (
+                    f"Approval expired without an answer after {timeout_window_label} "
+                    "and was automatically denied."
+                    if timeout_window_label
+                    else "Approval expired without an answer and was automatically denied."
+                )
+            )
+            deny_verdict = ElicitationResult(
+                action="decline",
+                content={"reason": deny_reason},
+                _meta={
+                    "omnigent_timeout": True,
+                    "omnigent_timeout_action": effective_timeout_action,
+                },
+            )
+            _write_timed_out_harness_elicitation(
+                session_id, elicitation_id, request_fingerprint, deny_verdict
+            )
+            _drop_harness_elicitation_timeout(elicitation_id)
+            await _persist_approval_timeout_notice(
+                session_id,
+                elicitation_id,
+                conversation_store,
+                outcome="denied",
+                window_label=timeout_window_label,
+            )
+            settled = True
+            settled_reason = "timed_out"
+            return deny_verdict
         # Only an actual web verdict yields a result; a terminal-side
         # resolution, disconnect, or timeout returns None (fail-ask).
         # Checking ``future in done`` (not ``future.done()``) avoids
@@ -1498,6 +1776,8 @@ async def _publish_and_wait_for_harness_elicitation(
             publication_lock.release()
         if published is not None:
             published.set()
+        if advice_task is not None:
+            cancel_advice_task(session_id, elicitation_id, expected_task=advice_task)
         async with card_lock(session_id, elicitation_id):
             current_future = _harness_elicitation_registry.get(elicitation_id)
             current_parked = _harness_parked_elicitations.get(elicitation_id)
@@ -1514,6 +1794,8 @@ async def _publish_and_wait_for_harness_elicitation(
                 deferring_clear = published_request and (
                     not settled or (delivery is not None and settled_action is not None)
                 )
+                if not deferring_clear:
+                    cancel_advice_task(session_id, elicitation_id)
                 # A deferred clear keeps the parked record alive for the grace so a
                 # terminal-side resolution that is still in flight can still land on
                 # it; that task owns the pop. Popping here instead is what made a
@@ -1575,6 +1857,7 @@ def start_detached_elicitation(
     on_result: Callable[[ElicitationResult | None], Awaitable[None]],
     on_resolved: Callable[[ElicitationResult | None], None] | None = None,
     timeout_s: float = 86400.0,
+    timeout_policy: HarnessTimeoutPolicy | None = None,
     elicitation_id: str | None = None,
     published: asyncio.Event | None = None,
 ) -> str:
@@ -1620,6 +1903,7 @@ def start_detached_elicitation(
                 conversation_store=conversation_store,
                 elicitation_id=elicitation_id,
                 published=published,
+                timeout_policy=timeout_policy,
             )
             if result is not None:
                 _observe_detached_result(elicitation_id, result)
@@ -1698,6 +1982,142 @@ def _schedule_mirror_resolved_to_ancestors(
     return task
 
 
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by (session_id, elicitation_id)
+_relay_elicitation_expiry_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+
+
+def _cancel_relay_elicitation_expiry_timer(session_id: str, elicitation_id: str) -> None:
+    """Cancel any armed server-side expiry timer for a relayed/MCP elicitation."""
+    task = _relay_elicitation_expiry_tasks.pop((session_id, elicitation_id), None)
+    current = asyncio.current_task()
+    if task is not None and task is not current and not task.done():
+        task.cancel()
+
+
+def _acp_timeout_approve_content(params: Mapping[str, Any]) -> dict[str, Any] | None:
+    if params.get("phase") != "acp_permission":
+        return None
+    acp_choice = params.get("acp_allow_once")
+    if not isinstance(acp_choice, str) or not acp_choice:
+        schema = params.get("requestedSchema")
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        ans = props.get("answer") if isinstance(props, dict) else None
+        choices = ans.get("enum") if isinstance(ans, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], str):
+            acp_choice = choices[0]
+    return {"answer": acp_choice} if isinstance(acp_choice, str) and acp_choice else None
+
+
+def _schedule_relay_elicitation_expiry_timer(
+    session_id: str,
+    elicitation_id: str,
+    decision: Any,
+    conversation_store: ConversationStore | None,
+    *,
+    timeout_s_override: float | None = None,
+) -> None:
+    """Arm one idempotent server-side expiry timer for a relayed/MCP permission card."""
+    from omnigent.server.approval_card_policy import (
+        APPROVAL_MAX_WAIT_SECONDS,
+        HARD_LOCKED_NO_TIMEOUT_APPROVE,
+        format_expiry_window,
+    )
+
+    key = (session_id, elicitation_id)
+    if key in _relay_elicitation_expiry_tasks:
+        return
+    base_timeout = float(
+        timeout_s_override if timeout_s_override is not None else decision.timeout_s
+    )
+    wait_s = (
+        float(APPROVAL_MAX_WAIT_SECONDS)
+        if decision.timeout_action == "keep_waiting"
+        else max(0.01, min(float(APPROVAL_MAX_WAIT_SECONDS), base_timeout))
+    )
+    window_label = format_expiry_window(base_timeout)
+    effective_action = decision.timeout_action
+    if (
+        effective_action == "approve"
+        and getattr(decision, "approval_class", None) in HARD_LOCKED_NO_TIMEOUT_APPROVE
+    ):
+        effective_action = "deny"
+
+    async def _on_expire() -> None:
+        try:
+            await asyncio.sleep(wait_s)
+            live = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            if live is None:
+                return
+            live_params = live[1].get("params")
+            params_map = live_params if isinstance(live_params, Mapping) else {}
+            if effective_action == "approve":
+                resolve_data: dict[str, Any] = {
+                    "elicitation_id": elicitation_id,
+                    "action": "accept",
+                    "_meta": {"omnigent_timeout": True, "omnigent_timeout_action": "approve"},
+                }
+                acp_content = _acp_timeout_approve_content(params_map)
+                if acp_content is not None:
+                    resolve_data["content"] = acp_content
+                notice_outcome: Literal["approved", "denied"] = "approved"
+            else:
+                deny_reason = (
+                    "Approval reached the 24h maximum wait without an answer and was denied."
+                    if effective_action == "keep_waiting"
+                    else (
+                        f"Approval expired without an answer after {window_label} "
+                        "and was automatically denied."
+                    )
+                )
+                resolve_data = {
+                    "elicitation_id": elicitation_id,
+                    "action": "decline",
+                    "content": {"reason": deny_reason},
+                    "_meta": {
+                        "omnigent_timeout": True,
+                        "omnigent_timeout_action": effective_action,
+                    },
+                }
+                notice_outcome = "denied"
+            outcome = await _resolve_elicitation_with_outcome(
+                session_id,
+                resolve_data,
+                get_server_runner_router(),
+                conversation_store,
+            )
+            if outcome != "already_resolved" and conversation_store is not None:
+                await _persist_approval_timeout_notice(
+                    session_id,
+                    elicitation_id,
+                    conversation_store,
+                    outcome=notice_outcome,
+                    window_label=window_label,
+                )
+        except asyncio.CancelledError:
+            raise
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            LookupError,
+            TypeError,
+            httpx.HTTPError,
+            SQLAlchemyError,
+        ):
+            _logger.debug(
+                "Relay elicitation expiry timer failed for %s/%s",
+                session_id,
+                elicitation_id,
+                exc_info=True,
+            )
+        finally:
+            if _relay_elicitation_expiry_tasks.get(key) is task:
+                _relay_elicitation_expiry_tasks.pop(key, None)
+
+    task = asyncio.create_task(_on_expire())
+    _relay_elicitation_expiry_tasks[key] = task
+
+
 async def cancel_detached_elicitation_tasks() -> None:
     """
     Cancel and await every request-detached task.
@@ -1714,9 +2134,11 @@ async def cancel_detached_elicitation_tasks() -> None:
 
     tasks = [
         *_detached_elicitation_tasks,
+        *_relay_elicitation_expiry_tasks.values(),
         *_mirror_tasks.all_values(),
         *_sdk_notice_persist_tasks.all_values(),
     ]
+    _relay_elicitation_expiry_tasks.clear()
     if not tasks:
         return
     for task in tasks:
@@ -5201,6 +5623,11 @@ async def _persist_elicitation_answer(
     content = result.content or {}
     if not content and not _question_card_image_ids(result):
         return
+    from omnigent.runtime.pending_elicitations import redact_for_c4_text
+    from omnigent.server.approval_advice import _is_c4_event_params
+
+    is_blind = params.get("approval_blind") is True
+    is_c4 = not is_blind and _is_c4_event_params(params)
     answers: list[dict[str, str]] = []
     used: set[str] = set()
     question_payload = params.get("ask_user_question")
@@ -5217,14 +5644,20 @@ async def _persist_elicitation_answer(
         if isinstance(question_id, str):
             used.add(question_id)
         value = content[key]
-        answer = (
-            "[redacted]"
-            if question.get("isSecret") is True
-            else "; ".join(value)
-            if isinstance(value, list)
-            else str(value)
-        )
-        entry = {"question": text, "answer": answer}
+        if is_blind:
+            text_out = "Approval request (hidden from agent)."
+            answer = "[hidden]"
+        else:
+            raw_ans = (
+                "[redacted]"
+                if question.get("isSecret") is True
+                else "; ".join(value)
+                if isinstance(value, list)
+                else str(value)
+            )
+            text_out = redact_for_c4_text(text) if is_c4 else text
+            answer = redact_for_c4_text(raw_ans) if is_c4 and raw_ans != "[redacted]" else raw_ans
+        entry = {"question": text_out, "answer": answer}
         if isinstance(question_id, str):
             entry["id"] = question_id
         answers.append(entry)
@@ -5232,6 +5665,11 @@ async def _persist_elicitation_answer(
     properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
     for key, value in content.items():
         if key in used:
+            continue
+        if is_blind:
+            answers.append(
+                {"question": "Approval request (hidden from agent).", "answer": "[hidden]"}
+            )
             continue
         field = properties.get(key, {}) if isinstance(properties, dict) else {}
         title = field.get("title") if isinstance(field, dict) else None
@@ -5246,10 +5684,12 @@ async def _persist_elicitation_answer(
         secret = isinstance(field, dict) and (
             field.get("writeOnly") is True or field.get("format") == "password"
         )
-        answer = (
+        raw_ans = (
             "[redacted]" if secret else "; ".join(value) if isinstance(value, list) else str(value)
         )
-        answers.append({"question": text, "answer": answer})
+        text_out = redact_for_c4_text(text) if is_c4 else text
+        answer = redact_for_c4_text(raw_ans) if is_c4 and raw_ans != "[redacted]" else raw_ans
+        answers.append({"question": text_out, "answer": answer})
     actor = (result.meta or {}).get("omnigent_answered_by")
     payload = {"elicitation_id": elicitation_id, "action": result.action, "answers": answers}
     if params.get("phase") == "workflow_request_input" and params.get("journal_entry_id"):
@@ -5382,6 +5822,22 @@ async def _resolve_native_delivery(
     return True
 
 
+async def _resolve_elicitation_with_outcome(
+    session_id: str,
+    data: dict[str, Any],
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore | None = None,
+    file_store: FileStore | None = None,
+) -> Literal["won", "already_resolved"]:
+    """Serialize a card's durable receipt and verdict; unused locks are collected."""
+    key = (session_id, str(data.get("elicitation_id", "")))
+    lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        return await _resolve_elicitation_locked(
+            session_id, data, runner_router, conversation_store, file_store
+        )
+
+
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -5390,12 +5846,9 @@ async def _resolve_elicitation(
     file_store: FileStore | None = None,
 ) -> None:
     """Serialize a card's durable receipt and verdict; unused locks are collected."""
-    key = (session_id, str(data.get("elicitation_id", "")))
-    lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
-    async with lock:
-        await _resolve_elicitation_locked(
-            session_id, data, runner_router, conversation_store, file_store
-        )
+    await _resolve_elicitation_with_outcome(
+        session_id, data, runner_router, conversation_store, file_store
+    )
 
 
 async def _resolve_elicitation_locked(
@@ -5504,6 +5957,18 @@ async def _resolve_elicitation_locked(
     )
     if answered_by is not None and pending_entry is None:
         return "already_resolved"
+    incoming_meta = data.get("_meta")
+    if (
+        isinstance(incoming_meta, Mapping)
+        and incoming_meta.get("omnigent_timeout") is True
+        and pending_entry is None
+    ):
+        return "already_resolved"
+    if isinstance(elicitation_id, str) and elicitation_id:
+        from omnigent.server.approval_advice import cancel_advice_task
+
+        _cancel_relay_elicitation_expiry_timer(session_id, elicitation_id)
+        cancel_advice_task(session_id, elicitation_id)
     reuse_verdict = False
     if (
         pending_entry is None
@@ -5934,8 +6399,18 @@ async def _hold_native_ask_gate_impl(
         policy_name=result.deciding_policy or "unknown",
         content_preview=json.dumps(preview_data)[:1024],
     )
-    # Per-policy ``ask_timeout`` override wins over the spec-level default.
-    timeout_s = float(resolve_ask_timeout(engine, result))
+    # Per-policy ``ask_timeout`` override wins over the session/account policy default.
+    timeout_s, timeout_policy = await asyncio.to_thread(
+        _resolve_policy_ask_timeout_and_class,
+        request,
+        session_id=session_id,
+        params=params,
+        conversation_store=conversation_store,
+        engine=engine,
+        result=result,
+        tool_name=tool_name if isinstance(tool_name, str) else None,
+        tool_input=raw_tool_input if isinstance(raw_tool_input, dict) else None,
+    )
     # Use the caller-supplied id when present (hook retries re-attach to
     # the same elicitation); otherwise mint a fresh one so we can surface
     # this ASK in the native terminal before parking on the web verdict.
@@ -5952,16 +6427,30 @@ async def _hold_native_ask_gate_impl(
         elicitation_id=elicitation_id,
         conversation_store=conversation_store,
         tool_name=tool_name if isinstance(tool_name, str) else None,
-        tool_input=preview_tool_input if isinstance(preview_tool_input, dict) else None,
+        tool_input=raw_tool_input if isinstance(raw_tool_input, dict) else None,
+        timeout_policy=timeout_policy,
     )
-    # Explicit user decline → raise so callers can abort the turn rather
-    # than feeding a DENY message to the LLM and letting it continue.
-    if verdict is not None and verdict.action == "decline":
-        raise ElicitationDeclinedError(
-            result.reason or "",
-            policy_name=result.deciding_policy,
-        )
-    approved = verdict is not None and verdict.action == "accept"
+    if verdict is not None and (verdict.meta or {}).get("omnigent_timeout") is True:
+        if verdict.action == "accept":
+            approved = True
+        else:
+            timeout_reason = (
+                (verdict.content or {}).get("reason")
+                if isinstance(verdict.content, dict)
+                else None
+            )
+            if isinstance(timeout_reason, str) and timeout_reason:
+                _native_ask_timeout_reasons[id(result)] = timeout_reason
+            approved = False
+    else:
+        # Explicit user decline → raise so callers can abort the turn rather
+        # than feeding a DENY message to the LLM and letting it continue.
+        if verdict is not None and verdict.action == "decline":
+            raise ElicitationDeclinedError(
+                result.reason or "",
+                policy_name=result.deciding_policy,
+            )
+        approved = verdict is not None and verdict.action == "accept"
     if approved:
         # POLICIES.md §7.2: writes accumulated by the ASKing policy
         # land only on approve.
@@ -16823,19 +17312,253 @@ async def _relay_runner_stream_once(
                                 },
                             }
                     if evt_type == "response.elicitation_request":
+                        from omnigent.server.approval_advice import (
+                            prepare_card_advice_for_decision,
+                            start_advice_background_task,
+                        )
+                        from omnigent.server.approval_card_policy import (
+                            classify_approval_class,
+                            resolve_class_decision,
+                            resolve_session_approval_policy,
+                        )
                         from omnigent.server.child_approvals import publish_request
 
-                        # Only the server stamps offers. Reconnects adopt a live
-                        # indexed stamp; a runner cannot choose its answerer.
+                        # Only the server stamps offers and policy metadata. Strip runner-supplied
+                        # policy fields on ingress; reconnects adopt the live indexed stamp.
                         event = {**event, "params": {**event.get("params", {})}}
-                        event["params"].pop("triage", None)
+                        for server_only_k in (
+                            "triage",
+                            "approval_class",
+                            "approval_advice",
+                            "approval_expiry",
+                            "approval_blind",
+                            "approval_mother_first",
+                            "approval_policy_degree",
+                            "approval_advice_source",
+                        ):
+                            event["params"].pop(server_only_k, None)
+                        raw_eid = event.get("elicitation_id")
+                        relay_decision: Any = None
+                        relay_plan: Any = None
+                        relay_owner_id: str | None = None
+                        relay_app_state = (
+                            auto_rotation_app_state
+                            if auto_rotation_app_state is not None
+                            else _get_relay_auto_rotation_app_state(conversation_store)
+                        )
+                        existing_entry = (
+                            pending_elicitations.lookup(raw_eid, conversation_id=session_id)
+                            if isinstance(raw_eid, str) and raw_eid
+                            else None
+                        )
+                        existing_params = (
+                            existing_entry[1].get("params")
+                            if existing_entry is not None
+                            and isinstance(existing_entry[1].get("params"), dict)
+                            else None
+                        )
+                        if (
+                            existing_params is not None
+                            and existing_params.get("approval_class") is not None
+                        ):
+                            for stamp_k in (
+                                "approval_class",
+                                "approval_advice",
+                                "approval_expiry",
+                                "approval_blind",
+                                "approval_mother_first",
+                                "approval_policy_degree",
+                                "approval_advice_source",
+                            ):
+                                if stamp_k in existing_params:
+                                    event["params"][stamp_k] = copy.deepcopy(
+                                        existing_params[stamp_k]
+                                    )
+                        elif not event["params"].get("ask_user_question"):
+                            raw_tool_input = event["params"].get("tool_input")
+                            raw_cls = classify_approval_class(
+                                event["params"],
+                                tool_name=event["params"].get("tool_name"),
+                                tool_input=raw_tool_input
+                                if isinstance(raw_tool_input, dict)
+                                else None,
+                            )
+                            if raw_cls is not None:
+
+                                def _stamp_relayed_card(
+                                    *,
+                                    _event_params: dict[str, Any] = event["params"],
+                                    _raw_cls: Any = raw_cls,
+                                    _app_state: Any = relay_app_state,
+                                ) -> tuple[Any, Any, str | None]:
+                                    from collections.abc import Mapping as _Mapping
+
+                                    from pydantic import ValidationError as _ValidationError
+
+                                    policy, session_mode, owner_id = (
+                                        resolve_session_approval_policy(
+                                            session_id,
+                                            conversation_store=conversation_store,
+                                            permission_store=getattr(
+                                                _app_state, "permission_store", None
+                                            ),
+                                            auth_provider=getattr(
+                                                _app_state, "auth_provider", None
+                                            ),
+                                            user_preferences_store=getattr(
+                                                _app_state, "user_preferences_store", None
+                                            ),
+                                            project_store=getattr(
+                                                _app_state, "project_store", None
+                                            ),
+                                        )
+                                    )
+                                    cls_dec = resolve_class_decision(
+                                        policy, _raw_cls, session_mode=session_mode
+                                    )
+                                    probe_fields = {
+                                        k: v
+                                        for k, v in _event_params.items()
+                                        if k in ElicitationRequestParams.model_fields
+                                        and not (k == "mode" and v not in ("form", "url"))
+                                    }
+                                    try:
+                                        probe = ElicitationRequestParams.model_validate(
+                                            probe_fields
+                                        )
+                                    except _ValidationError as exc:
+                                        bad_fields = sorted(
+                                            {
+                                                str(err["loc"][0])
+                                                for err in exc.errors()
+                                                if err.get("loc")
+                                            }
+                                        )
+                                        err_types = sorted(
+                                            {
+                                                str(err.get("type") or "invalid")
+                                                for err in exc.errors()
+                                            }
+                                        )
+                                        _logger.debug(
+                                            "Normalizing non-standard relayed elicitation frame "
+                                            "for policy stamp (invalid_fields=%s, error_types=%s)",
+                                            bad_fields,
+                                            err_types,
+                                        )
+                                        raw_mode = _event_params.get("mode")
+                                        safe_mode = (
+                                            raw_mode
+                                            if raw_mode == "form"
+                                            or (
+                                                raw_mode == "url"
+                                                and isinstance(_event_params.get("url"), str)
+                                            )
+                                            else "form"
+                                        )
+                                        raw_msg = _event_params.get("message")
+                                        minimal_fields: dict[str, Any] = {
+                                            "mode": safe_mode,
+                                            "message": raw_msg if isinstance(raw_msg, str) else "",
+                                        }
+                                        for str_key in (
+                                            "phase",
+                                            "policy_name",
+                                            "content_preview",
+                                            "target_session_id",
+                                            "tool_name",
+                                            "command",
+                                        ):
+                                            val = _event_params.get(str_key)
+                                            if isinstance(val, str):
+                                                minimal_fields[str_key] = val
+                                        if isinstance(_event_params.get("tool_input"), _Mapping):
+                                            minimal_fields["tool_input"] = dict(
+                                                _event_params["tool_input"]
+                                            )
+                                        probe = ElicitationRequestParams.model_validate(
+                                            minimal_fields
+                                        )
+                                    raw_tool_input = _event_params.get("tool_input")
+                                    t_input = (
+                                        raw_tool_input
+                                        if isinstance(raw_tool_input, dict)
+                                        else None
+                                    )
+                                    plan = prepare_card_advice_for_decision(
+                                        probe,
+                                        session_id=session_id,
+                                        decision=cls_dec,
+                                        conversation_store=conversation_store,
+                                        is_async=False,
+                                        tool_input=t_input,
+                                    )
+                                    dumped_probe = probe.model_dump(mode="json")
+                                    for stamp_k in (
+                                        "approval_class",
+                                        "approval_advice",
+                                        "approval_expiry",
+                                        "approval_blind",
+                                        "approval_mother_first",
+                                        "approval_policy_degree",
+                                        "approval_advice_source",
+                                    ):
+                                        if (
+                                            stamp_k in dumped_probe
+                                            and dumped_probe[stamp_k] is not None
+                                        ):
+                                            _event_params[stamp_k] = dumped_probe[stamp_k]
+                                    return cls_dec, plan, owner_id
+
+                                (
+                                    relay_decision,
+                                    relay_plan,
+                                    relay_owner_id,
+                                ) = await asyncio.to_thread(_stamp_relayed_card)
                         await publish_request(session_id, event, conversation_store)
+                        if (
+                            relay_plan is not None
+                            and relay_plan.start_bg_mode == "model"
+                            and isinstance(raw_eid, str)
+                            and raw_eid
+                        ):
+                            advice_block = event["params"].get("approval_advice")
+                            cls_block = event["params"].get("approval_class")
+                            cls_code = (
+                                cls_block.get("code") if isinstance(cls_block, dict) else None
+                            )
+                            start_advice_background_task(
+                                session_id=session_id,
+                                elicitation_id=raw_eid,
+                                mode="model",
+                                params=event["params"],
+                                conversation_store=conversation_store,
+                                prefs_store=getattr(
+                                    relay_app_state, "user_preferences_store", None
+                                ),
+                                owner_id=relay_owner_id,
+                                approval_class=cls_code if isinstance(cls_code, str) else None,
+                                c4_redacted=bool(
+                                    isinstance(advice_block, dict)
+                                    and advice_block.get("c4_redacted")
+                                ),
+                            )
+                        if relay_decision is not None and isinstance(raw_eid, str) and raw_eid:
+                            _schedule_relay_elicitation_expiry_timer(
+                                session_id,
+                                raw_eid,
+                                relay_decision,
+                                conversation_store,
+                            )
                         continue
                     if evt_type == "response.elicitation_resolved":
+                        from omnigent.server.approval_advice import cancel_advice_task
                         from omnigent.server.child_approvals import card_lock
 
                         elicitation_id = event.get("elicitation_id")
                         if isinstance(elicitation_id, str) and elicitation_id:
+                            _cancel_relay_elicitation_expiry_timer(session_id, elicitation_id)
+                            cancel_advice_task(session_id, elicitation_id)
                             async with card_lock(session_id, elicitation_id):
                                 _publish_elicitation_resolved(
                                     session_id,
@@ -17122,8 +17845,12 @@ async def _register_policy_elicitation(
     *,
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
-    ask_timeout_s: float = 86400,
+    ask_timeout_s: float | None = None,
     pending_writes: _PendingPolicyAskWrites | None = None,
+    params_override: ElicitationRequestParams | None = None,
+    prefs_store: Any | None = None,
+    owner_id: str | None = None,
+    app_state: Any | None = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -17145,17 +17872,86 @@ async def _register_policy_elicitation(
     :returns: The generated elicitation id,
         e.g. ``"elicit_a1b2c3..."``.
     """
+    from omnigent.server.approval_advice import (
+        prepare_card_advice_for_decision,
+        start_advice_background_task,
+    )
+    from omnigent.server.approval_card_policy import (
+        classify_approval_class,
+        resolve_class_decision,
+        resolve_session_approval_policy,
+    )
+
     elicitation_id = f"elicit_{secrets.token_hex(16)}"
-    elicitation = ElicitationRequest(
+    elicit_params = params_override or ElicitationRequestParams(
+        mode="form",
         message=result.reason or "Approval required",
+        requestedSchema={},
+        phase=Phase.TOOL_CALL.value,
+        policy_name=result.deciding_policy or "unknown",
+        content_preview=arguments_preview[:1024],
+    )
+    resolved_app_state = (
+        app_state
+        if app_state is not None
+        else _get_relay_auto_rotation_app_state(conversation_store)
+    )
+    resolved_prefs_store = (
+        prefs_store
+        if prefs_store is not None
+        else getattr(resolved_app_state, "user_preferences_store", None)
+    )
+    advice_owner = owner_id
+    policy_decision: Any = None
+    if elicit_params.approval_class is None:
+        raw_cls = classify_approval_class(
+            elicit_params, tool_name=tool_name, tool_input=tool_input
+        )
+        if raw_cls is not None:
+
+            def _stamp_relay() -> tuple[str | None, Any]:
+                policy, session_mode, resolved_owner = resolve_session_approval_policy(
+                    session_id,
+                    conversation_store=conversation_store,
+                    permission_store=getattr(resolved_app_state, "permission_store", None),
+                    auth_provider=getattr(resolved_app_state, "auth_provider", None),
+                    user_preferences_store=resolved_prefs_store,
+                    project_store=getattr(resolved_app_state, "project_store", None),
+                )
+                cls_decision = resolve_class_decision(policy, raw_cls, session_mode=session_mode)
+                prepare_card_advice_for_decision(
+                    elicit_params,
+                    session_id=session_id,
+                    decision=cls_decision,
+                    conversation_store=conversation_store,
+                    is_async=False,
+                    tool_input=tool_input,
+                )
+                return resolved_owner, cls_decision
+
+            advice_owner, policy_decision = await asyncio.to_thread(_stamp_relay)
+    elicitation = ElicitationRequest(
+        message=elicit_params.message,
         requested_schema={},
         phase=Phase.TOOL_CALL.value,
         policy_names=result.deciding_policies or ["unknown"],
-        content_preview=arguments_preview[:1024],
+        content_preview=elicit_params.content_preview or arguments_preview[:1024],
     )
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
+    dumped_stamp = elicit_params.model_dump(mode="json")
+    for stamp_key in (
+        "approval_class",
+        "approval_advice",
+        "approval_expiry",
+        "approval_blind",
+        "approval_mother_first",
+        "approval_policy_degree",
+        "approval_advice_source",
+    ):
+        if stamp_key in dumped_stamp and dumped_stamp[stamp_key] is not None:
+            _elicit_event["params"][stamp_key] = dumped_stamp[stamp_key]
     from omnigent.server.host_restart_approval import restart_card_fields
 
     _elicit_event["params"].update(
@@ -17165,9 +17961,19 @@ async def _register_policy_elicitation(
     )
     from omnigent.server.terminal_agent_access import terminal_access_card_fields
 
+    effective_ask_timeout_s = (
+        ask_timeout_s
+        if ask_timeout_s is not None
+        else (policy_decision.timeout_s if policy_decision is not None else 86400.0)
+    )
     _elicit_event["params"].update(
         await terminal_access_card_fields(
-            session_id, elicitation_id, tool_name, tool_input, conversation_store, ask_timeout_s
+            session_id,
+            elicitation_id,
+            tool_name,
+            tool_input,
+            conversation_store,
+            effective_ask_timeout_s,
         )
     )
     from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
@@ -17176,6 +17982,35 @@ async def _register_policy_elicitation(
         _pending_policy_ask_writes[elicitation_id] = pending_writes
     session_stream.publish(session_id, _elicit_event)
     _schedule_mirror_to_ancestors(conversation_store, session_id, _elicit_event)
+    if (
+        isinstance(elicit_params.approval_advice, dict)
+        and elicit_params.approval_advice.get("source") == "model"
+        and elicit_params.approval_advice.get("status") == "loading"
+    ):
+        cls_code = (
+            elicit_params.approval_class.get("code")
+            if isinstance(elicit_params.approval_class, dict)
+            else None
+        )
+        start_advice_background_task(
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            mode="model",
+            params=elicit_params.model_dump(mode="json"),
+            conversation_store=conversation_store,
+            prefs_store=resolved_prefs_store,
+            owner_id=advice_owner,
+            approval_class=cls_code if isinstance(cls_code, str) else None,
+            c4_redacted=bool(elicit_params.approval_advice.get("c4_redacted")),
+        )
+    if policy_decision is not None:
+        _schedule_relay_elicitation_expiry_timer(
+            session_id,
+            elicitation_id,
+            policy_decision,
+            conversation_store,
+            timeout_s_override=ask_timeout_s,
+        )
     return elicitation_id
 
 
@@ -17426,14 +18261,24 @@ async def _evaluate_independent_tool_call_policy(
             policy_name=result.deciding_policy or "unknown",
             content_preview=preview_arguments_str[:4096],
         )
+        blocking_timeout_s, blocking_timeout_policy = await asyncio.to_thread(
+            _resolve_policy_ask_timeout_and_class,
+            None,
+            session_id=session_id,
+            params=params,
+            conversation_store=conversation_store,
+            engine=engine,
+            result=result,
+        )
         approval = await _publish_and_wait_for_harness_elicitation(
             None,
             session_id=session_id,
             params=params,
-            timeout_s=float(resolve_ask_timeout(engine, result)),
+            timeout_s=blocking_timeout_s,
             conversation_store=conversation_store,
             tool_name=tool_name,
             tool_input=preview_args_payload if isinstance(preview_args_payload, dict) else None,
+            timeout_policy=blocking_timeout_policy,
         )
         if approval is None or approval.action != "accept":
             reason = (approval.content or {}).get("reason") if approval is not None else None
@@ -17456,6 +18301,26 @@ async def _evaluate_independent_tool_call_policy(
 
     # ASK — publish elicitation event. Approval state lives
     # on the runner (_pending_approvals dict).
+    relay_params = ElicitationRequestParams(
+        mode="form",
+        message=result.reason or "Approval required",
+        requestedSchema=None,
+        url=None,
+        phase=Phase.TOOL_CALL.value,
+        policy_name=result.deciding_policy or "unknown",
+        content_preview=preview_arguments_str[:4096],
+    )
+    relay_timeout_s, _ = await asyncio.to_thread(
+        _resolve_policy_ask_timeout_and_class,
+        None,
+        session_id=session_id,
+        params=relay_params,
+        conversation_store=conversation_store,
+        engine=engine,
+        result=result,
+        tool_name=tool_name,
+        tool_input=preview_args_payload if isinstance(preview_args_payload, dict) else None,
+    )
     try:
         elicitation_id = await _register_policy_elicitation(
             session_id=session_id,
@@ -17464,7 +18329,9 @@ async def _evaluate_independent_tool_call_policy(
             conversation_store=conversation_store,
             tool_name=tool_name,
             tool_input=preview_args_payload if isinstance(preview_args_payload, dict) else None,
-            ask_timeout_s=float(resolve_ask_timeout(engine, result)),
+            ask_timeout_s=relay_timeout_s,
+            params_override=relay_params,
+            app_state=_get_relay_auto_rotation_app_state(conversation_store),
         )
     except OmnigentError as exc:
         return {"verdict": "deny", "reason": exc.message}
@@ -17653,10 +18520,12 @@ async def _evaluate_input_policy(
             body.data.get("_input_approval_wait_seconds", 0.0) + waited
         )
     if approved:
+        _native_ask_timeout_reasons.pop(id(result), None)
         return None
+    timeout_reason = _native_ask_timeout_reasons.pop(id(result), None)
     return {
         "verdict": "deny",
-        "reason": result.reason or "Denied by policy",
+        "reason": timeout_reason or result.reason or "Denied by policy",
     }
 
 
@@ -22337,7 +23206,27 @@ async def _run_mcp_tools_call(
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
-            ask_timeout_s = float(resolve_ask_timeout(engine, call_result))
+            preview_args = _redact_mcp_service_preview_arguments(namespaced_name, arguments)
+            mcp_params = ElicitationRequestParams(
+                mode="form",
+                message=call_result.reason or "Approval required to run this tool",
+                requestedSchema={},
+                phase=Phase.TOOL_CALL.value,
+                policy_name=call_result.deciding_policy or "unknown",
+                content_preview=json.dumps(preview_args)[:1024],
+                tool_name=namespaced_name,
+            )
+            ask_timeout_s, _ = await asyncio.to_thread(
+                _resolve_policy_ask_timeout_and_class,
+                request,
+                session_id=session_id,
+                params=mcp_params,
+                conversation_store=conversation_store,
+                engine=engine,
+                result=call_result,
+                tool_name=namespaced_name,
+                tool_input=preview_args if isinstance(preview_args, dict) else None,
+            )
             legacy_pi_wait = None
             if (
                 permission_harness in TIER_HARNESSES
@@ -22348,7 +23237,6 @@ async def _run_mcp_tools_call(
                 # Older Pi bridges call the native evaluate route to await consent.
                 legacy_pi_wait = (time.monotonic() + ask_timeout_s, asyncio.Event())
             try:
-                preview_args = _redact_mcp_service_preview_arguments(namespaced_name, arguments)
                 elicitation_id = await _register_policy_elicitation(
                     session_id,
                     call_result,
@@ -22357,6 +23245,8 @@ async def _run_mcp_tools_call(
                     tool_name=namespaced_name,
                     tool_input=preview_args,
                     ask_timeout_s=ask_timeout_s,
+                    params_override=mcp_params,
+                    app_state=getattr(getattr(request, "app", None), "state", None),
                     pending_writes=_PendingPolicyAskWrites(
                         state_updates=call_result.state_updates,
                         set_labels=call_result.set_labels,
@@ -22628,12 +23518,20 @@ async def _run_mcp_tools_call(
                     req_params.get("requestedSchema"),
                 ),
             )
+            mcp_timeout_s, mcp_timeout_policy = await asyncio.to_thread(
+                _resolve_policy_ask_timeout_and_class,
+                request,
+                session_id=session_id,
+                params=elicit_params,
+                conversation_store=conversation_store,
+            )
             elicit_result = await _publish_and_wait_for_harness_elicitation(
                 request,
                 session_id=session_id,
                 params=elicit_params,
-                timeout_s=300.0,
+                timeout_s=mcp_timeout_s,
                 conversation_store=conversation_store,
+                timeout_policy=mcp_timeout_policy,
             )
             if elicit_result is None:
                 elicitation_responses[eid] = {"action": "decline"}

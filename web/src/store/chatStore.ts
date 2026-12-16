@@ -10042,8 +10042,25 @@ function revivePendingElicitationBlock(
     if (idx === -1) return {};
     const target = s.blocks[idx] as ElicitationBlock;
     if (target.nativeDeliveryResolved) return {};
-    if (target.status === "pending" && (target.triage || incoming.triage)) {
-      const updated = { ...incoming, ctx: target.ctx };
+    if (
+      target.status === "pending" &&
+      (target.triage ||
+        incoming.triage ||
+        incoming.approvalAdvice ||
+        incoming.approvalClass ||
+        incoming.approvalExpiry ||
+        incoming.approvalBlind !== undefined)
+    ) {
+      const updated = {
+        ...target,
+        ...incoming,
+        ctx: target.ctx,
+        approvalClass: incoming.approvalClass ?? target.approvalClass,
+        approvalAdvice: incoming.approvalAdvice ?? target.approvalAdvice,
+        approvalExpiry: incoming.approvalExpiry ?? target.approvalExpiry,
+        approvalBlind: incoming.approvalBlind ?? target.approvalBlind,
+        triage: incoming.triage ?? target.triage,
+      };
       return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
     }
     if (incoming.nativeDelivery) {
@@ -10354,10 +10371,23 @@ export async function pumpStreamEvents(
             (block.nativeDelivery ||
               block.triage ||
               target.triage ||
+              block.approvalAdvice ||
+              block.approvalClass ||
+              block.approvalExpiry ||
+              block.approvalBlind !== undefined ||
               block.codexCommand?.requestFingerprint ||
               target.codexCommand?.requestFingerprint)
           ) {
-            buffer[buffered] = { ...block, ctx: target.ctx };
+            buffer[buffered] = {
+              ...target,
+              ...block,
+              ctx: target.ctx,
+              approvalClass: block.approvalClass ?? target.approvalClass,
+              approvalAdvice: block.approvalAdvice ?? target.approvalAdvice,
+              approvalExpiry: block.approvalExpiry ?? target.approvalExpiry,
+              approvalBlind: block.approvalBlind ?? target.approvalBlind,
+              triage: block.triage ?? target.triage,
+            };
           }
           continue;
         }

@@ -20329,6 +20329,121 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
     controller.abort();
   });
 
+  it("merges buffered and live SSE advice_update into pending card without losing stamps", async () => {
+    useChatStore.setState({ conversationId: "conv_advice_update", blocks: [] });
+    const sink = pushableStream();
+    const controller = new AbortController();
+    const manual = manualScheduler();
+    void pumpStreamEvents(
+      "conv_advice_update",
+      sink.stream,
+      controller,
+      setState,
+      getState,
+      manual.scheduler,
+    );
+
+    const approvalClass = {
+      code: "C2",
+      key: "destructive",
+      hard_locked_no_auto: false,
+      hard_locked_no_timeout_approve: false,
+    };
+    const approvalExpiry = {
+      expires_at: 1800003600,
+      timeout_s: 3600,
+      timeout_action: "deny",
+      window_label: "60 min",
+    };
+
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_advice_buf",
+        params: {
+          message: "Run db reset?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          approval_class: approvalClass,
+          approval_expiry: approvalExpiry,
+          approval_advice: { source: "self", status: "awaiting_self" },
+        },
+      }),
+    );
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_advice_buf",
+        advice_update: true,
+        params: {
+          message: "Run db reset?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          approval_advice: {
+            source: "self",
+            status: "ready",
+            recommendation: "approve",
+            explanation: "Isolated scratch db only.",
+          },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+
+    const cards = useChatStore
+      .getState()
+      .blocks.filter(
+        (block): block is ElicitationBlock =>
+          block.type === "elicitation" && block.elicitationId === "elic_advice_buf",
+      );
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      approvalClass: { code: "C2", key: "destructive" },
+      approvalExpiry: { timeoutS: 3600, timeoutAction: "deny" },
+      approvalAdvice: {
+        source: "self",
+        status: "ready",
+        recommendation: "approve",
+        explanation: "Isolated scratch db only.",
+      },
+    });
+
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_advice_buf",
+        advice_update: true,
+        params: {
+          message: "Run db reset?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          approval_advice: {
+            source: "model",
+            status: "ready",
+            recommendation: "decline",
+            explanation: "Confirm backup first.",
+          },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+
+    const afterLive = useChatStore
+      .getState()
+      .blocks.filter(
+        (block): block is ElicitationBlock =>
+          block.type === "elicitation" && block.elicitationId === "elic_advice_buf",
+      );
+    expect(afterLive).toHaveLength(1);
+    expect(afterLive[0]?.approvalAdvice).toMatchObject({
+      source: "model",
+      status: "ready",
+      recommendation: "decline",
+      explanation: "Confirm backup first.",
+    });
+    expect(afterLive[0]?.approvalClass?.code).toBe("C2");
+    controller.abort();
+  });
+
   it("appends live command output to the running tool card", async () => {
     useChatStore.setState({ conversationId: "conv_tool_delta", blocks: [] });
     const sink = pushableStream();

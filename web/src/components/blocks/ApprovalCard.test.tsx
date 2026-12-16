@@ -3823,3 +3823,150 @@ describe("question custom selection and editing", () => {
     },
   );
 });
+
+describe("ApprovalCard — 26PRM-024 class, expiry, blind, and unified advice", () => {
+  it("renders K1 class and expiry stamps even on blind cards and suppresses advice box when blind", () => {
+    render(
+      <ApprovalCard
+        elicitationId="c4-blind"
+        message="Read credentials"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview="cat .env"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C4", key: "secrets", hardLockedNoAuto: true }}
+        approvalExpiry={{ windowLabel: "1h", timeoutAction: "deny" }}
+        approvalAdvice={{ source: "blind", status: "blind" }}
+        approvalBlind
+      />,
+    );
+    expect(screen.getByTestId("approval-card-class-badge")).toHaveTextContent("C4 · Secrets");
+    expect(screen.getByTestId("approval-card-expiry-badge")).toHaveTextContent(
+      "Expires in 1h · Deny on expiry",
+    );
+    expect(screen.getByTestId("approval-card-blind-banner")).toHaveTextContent(
+      "agents cannot view or advise",
+    );
+    expect(screen.queryByTestId("approval-card-advice")).toBeNull();
+  });
+
+  it("renders awaiting_self, fallback, and dedupes matching reviewerReason / mother triage notes", () => {
+    const view = render(
+      <ApprovalCard
+        elicitationId="self-adv"
+        message="Run pytest"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview="pytest tests/unit"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C1", key: "routine" }}
+        approvalAdvice={{ source: "self", status: "awaiting_self" }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent("Session explanation");
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+      "Waiting for the session's explanation",
+    );
+
+    view.rerender(
+      <ApprovalCard
+        elicitationId="self-adv"
+        message="Read env"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview="cat .env.example"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C4", key: "secrets" }}
+        approvalAdvice={{
+          source: "self",
+          status: "fallback",
+          explanation: "Request reason: check template keys",
+          c4Redacted: true,
+        }}
+      />,
+    );
+    const box = screen.getByTestId("approval-card-advice");
+    expect(box).toHaveTextContent("Fallback from tool context");
+    expect(box).toHaveTextContent("Based on redacted content");
+    expect(box).toHaveTextContent("Request reason: check template keys");
+
+    // Dedupes matching model reviewerReason
+    view.rerender(
+      <ApprovalCard
+        elicitationId="self-adv"
+        message="Push branch"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview="git push"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        reviewerReason="Pushes local commits to remote."
+        approvalAdvice={{
+          source: "model",
+          status: "ready",
+          recommendation: "decline",
+          explanation: "Pushes local commits to remote.",
+        }}
+      />,
+    );
+    expect(screen.getAllByText("Pushes local commits to remote.")).toHaveLength(1);
+    expect(screen.queryByTestId("approval-card-reviewer-reason")).toBeNull();
+  });
+
+  it("parses SSE advice_update and merges updated advice into pending store card without duplication", () => {
+    const [initialEvt, updateEvt] = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          elicitation_id: "el_live_1",
+          params: {
+            message: "Run unit tests",
+            phase: "pre_tool_use",
+            policy_name: "claude_native_permission",
+            content_preview: "pytest",
+            requestedSchema: {},
+            approval_class: { code: "C1", key: "routine" },
+            approval_advice: { source: "self", status: "awaiting_self" },
+          },
+        },
+      }),
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          elicitation_id: "el_live_1",
+          advice_update: true,
+          params: {
+            message: "Run unit tests",
+            phase: "pre_tool_use",
+            policy_name: "claude_native_permission",
+            content_preview: "pytest",
+            requestedSchema: {},
+            approval_class: { code: "C1", key: "routine" },
+            approval_advice: {
+              source: "self",
+              status: "ready",
+              recommendation: "approve",
+              explanation: "Need to verify unit tests before finishing.",
+            },
+          },
+        },
+      }),
+    ]);
+    expect(initialEvt?.type).toBe("elicitation_request");
+    expect(updateEvt?.type).toBe("elicitation_request");
+    if (updateEvt?.type === "elicitation_request") {
+      expect(updateEvt.adviceUpdate).toBe(true);
+      expect(updateEvt.approvalAdvice?.status).toBe("ready");
+      expect(updateEvt.approvalAdvice?.explanation).toBe(
+        "Need to verify unit tests before finishing.",
+      );
+    }
+  });
+});

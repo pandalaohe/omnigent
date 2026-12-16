@@ -2579,19 +2579,12 @@ async def test_permission_request_hook_timeout_clears_pending_index(
         f"/v1/sessions/{session_id}/hooks/permission-request",
         json=payload,
     )
-    # Sanity: the hook still returns the fail-ask shape (200 empty
-    # body) so Claude proceeds to its TUI prompt. If this changes,
-    # something else broke and the index assertion below is
-    # secondary.
     assert resp.status_code == 200, resp.text
-    assert resp.content == b"", f"expected empty body on timeout, got {resp.content!r}"
-    # The deferred clear fires only after the re-park grace; waiting
-    # for the resolved event (not sleeping) keeps this event-driven.
+    decision = resp.json()["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == "deny"
+    assert "expired" in decision.get("message", "").lower()
     await drain_task
-    # Nobody answered, so the clear must say why there is no verdict; a
-    # bare clear rendered as "Resolved elsewhere" and left the reporter's
-    # session looking ambiguously stuck.
-    assert resolved_events and resolved_events[0].get("reason") == "unanswered", resolved_events
+    assert resolved_events and resolved_events[0].get("reason") == "timed_out", resolved_events
     assert "action" not in resolved_events[0]
     # 0 = the deferred clear decremented the index even though no UI
     # verdict arrived. If > 0, the sidebar would show a stuck badge
@@ -6991,9 +6984,11 @@ async def test_pi_extension_ui_hook_requires_edit_access(
         publish.assert_not_awaited()
     else:
         publish.assert_awaited_once()
-        assert (
-            publish.call_args.kwargs["timeout_s"] == sessions_route._PI_EXTENSION_UI_HOOK_TIMEOUT_S
+        expected_timeout = min(
+            _BLOCKING_APPROVAL_TIMEOUT.timeout_s,
+            sessions_route._PI_EXTENSION_UI_HOOK_TIMEOUT_S,
         )
+        assert publish.call_args.kwargs["timeout_s"] == expected_timeout
 
 
 async def test_pi_extension_ui_hook_malformed_body_400(

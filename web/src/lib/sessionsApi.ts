@@ -19,6 +19,7 @@ import { authenticatedFetch } from "./identity";
 import { PERMISSION_TIERS_PROTOCOL_HEADERS } from "./permissionTierProtocol";
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessionHost";
+import type { SessionApprovalCardMode } from "./approvalTimeoutPreferences";
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 import { timezoneRequestHeaders } from "./timezones";
@@ -2503,4 +2504,19 @@ export async function approve(
   );
   notifyRecentSessionsTouched();
   return response;
+}
+
+export async function patchSessionApprovalCardMode(
+  sessionId: string,
+  mode: SessionApprovalCardMode,
+): Promise<{ session_id: string; mode: SessionApprovalCardMode }> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/approval-card-mode`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    },
+  );
+  return readJsonOrThrow<{ session_id: string; mode: SessionApprovalCardMode }>(res);
 }

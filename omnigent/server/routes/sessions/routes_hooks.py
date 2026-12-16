@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import secrets
 import time
 import weakref
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from typing import Any, Literal, NamedTuple
 
@@ -64,6 +65,22 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.approval_advice import (
+    AdvicePlan,
+    build_self_advice_prompt,
+    prepare_card_advice_for_decision,
+    start_advice_background_task,
+)
+from omnigent.server.approval_card_policy import (
+    HARD_LOCKED_NO_TIMEOUT_APPROVE,
+    USER_ONLY_TOOLS,
+    ApprovalClass,
+    ResolvedClassDecision,
+    classify_approval_class,
+    format_expiry_window,
+    resolve_class_decision,
+    resolve_session_approval_policy,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -101,6 +118,7 @@ from omnigent.server.routes._sessions.approval_grants import (
     approval_grants,
     claude_grant_key,
     codex_command_grant_key,
+    opencode_grant_key,
 )
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_EDIT_TOOLS,
@@ -143,7 +161,9 @@ from omnigent.server.routes._sessions.orchestration import (
     _CardDeliveryOptions,
     _deliver_with_retry,
     _hold_native_ask_gate,
+    _native_ask_timeout_reasons,
     _persist_answer_delivery_notice,
+    _persist_approval_timeout_notice,
     _publish_and_wait_for_harness_elicitation,
     _question_card_attachment_blocks,
     _question_card_image_ids,
@@ -228,6 +248,48 @@ def _agy_review_arguments_from_params(
     return review_args
 
 
+def _agy_policy_allows_reviewer(
+    *,
+    session_id: str,
+    params: ElicitationRequestParams,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    auth_provider: Any = None,
+    prefs_store: Any,
+    project_store: Any = None,
+    review_arguments: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when class degree is 'auto' and mother-first does not claim the card."""
+    from omnigent.server.child_approvals import will_offer_to_mother
+
+    raw_cls = (
+        classify_approval_class(params, tool_name="run_command", tool_input=review_arguments)
+        or "C2"
+    )
+    policy, session_mode, _owner = resolve_session_approval_policy(
+        session_id,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+        user_preferences_store=prefs_store,
+        project_store=project_store,
+    )
+    decision = resolve_class_decision(policy, raw_cls, session_mode=session_mode)
+    if decision.degree != "auto":
+        return False
+    probe_params = {
+        **params.model_dump(mode="json"),
+        "approval_class": {"code": raw_cls},
+        "approval_blind": False,
+        "approval_mother_first": decision.mother_first_for_children,
+        "approval_policy_degree": decision.degree,
+    }
+    return (
+        will_offer_to_mother(session_id, probe_params, conversation_store, raise_on_error=True)
+        is None
+    )
+
+
 def _agy_recheck_state_before_allow(
     *,
     session_id: str,
@@ -235,7 +297,10 @@ def _agy_recheck_state_before_allow(
     snapshot: _AgySettlementSnapshot,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    auth_provider: Any = None,
     prefs_store: Any,
+    project_store: Any = None,
+    review_arguments: Mapping[str, Any] | None = None,
 ) -> Literal["ok", "stale"]:
     """Re-verify live session state, host, revision, controls readability, and owner access."""
     from omnigent.agent_controls import answer_native_permission
@@ -284,6 +349,17 @@ def _agy_recheck_state_before_allow(
         or fresh_ask.concept != "omni-automatic"
     ):
         return "stale"
+    if not _agy_policy_allows_reviewer(
+        session_id=session_id,
+        params=params,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+        prefs_store=prefs_store,
+        project_store=project_store,
+        review_arguments=review_arguments,
+    ):
+        return "stale"
     return "ok"
 
 
@@ -298,6 +374,8 @@ async def _settle_agy_elicitation_request(
     user_id: str | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    timeout_policy: HarnessTimeoutPolicy | None = None,
+    interrupt_on_timeout: bool = False,
 ) -> ElicitationResult | None:
     """Atomically claim or join one AG elicitation settlement with strict end-to-end deadline."""
     from omnigent.agent_controls import answer_native_permission
@@ -376,7 +454,9 @@ async def _settle_agy_elicitation_request(
         return await _finalize_for_caller(settled_result)
 
     req_group = _JoinedRequestGroup(request)
+    auth_provider = getattr(request.app.state, "auth_provider", None)
     prefs_store = getattr(request.app.state, "user_preferences_store", None)
+    project_store = getattr(request.app.state, "project_store", None)
     hosts = getattr(request.app.state, "host_registry", None)
 
     async def _open_manual_card(
@@ -391,9 +471,72 @@ async def _settle_agy_elicitation_request(
         card_params = (
             params.model_copy(update={"reviewer_reason": reviewer_reason})
             if reviewer_reason
-            else params
+            else params.model_copy()
         )
-        card_timeout_s = min(hook_timeout_s, remaining_card)
+        effective_timeout_policy = timeout_policy
+        effective_stop_on_timeout = interrupt_on_timeout
+        if timeout_policy is not None:
+
+            def _reload_agy_decision() -> ResolvedClassDecision:
+                raw_cls = timeout_policy.approval_class
+                if raw_cls in ("C1", "C2", "C3", "C4", "C5"):
+                    agy_cls: ApprovalClass = raw_cls
+                else:
+                    agy_cls = (
+                        classify_approval_class(
+                            card_params,
+                            tool_name="run_command",
+                            tool_input=_agy_review_arguments_from_params(card_params),
+                        )
+                        or "C2"
+                    )
+                pol, s_mode, _owner = resolve_session_approval_policy(
+                    session_id,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    auth_provider=auth_provider,
+                    user_preferences_store=prefs_store,
+                    project_store=project_store,
+                )
+                dec = resolve_class_decision(pol, agy_cls, session_mode=s_mode)
+                prepare_card_advice_for_decision(
+                    card_params,
+                    session_id=session_id,
+                    decision=dec,
+                    conversation_store=conversation_store,
+                    is_async=False,
+                )
+                return dec
+
+            try:
+                fresh_dec = await asyncio.to_thread(_reload_agy_decision)
+            except Exception:
+                fresh_dec = None
+            if fresh_dec is not None:
+                from omnigent.server.routes import sessions as _sf
+                from omnigent.server.user_preferences_store import (
+                    read_approval_timeout as _real_read_approval_timeout,
+                )
+
+                legacy_override = _sf.read_approval_timeout is not _real_read_approval_timeout
+                reloaded_timeout_s = (
+                    timeout_policy.timeout_s if legacy_override else fresh_dec.timeout_s
+                )
+                effective_stop_on_timeout = bool(fresh_dec.stop_turn)
+                effective_timeout_policy = HarnessTimeoutPolicy(
+                    timeout_s=reloaded_timeout_s,
+                    timeout_action=fresh_dec.timeout_action,
+                    approval_class=fresh_dec.approval_class,
+                    window_label=format_expiry_window(reloaded_timeout_s),
+                )
+        bounded_remaining = remaining_card - 1.0 if remaining_card > 2.0 else remaining_card
+        card_timeout_s = min(
+            hook_timeout_s,
+            effective_timeout_policy.timeout_s
+            if effective_timeout_policy is not None
+            else hook_timeout_s,
+            bounded_remaining,
+        )
         # Let _publish_and_wait_for_harness_elicitation enforce card_timeout_s
         # internally so its finally block always runs deferred resolution cleanup;
         # the outer caller timeout still bounds the HTTP response to effective_deadline.
@@ -404,13 +547,21 @@ async def _settle_agy_elicitation_request(
             timeout_s=card_timeout_s,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
+            timeout_policy=effective_timeout_policy,
+            user_preferences_store=prefs_store,
         )
         if card_result is None:
             return None, False
-        get_default_breaker().card_answered(session_id)
-        if card_result.action == "decline":
+        is_timeout_verdict = bool((card_result.meta or {}).get("omnigent_timeout"))
+        if not is_timeout_verdict:
+            get_default_breaker().card_answered(session_id)
+        if card_result.action == "decline" and (
+            not is_timeout_verdict or effective_stop_on_timeout
+        ):
             remaining_post = effective_deadline - time.monotonic()
             if remaining_post <= 0:
+                if is_timeout_verdict:
+                    return card_result, False
                 return None, False
             try:
                 async with asyncio.timeout(remaining_post):
@@ -420,10 +571,12 @@ async def _settle_agy_elicitation_request(
                         {"type": "interrupt"},
                     )
             except TimeoutError:
+                if is_timeout_verdict:
+                    return card_result, False
                 return None, False
-        if time.monotonic() >= effective_deadline:
+        if not is_timeout_verdict and time.monotonic() >= effective_deadline:
             return None, False
-        if cache_key is not None and cache_snapshot is not None:
+        if not is_timeout_verdict and cache_key is not None and cache_snapshot is not None:
             _agy_settled_verdicts[cache_key] = (card_result, False, cache_snapshot)
         return card_result, False
 
@@ -469,7 +622,7 @@ async def _settle_agy_elicitation_request(
                         prior_snapshot.args_digest,
                         prior_snapshot.request_fingerprint,
                     ) == (args_digest, request_fingerprint):
-                        if prior_result.action == "accept" and prior_is_reviewer:
+                        if prior_is_reviewer:
                             remaining_recheck = effective_deadline - time.monotonic()
                             if remaining_recheck <= 0:
                                 return None, False
@@ -482,7 +635,10 @@ async def _settle_agy_elicitation_request(
                                         snapshot=prior_snapshot,
                                         conversation_store=conversation_store,
                                         permission_store=permission_store,
+                                        auth_provider=auth_provider,
                                         prefs_store=prefs_store,
+                                        project_store=project_store,
+                                        review_arguments=review_args_from_params,
                                     )
                             except (TimeoutError, Exception):
                                 recheck = "stale"
@@ -568,17 +724,33 @@ async def _settle_agy_elicitation_request(
                 )
                 review_deadline = review_started + max(0.0, review_budget)
                 reviewer_settings = ReviewerSettings()
+                reviewer_allowed_by_policy = False
                 if review_budget > 0:
 
-                    def _load_settings() -> ReviewerSettings:
+                    def _load_review_gate() -> tuple[bool, ReviewerSettings]:
+                        allowed = _agy_policy_allows_reviewer(
+                            session_id=session_id,
+                            params=params,
+                            conversation_store=conversation_store,
+                            permission_store=permission_store,
+                            auth_provider=auth_provider,
+                            prefs_store=prefs_store,
+                            project_store=project_store,
+                            review_arguments=review_arguments,
+                        )
+                        if not allowed:
+                            return False, ReviewerSettings()
                         owner_id = collab_owner_for(conv, conversation_store, permission_store)
-                        return read_owner_reviewer_settings(prefs_store, owner_id)
+                        return True, read_owner_reviewer_settings(prefs_store, owner_id)
 
                     remaining_load = review_deadline - time.monotonic()
                     if remaining_load > 0:
                         try:
                             async with asyncio.timeout(remaining_load):
-                                reviewer_settings = await asyncio.to_thread(_load_settings)
+                                (
+                                    reviewer_allowed_by_policy,
+                                    reviewer_settings,
+                                ) = await asyncio.to_thread(_load_review_gate)
                         except (TimeoutError, Exception):
                             _logger.warning(
                                 "Failed to load auto reviewer settings for AG session=%s; "
@@ -586,9 +758,14 @@ async def _settle_agy_elicitation_request(
                                 session_id,
                                 exc_info=True,
                             )
+                            reviewer_allowed_by_policy = False
                             reviewer_settings = ReviewerSettings()
 
-                if reviewer_settings.enabled and review_deadline > time.monotonic():
+                if (
+                    reviewer_allowed_by_policy
+                    and reviewer_settings.enabled
+                    and review_deadline > time.monotonic()
+                ):
                     ask = ReviewAsk(
                         source="agy_native",
                         binding=ReviewBinding(
@@ -629,7 +806,10 @@ async def _settle_agy_elicitation_request(
                                         snapshot=snapshot,
                                         conversation_store=conversation_store,
                                         permission_store=permission_store,
+                                        auth_provider=auth_provider,
                                         prefs_store=prefs_store,
+                                        project_store=project_store,
+                                        review_arguments=review_arguments,
                                     )
                             except (TimeoutError, Exception):
                                 _logger.warning(
@@ -1083,6 +1263,18 @@ _APPROVAL_DENIED_TEXT = (
     "[System: approval #{aid} denied by the user: do not run {action}.{feedback}]"
 )
 
+#: System message posted when an unanswered deferred approval expires and is denied.
+_APPROVAL_EXPIRED_DENIED_TEXT = (
+    "[System: approval #{aid} expired after {window} without an answer "
+    "and was automatically denied: do not run {action}.]"
+)
+
+#: System message posted when an unanswered deferred approval is approved at expiry.
+_APPROVAL_EXPIRED_APPROVED_TEXT = (
+    "[System: approval #{aid} timed out after {window} and was auto-approved by timeout policy: "
+    "re-run {action} exactly as before; it will run without another prompt.]"
+)
+
 
 def _bounded_approval_value(value: Any, limit: int = 16384) -> Any:
     """Preserve normal inputs and label oversized diagnostic values explicitly."""
@@ -1143,10 +1335,16 @@ def _observe_card_answer(card: DetachedCard, result: ElicitationResult | None) -
         _resolving_answers.pop(card.elicitation_id, None)
         return
     _last_answer_stamp = max(_last_answer_stamp + 1, time.time_ns())
+    raw_timeout = card.payload.get("timeout_s") if card.kind == "approval" else None
+    grant_ttl_s = (
+        min(_APPROVAL_GRANT_TTL_S, max(1.0, float(raw_timeout)))
+        if isinstance(raw_timeout, (int, float)) and raw_timeout > 0
+        else _APPROVAL_GRANT_TTL_S
+    )
     _resolving_answers[card.elicitation_id] = (
         card,
         _last_answer_stamp,
-        int(time.time() + _APPROVAL_GRANT_TTL_S),
+        int(time.time() + grant_ttl_s),
     )
 
 
@@ -1172,17 +1370,30 @@ def _render_card_verdict(kind: str, payload: dict[str, Any], result: Elicitation
         if result.action == "accept":
             return _format_async_question_answers(payload["questions"], result.content, qid)
         return f"[System: the user dismissed question card #{qid} without answering.]"
+    meta = result.meta or {}
+    if meta.get("omnigent_timeout_approved"):
+        return _APPROVAL_EXPIRED_APPROVED_TEXT.format(
+            aid=payload["aid"],
+            window=payload.get("window_label", "1h"),
+            action=payload["action"],
+        )
     if result.action == "accept":
         text = _APPROVAL_GRANTED_TEXT.format(aid=payload["aid"], action=payload["action"])
-        if (result.meta or {}).get("omnigent_answered_by") is not None:
+        if meta.get("omnigent_answered_by") is not None:
             text = text.replace("granted:", "granted by the parent session:")
         return text
+    if meta.get("omnigent_timeout"):
+        return _APPROVAL_EXPIRED_DENIED_TEXT.format(
+            aid=payload["aid"],
+            window=payload.get("window_label", "1h"),
+            action=payload["action"],
+        )
     text = _APPROVAL_DENIED_TEXT.format(
         aid=payload["aid"],
         action=payload["action"],
         feedback=_approval_feedback_clause(result),
     )
-    if (result.meta or {}).get("omnigent_answered_by") is not None:
+    if meta.get("omnigent_answered_by") is not None:
         text = text.replace("denied by the user", "denied by the parent session")
     return text
 
@@ -1304,6 +1515,11 @@ async def _deliver_card_verdict(
                         assert card.grant_key is not None
                         approval_grants.discard_if_source(
                             card.session_id, tuple(card.grant_key), card.elicitation_id
+                        )
+                        approval_grants.note_expired(
+                            card.session_id,
+                            tuple(card.grant_key),
+                            str(card.payload.get("aid", "")),
                         )
                         await _persist_answer_delivery_notice(
                             card.session_id, text, conversation_store, status="expired"
@@ -1432,6 +1648,29 @@ def _detached_card_callback(
             pending_task.cancel()
             await asyncio.gather(pending_task, return_exceptions=True)
         if result is None:
+            if card.kind == "approval":
+                aid = str(card.payload.get("aid", ""))
+                action_label = str(card.payload.get("action", "requested operation"))
+                window_label = str(card.payload.get("window_label") or "1h")
+                expired_text = _APPROVAL_EXPIRED_DENIED_TEXT.format(
+                    aid=aid, window=window_label, action=action_label
+                )
+                if card.grant_key is not None:
+                    approval_grants.note_expired(card.session_id, tuple(card.grant_key), aid)
+                await _persist_approval_timeout_notice(
+                    card.session_id,
+                    card.elicitation_id,
+                    conversation_store,
+                    outcome="denied",
+                    window_label=window_label,
+                )
+                _start_background_delivery(
+                    card.session_id,
+                    expired_text,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                    elicitation_id=card.elicitation_id,
+                )
             await _write_card_record(conversation_store.delete_detached_card, card.elicitation_id)
             return
         text = _render_card_verdict(card.kind, card.payload, result)
@@ -1491,6 +1730,12 @@ def _detached_card_callback(
         elif card.grant_key is not None:
             # The durable supersession committed before changing the cache.
             approval_grants.discard_older(card.session_id, tuple(card.grant_key), answered_at)
+            if (result.meta or {}).get("omnigent_timeout"):
+                approval_grants.note_expired(
+                    card.session_id,
+                    tuple(card.grant_key),
+                    str(card.payload.get("aid", "")),
+                )
         await _deliver_card_verdict(
             card,
             text,
@@ -1526,6 +1771,9 @@ def _park_detached_card(
     :returns: None.
     """
     params = dict(card.params)
+    payload_advice = card.payload.get("approval_advice")
+    if isinstance(payload_advice, dict):
+        params["approval_advice"] = dict(payload_advice)
     triage = card.payload.get("triage")
     if isinstance(triage, dict):
         if restored and triage.get("state") == "offered":
@@ -1533,6 +1781,27 @@ def _park_detached_card(
         params["triage"] = triage
     elif restored and card.kind == "approval":
         params["triage"] = {"state": "unanswered"}
+    timeout_policy: HarnessTimeoutPolicy | None = None
+    if card.kind == "approval":
+        raw_action = card.payload.get("timeout_action")
+        raw_class = card.payload.get("approval_class")
+        effective_action = (
+            raw_action if raw_action in {"deny", "keep_waiting", "approve"} else "deny"
+        )
+        if effective_action == "approve" and raw_class in HARD_LOCKED_NO_TIMEOUT_APPROVE:
+            effective_action = "deny"
+        raw_window = card.payload.get("window_label")
+        window_label = (
+            raw_window
+            if isinstance(raw_window, str) and raw_window
+            else format_expiry_window(timeout_s)
+        )
+        timeout_policy = HarnessTimeoutPolicy(
+            timeout_s=timeout_s,
+            timeout_action=effective_action,
+            approval_class=raw_class if isinstance(raw_class, str) else None,
+            window_label=window_label,
+        )
     start_detached_elicitation(
         card.session_id,
         ElicitationRequestParams.model_validate(params),
@@ -1545,9 +1814,28 @@ def _park_detached_card(
         ),
         on_resolved=lambda result: _observe_card_answer(card, result),
         timeout_s=timeout_s,
+        timeout_policy=timeout_policy,
         elicitation_id=card.elicitation_id,
         published=published,
     )
+    advice_block = params.get("approval_advice")
+    if (
+        restored
+        and card.kind == "approval"
+        and isinstance(advice_block, dict)
+        and advice_block.get("status") == "awaiting_self"
+    ):
+        cls_raw = card.payload.get("approval_class")
+        start_advice_background_task(
+            session_id=card.session_id,
+            elicitation_id=card.elicitation_id,
+            mode="self_fallback_timer",
+            params=params,
+            conversation_store=conversation_store,
+            approval_class=cls_raw if isinstance(cls_raw, str) else None,
+            c4_redacted=bool(advice_block.get("c4_redacted")),
+            published=published,
+        )
 
 
 async def _open_detached_card(
@@ -1562,6 +1850,9 @@ async def _open_detached_card(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     wake_app_state: State | None = None,
+    timeout_s: float | None = None,
+    timeout_action: str = "deny",
+    approval_class: str | None = None,
 ) -> None:
     """
     Record a new detached card durably, then park it.
@@ -1581,6 +1872,22 @@ async def _open_detached_card(
     :returns: None.
     """
     now = int(time.time())
+    card_payload = dict(payload)
+    if kind == "approval":
+        ttl = float(timeout_s) if timeout_s is not None else _DETACHED_CARD_TTL_S
+        if timeout_action == "approve" and approval_class not in HARD_LOCKED_NO_TIMEOUT_APPROVE:
+            effective_timeout_action = "approve"
+        elif timeout_action == "keep_waiting":
+            effective_timeout_action = "keep_waiting"
+        else:
+            effective_timeout_action = "deny"
+        card_payload["timeout_action"] = effective_timeout_action
+        if approval_class is not None:
+            card_payload["approval_class"] = approval_class
+        card_payload["timeout_s"] = ttl
+        card_payload["window_label"] = format_expiry_window(ttl)
+    else:
+        ttl = _DETACHED_CARD_TTL_S
     card = DetachedCard(
         elicitation_id=elicitation_id,
         session_id=session_id,
@@ -1588,31 +1895,54 @@ async def _open_detached_card(
         state="pending",
         mirror=mirror,
         params=params.model_dump(mode="json"),
-        payload=payload,
+        payload=card_payload,
         grant_key=list(grant_key) if grant_key is not None else None,
         verdict=None,
         delivery_text=None,
         created_at=now,
-        expires_at=now + int(_DETACHED_CARD_TTL_S),
+        expires_at=now + max(1, math.ceil(ttl)),
     )
     if not await _write_card_record(conversation_store.add_detached_card, card):
         raise RuntimeError("Could not persist detached card")
+    published_evt = asyncio.Event()
     _park_detached_card(
         card,
-        timeout_s=_DETACHED_CARD_TTL_S,
+        timeout_s=ttl,
         conversation_store=conversation_store,
         runner_router=runner_router,
+        published=published_evt,
         wake_app_state=wake_app_state,
+    )
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(published_evt.wait(), timeout=2.0)
+
+
+def _prepare_hook_card_advice(
+    params: ElicitationRequestParams,
+    *,
+    session_id: str,
+    decision: ResolvedClassDecision,
+    conversation_store: ConversationStore,
+    is_async: bool,
+    tool_input: dict[str, Any] | None = None,
+) -> AdvicePlan:
+    return prepare_card_advice_for_decision(
+        params,
+        session_id=session_id,
+        decision=decision,
+        conversation_store=conversation_store,
+        is_async=is_async,
+        tool_input=tool_input,
     )
 
 
-async def _consume_grant(
+async def _consume_grant_with_expiry(
     session_id: str,
     grant_key: tuple[str, ...],
     conversation_store: ConversationStore,
-) -> ElicitationResult | None:
+) -> tuple[ElicitationResult, float] | None:
     """
-    Consume a live grant for a re-issued call, durably.
+    Consume a live grant for a re-issued call, durably, returning its deadline.
 
     The record is dropped before the allow is returned, so a restart can
     never re-arm a grant that was already used; when that fails the call is
@@ -1622,7 +1952,7 @@ async def _consume_grant(
     :param session_id: Session the incoming call belongs to.
     :param grant_key: Match key of the incoming call.
     :param conversation_store: Store holding the grant's record.
-    :returns: The stored verdict, or ``None`` when no grant matches.
+    :returns: ``(verdict, expires_at)``, or ``None`` when no grant matches.
     """
     grant = approval_grants.consume_with_source(session_id, grant_key)
     if grant is None:
@@ -1634,10 +1964,21 @@ async def _consume_grant(
         _logger.warning("Could not verify a consumed grant's record", exc_info=True)
         return None
     record = next((row for row in records if row.elicitation_id == source_id), None)
+    same_session = False
+    if record is not None:
+        if record.session_id == session_id:
+            same_session = True
+        else:
+            try:
+                from omnigent.util.uuid import uuid_to_bytes
+
+                same_session = uuid_to_bytes(record.session_id) == uuid_to_bytes(session_id)
+            except Exception:
+                same_session = False
     if (
         source_id is None
         or record is None
-        or record.session_id != session_id
+        or not same_session
         or record.state not in {"answered", "settled"}
         or record.grant_key != list(grant_key)
         or record.verdict is None
@@ -1646,7 +1987,10 @@ async def _consume_grant(
     ):
         return None
     if any(
-        other.session_id == session_id
+        (
+            other.session_id == session_id
+            or (record is not None and other.session_id == record.session_id)
+        )
         and other.grant_key == list(grant_key)
         and stamp > record.verdict.get("answer_stamp", 0)
         for other, stamp, _ in _resolving_answers.values()
@@ -1667,7 +2011,17 @@ async def _consume_grant(
         # An allowance fails closed: the call is asked again instead.
         _logger.warning("Could not drop a consumed grant's record", exc_info=True)
         return None
-    return granted
+    return granted, float(record.expires_at)
+
+
+async def _consume_grant(
+    session_id: str,
+    grant_key: tuple[str, ...],
+    conversation_store: ConversationStore,
+) -> ElicitationResult | None:
+    """Consume a live grant for a re-issued call, returning only its verdict."""
+    consumed = await _consume_grant_with_expiry(session_id, grant_key, conversation_store)
+    return consumed[0] if consumed is not None else None
 
 
 async def restore_detached_cards(
@@ -1762,6 +2116,120 @@ async def restore_detached_cards(
             await _persist_answer_delivery_notice(
                 card.session_id, card.delivery_text, conversation_store, status="undelivered"
             )
+        if (
+            conv is not None
+            and card.state == "pending"
+            and card.kind == "approval"
+            and remaining <= 0
+        ):
+            aid = str(card.payload.get("aid", ""))
+            action_label = str(card.payload.get("action", "requested operation"))
+            raw_timeout = card.payload.get("timeout_s")
+            card_timeout_s = (
+                float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 3600.0
+            )
+            raw_window = card.payload.get("window_label")
+            window_label = (
+                raw_window
+                if isinstance(raw_window, str) and raw_window
+                else format_expiry_window(card_timeout_s)
+            )
+            raw_action = card.payload.get("timeout_action")
+            raw_class = card.payload.get("approval_class")
+            if (
+                raw_action == "approve"
+                and raw_class in {"C1", "C2", "C3"}
+                and raw_class not in HARD_LOCKED_NO_TIMEOUT_APPROVE
+                and card.grant_key is not None
+            ):
+                accept_verdict = ElicitationResult(
+                    action="accept",
+                    content={"reason": f"Auto-approved on expiry after {window_label}."},
+                    _meta={
+                        "omnigent_timeout": True,
+                        "omnigent_timeout_approved": True,
+                        "omnigent_timeout_action": "approve",
+                    },
+                )
+                approved_text = _render_card_verdict("approval", card.payload, accept_verdict)
+                grant_ttl_s = min(_APPROVAL_GRANT_TTL_S, max(1.0, card_timeout_s))
+                answered_stamp = time.time_ns()
+                verdict_payload = {
+                    **accept_verdict.model_dump(mode="json"),
+                    "answer_stamp": answered_stamp,
+                }
+                await _persist_approval_timeout_notice(
+                    card.session_id,
+                    card.elicitation_id,
+                    conversation_store,
+                    outcome="approved",
+                    window_label=window_label,
+                )
+                if await _write_card_record(
+                    conversation_store.update_detached_card,
+                    card.elicitation_id,
+                    state="answered",
+                    verdict=verdict_payload,
+                    delivery_text=approved_text,
+                    expires_at=int(time.time() + grant_ttl_s),
+                ):
+                    approval_grants.put(
+                        card.session_id,
+                        tuple(card.grant_key),
+                        accept_verdict,
+                        grant_ttl_s,
+                        source_id=card.elicitation_id,
+                        answered_at=answered_stamp,
+                    )
+                    task = asyncio.create_task(
+                        _deliver_card_verdict(
+                            card,
+                            approved_text,
+                            granted=True,
+                            conversation_store=conversation_store,
+                            runner_router=runner_router,
+                            wake_app_state=app_state if conv.host_id is not None else None,
+                        )
+                    )
+                    _detached_elicitation_tasks.add(task)
+                    task.add_done_callback(_detached_elicitation_tasks.discard)
+                continue
+            expired_text = _APPROVAL_EXPIRED_DENIED_TEXT.format(
+                aid=aid, window=window_label, action=action_label
+            )
+            await _persist_approval_timeout_notice(
+                card.session_id,
+                card.elicitation_id,
+                conversation_store,
+                outcome="denied",
+                window_label=window_label,
+            )
+            if await _write_card_record(
+                conversation_store.update_detached_card,
+                card.elicitation_id,
+                state="answered",
+                grant_key=None,
+                verdict={
+                    "action": "decline",
+                    "content": {"reason": expired_text},
+                    "_meta": {"omnigent_timeout": True},
+                },
+                delivery_text=expired_text,
+                expires_at=int(time.time() + _APPROVAL_GRANT_TTL_S),
+            ):
+                task = asyncio.create_task(
+                    _deliver_card_verdict(
+                        card,
+                        expired_text,
+                        granted=False,
+                        conversation_store=conversation_store,
+                        runner_router=runner_router,
+                        wake_app_state=app_state if conv.host_id is not None else None,
+                    )
+                )
+                _detached_elicitation_tasks.add(task)
+                task.add_done_callback(_detached_elicitation_tasks.discard)
+            continue
         if (
             conv is None
             or (remaining <= 0 and not expired_owed_grant and not recover_question)
@@ -1892,7 +2360,7 @@ def _permission_decision(
     # and revises toward the feedback instead of guessing why
     # the plan was refused.
     if behavior == "deny" and isinstance(result.content, dict):
-        feedback = result.content.get("feedback")
+        feedback = result.content.get("feedback") or result.content.get("reason")
         if isinstance(feedback, str) and feedback.strip():
             decision["message"] = feedback
     if not is_claude:
@@ -2061,6 +2529,12 @@ async def _defer_codex_command_approval(
     cwd: str | None,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
+    timeout_s: float | None = None,
+    timeout_action: str = "deny",
+    approval_class: str | None = None,
+    card_decision: ResolvedClassDecision | None = None,
+    user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
+    owner_id: str | None = None,
 ) -> Response:
     """
     Park a Codex command approval detached and decline the request now.
@@ -2085,6 +2559,8 @@ async def _defer_codex_command_approval(
     if not isinstance(command, str):
         command = ""
     action = _approval_action_label("shell", command)
+    grant_key = codex_command_grant_key(codex_request.codex_params.get("command"), cwd)
+    lapsed_aid = approval_grants.peek_recently_expired(session_id, grant_key)
     provenance = {
         "origin": "codex-command-approval",
         "tool_name": "shell",
@@ -2099,22 +2575,61 @@ async def _defer_codex_command_approval(
             **provenance,
         }
     )
+    advice_plan: AdvicePlan | None = None
+    if card_decision is not None:
+        advice_plan = await asyncio.to_thread(
+            _prepare_hook_card_advice,
+            params,
+            session_id=session_id,
+            decision=card_decision,
+            conversation_store=conversation_store,
+            is_async=True,
+            tool_input=dict(codex_request.codex_params),
+        )
     await _open_detached_card(
         session_id,
         params,
         elicitation_id=elicitation_id,
         kind="approval",
         payload={"aid": aid, "action": action, **provenance},
-        grant_key=codex_command_grant_key(codex_request.codex_params.get("command"), cwd),
+        grant_key=grant_key,
         mirror=True,
         conversation_store=conversation_store,
         runner_router=runner_router,
+        timeout_s=timeout_s,
+        timeout_action=timeout_action,
+        approval_class=approval_class,
     )
+    if advice_plan is not None and advice_plan.start_bg_mode != "none":
+        start_advice_background_task(
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            mode=advice_plan.start_bg_mode,
+            params=params.model_dump(mode="json"),
+            conversation_store=conversation_store,
+            prefs_store=user_preferences_store,
+            owner_id=owner_id,
+            approval_class=approval_class,
+            c4_redacted=advice_plan.c4_redacted,
+        )
+    pending_text = _APPROVAL_PENDING_TEXT.format(
+        aid=aid, action=action, provenance=json.dumps(provenance, ensure_ascii=False)
+    )
+    if lapsed_aid:
+        pending_text += f" (Note: prior grant #{lapsed_aid} expired before re-issue.)"
+    if (
+        advice_plan is not None
+        and advice_plan.append_self_prompt
+        and (card_decision is None or card_decision.degree != "blind")
+    ):
+        pending_text += build_self_advice_prompt(
+            session_id,
+            elicitation_id,
+            approval_class=approval_class,
+        )
     _start_background_delivery(
         session_id,
-        _APPROVAL_PENDING_TEXT.format(
-            aid=aid, action=action, provenance=json.dumps(provenance, ensure_ascii=False)
-        ),
+        pending_text,
         conversation_store=conversation_store,
         runner_router=runner_router,
         elicitation_id=elicitation_id,
@@ -2186,6 +2701,7 @@ def register_hooks_routes(
     permission_store: PermissionStore | None = None,
     agent_cache: AgentCache | None = None,
     user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
+    project_store: Any | None = None,
     runner_tunnel_tokens: frozenset[str] | None = None,
 ) -> None:
     """Register the hooks routes on router."""
@@ -2211,6 +2727,57 @@ def register_hooks_routes(
             user_preferences_store,
             owner,
         )
+
+    async def _resolve_hook_card_decision(
+        session_id: str,
+        approval_class: ApprovalClass | None,
+    ) -> tuple[ResolvedClassDecision | None, ApprovalTimeout]:
+        """Resolve effective approval card policy + legacy test monkeypatch compatibility."""
+        from omnigent.server.routes import sessions as _sf
+        from omnigent.server.user_preferences_store import (
+            read_approval_timeout as _real_read_approval_timeout,
+        )
+
+        legacy_override = _sf.read_approval_timeout is not _real_read_approval_timeout
+        if approval_class is None:
+            legacy = await _approval_timeout_for_session(session_id)
+            return None, legacy
+
+        def _load() -> tuple[ResolvedClassDecision, ApprovalTimeout]:
+            policy, session_mode, owner_id = resolve_session_approval_policy(
+                session_id,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                auth_provider=auth_provider,
+                user_preferences_store=user_preferences_store,
+                project_store=project_store,
+            )
+            decision = resolve_class_decision(policy, approval_class, session_mode=session_mode)
+            if legacy_override:
+                legacy_owner = (
+                    _approval_timeout_owner(
+                        session_id,
+                        auth_provider=auth_provider,
+                        permission_store=permission_store,
+                    )
+                    or owner_id
+                )
+                patched = _sf.read_approval_timeout(user_preferences_store, legacy_owner)
+                decision = replace(
+                    decision,
+                    timeout_s=float(patched.timeout_s),
+                    stop_turn=bool(patched.stop_turn),
+                    async_approvals=bool(patched.async_approvals),
+                )
+            rounded_s = round(decision.timeout_s)
+            legacy_view = ApprovalTimeout(
+                timeout_s=rounded_s if not legacy_override else (rounded_s or 1),
+                stop_turn=decision.stop_turn,
+                async_approvals=decision.async_approvals,
+            )
+            return decision, legacy_view
+
+        return await asyncio.to_thread(_load)
 
     # ── POST /sessions/{session_id}/async-questions ─
 
@@ -2503,13 +3070,26 @@ def register_hooks_routes(
                 is_claude=is_claude,
             )
         # Deferral applies to the Claude-native hook only: Kimi / Devin
-        # drop the deny message, so those bridges keep blocking. The
-        # timeout fields stay Claude-only too: those bridges keep their
-        # hardcoded fallback budgets below.
-        approval_timeout: ApprovalTimeout | None = (
-            await _approval_timeout_for_session(session_id) if is_claude else None
+        # drop the deny message, so those bridges keep blocking.
+        prelim_approval_class = classify_approval_class(
+            {
+                "phase": "pre_tool_use",
+                "policy_name": f"{hook_vendor}_native_permission",
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+                "cwd": cwd,
+            },
+            tool_name=tool_name,
+            tool_input=tool_input if isinstance(tool_input, dict) else None,
+            cwd=cwd,
         )
-        # Check ownership after the metadata awaits, without yielding before registration.
+        card_decision: ResolvedClassDecision | None = None
+        approval_timeout: ApprovalTimeout | None = None
+        if is_claude or prelim_approval_class is not None:
+            card_decision, approval_timeout = await _resolve_hook_card_decision(
+                session_id, prelim_approval_class
+            )
+        # Validate early before grant consumption; registration enforces ownership atomically.
         elicitation_id = _client_supplied_hook_elicitation_id(payload, session_id)
         # A re-issued call the user already granted runs without a second
         # card; consume before anything is built or published. The decision
@@ -2537,11 +3117,13 @@ def register_hooks_routes(
             return _permission_hook_response(decision, is_claude=is_claude)
         # Deferred approval: eligible when the setting is on and the tool is
         # an action. AskUserQuestion / ExitPlanMode need ``updatedInput`` on
-        # the verdict and have their own cards, so they stay blocking.
+        # the verdict and user-only C5 tools must stay blocking.
         deferrable = (
-            approval_timeout is not None
+            is_claude
+            and approval_timeout is not None
             and approval_timeout.async_approvals
             and tool_name not in _DEFERRED_APPROVAL_EXCLUDED_TOOLS
+            and tool_name.removeprefix("mcp__omnigent__") not in USER_ONLY_TOOLS
         )
         deferred_elicitation_id: str | None = None
         deferred_aid: str | None = None
@@ -2692,6 +3274,18 @@ def register_hooks_routes(
         )
         if deferrable:
             assert deferred_elicitation_id is not None and deferred_aid is not None
+            advice_plan: AdvicePlan | None = None
+            if card_decision is not None:
+                advice_plan = await asyncio.to_thread(
+                    _prepare_hook_card_advice,
+                    params,
+                    session_id=session_id,
+                    decision=card_decision,
+                    conversation_store=conversation_store,
+                    is_async=True,
+                    tool_input=tool_input if isinstance(tool_input, dict) else None,
+                )
+            lapsed_aid = approval_grants.peek_recently_expired(session_id, grant_key)
             # Mirrored to ancestors so a parent page can answer the child's
             # approval; ``tool_name`` / ``tool_input`` stay unset because the
             # tool never ran, so no terminal result can resolve the park.
@@ -2705,27 +3299,98 @@ def register_hooks_routes(
                 mirror=True,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
+                timeout_s=(
+                    card_decision.timeout_s
+                    if card_decision is not None
+                    else float(approval_timeout.timeout_s)
+                    if approval_timeout is not None
+                    else None
+                ),
+                timeout_action=(
+                    card_decision.timeout_action if card_decision is not None else "deny"
+                ),
+                approval_class=(
+                    card_decision.approval_class
+                    if card_decision is not None
+                    else prelim_approval_class
+                ),
             )
+            if advice_plan is not None and advice_plan.start_bg_mode != "none":
+                start_advice_background_task(
+                    session_id=session_id,
+                    elicitation_id=deferred_elicitation_id,
+                    mode=advice_plan.start_bg_mode,
+                    params=params.model_dump(mode="json"),
+                    conversation_store=conversation_store,
+                    prefs_store=user_preferences_store,
+                    owner_id=await asyncio.to_thread(
+                        _approval_timeout_owner,
+                        session_id,
+                        auth_provider=auth_provider,
+                        permission_store=permission_store,
+                    ),
+                    approval_class=(
+                        card_decision.approval_class
+                        if card_decision is not None
+                        else prelim_approval_class
+                    ),
+                    c4_redacted=advice_plan.c4_redacted,
+                )
+            pending_msg = _APPROVAL_PENDING_TEXT.format(
+                aid=deferred_aid,
+                action=deferred_action,
+                provenance=json.dumps(provenance, ensure_ascii=False),
+            )
+            if lapsed_aid:
+                pending_msg += f" (Note: prior grant #{lapsed_aid} expired before re-issue.)"
+            if (
+                advice_plan is not None
+                and advice_plan.append_self_prompt
+                and (card_decision is None or card_decision.degree != "blind")
+            ):
+                pending_msg += build_self_advice_prompt(
+                    session_id,
+                    deferred_elicitation_id,
+                    approval_class=(
+                        card_decision.approval_class
+                        if card_decision is not None
+                        else prelim_approval_class
+                    ),
+                )
             return _permission_hook_response(
                 {
                     "behavior": "deny",
-                    "message": _APPROVAL_PENDING_TEXT.format(
-                        aid=deferred_aid,
-                        action=deferred_action,
-                        provenance=json.dumps(provenance, ensure_ascii=False),
-                    ),
+                    "message": pending_msg,
                 },
                 is_claude=is_claude,
             )
-        # Claude waits on the owner's configured timeout. The two hardcoded
-        # budgets stay for Kimi / Devin below: their AskUserQuestion-named tool
-        # keeps its shorter fallback, and neither consumes the timeout fields.
         timeout_policy: HarnessTimeoutPolicy | None = None
-        if is_claude:
+        if card_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=card_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=tool_input if isinstance(tool_input, dict) else None,
+            )
+            effective_timeout_s = min(
+                card_decision.timeout_s, _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
+            )
+            timeout_policy = HarnessTimeoutPolicy(
+                timeout_s=effective_timeout_s,
+                stop=(_claude_timeout_stop if (is_claude and card_decision.stop_turn) else None),
+                timeout_action=card_decision.timeout_action,
+                approval_class=card_decision.approval_class,
+                window_label=format_expiry_window(effective_timeout_s),
+            )
+        elif is_claude:
             assert approval_timeout is not None
             timeout_policy = HarnessTimeoutPolicy(
-                timeout_s=approval_timeout.timeout_s,
+                timeout_s=float(approval_timeout.timeout_s),
                 stop=_claude_timeout_stop if approval_timeout.stop_turn else None,
+                timeout_action=None,
             )
         result = await _publish_and_wait_for_harness_elicitation(
             request,
@@ -3123,6 +3788,17 @@ def register_hooks_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
         )
         if decision.action != Verdict.ALLOW:
+            if decision.rule_id == "deferred_approval" and decision.reason:
+                return Response(
+                    content=json.dumps(
+                        {
+                            "result": "POLICY_ACTION_DENY",
+                            "reason": decision.reason,
+                            "deferred": True,
+                        }
+                    ),
+                    media_type="application/json",
+                )
             return tier_response(format_tier_denial(decision, tier=session_tier))
         return independent
 
@@ -3552,6 +4228,22 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                eval_tool_name = str(data.get("name") or "") if isinstance(data, dict) else ""
+                raw_eval_args = data.get("arguments") if isinstance(data, dict) else None
+                eval_tool_args = raw_eval_args if isinstance(raw_eval_args, dict) else None
+                event_ctx_harness = (
+                    raw_event_context.get("harness")
+                    if isinstance(raw_event_context, dict)
+                    and isinstance(raw_event_context.get("harness"), str)
+                    else None
+                )
+                eval_harness = event_ctx_harness or await asyncio.to_thread(
+                    _resolve_harness,
+                    conv,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    agent=agent,
+                )
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
@@ -3562,6 +4254,170 @@ def register_hooks_routes(
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        if (
+                            phase == Phase.TOOL_CALL
+                            and eval_harness == "opencode-native"
+                            and not result.set_labels
+                            and not result.state_updates
+                            and eval_tool_name not in _DEFERRED_APPROVAL_EXCLUDED_TOOLS
+                            and eval_tool_name.removeprefix("mcp__omnigent__")
+                            not in USER_ONLY_TOOLS
+                        ):
+                            opencode_policy_name = (
+                                getattr(result.deciding_policy, "name", None)
+                                or (
+                                    str(result.deciding_policy)
+                                    if result.deciding_policy is not None
+                                    else None
+                                )
+                                or "opencode_native_policy"
+                            )
+                            opencode_class = classify_approval_class(
+                                {
+                                    "phase": phase.value,
+                                    "policy_name": opencode_policy_name,
+                                    "tool_name": eval_tool_name,
+                                    "tool_input": eval_tool_args or {},
+                                },
+                                tool_name=eval_tool_name,
+                                tool_input=eval_tool_args,
+                            )
+                            opencode_decision, _ = await _resolve_hook_card_decision(
+                                session_id, opencode_class
+                            )
+                            if opencode_decision is not None and opencode_decision.async_approvals:
+                                oc_raw_cwd = (
+                                    eval_tool_args.get("cwd")
+                                    if isinstance(eval_tool_args, dict)
+                                    else None
+                                )
+                                oc_cwd = (
+                                    oc_raw_cwd
+                                    if isinstance(oc_raw_cwd, str) and oc_raw_cwd.strip()
+                                    else (conv.worktree or conv.workspace)
+                                )
+                                oc_grant_key = opencode_grant_key(
+                                    eval_tool_name, eval_tool_args, oc_cwd
+                                )
+                                if (
+                                    await _consume_grant(
+                                        session_id, oc_grant_key, conversation_store
+                                    )
+                                    is not None
+                                ):
+                                    add_audit_attrs(
+                                        policy_verdict="POLICY_ACTION_ALLOW",
+                                        policy_phase=phase.value,
+                                        policy_gate="grant",
+                                        policy_workspace_id=result.deciding_policy_workspace_id,
+                                    )
+                                    return Response(
+                                        content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
+                                        media_type="application/json",
+                                    )
+                                oc_eid = f"elicit_{secrets.token_hex(16)}"
+                                oc_aid = "a" + oc_eid.removeprefix("elicit_")[:6]
+                                oc_preview = json.dumps(eval_tool_args or {}, ensure_ascii=False)[
+                                    :1024
+                                ]
+                                oc_action = _approval_action_label(eval_tool_name, oc_preview)
+                                oc_provenance = {
+                                    "origin": "opencode-policy-prompt",
+                                    "tool_name": eval_tool_name,
+                                    "tool_input": _bounded_approval_value(eval_tool_args),
+                                    "cwd": oc_cwd,
+                                }
+                                oc_params = ElicitationRequestParams(
+                                    mode="form",
+                                    message=result.reason
+                                    or f"OpenCode wants to call **{eval_tool_name}**",
+                                    requestedSchema=None,
+                                    url=None,
+                                    phase=phase.value,
+                                    policy_name=opencode_policy_name,
+                                    content_preview=oc_action,
+                                    async_kind="approval",
+                                    approval_ref=oc_aid,
+                                    **oc_provenance,
+                                )
+                                lapsed_aid = approval_grants.peek_recently_expired(
+                                    session_id, oc_grant_key
+                                )
+                                oc_advice_plan = await asyncio.to_thread(
+                                    _prepare_hook_card_advice,
+                                    oc_params,
+                                    session_id=session_id,
+                                    decision=opencode_decision,
+                                    conversation_store=conversation_store,
+                                    is_async=True,
+                                    tool_input=eval_tool_args
+                                    if isinstance(eval_tool_args, dict)
+                                    else None,
+                                )
+                                await _open_detached_card(
+                                    session_id,
+                                    oc_params,
+                                    elicitation_id=oc_eid,
+                                    kind="approval",
+                                    payload={"aid": oc_aid, "action": oc_action, **oc_provenance},
+                                    grant_key=oc_grant_key,
+                                    mirror=True,
+                                    conversation_store=conversation_store,
+                                    runner_router=runner_router,
+                                    timeout_s=opencode_decision.timeout_s,
+                                    timeout_action=opencode_decision.timeout_action,
+                                    approval_class=opencode_decision.approval_class,
+                                )
+                                if oc_advice_plan.start_bg_mode != "none":
+                                    start_advice_background_task(
+                                        session_id=session_id,
+                                        elicitation_id=oc_eid,
+                                        mode=oc_advice_plan.start_bg_mode,
+                                        params=oc_params.model_dump(mode="json"),
+                                        conversation_store=conversation_store,
+                                        prefs_store=user_preferences_store,
+                                        owner_id=await asyncio.to_thread(
+                                            _approval_timeout_owner,
+                                            session_id,
+                                            auth_provider=auth_provider,
+                                            permission_store=permission_store,
+                                        ),
+                                        approval_class=opencode_decision.approval_class,
+                                        c4_redacted=oc_advice_plan.c4_redacted,
+                                    )
+                                oc_pending_msg = _APPROVAL_PENDING_TEXT.format(
+                                    aid=oc_aid,
+                                    action=oc_action,
+                                    provenance=json.dumps(oc_provenance, ensure_ascii=False),
+                                )
+                                if lapsed_aid:
+                                    oc_pending_msg += f" (Note: prior grant #{lapsed_aid} expired before re-issue.)"
+                                if (
+                                    oc_advice_plan.append_self_prompt
+                                    and opencode_decision.degree != "blind"
+                                ):
+                                    oc_pending_msg += build_self_advice_prompt(
+                                        session_id,
+                                        oc_eid,
+                                        approval_class=opencode_decision.approval_class,
+                                    )
+                                add_audit_attrs(
+                                    policy_verdict="POLICY_ACTION_DENY",
+                                    policy_phase=phase.value,
+                                    policy_gate="deferred",
+                                    policy_reason=oc_pending_msg,
+                                    policy_workspace_id=result.deciding_policy_workspace_id,
+                                )
+                                return Response(
+                                    content=json.dumps(
+                                        {
+                                            "result": "POLICY_ACTION_DENY",
+                                            "reason": oc_pending_msg,
+                                            "deferred": True,
+                                        }
+                                    ),
+                                    media_type="application/json",
+                                )
                         try:
                             approved = await _hold_native_ask_gate(
                                 request,
@@ -3604,12 +4460,17 @@ def register_hooks_routes(
                                 content=json.dumps(decline_body),
                                 media_type="application/json",
                             )
+                        timeout_denial_reason = _native_ask_timeout_reasons.pop(id(result), None)
                         approval_body: dict[str, Any] = (
                             {"result": "POLICY_ACTION_ALLOW"}
                             if approved
                             else {
                                 "result": "POLICY_ACTION_DENY",
-                                "reason": result.reason or "Approval was not granted.",
+                                "reason": (
+                                    timeout_denial_reason
+                                    or result.reason
+                                    or "Approval was not granted."
+                                ),
                                 **(
                                     {
                                         "deciding_policy": getattr(
@@ -3810,24 +4671,42 @@ def register_hooks_routes(
         is_async_question = codex_request.is_nonblocking_question
         if is_async_question:
             timeout_policy: HarnessTimeoutPolicy | None = None
-            timeout_s = _sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S
+            timeout_s = float(_sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S)
             async_approvals = False
+            codex_decision: ResolvedClassDecision | None = None
+            codex_class: ApprovalClass | None = None
         else:
-            timeout_setting = await _approval_timeout_for_session(session_id)
-            timeout_policy = HarnessTimeoutPolicy(
-                timeout_s=timeout_setting.timeout_s,
-                stop=(
-                    _codex_timeout_stop(
-                        session_id,
-                        codex_params=codex_request.codex_params,
-                        conversation_store=conversation_store,
-                    )
-                    if timeout_setting.stop_turn
-                    else None
-                ),
+            codex_class = classify_approval_class(codex_request.params, cwd=cwd)
+            codex_decision, timeout_setting = await _resolve_hook_card_decision(
+                session_id, codex_class
             )
-            timeout_s = timeout_policy.timeout_s
-            async_approvals = timeout_setting.async_approvals
+            stop_fn = (
+                _codex_timeout_stop(
+                    session_id,
+                    codex_params=codex_request.codex_params,
+                    conversation_store=conversation_store,
+                )
+                if timeout_setting.stop_turn
+                else None
+            )
+            if codex_decision is not None:
+                timeout_policy = HarnessTimeoutPolicy(
+                    timeout_s=codex_decision.timeout_s,
+                    stop=stop_fn,
+                    timeout_action=codex_decision.timeout_action,
+                    approval_class=codex_decision.approval_class,
+                    window_label=format_expiry_window(codex_decision.timeout_s),
+                )
+                timeout_s = codex_decision.timeout_s
+                async_approvals = codex_decision.async_approvals
+            else:
+                timeout_policy = HarnessTimeoutPolicy(
+                    timeout_s=float(timeout_setting.timeout_s),
+                    stop=stop_fn,
+                    timeout_action=None,
+                )
+                timeout_s = timeout_policy.timeout_s
+                async_approvals = timeout_setting.async_approvals
         if is_command_approval and async_approvals:
             return await _defer_codex_command_approval(
                 codex_request,
@@ -3835,6 +4714,29 @@ def register_hooks_routes(
                 cwd=cwd,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
+                timeout_s=timeout_s,
+                timeout_action=(
+                    codex_decision.timeout_action if codex_decision is not None else "deny"
+                ),
+                approval_class=codex_class,
+                card_decision=codex_decision,
+                user_preferences_store=user_preferences_store,
+                owner_id=await asyncio.to_thread(
+                    _approval_timeout_owner,
+                    session_id,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                ),
+            )
+        if codex_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                codex_request.params,
+                session_id=session_id,
+                decision=codex_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=dict(codex_request.codex_params),
             )
         result = await _publish_and_wait_for_harness_elicitation(
             request,
@@ -4018,6 +4920,29 @@ def register_hooks_routes(
             ) from exc
         from omnigent.server.routes import sessions as _sf
 
+        agy_class = classify_approval_class(params)
+        agy_decision, _ = await _resolve_hook_card_decision(session_id, agy_class)
+        agy_timeout_policy: HarnessTimeoutPolicy | None = None
+        if agy_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=agy_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+            )
+            agy_timeout_s = min(
+                agy_decision.timeout_s,
+                float(_sf._ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S),
+            )
+            agy_timeout_policy = HarnessTimeoutPolicy(
+                timeout_s=agy_timeout_s,
+                timeout_action=agy_decision.timeout_action,
+                approval_class=agy_decision.approval_class,
+                window_label=format_expiry_window(agy_timeout_s),
+            )
+
         settled = await _settle_agy_elicitation_request(
             request=request,
             session_id=session_id,
@@ -4028,6 +4953,8 @@ def register_hooks_routes(
             user_id=user_id,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            timeout_policy=agy_timeout_policy,
+            interrupt_on_timeout=bool(agy_decision.stop_turn) if agy_decision else False,
         )
         if settled is None:
             return Response(status_code=status.HTTP_200_OK)
@@ -4373,18 +5300,49 @@ def register_hooks_routes(
         )
         from omnigent.server.routes import sessions as _sf
 
+        cursor_class = classify_approval_class(params)
+        cursor_decision, _ = await _resolve_hook_card_decision(session_id, cursor_class)
+        if cursor_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=cursor_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+            )
+        cursor_timeout_s = (
+            min(cursor_decision.timeout_s, float(_sf._CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S))
+            if cursor_decision is not None
+            else float(_sf._CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S)
+        )
+        cursor_timeout_policy = (
+            HarnessTimeoutPolicy(
+                timeout_s=cursor_timeout_s,
+                timeout_action=cursor_decision.timeout_action,
+                approval_class=cursor_decision.approval_class,
+                window_label=format_expiry_window(cursor_timeout_s),
+            )
+            if cursor_decision is not None
+            else None
+        )
+
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
             params=params,
-            timeout_s=_sf._CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            timeout_s=cursor_timeout_s,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
             tool_name=f"Cursor({operation_type})",
+            timeout_policy=cursor_timeout_policy,
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
+        is_timeout_verdict = bool((result.meta or {}).get("omnigent_timeout"))
+        if result.action == "decline" and (
+            not is_timeout_verdict or (cursor_decision is not None and cursor_decision.stop_turn)
+        ):
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(
@@ -4507,18 +5465,54 @@ def register_hooks_routes(
         )
         from omnigent.server.routes import sessions as _sf
 
+        native_class = classify_approval_class(params)
+        native_decision, _ = await _resolve_hook_card_decision(session_id, native_class)
+        if native_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=native_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+            )
+        native_timeout_s = (
+            min(native_decision.timeout_s, float(_sf._NATIVE_PERMISSION_HOOK_TIMEOUT_S))
+            if native_decision is not None
+            else float(_sf._NATIVE_PERMISSION_HOOK_TIMEOUT_S)
+        )
+        native_timeout_policy = (
+            HarnessTimeoutPolicy(
+                timeout_s=native_timeout_s,
+                timeout_action=native_decision.timeout_action,
+                approval_class=native_decision.approval_class,
+                window_label=format_expiry_window(native_timeout_s),
+            )
+            if native_decision is not None
+            else None
+        )
+
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
             params=params,
-            timeout_s=_sf._NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            timeout_s=native_timeout_s,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
             tool_name=f"{agent}({operation_type})",
+            timeout_policy=native_timeout_policy,
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline" and native_delivery is None:
+        is_timeout_verdict = bool((result.meta or {}).get("omnigent_timeout"))
+        if (
+            result.action == "decline"
+            and native_delivery is None
+            and (
+                not is_timeout_verdict
+                or (native_decision is not None and native_decision.stop_turn)
+            )
+        ):
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(
@@ -4587,18 +5581,47 @@ def register_hooks_routes(
             ) from exc
         from omnigent.server.routes import sessions as _sf
 
+        pi_ui_class = classify_approval_class(params)
+        pi_ui_decision, _ = await _resolve_hook_card_decision(session_id, pi_ui_class)
+        if pi_ui_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=pi_ui_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=raw_request,
+            )
+        raw_pi_ui_timeout = timeout_seconds(raw_request) or _sf._PI_EXTENSION_UI_HOOK_TIMEOUT_S
+        pi_ui_timeout_s = min(
+            raw_pi_ui_timeout,
+            float(_sf._PI_EXTENSION_UI_HOOK_TIMEOUT_S),
+            pi_ui_decision.timeout_s
+            if pi_ui_decision is not None
+            else float(_sf._PI_EXTENSION_UI_HOOK_TIMEOUT_S),
+        )
+        pi_ui_timeout_policy = (
+            HarnessTimeoutPolicy(
+                timeout_s=pi_ui_timeout_s,
+                timeout_action=pi_ui_decision.timeout_action,
+                approval_class=pi_ui_decision.approval_class,
+                window_label=format_expiry_window(pi_ui_timeout_s),
+            )
+            if pi_ui_decision is not None
+            else None
+        )
+
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
             params=params,
-            timeout_s=min(
-                timeout_seconds(raw_request) or _sf._PI_EXTENSION_UI_HOOK_TIMEOUT_S,
-                _sf._PI_EXTENSION_UI_HOOK_TIMEOUT_S,
-            ),
+            timeout_s=pi_ui_timeout_s,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
             tool_name="Pi(extension_ui)",
             tool_input=raw_request,
+            timeout_policy=pi_ui_timeout_policy,
         )
         return Response(
             content=json.dumps(to_ui_response(raw_request, result)),

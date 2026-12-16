@@ -9,13 +9,15 @@ import {
   STANDING_APPROVAL_MAX_KINDS,
   writeSessionCollabPreferences,
 } from "@/lib/sessionCollabPreferences";
+import { STANDING_APPROVAL_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 const KINDS = [
-  { key: "install", label: "Install" },
-  { key: "merge", label: "Merge" },
-  { key: "release", label: "Release" },
-  { key: "answer-child-approvals", label: "Answer child approvals" },
-];
+  { key: "install", label: "Install", part: "presetInstall" },
+  { key: "merge", label: "Merge", part: "presetMerge" },
+  { key: "release", label: "Release", part: "presetRelease" },
+  { key: "answer-child-approvals", label: "Answer child approvals", part: "presetChildApprovals" },
+] as const;
 
 export function StandingApprovalDefaults() {
   const actionId = useId();
@@ -41,10 +43,10 @@ export function StandingApprovalDefaults() {
     setExtra("");
   };
   return (
-    <div className="space-y-3">
+    <div className="space-y-3" data-testid="standing-approval-defaults">
       <div className="flex items-center gap-1.5 text-ui font-medium">
         Standing approval
-        <HelpTip label="About standing approval" className="size-11 md:size-4">
+        <HelpTip label="About Standing approval" className="size-11 md:size-4">
           Omnigent adds the selected actions to a new parent session&apos;s instructions as plain
           text, and its children read them. The agent decides by that text: it answers no Claude or
           Codex permission prompt and no policy. A project can remove an action, and a parent can
@@ -55,7 +57,7 @@ export function StandingApprovalDefaults() {
         Selected: the parent goes ahead. Others: it asks first.
       </p>
       <div className="flex flex-wrap gap-2">
-        {KINDS.map(({ key, label }) => (
+        {KINDS.map(({ key, label, part }) => (
           <Button
             key={key}
             type="button"
@@ -63,6 +65,7 @@ export function StandingApprovalDefaults() {
             variant={kinds.includes(key) ? "secondary" : "outline"}
             aria-pressed={kinds.includes(key)}
             disabled={!kinds.includes(key) && kinds.length >= 32}
+            {...settingsControlProps(STANDING_APPROVAL_DEFAULTS_ENTRY, part)}
             onClick={() =>
               update(kinds.includes(key) ? kinds.filter((kind) => kind !== key) : [...kinds, key])
             }
@@ -83,7 +86,9 @@ export function StandingApprovalDefaults() {
               type="button"
               variant="ghost"
               size="sm"
-              aria-label={`Remove ${kind}`}
+              {...settingsControlProps(STANDING_APPROVAL_DEFAULTS_ENTRY, "removeCustom", {
+                runtime: kind,
+              })}
               onClick={() => update(kinds.filter((value) => value !== kind))}
             >
               Remove this approval kind
@@ -96,7 +101,7 @@ export function StandingApprovalDefaults() {
             <label htmlFor={actionId} className="text-ui font-medium">
               Another action
             </label>
-            <HelpTip label="About another action" className="size-11 md:size-4">
+            <HelpTip label="About Another action" className="size-11 md:size-4">
               <table className="w-full table-fixed text-left">
                 <colgroup>
                   <col style={{ width: "40%" }} />
@@ -128,6 +133,7 @@ export function StandingApprovalDefaults() {
           <Input
             id={actionId}
             className="mt-1"
+            {...settingsControlProps(STANDING_APPROVAL_DEFAULTS_ENTRY, "anotherAction")}
             value={extra}
             onChange={(event) => setExtra(event.target.value)}
             onKeyDown={(event) => {
@@ -139,7 +145,12 @@ export function StandingApprovalDefaults() {
             placeholder="e.g. run local checks"
           />
         </div>
-        <Button type="button" variant="outline" onClick={add}>
+        <Button
+          type="button"
+          variant="outline"
+          {...settingsControlProps(STANDING_APPROVAL_DEFAULTS_ENTRY, "addKind")}
+          onClick={add}
+        >
           Add kind
         </Button>
       </div>

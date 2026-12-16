@@ -4407,7 +4407,7 @@ def test_policy_transient_budget_refreshes_after_park(tmp_path: Path) -> None:
 
 
 def test_policy_transport_error_allows_and_logs(tmp_path: Path) -> None:
-    """A persistent transport error allows and logs per the permission baseline."""
+    """A persistent pre-card transport error allows and logs per the permission baseline."""
     body = r"""
 (async () => {
   responders = new Array(512).fill("THROW");
@@ -4424,7 +4424,7 @@ def test_policy_transport_error_allows_and_logs(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("status", [403, 404, 405, 503])
 def test_policy_http_error_allows_and_logs(tmp_path: Path, status: int) -> None:
-    """HTTP errors allow and log; transient server errors still retry first."""
+    """Pre-card HTTP errors allow and log; transient server errors still retry first."""
     body = (
         "const status = "
         + str(status)
@@ -4474,15 +4474,15 @@ def test_policy_4xx_allows_and_logs(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_malformed_body_allows_and_logs(tmp_path: Path) -> None:
-    """A 200 response with an unparseable body allows and logs."""
+def test_policy_malformed_body_denies(tmp_path: Path) -> None:
+    """A 200 response with an unparseable body fails CLOSED (denies)."""
     body = r"""
 (async () => {
   responders = [
     (_b) => ({ ok: true, status: 200, text: async () => "not json" }),
   ];
   const verdict = await runToolCall();
-  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
+  assert.ok(verdict && verdict.block === true, JSON.stringify(verdict));
   assert.equal(evalBodies.length, 1, "malformed body must not retry, got " + evalBodies.length);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
@@ -4492,12 +4492,13 @@ def test_policy_malformed_body_allows_and_logs(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_unknown_action_and_missing_fetch_allow_and_log(tmp_path: Path) -> None:
+def test_policy_unknown_action_denies_and_missing_fetch_allows_precard(tmp_path: Path) -> None:
+    """Unknown server action fails CLOSED; missing fetch (uninitialized host) allows+logs."""
     body = r"""
 (async () => {
   responders = [(_b) => makeJsonResponse({ result: "POLICY_ACTION_FUTURE" })];
   const unknown = await runToolCall();
-  assert.ok(!unknown || unknown.block !== true, JSON.stringify(unknown));
+  assert.ok(unknown && unknown.block === true, JSON.stringify(unknown));
   assert.equal(evalBodies[0].event.data.call_id, "call-1");
 
   global.fetch = undefined;
@@ -4552,15 +4553,15 @@ require(process.argv[1])({
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_policy_raw_ask_never_collapses_allows_and_logs(tmp_path: Path) -> None:
-    """A raw ASK that never collapses is bounded and allows+logs per baseline."""
+def test_policy_raw_ask_never_collapses_denies(tmp_path: Path) -> None:
+    """A raw ASK that never collapses is bounded and fails CLOSED (denies)."""
     body = r"""
 (async () => {
   const askForever = (_b) =>
     makeJsonResponse({ result: "POLICY_ACTION_ASK", reason: "approve?" });
   responders = new Array(256).fill(askForever);
   const verdict = await runToolCall();
-  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
+  assert.ok(verdict && verdict.block === true, JSON.stringify(verdict));
   assert.ok(evalBodies.length >= 2, "expected re-evaluation, got " + evalBodies.length);
   assert.ok(evalBodies.length <= 50, "raw ASK rounds must be capped, got " + evalBodies.length);
   const ids = new Set(evalBodies.map((b) => b._omnigent_elicitation_id));
@@ -4573,10 +4574,41 @@ def test_policy_raw_ask_never_collapses_allows_and_logs(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
+def test_policy_park_timeout_at_24h_denies(tmp_path: Path) -> None:
+    """Long-poll re-attaches past 1h up to 24h ceiling, then fails CLOSED (denies)."""
+    body = r"""
+(async () => {
+  global.AbortController = class {
+    constructor() {
+      let aborted = false;
+      const signal = {};
+      Object.defineProperty(signal, "aborted", { get() { return aborted; } });
+      signal._abort = () => { aborted = true; };
+      this.signal = signal;
+    }
+    abort() { this.signal._abort(); }
+  };
+  const started = fakeNow;
+  responders = new Array(600).fill("THROW_ABORT");
+  const verdict = await runToolCall();
+  assert.ok(verdict && verdict.block === true, JSON.stringify(verdict));
+  assert.ok(
+    fakeNow - started >= 86_400_000,
+    "must wait until 24h ceiling, got " + (fakeNow - started),
+  );
+  assert.match(verdict.reason || "", /park-timeout|denied|expired/i);
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    _run_policy_node_script(_extension_path(), tmp_path, body)
+
+
 def test_policy_fast_error_racing_abort_is_bounded_allows_and_logs(
     tmp_path: Path,
 ) -> None:
-    """A genuine error racing the abort timer stays bounded and allows+logs."""
+    """A genuine pre-card error racing the abort timer stays bounded and allows+logs."""
     body = r"""
 (async () => {
   global.AbortController = class {
@@ -4611,6 +4643,67 @@ def test_policy_fast_error_racing_abort_is_bounded_allows_and_logs(
   assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.ok(evalBodies.length >= 2, "expected transient retries, got " + evalBodies.length);
   assert.ok(evalBodies.length < 200, "must be bounded, got " + evalBodies.length);
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    _run_policy_node_script(_extension_path(), tmp_path, body)
+
+
+def test_policy_post_card_4xx_and_slow_body_past_deadline_deny(
+    tmp_path: Path,
+) -> None:
+    """Post-card 4xx/5xx/transport errors and slow body crossing parkDeadline fail CLOSED."""
+    body = r"""
+(async () => {
+  // 1. After POLICY_ACTION_ASK enters card flow, 403/401/503/THROW must deny.
+  evalCallCount = 0;
+  responders = [
+    (_b) => makeJsonResponse({ result: "POLICY_ACTION_ASK" }),
+    (_b) => makeJsonResponse({}, 403),
+  ];
+  const postAsk403 = await runToolCall();
+  assert.ok(postAsk403 && postAsk403.block === true, JSON.stringify(postAsk403));
+
+  evalCallCount = 0;
+  responders = [
+    (_b) => makeJsonResponse({ result: "POLICY_ACTION_ASK" }),
+    (_b) => makeJsonResponse({}, 401),
+  ];
+  const postAsk401 = await runToolCall();
+  assert.ok(postAsk401 && postAsk401.block === true, JSON.stringify(postAsk401));
+
+  evalCallCount = 0;
+  responders = [
+    (_b) => makeJsonResponse({ result: "POLICY_ACTION_ASK" }),
+    ...new Array(512).fill((_b) => makeJsonResponse({}, 503)),
+  ];
+  const postAsk503 = await runToolCall();
+  assert.ok(postAsk503 && postAsk503.block === true, JSON.stringify(postAsk503));
+
+  evalCallCount = 0;
+  responders = [
+    (_b) => makeJsonResponse({ result: "POLICY_ACTION_ASK" }),
+    ...new Array(512).fill("THROW"),
+  ];
+  const postAskThrow = await runToolCall();
+  assert.ok(postAskThrow && postAskThrow.block === true, JSON.stringify(postAskThrow));
+
+  // 2. A 200 ALLOW whose body read completes after the 24h parkDeadline must fail CLOSED.
+  evalCallCount = 0;
+  responders = [
+    (_b) => ({
+      ok: true,
+      status: 200,
+      text: async () => {
+        fakeNow += 24 * 60 * 60 * 1000 + 1000;
+        return JSON.stringify({ result: "POLICY_ACTION_ALLOW" });
+      },
+    }),
+  ];
+  const slowAllow = await runToolCall();
+  assert.ok(slowAllow && slowAllow.block === true, JSON.stringify(slowAllow));
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);

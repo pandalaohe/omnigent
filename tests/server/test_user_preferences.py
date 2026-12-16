@@ -1250,36 +1250,36 @@ async def test_preferences_api_rate_limits_writes_per_user(
 
 
 def test_read_approval_timeout_defaults_on_missing_store_or_owner(db_uri: str) -> None:
-    """S15: every gap resolves to 50 minutes and stop enabled."""
+    """S15: every gap resolves to 60 minutes and stop enabled."""
     store = SqlAlchemyUserPreferencesStore(db_uri)
-    default = ApprovalTimeout(timeout_s=3000.0, stop_turn=True)
+    default = ApprovalTimeout(timeout_s=3600.0, stop_turn=True)
     assert read_approval_timeout(None, "alice@example.com") == default
     assert read_approval_timeout(store, None) == default
     assert read_approval_timeout(store, "alice@example.com") == default
 
 
 def test_read_approval_timeout_clamps_and_defaults_invalid_fields(db_uri: str) -> None:
-    """S15: timeoutMinutes clamps to 1..1380; invalid fields take defaults."""
+    """S15: timeoutMinutes clamps to 30..1440; invalid fields take defaults."""
     store = SqlAlchemyUserPreferencesStore(db_uri)
-    default = ApprovalTimeout(timeout_s=3000.0, stop_turn=True)
+    default = ApprovalTimeout(timeout_s=3600.0, stop_turn=True)
 
     store.patch_namespace(
-        "ten@example.com", "approval_timeout", {"timeoutMinutes": 10, "stopTurn": False}
+        "ten@example.com", "approval_timeout", {"timeoutMinutes": 45, "stopTurn": False}
     )
     assert read_approval_timeout(store, "ten@example.com") == ApprovalTimeout(
-        timeout_s=600.0, stop_turn=False
+        timeout_s=2700.0, stop_turn=False
     )
 
     store.patch_namespace(
         "low@example.com", "approval_timeout", {"timeoutMinutes": 0, "stopTurn": "yes"}
     )
     assert read_approval_timeout(store, "low@example.com") == ApprovalTimeout(
-        timeout_s=60.0, stop_turn=True
+        timeout_s=1800.0, stop_turn=True
     )
 
     store.patch_namespace("high@example.com", "approval_timeout", {"timeoutMinutes": 5000})
     assert read_approval_timeout(store, "high@example.com") == ApprovalTimeout(
-        timeout_s=1380.0 * 60.0, stop_turn=True
+        timeout_s=1440.0 * 60.0, stop_turn=True
     )
 
     store.patch_namespace(
@@ -1294,16 +1294,16 @@ def test_read_approval_timeout_clamps_and_defaults_invalid_fields(db_uri: str) -
 def test_read_approval_timeout_reads_and_defaults_async_approvals(db_uri: str) -> None:
     """The async-approval switch: explicit False reads back; any gap is True."""
     store = SqlAlchemyUserPreferencesStore(db_uri)
-    default = ApprovalTimeout(timeout_s=3000.0, stop_turn=True)
+    default = ApprovalTimeout(timeout_s=3600.0, stop_turn=True)
     assert default.async_approvals is True
 
     store.patch_namespace(
         "off@example.com",
         "approval_timeout",
-        {"timeoutMinutes": 10, "stopTurn": False, "asyncApprovals": False},
+        {"timeoutMinutes": 45, "stopTurn": False, "asyncApprovals": False},
     )
     assert read_approval_timeout(store, "off@example.com") == ApprovalTimeout(
-        timeout_s=600.0,
+        timeout_s=2700.0,
         stop_turn=False,
         async_approvals=False,
     )
@@ -1329,7 +1329,7 @@ def test_read_approval_timeout_reads_and_defaults_async_approvals(db_uri: str) -
 
 def test_read_approval_timeout_tolerates_bad_rows_and_shapes() -> None:
     """S15: a corrupt row or malformed value never fails a hook."""
-    default = ApprovalTimeout(timeout_s=3000.0, stop_turn=True)
+    default = ApprovalTimeout(timeout_s=3600.0, stop_turn=True)
 
     class _RaisingStore:
         def get(self, user_id: str) -> None:
@@ -2109,17 +2109,17 @@ async def test_preferences_api_accepts_the_approval_timeout_namespace(
         patched = await client.patch(
             "/v1/me/preferences/approval_timeout",
             headers=headers,
-            json={"value": {"timeoutMinutes": 10, "stopTurn": False}},
+            json={"value": {"timeoutMinutes": 45, "stopTurn": False}},
         )
         assert patched.status_code == 200, patched.text
         assert patched.json()["settings"]["approval_timeout"] == {
-            "timeoutMinutes": 10,
+            "timeoutMinutes": 45,
             "stopTurn": False,
         }
 
         assert read_approval_timeout(
             SqlAlchemyUserPreferencesStore(db_uri), "timeout@example.com"
-        ) == ApprovalTimeout(timeout_s=600.0, stop_turn=False)
+        ) == ApprovalTimeout(timeout_s=2700.0, stop_turn=False)
 
 
 @pytest.mark.asyncio

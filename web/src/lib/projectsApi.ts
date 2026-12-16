@@ -10,6 +10,7 @@
 // camelCase-friendly, but the project shape is already flat snake_case-free
 // (`id`, `name`), so no boundary conversion is needed.
 
+import type { ProjectApprovalPolicyOverride } from "./approvalTimeoutPreferences";
 import { authenticatedFetch } from "./identity";
 import { apiErrorFromResponse } from "./sessionsApi";
 import type { WorktreeSetupStep } from "./worktreeSetup";
@@ -97,6 +98,7 @@ export interface ProjectConfig {
     session_choice?: "off" | { pin: string };
     standing_approval?: { remove?: string[]; exceptions?: string[] };
     standing_pass?: { remove?: string[]; exceptions?: string[] };
+    approval_policy?: ProjectApprovalPolicyOverride;
   };
   /**
    * Default reasoning effort for new sessions with the default agent (e.g.

@@ -47,6 +47,9 @@ import { isSystemUserContent } from "./systemMessage";
 import { readTaskActivity, repeatsTaskMarker } from "./taskActivity";
 import type {
   AgyPermission,
+  ApprovalAdvice,
+  ApprovalClassStamp,
+  ApprovalExpiryStamp,
   CodexPersistMode,
   ElicitationSource,
   FileEditRequest,
@@ -213,6 +216,10 @@ export type RenderItem =
       toolName?: string | null;
       cwd?: string | null;
       agyPermission?: AgyPermission | null;
+      approvalClass?: ApprovalClassStamp | null;
+      approvalAdvice?: ApprovalAdvice | null;
+      approvalExpiry?: ApprovalExpiryStamp | null;
+      approvalBlind?: boolean;
     };
 
 /** A bubble cluster. The page maps over these. */
@@ -2150,6 +2157,10 @@ function buildAssistantItems(
         toolName: b.toolName,
         cwd: b.cwd,
         agyPermission: b.agyPermission,
+        ...(b.approvalClass !== undefined ? { approvalClass: b.approvalClass } : {}),
+        ...(b.approvalAdvice !== undefined ? { approvalAdvice: b.approvalAdvice } : {}),
+        ...(b.approvalExpiry !== undefined ? { approvalExpiry: b.approvalExpiry } : {}),
+        ...(b.approvalBlind ? { approvalBlind: true } : {}),
       });
       i += 1;
       continue;

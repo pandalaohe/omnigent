@@ -611,8 +611,9 @@ def read_child_idle_settings(
 
 
 APPROVAL_TIMEOUT_NAMESPACE = "approval_timeout"
-APPROVAL_TIMEOUT_DEFAULT_MINUTES = 50
-APPROVAL_TIMEOUT_MAX_MINUTES = 1380
+APPROVAL_TIMEOUT_MIN_MINUTES = 30
+APPROVAL_TIMEOUT_DEFAULT_MINUTES = 60
+APPROVAL_TIMEOUT_MAX_MINUTES = 1440
 
 RUNNER_LOG_WARNINGS_NAMESPACE = "runner_log_warnings"
 # The server re-touches a dismissal daily while the host still confirms its
@@ -781,7 +782,7 @@ def read_approval_timeout(
         return default
     raw_minutes = value.get("timeoutMinutes")
     if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool):
-        minutes = min(max(raw_minutes, 1), APPROVAL_TIMEOUT_MAX_MINUTES)
+        minutes = min(max(raw_minutes, APPROVAL_TIMEOUT_MIN_MINUTES), APPROVAL_TIMEOUT_MAX_MINUTES)
         timeout_s = float(minutes) * 60.0
     else:
         timeout_s = default.timeout_s
@@ -2443,6 +2444,53 @@ def _merge_task_board(
     return merged
 
 
+def read_approval_timeout_raw(
+    store: SqlAlchemyUserPreferencesStore | None,
+    user_id: str | None,
+) -> dict[str, Any]:
+    """Read the raw ``approval_timeout`` dict from ``store``, or ``{}`` on any gap."""
+    if store is None or not user_id:
+        return {}
+    try:
+        envelope = store.get(user_id)
+    except Exception:
+        logger.warning(
+            "Could not read approval_timeout preferences for %s; using defaults",
+            user_id,
+            exc_info=True,
+        )
+        return {}
+    if not isinstance(envelope, dict):
+        return {}
+    settings = envelope.get("settings")
+    if not isinstance(settings, dict):
+        return {}
+    value = settings.get(APPROVAL_TIMEOUT_NAMESPACE)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def read_approval_card_policy(
+    store: SqlAlchemyUserPreferencesStore | None,
+    user_id: str | None,
+) -> Any:
+    """Resolve the owner's hardened :class:`ApprovalCardPolicy` from preferences."""
+    from omnigent.server.approval_card_policy import _parse_policy_lenient
+
+    return _parse_policy_lenient(read_approval_timeout_raw(store, user_id))
+
+
+def _validate_approval_timeout_namespace(value: Any) -> None:
+    if not isinstance(value, dict):
+        return
+    if "policy" in value and value["policy"] is not None:
+        from omnigent.server.approval_card_policy import validate_approval_policy_write
+
+        try:
+            validate_approval_policy_write(value["policy"])
+        except ValueError as exc:
+            raise UserPreferencesValidationError(str(exc)) from exc
+
+
 def validate_preferences_envelope(
     envelope: Any, *, validate_choice_size: bool = True
 ) -> PreferencesEnvelope:
@@ -2505,6 +2553,8 @@ def validate_preferences_envelope(
             validate_prompt_preferences(settings[NAMESPACE])
         except ValueError as exc:
             raise UserPreferencesValidationError(str(exc)) from exc
+    if APPROVAL_TIMEOUT_NAMESPACE in settings and settings[APPROVAL_TIMEOUT_NAMESPACE] is not None:
+        _validate_approval_timeout_namespace(settings[APPROVAL_TIMEOUT_NAMESPACE])
 
     copied: PreferencesEnvelope = {
         "version": USER_PREFERENCE_VERSION,
@@ -3453,6 +3503,8 @@ class SqlAlchemyUserPreferencesStore:
                 value = {key: item for key, item in value.items() if key != "sessionChoice"}
         if value is not None:
             _validate_json(value)
+            if namespace == APPROVAL_TIMEOUT_NAMESPACE:
+                _validate_approval_timeout_namespace(value)
             if namespace == WORKTREE_LOCATION_NAMESPACE:
                 _validate_worktree_location(value)
             if namespace == WORKTREE_ARCHIVE_NAMESPACE:

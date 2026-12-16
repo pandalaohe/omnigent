@@ -491,6 +491,12 @@ def _format_block_notice(
     params = event.get("params")
     param_dict = params if isinstance(params, dict) else {}
     label = _source_label(elicitation_source(child, param_dict))
+    if param_dict.get("approval_blind") is True:
+        return (
+            f"[System: {'session' if sender_recipient else 'sub-agent'} {label} is blocked "
+            "awaiting user-only approval (details hidden from agents). "
+            "Do not wait silently; surface the situation to the user.]"
+        )
     action = _block_reason(event)
     detail = f": {action}" if action else ""
     if sender_recipient:

@@ -42,6 +42,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -555,6 +556,62 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         return [copy.deepcopy(event) for event in ids.values()]
 
 
+_PEEK_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_PEEK_KNOWN_SECRET_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}"
+    r"|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})"
+)
+_PEEK_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_PEEK_ASSIGNED_SECRET_RE = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*)"
+    r"\s*([=:])\s*([^\s'\"`]+|['\"][^'\"]{1,200}['\"])"
+)
+_PEEK_FLAG_SECRET_RE = re.compile(
+    r"(?i)(--?(?:token|secret|password|passwd|api-key|apikey)\s+)([^\s]+)"
+)
+
+
+def redact_for_c4_text(text: str) -> str:
+    """Scrub likely credentials and secret values before exposing C4 text to agents."""
+    if not text:
+        return ""
+    scrubbed = _PEEK_PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    scrubbed = _PEEK_KNOWN_SECRET_RE.sub("[REDACTED]", scrubbed)
+    scrubbed = _PEEK_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", scrubbed)
+    scrubbed = _PEEK_ASSIGNED_SECRET_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", scrubbed
+    )
+    return _PEEK_FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", scrubbed)
+
+
+def redact_value_for_c4(value: Any) -> Any:
+    """Recursively scrub likely secrets across nested strings, lists, and mappings."""
+    if isinstance(value, str):
+        return redact_for_c4_text(value)
+    if isinstance(value, Mapping):
+        return {k: redact_value_for_c4(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_value_for_c4(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value_for_c4(v) for v in value)
+    return value
+
+
+_redact_c4_peek_text = redact_for_c4_text
+
+
+def _is_c4_peek_params(params: Mapping[str, Any]) -> bool:
+    cls_raw = params.get("approval_class")
+    cls_code = cls_raw.get("code") if isinstance(cls_raw, Mapping) else cls_raw
+    if cls_code == "C4":
+        return True
+    advice = params.get("approval_advice")
+    return isinstance(advice, Mapping) and advice.get("c4_redacted") is True
+
+
 def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     """
     Project a stored elicitation event into a compact peek item.
@@ -588,11 +645,24 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     """
     params = event.get("params")
     params = params if isinstance(params, dict) else {}
+    if params.get("approval_blind") is True:
+        return {
+            "type": "pending_elicitation",
+            "elicitation_id": event.get("elicitation_id"),
+            "prompt": "Approval pending (user-only; details hidden from agents).",
+            "blind": True,
+        }
+    prompt = params.get("message")
+    c4_redacted = _is_c4_peek_params(params)
+    if c4_redacted and isinstance(prompt, str):
+        prompt = redact_for_c4_text(prompt)
     item: dict[str, Any] = {
         "type": "pending_elicitation",
         "elicitation_id": event.get("elicitation_id"),
-        "prompt": params.get("message"),
+        "prompt": prompt,
     }
+    if c4_redacted:
+        item["c4_redacted"] = True
     schema = params.get("requestedSchema")
     if isinstance(schema, dict):
         properties = schema.get("properties")

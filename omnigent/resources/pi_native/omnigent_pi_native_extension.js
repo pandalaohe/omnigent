@@ -601,6 +601,13 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     console.error(`omnigent pi-native: policy check fallback (${why}); allowing ${toolName || "unknown"}`);
     return { block: false, reason: "" };
   };
+  const denyFallback = (why) => {
+    console.error(`omnigent pi-native: policy check failed closed (${why}); denying ${toolName || "unknown"}`);
+    return {
+      block: true,
+      reason: `Approval request could not be completed (${why}); operation denied.`,
+    };
+  };
   if (
     !config ||
     typeof config.serverUrl !== "string" ||
@@ -660,15 +667,17 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         ...freshAuthHeaders(config.authHeaders),
       };
 
-  const parkDeadline = Date.now() + 3_600_000;
-  const transientDeadline = parkDeadline;
+  const _TRANSIENT_FAILURE_CEILING_MS = 3_600_000;
+  const parkDeadline = Date.now() + _PARK_TOTAL_BUDGET_MS;
+  let transientDeadline = Math.min(parkDeadline, Date.now() + _TRANSIENT_FAILURE_CEILING_MS);
   let transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
   let rawAskRounds = 0;
+  let hasEnteredCardWait = false;
 
   while (true) {
     if (signal?.aborted) return {block: true, reason: "Tool call cancelled"};
     if (Date.now() >= parkDeadline) {
-      return allowFallback("park-timeout");
+      return denyFallback("park-timeout");
     }
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
@@ -680,6 +689,8 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     signal?.addEventListener?.("abort", abort, {once: true});
     const attemptStart = Date.now();
     let resp;
+    let json;
+    let stage = "fetch";
     try {
       resp = await fetch(url, {
         method: "POST",
@@ -687,18 +698,59 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         body,
         ...(controller || signal ? {signal: controller?.signal || signal} : {}),
       });
+      if (!resp || resp.ok !== true) {
+        if (resp && resp.status >= 400 && resp.status < 500) {
+          if (hasEnteredCardWait) {
+            return denyFallback(`http-${resp.status}`);
+          }
+          return allowFallback(`http-${resp.status}`);
+        }
+        if (resp && resp.status >= 500) {
+          if (Date.now() + transientBackoff >= transientDeadline) {
+            return hasEnteredCardWait
+              ? denyFallback(`http-${resp.status}`)
+              : allowFallback(`http-${resp.status}`);
+          }
+          await sleep(transientBackoff, signal);
+          transientBackoff = Math.min(
+            transientBackoff * 2,
+            _TRANSIENT_RETRY_MAX_BACKOFF_MS,
+          );
+          continue;
+        }
+        return hasEnteredCardWait
+          ? denyFallback(`http-${resp ? resp.status : "none"}`)
+          : allowFallback(`http-${resp ? resp.status : "none"}`);
+      }
+      stage = "body";
+      json =
+        typeof resp.text === "function"
+          ? JSON.parse(await resp.text())
+          : await resp.json();
     } catch (_err) {
-      if (timer) clearTimeout(timer);
+      if (signal?.aborted) {
+        return {block: true, reason: "Tool call cancelled"};
+      }
       const aborted = !!(controller && controller.signal.aborted);
+      if (stage === "body" && !aborted) {
+        return denyFallback("malformed-json");
+      }
+      if (aborted && Date.now() >= parkDeadline) {
+        return denyFallback("park-timeout");
+      }
       const elapsed = Date.now() - attemptStart;
       const isLongPollReattach =
         aborted && elapsed >= _PARK_REATTACH_MIN_ELAPSED_MS;
       if (isLongPollReattach) {
+        hasEnteredCardWait = true;
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
+        transientDeadline = Math.min(parkDeadline, Date.now() + _TRANSIENT_FAILURE_CEILING_MS);
         continue;
       }
       if (Date.now() + transientBackoff >= transientDeadline) {
-        return allowFallback("transport-error");
+        return hasEnteredCardWait
+          ? denyFallback("transport-error")
+          : allowFallback("transport-error");
       }
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
@@ -709,31 +761,6 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     } finally {
       if (timer) clearTimeout(timer);
       signal?.removeEventListener?.("abort", abort);
-    }
-
-    if (!resp || resp.ok !== true) {
-      if (resp && resp.status >= 500) {
-        if (Date.now() + transientBackoff >= transientDeadline) {
-          return allowFallback(`http-${resp.status}`);
-        }
-        await sleep(transientBackoff, signal);
-        transientBackoff = Math.min(
-          transientBackoff * 2,
-          _TRANSIENT_RETRY_MAX_BACKOFF_MS,
-        );
-        continue;
-      }
-      return allowFallback(`http-${resp ? resp.status : "none"}`);
-    }
-
-    let json;
-    try {
-      json =
-        typeof resp.text === "function"
-          ? JSON.parse(await resp.text())
-          : await resp.json();
-    } catch (_err) {
-      return allowFallback("malformed-json");
     }
 
     const result = json && json.result;
@@ -747,11 +774,13 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
       };
     }
     if (result === "POLICY_ACTION_ASK") {
+      hasEnteredCardWait = true;
       rawAskRounds += 1;
       if (rawAskRounds >= _MAX_RAW_ASK_ROUNDS) {
-        return allowFallback("raw-ask-exhausted");
+        return denyFallback("raw-ask-exhausted");
       }
       transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
+      transientDeadline = Math.min(parkDeadline, Date.now() + _TRANSIENT_FAILURE_CEILING_MS);
       await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS, signal);
       continue;
     }
@@ -759,9 +788,15 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
       result === "POLICY_ACTION_ALLOW" ||
       result === "POLICY_ACTION_UNSPECIFIED"
     ) {
+      if (signal?.aborted) {
+        return {block: true, reason: "Tool call cancelled"};
+      }
+      if (Date.now() >= parkDeadline) {
+        return denyFallback("park-timeout");
+      }
       return { block: false, reason: "" };
     }
-    return allowFallback(`unknown-result-${String(result)}`);
+    return denyFallback(`unknown-result-${String(result)}`);
   }
 }
 

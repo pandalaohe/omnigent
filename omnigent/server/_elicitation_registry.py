@@ -139,6 +139,9 @@ class _HarnessElicitationTimeoutSnapshot:
     stop_enabled: bool
     stop: Callable[[], Awaitable[ElicitationResult | None]] | None
     created_at: float
+    timeout_action: str = "deny"
+    approval_class: str | None = None
+    window_label: str | None = None
 
 
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated
