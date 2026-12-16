@@ -82,8 +82,12 @@ function bubbleKey(bubble: Bubble): string {
 function bubbleItemIds(bubble: Bubble): string[] {
   if (bubble.kind === "user") return [bubble.itemId];
   if (bubble.kind === "assistant") {
-    return bubble.items.flatMap((item) => (item.itemId ? [item.itemId] : []));
+    return bubble.items.flatMap((item) => {
+      if (item.kind === "subagent_activity" && item.itemIds) return item.itemIds;
+      return item.itemId ? [item.itemId] : [];
+    });
   }
+  if (bubble.kind === "subagent_activity" && bubble.itemIds) return bubble.itemIds;
   return [bubble.itemId];
 }
 
