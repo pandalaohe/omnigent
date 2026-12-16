@@ -9,7 +9,6 @@ import {
   readChildIdlePreferences,
   saveChildIdlePreferences,
 } from "@/lib/childIdlePreferences";
-import { USER_PREFERENCES_PATCH_REJECTED_EVENT } from "@/lib/userPreferencesSync";
 
 export function QuotaRecoverySettings() {
   const [report, setReport] = useState(() => readChildIdlePreferences().quotaReportToMother);
@@ -27,19 +26,11 @@ export function QuotaRecoverySettings() {
     const storage = (event: StorageEvent) => {
       if (event.key === CHILD_IDLE_STORAGE_KEY || event.key === null) refresh();
     };
-    const rejected = (event: Event) => {
-      if ((event as CustomEvent<{ namespace?: string }>).detail?.namespace === "child_idle") {
-        setSaved(false);
-        setError("The server rejected the settings. Review the values and save again.");
-      }
-    };
     window.addEventListener(CHILD_IDLE_CHANGED_EVENT, refresh);
     window.addEventListener("storage", storage);
-    window.addEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejected);
     return () => {
       window.removeEventListener(CHILD_IDLE_CHANGED_EVENT, refresh);
       window.removeEventListener("storage", storage);
-      window.removeEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejected);
     };
   }, []);
 
@@ -68,7 +59,7 @@ export function QuotaRecoverySettings() {
   };
 
   return (
-    <section aria-label="Quota recovery" className="space-y-4 border-t border-border pt-4">
+    <section aria-label="Quota recovery" className="space-y-4 border-t border-border pe-3 pt-4">
       <h3 className="text-ui font-semibold">Quota recovery</h3>
       <SettingRow
         label="Report quota stops to the parent"

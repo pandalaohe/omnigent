@@ -5,6 +5,9 @@ import type * as RegistryModule from "@/hooks/useAgentRegistry";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 
 const { queuePatchMock } = vi.hoisted(() => ({ queuePatchMock: vi.fn() }));
+const { acknowledgedPatchMock } = vi.hoisted(() => ({
+  acknowledgedPatchMock: vi.fn<() => Promise<void>>(),
+}));
 const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: fetchMock,
@@ -13,7 +16,7 @@ vi.mock("@/lib/identity", () => ({
 }));
 vi.mock("@/lib/userPreferencesSync", () => ({
   queueUserPreferencePatch: queuePatchMock,
-  queueAcknowledgedUserPreferencePatch: async () => {},
+  queueAcknowledgedUserPreferencePatch: acknowledgedPatchMock,
   USER_PREFERENCES_PATCH_REJECTED_EVENT: "omnigent:user-preference-rejected",
 }));
 vi.mock("@/lib/agentLabels", async (original) => ({
@@ -120,6 +123,7 @@ it("preserves an unsaved quota draft across unrelated storage notifications", ()
 });
 
 beforeEach(() => {
+  acknowledgedPatchMock.mockResolvedValue(undefined);
   fetchMock.mockResolvedValue({
     ok: true,
     json: async () => ({ instructions: "Collect results first." }),
@@ -130,6 +134,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   queuePatchMock.mockReset();
+  acknowledgedPatchMock.mockReset();
   fetchMock.mockReset();
 });
 
@@ -160,6 +165,20 @@ describe("ChildSessionsPanel", () => {
       quotaReportToMother: false,
       quotaMaxWaitHours: 8,
     });
+  });
+
+  it("shows a rejected quota save beside the quota controls", async () => {
+    acknowledgedPatchMock.mockRejectedValueOnce(new Error("Quota settings were rejected."));
+    render(<ChildSessionsPanel />);
+    const recovery = screen.getByRole("region", { name: "Quota recovery" });
+    const hours = within(recovery).getByRole("textbox", { name: "Maximum automatic wait" });
+    fireEvent.change(hours, { target: { value: "8" } });
+    fireEvent.click(within(recovery).getByRole("button", { name: "Save quota settings" }));
+    expect(await within(recovery).findByRole("alert")).toHaveTextContent(
+      "Quota settings were rejected.",
+    );
+    expect(hours).toHaveValue("8");
+    expect(readChildIdlePreferences().quotaMaxWaitHours).toBe(12);
   });
 
   it("loads the default and saves custom, opt-out and reset without dropping idle settings", async () => {
