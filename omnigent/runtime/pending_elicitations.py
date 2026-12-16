@@ -588,6 +588,13 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     """
     params = event.get("params")
     params = params if isinstance(params, dict) else {}
+    if params.get("approval_blind") is True:
+        return {
+            "type": "pending_elicitation",
+            "elicitation_id": event.get("elicitation_id"),
+            "prompt": "Approval pending (user-only; details hidden from agents).",
+            "blind": True,
+        }
     item: dict[str, Any] = {
         "type": "pending_elicitation",
         "elicitation_id": event.get("elicitation_id"),

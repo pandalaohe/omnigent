@@ -432,7 +432,7 @@ const ctx = {mode: "tui", ui: {
         str(extension),
         str(tmp_path),
         tree.child_id,
-        json.dumps(_pi_request()),
+        json.dumps(_pi_request("echo ready")),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -477,6 +477,13 @@ async def test_tier_parent_answer_revalidates_before_execution(
         BoundToolCall,
         ConfirmedPermissionState,
         permission_execution_host_id,
+    )
+    from omnigent.server.routes import sessions
+
+    monkeypatch.setattr(
+        sessions,
+        "read_approval_timeout",
+        lambda *_: SimpleNamespace(timeout_s=5, stop_turn=False, async_approvals=False),
     )
 
     tree.store.set_runner_id(tree.child_id, "child-runner")
@@ -798,9 +805,32 @@ async def test_acp_policy_ask_preserves_user_decision_without_parent_offer(tree,
         ("accept-edits", "Remove-Item -Recurse tmp/scratch", "approve"),
     ],
 )
-async def test_acp_tiered_ask_offers_parent_once(tree, tmp_path, tier, command, decision):
+async def test_acp_tiered_ask_offers_parent_once(
+    tree, tmp_path, tier, command, decision, monkeypatch
+):
     from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server import user_preferences_store
+
+    # By default (Simple Mode), C2 destructive commands advise only ("note_only").
+    # Opt C2 into degree="auto" in Advanced Mode to exercise parent auto-answering here.
+    monkeypatch.setattr(
+        user_preferences_store,
+        "read_approval_timeout_raw",
+        lambda *_a, **_kw: {
+            "timeoutMinutes": 60,
+            "stopTurn": False,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 60,
+                "async_approvals": False,
+                "classes": {
+                    "C2": {"degree": "auto", "advice_source": "inherit", "timeout_action": "deny"}
+                },
+            },
+        },
+    )
 
     adapter = ExecutorAdapter(
         executor_factory=lambda: None, harness_label="AG ACP", startup_source="acp"

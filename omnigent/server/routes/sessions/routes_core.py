@@ -6191,6 +6191,18 @@ def register_core_routes(
             snapshot.pending_elicitation_key = pending_elicitations.snapshot_revision_key(
                 snapshot.pending_elicitations
             )
+        from omnigent.server.approval_advice import (
+            is_agent_http_request,
+            redact_blind_elicitation_event,
+        )
+
+        if is_agent_http_request(request) and snapshot.pending_elicitations:
+            snapshot.pending_elicitations = [
+                redact_blind_elicitation_event(event) for event in snapshot.pending_elicitations
+            ]
+            snapshot.pending_elicitation_key = pending_elicitations.snapshot_revision_key(
+                snapshot.pending_elicitations
+            )
         # The session list also reads the stored pending count, which stays stale
         # when a prompt is resolved on a replica that never recorded it.
         tunnel_registry = getattr(request.app.state, "tunnel_registry", None)

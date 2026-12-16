@@ -26,6 +26,10 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.approval_advice import (
+    is_agent_http_request,
+    redact_blind_elicitation_event,
+)
 from omnigent.server.approval_card_policy import (
     APPROVAL_CARD_MODE_LABEL_KEY,
     SessionCardMode,
@@ -296,6 +300,21 @@ def register_elicitations_routes(
         params = params_value if isinstance(params_value, dict) else {}
         if params.get("target_session_id") not in (None, session_id):
             return {"status": "resolved"}
+
+        if is_agent_http_request(request) and params.get("approval_blind") is True:
+            redacted = redact_blind_elicitation_event(event).get("params", {})
+            return {
+                "status": "pending",
+                "message": redacted.get("message", "Approval pending (user-only)."),
+                "phase": params.get("phase", ""),
+                "policy_name": "",
+                "content_preview": "",
+                **{
+                    key: params[key]
+                    for key in ("approval_class", "approval_expiry", "approval_blind")
+                    if key in params
+                },
+            }
         return {
             "status": "pending",
             "message": params.get("message", "Approval required"),
@@ -344,7 +363,9 @@ def register_elicitations_routes(
         )
         if conv is None:
             raise _session_not_found()
-        if _has_runner_tunnel_authority(request, conv, runner_tunnel_tokens):
+        if _has_runner_tunnel_authority(request, conv, runner_tunnel_tokens) or (
+            is_agent_http_request(request)
+        ):
             raise OmnigentError(
                 "Only a human user may change session approval card mode.",
                 code=ErrorCode.FORBIDDEN,

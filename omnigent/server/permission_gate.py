@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
     from omnigent.entities import Conversation
     from omnigent.runner.routing import RunnerRouter
+    from omnigent.server.approval_card_policy import ResolvedClassDecision
+    from omnigent.server.schemas import ElicitationRequestParams
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.permission_store import PermissionStore
@@ -295,7 +297,28 @@ def _resolve_gate_card_policy(
             stop_turn=bool(legacy_timeout.stop_turn),
             async_approvals=bool(legacy_timeout.async_approvals),
         )
-    return decision
+    return decision, owner_id
+
+
+def _prepare_gate_card_advice(
+    params: ElicitationRequestParams,
+    *,
+    session_id: str,
+    decision: ResolvedClassDecision,
+    conversation_store: ConversationStore,
+    is_async: bool,
+    tool_input: dict[str, Any] | None,
+) -> Any:
+    from omnigent.server.approval_advice import prepare_card_advice_for_decision
+
+    return prepare_card_advice_for_decision(
+        params,
+        session_id=session_id,
+        decision=decision,
+        conversation_store=conversation_store,
+        is_async=is_async,
+        tool_input=tool_input,
+    )
 
 
 async def authorize_permission_call(
@@ -445,10 +468,13 @@ async def authorize_permission_call(
     req_group = _JoinedRequestGroup(request) if request is not None else None
 
     async def _settle() -> TierDecision:
+        from omnigent.server.approval_advice import (
+            build_self_advice_prompt,
+            start_advice_background_task,
+        )
         from omnigent.server.approval_card_policy import (
             HARD_LOCKED_NO_TIMEOUT_APPROVE,
             USER_ONLY_TOOLS,
-            approval_class_metadata,
             classify_approval_class,
             format_expiry_window,
         )
@@ -682,7 +708,7 @@ async def authorize_permission_call(
                     )
                     or owner_resolved
                 )
-            resolved_policy = await asyncio.to_thread(
+            resolved_policy, resolved_owner_id = await asyncio.to_thread(
                 _resolve_gate_card_policy,
                 session_id=binding.session_id,
                 approval_class=approval_class,
@@ -693,12 +719,6 @@ async def authorize_permission_call(
                 owner_id=owner_resolved,
             )
             window_label = format_expiry_window(resolved_policy.timeout_s)
-            class_meta = approval_class_metadata(approval_class)
-            expiry_meta = {
-                "expires_at": int(time.time() + resolved_policy.timeout_s),
-                "timeout_s": int(resolved_policy.timeout_s),
-                "timeout_action": resolved_policy.timeout_action,
-            }
             blind = resolved_policy.degree == "blind"
             base_tool = binding.name.removeprefix("mcp__omnigent__")
             can_defer_async = (
@@ -730,12 +750,18 @@ async def authorize_permission_call(
                     content_preview=preview_json[:4096],
                     permission_tier_revision=binding.tier_revision,
                     reviewer_reason=reviewer_card_reason,
-                    approval_class=class_meta,
-                    approval_expiry=expiry_meta,
-                    approval_blind=blind,
                     async_kind="approval",
                     approval_ref=deferred_aid,
                     **provenance,
+                )
+                advice_plan = await asyncio.to_thread(
+                    _prepare_gate_card_advice,
+                    deferred_params,
+                    session_id=binding.session_id,
+                    decision=resolved_policy,
+                    conversation_store=conversation_store,
+                    is_async=True,
+                    tool_input=arguments if isinstance(arguments, dict) else None,
                 )
                 expired_prior_aid = (
                     None
@@ -756,13 +782,25 @@ async def authorize_permission_call(
                         **provenance,
                     },
                     grant_key=grant_key,
-                    mirror=not blind,
+                    mirror=True,
                     conversation_store=conversation_store,
                     runner_router=runner_router,
                     timeout_s=resolved_policy.timeout_s,
                     timeout_action=resolved_policy.timeout_action,
                     approval_class=approval_class,
                 )
+                if advice_plan.start_bg_mode != "none":
+                    start_advice_background_task(
+                        session_id=binding.session_id,
+                        elicitation_id=deferred_id,
+                        mode=advice_plan.start_bg_mode,
+                        params=deferred_params.model_dump(mode="json"),
+                        conversation_store=conversation_store,
+                        prefs_store=prefs_store,
+                        owner_id=resolved_owner_id,
+                        approval_class=approval_class,
+                        c4_redacted=advice_plan.c4_redacted,
+                    )
                 pending_reason = _APPROVAL_PENDING_TEXT.format(
                     aid=deferred_aid,
                     action=deferred_action,
@@ -772,6 +810,12 @@ async def authorize_permission_call(
                     pending_reason = (
                         f"Previous grant #{expired_prior_aid} expired before re-run; "
                         f"requesting fresh approval. {pending_reason}"
+                    )
+                if advice_plan.append_self_prompt and not blind:
+                    pending_reason += build_self_advice_prompt(
+                        binding.session_id,
+                        deferred_id,
+                        approval_class=approval_class,
                     )
                 return TierDecision(Verdict.DENY, pending_reason, rule_id="deferred_approval")
 
@@ -786,30 +830,40 @@ async def authorize_permission_call(
                 approval_class=approval_class,
                 window_label=window_label,
             )
+            blocking_params = ElicitationRequestParams(
+                mode="form",
+                message=decision.reason or "Approve this tool call once?",
+                requestedSchema=None,
+                url=None,
+                phase="permission_tier",
+                policy_name="permission_tier_once",
+                tool_name=binding.name,
+                tool_input=arguments if isinstance(arguments, dict) else None,
+                content_preview=json.dumps(arguments, ensure_ascii=False)[:4096],
+                permission_tier_revision=binding.tier_revision,
+                reviewer_reason=reviewer_card_reason,
+            )
+            await asyncio.to_thread(
+                _prepare_gate_card_advice,
+                blocking_params,
+                session_id=binding.session_id,
+                decision=resolved_policy,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=arguments if isinstance(arguments, dict) else None,
+            )
             _active_approvals.add(approval_id)
             try:
                 result = await _publish_and_wait_for_harness_elicitation(
                     req_group,  # type: ignore[arg-type]
                     session_id=binding.session_id,
                     elicitation_id=approval_id,
-                    params=ElicitationRequestParams(
-                        mode="form",
-                        message=decision.reason or "Approve this tool call once?",
-                        requestedSchema=None,
-                        url=None,
-                        phase="permission_tier",
-                        policy_name="permission_tier_once",
-                        tool_name=binding.name,
-                        content_preview=json.dumps(arguments, ensure_ascii=False)[:4096],
-                        permission_tier_revision=binding.tier_revision,
-                        reviewer_reason=reviewer_card_reason,
-                        approval_class=class_meta,
-                        approval_expiry=expiry_meta,
-                        approval_blind=blind,
-                    ),
+                    params=blocking_params,
                     timeout_s=card_timeout_s,
                     conversation_store=conversation_store,
                     timeout_policy=timeout_policy,
+                    user_preferences_store=prefs_store,
+                    advice_owner_id=resolved_owner_id,
                 )
                 if result is None:
                     _logger.warning(

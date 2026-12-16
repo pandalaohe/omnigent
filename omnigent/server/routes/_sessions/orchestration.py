@@ -640,6 +640,9 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
                 "approval_advice",
                 "approval_expiry",
                 "approval_blind",
+                "approval_mother_first",
+                "approval_policy_degree",
+                "approval_advice_source",
                 "advice_update",
             },
         ),
@@ -1279,6 +1282,8 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_input: dict[str, Any] | None = None,
     timeout_policy: HarnessTimeoutPolicy | None = None,
     published: asyncio.Event | None = None,
+    user_preferences_store: Any | None = None,
+    advice_owner_id: str | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -1340,6 +1345,24 @@ async def _publish_and_wait_for_harness_elicitation(
         stopped the turn; ``None`` on terminal-side resolution, native
         timeout, or disconnect.
     """
+    from omnigent.server.approval_advice import (
+        cancel_advice_task,
+        prepare_card_advice_for_decision,
+        start_advice_background_task,
+    )
+    from omnigent.server.approval_card_policy import (
+        classify_approval_class,
+        resolve_class_decision,
+        resolve_session_approval_policy,
+    )
+
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    resolved_prefs_store = user_preferences_store or getattr(
+        app_state, "user_preferences_store", None
+    )
+    resolved_owner_id = advice_owner_id
+    advice_bg_plan: tuple[Any, str | None] | None = None
+
     wait_started = time.monotonic()
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
@@ -1436,6 +1459,45 @@ async def _publish_and_wait_for_harness_elicitation(
             timeout_snapshot = _harness_timeout_snapshot(
                 elicitation_id, request_fingerprint, timeout_policy
             )
+        if params.approval_class is None:
+            raw_cls = classify_approval_class(params)
+            if raw_cls is not None and not getattr(params, "ask_user_question", None):
+
+                def _stamp_sync() -> tuple[Any, str | None]:
+                    policy, session_mode, owner_id = resolve_session_approval_policy(
+                        session_id,
+                        conversation_store=conversation_store,
+                        permission_store=getattr(app_state, "permission_store", None),
+                        auth_provider=getattr(app_state, "auth_provider", None),
+                        user_preferences_store=resolved_prefs_store,
+                        project_store=getattr(app_state, "project_store", None),
+                    )
+                    cls_decision = resolve_class_decision(
+                        policy, raw_cls, session_mode=session_mode
+                    )
+                    plan = prepare_card_advice_for_decision(
+                        params,
+                        session_id=session_id,
+                        decision=cls_decision,
+                        conversation_store=conversation_store,
+                        is_async=False,
+                        tool_input=tool_input,
+                    )
+                    return plan, owner_id
+
+                plan_res, resolved_owner_id = await asyncio.to_thread(_stamp_sync)
+                if plan_res.start_bg_mode == "model":
+                    advice_bg_plan = (plan_res, resolved_owner_id)
+        if (
+            advice_bg_plan is None
+            and isinstance(params.approval_advice, dict)
+            and params.approval_advice.get("source") == "model"
+            and params.approval_advice.get("status") == "loading"
+        ):
+            advice_bg_plan = (
+                None,
+                resolved_owner_id,
+            )
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
             elicitation_id=elicitation_id,
@@ -1463,6 +1525,28 @@ async def _publish_and_wait_for_harness_elicitation(
         publication_locked = False
         if published is not None:
             published.set()
+        if (
+            advice_bg_plan is not None
+            and isinstance(params.approval_advice, dict)
+            and params.approval_advice.get("source") == "model"
+            and params.approval_advice.get("status") == "loading"
+        ):
+            cls_code = (
+                params.approval_class.get("code")
+                if isinstance(params.approval_class, dict)
+                else None
+            )
+            start_advice_background_task(
+                session_id=session_id,
+                elicitation_id=elicitation_id,
+                mode="model",
+                params=params.model_dump(mode="json"),
+                conversation_store=conversation_store,
+                prefs_store=resolved_prefs_store,
+                owner_id=advice_bg_plan[1],
+                approval_class=cls_code if isinstance(cls_code, str) else None,
+                c4_redacted=bool(params.approval_advice.get("c4_redacted")),
+            )
         if (
             mirror_event is not None
             and conversation_store is not None
@@ -1663,6 +1747,7 @@ async def _publish_and_wait_for_harness_elicitation(
             publication_lock.release()
         if published is not None:
             published.set()
+        cancel_advice_task(session_id, elicitation_id)
         async with card_lock(session_id, elicitation_id):
             current_future = _harness_elicitation_registry.get(elicitation_id)
             current_parked = _harness_parked_elicitations.get(elicitation_id)
@@ -5670,6 +5755,10 @@ async def _resolve_elicitation_locked(
     )
     if answered_by is not None and pending_entry is None:
         return "already_resolved"
+    if isinstance(elicitation_id, str) and elicitation_id:
+        from omnigent.server.approval_advice import cancel_advice_task
+
+        cancel_advice_task(session_id, elicitation_id)
     reuse_verdict = False
     if (
         pending_entry is None
@@ -17307,6 +17396,9 @@ async def _register_policy_elicitation(
     tool_input: dict[str, Any] | None = None,
     ask_timeout_s: float = 86400,
     pending_writes: _PendingPolicyAskWrites | None = None,
+    params_override: ElicitationRequestParams | None = None,
+    prefs_store: Any | None = None,
+    owner_id: str | None = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -17328,17 +17420,74 @@ async def _register_policy_elicitation(
     :returns: The generated elicitation id,
         e.g. ``"elicit_a1b2c3..."``.
     """
+    from omnigent.server.approval_advice import (
+        prepare_card_advice_for_decision,
+        start_advice_background_task,
+    )
+    from omnigent.server.approval_card_policy import (
+        classify_approval_class,
+        resolve_class_decision,
+        resolve_session_approval_policy,
+    )
+
     elicitation_id = f"elicit_{secrets.token_hex(16)}"
-    elicitation = ElicitationRequest(
+    elicit_params = params_override or ElicitationRequestParams(
+        mode="form",
         message=result.reason or "Approval required",
+        requestedSchema={},
+        phase=Phase.TOOL_CALL.value,
+        policy_name=result.deciding_policy or "unknown",
+        content_preview=arguments_preview[:1024],
+    )
+    advice_owner = owner_id
+    if elicit_params.approval_class is None:
+        raw_cls = classify_approval_class(
+            elicit_params, tool_name=tool_name, tool_input=tool_input
+        )
+        if raw_cls is not None:
+
+            def _stamp_relay() -> str | None:
+                policy, session_mode, resolved_owner = resolve_session_approval_policy(
+                    session_id,
+                    conversation_store=conversation_store,
+                    permission_store=None,
+                    auth_provider=None,
+                    user_preferences_store=prefs_store,
+                )
+                cls_decision = resolve_class_decision(policy, raw_cls, session_mode=session_mode)
+                prepare_card_advice_for_decision(
+                    elicit_params,
+                    session_id=session_id,
+                    decision=cls_decision,
+                    conversation_store=conversation_store,
+                    is_async=False,
+                    tool_input=tool_input,
+                )
+                return resolved_owner
+
+            advice_owner = await asyncio.to_thread(_stamp_relay)
+    elicitation = ElicitationRequest(
+        message=elicit_params.message,
         requested_schema={},
         phase=Phase.TOOL_CALL.value,
         policy_names=result.deciding_policies or ["unknown"],
-        content_preview=arguments_preview[:1024],
+        content_preview=elicit_params.content_preview or arguments_preview[:1024],
     )
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
+    dumped_stamp = elicit_params.model_dump(mode="json")
+    for stamp_key in (
+        "approval_class",
+        "approval_advice",
+        "approval_expiry",
+        "approval_blind",
+        "approval_mother_first",
+        "approval_policy_degree",
+        "approval_advice_source",
+    ):
+        if stamp_key in dumped_stamp and dumped_stamp[stamp_key] is not None:
+            _elicit_event["params"][stamp_key] = dumped_stamp[stamp_key]
     from omnigent.server.host_restart_approval import restart_card_fields
 
     _elicit_event["params"].update(
@@ -17359,6 +17508,27 @@ async def _register_policy_elicitation(
         _pending_policy_ask_writes[elicitation_id] = pending_writes
     session_stream.publish(session_id, _elicit_event)
     _schedule_mirror_to_ancestors(conversation_store, session_id, _elicit_event)
+    if (
+        isinstance(elicit_params.approval_advice, dict)
+        and elicit_params.approval_advice.get("source") == "model"
+        and elicit_params.approval_advice.get("status") == "loading"
+    ):
+        cls_code = (
+            elicit_params.approval_class.get("code")
+            if isinstance(elicit_params.approval_class, dict)
+            else None
+        )
+        start_advice_background_task(
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            mode="model",
+            params=elicit_params.model_dump(mode="json"),
+            conversation_store=conversation_store,
+            prefs_store=prefs_store,
+            owner_id=advice_owner,
+            approval_class=cls_code if isinstance(cls_code, str) else None,
+            c4_redacted=bool(elicit_params.approval_advice.get("c4_redacted")),
+        )
     return elicitation_id
 
 
@@ -17676,6 +17846,7 @@ async def _evaluate_independent_tool_call_policy(
             tool_name=tool_name,
             tool_input=preview_args_payload if isinstance(preview_args_payload, dict) else None,
             ask_timeout_s=relay_timeout_s,
+            params_override=relay_params,
         )
     except OmnigentError as exc:
         return {"verdict": "deny", "reason": exc.message}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import secrets
@@ -63,6 +64,12 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
+)
+from omnigent.server.approval_advice import (
+    AdvicePlan,
+    build_self_advice_prompt,
+    prepare_card_advice_for_decision,
+    start_advice_background_task,
 )
 from omnigent.server.approval_card_policy import (
     HARD_LOCKED_NO_TIMEOUT_APPROVE,
@@ -425,6 +432,7 @@ async def _settle_agy_elicitation_request(
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
             timeout_policy=timeout_policy,
+            user_preferences_store=prefs_store,
         )
         if card_result is None:
             return None, False
@@ -1612,6 +1620,9 @@ def _park_detached_card(
     :returns: None.
     """
     params = dict(card.params)
+    payload_advice = card.payload.get("approval_advice")
+    if isinstance(payload_advice, dict):
+        params["approval_advice"] = dict(payload_advice)
     triage = card.payload.get("triage")
     if isinstance(triage, dict):
         if restored and triage.get("state") == "offered":
@@ -1724,12 +1735,35 @@ async def _open_detached_card(
     )
     if not await _write_card_record(conversation_store.add_detached_card, card):
         raise RuntimeError("Could not persist detached card")
+    published_evt = asyncio.Event()
     _park_detached_card(
         card,
         timeout_s=ttl,
         conversation_store=conversation_store,
         runner_router=runner_router,
+        published=published_evt,
         wake_app_state=wake_app_state,
+    )
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(published_evt.wait(), timeout=2.0)
+
+
+def _prepare_hook_card_advice(
+    params: ElicitationRequestParams,
+    *,
+    session_id: str,
+    decision: ResolvedClassDecision,
+    conversation_store: ConversationStore,
+    is_async: bool,
+    tool_input: dict[str, Any] | None = None,
+) -> AdvicePlan:
+    return prepare_card_advice_for_decision(
+        params,
+        session_id=session_id,
+        decision=decision,
+        conversation_store=conversation_store,
+        is_async=is_async,
+        tool_input=tool_input,
     )
 
 
@@ -2255,6 +2289,9 @@ async def _defer_codex_command_approval(
     timeout_s: float | None = None,
     timeout_action: str = "deny",
     approval_class: str | None = None,
+    card_decision: ResolvedClassDecision | None = None,
+    user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
+    owner_id: str | None = None,
 ) -> Response:
     """
     Park a Codex command approval detached and decline the request now.
@@ -2295,6 +2332,17 @@ async def _defer_codex_command_approval(
             **provenance,
         }
     )
+    advice_plan: AdvicePlan | None = None
+    if card_decision is not None:
+        advice_plan = await asyncio.to_thread(
+            _prepare_hook_card_advice,
+            params,
+            session_id=session_id,
+            decision=card_decision,
+            conversation_store=conversation_store,
+            is_async=True,
+            tool_input=dict(codex_request.codex_params),
+        )
     await _open_detached_card(
         session_id,
         params,
@@ -2309,11 +2357,33 @@ async def _defer_codex_command_approval(
         timeout_action=timeout_action,
         approval_class=approval_class,
     )
+    if advice_plan is not None and advice_plan.start_bg_mode != "none":
+        start_advice_background_task(
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            mode=advice_plan.start_bg_mode,
+            params=params.model_dump(mode="json"),
+            conversation_store=conversation_store,
+            prefs_store=user_preferences_store,
+            owner_id=owner_id,
+            approval_class=approval_class,
+            c4_redacted=advice_plan.c4_redacted,
+        )
     pending_text = _APPROVAL_PENDING_TEXT.format(
         aid=aid, action=action, provenance=json.dumps(provenance, ensure_ascii=False)
     )
     if lapsed_aid:
         pending_text += f" (Note: prior grant #{lapsed_aid} expired before re-issue.)"
+    if (
+        advice_plan is not None
+        and advice_plan.append_self_prompt
+        and (card_decision is None or card_decision.degree != "blind")
+    ):
+        pending_text += build_self_advice_prompt(
+            session_id,
+            elicitation_id,
+            approval_class=approval_class,
+        )
     _start_background_delivery(
         session_id,
         pending_text,
@@ -2961,6 +3031,17 @@ def register_hooks_routes(
         )
         if deferrable:
             assert deferred_elicitation_id is not None and deferred_aid is not None
+            advice_plan: AdvicePlan | None = None
+            if card_decision is not None:
+                advice_plan = await asyncio.to_thread(
+                    _prepare_hook_card_advice,
+                    params,
+                    session_id=session_id,
+                    decision=card_decision,
+                    conversation_store=conversation_store,
+                    is_async=True,
+                    tool_input=tool_input if isinstance(tool_input, dict) else None,
+                )
             lapsed_aid = approval_grants.peek_recently_expired(session_id, grant_key)
             # Mirrored to ancestors so a parent page can answer the child's
             # approval; ``tool_name`` / ``tool_input`` stay unset because the
@@ -2991,6 +3072,27 @@ def register_hooks_routes(
                     else prelim_approval_class
                 ),
             )
+            if advice_plan is not None and advice_plan.start_bg_mode != "none":
+                start_advice_background_task(
+                    session_id=session_id,
+                    elicitation_id=deferred_elicitation_id,
+                    mode=advice_plan.start_bg_mode,
+                    params=params.model_dump(mode="json"),
+                    conversation_store=conversation_store,
+                    prefs_store=user_preferences_store,
+                    owner_id=await asyncio.to_thread(
+                        _approval_timeout_owner,
+                        session_id,
+                        auth_provider=auth_provider,
+                        permission_store=permission_store,
+                    ),
+                    approval_class=(
+                        card_decision.approval_class
+                        if card_decision is not None
+                        else prelim_approval_class
+                    ),
+                    c4_redacted=advice_plan.c4_redacted,
+                )
             pending_msg = _APPROVAL_PENDING_TEXT.format(
                 aid=deferred_aid,
                 action=deferred_action,
@@ -2998,6 +3100,20 @@ def register_hooks_routes(
             )
             if lapsed_aid:
                 pending_msg += f" (Note: prior grant #{lapsed_aid} expired before re-issue.)"
+            if (
+                advice_plan is not None
+                and advice_plan.append_self_prompt
+                and (card_decision is None or card_decision.degree != "blind")
+            ):
+                pending_msg += build_self_advice_prompt(
+                    session_id,
+                    deferred_elicitation_id,
+                    approval_class=(
+                        card_decision.approval_class
+                        if card_decision is not None
+                        else prelim_approval_class
+                    ),
+                )
             return _permission_hook_response(
                 {
                     "behavior": "deny",
@@ -3007,6 +3123,15 @@ def register_hooks_routes(
             )
         timeout_policy: HarnessTimeoutPolicy | None = None
         if card_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=card_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=tool_input if isinstance(tool_input, dict) else None,
+            )
             effective_timeout_s = (
                 card_decision.timeout_s
                 if is_claude
@@ -3977,6 +4102,17 @@ def register_hooks_routes(
                                 lapsed_aid = approval_grants.peek_recently_expired(
                                     session_id, oc_grant_key
                                 )
+                                oc_advice_plan = await asyncio.to_thread(
+                                    _prepare_hook_card_advice,
+                                    oc_params,
+                                    session_id=session_id,
+                                    decision=opencode_decision,
+                                    conversation_store=conversation_store,
+                                    is_async=True,
+                                    tool_input=eval_tool_args
+                                    if isinstance(eval_tool_args, dict)
+                                    else None,
+                                )
                                 await _open_detached_card(
                                     session_id,
                                     oc_params,
@@ -3991,6 +4127,23 @@ def register_hooks_routes(
                                     timeout_action=opencode_decision.timeout_action,
                                     approval_class=opencode_decision.approval_class,
                                 )
+                                if oc_advice_plan.start_bg_mode != "none":
+                                    start_advice_background_task(
+                                        session_id=session_id,
+                                        elicitation_id=oc_eid,
+                                        mode=oc_advice_plan.start_bg_mode,
+                                        params=oc_params.model_dump(mode="json"),
+                                        conversation_store=conversation_store,
+                                        prefs_store=user_preferences_store,
+                                        owner_id=await asyncio.to_thread(
+                                            _approval_timeout_owner,
+                                            session_id,
+                                            auth_provider=auth_provider,
+                                            permission_store=permission_store,
+                                        ),
+                                        approval_class=opencode_decision.approval_class,
+                                        c4_redacted=oc_advice_plan.c4_redacted,
+                                    )
                                 oc_pending_msg = _APPROVAL_PENDING_TEXT.format(
                                     aid=oc_aid,
                                     action=oc_action,
@@ -3998,6 +4151,15 @@ def register_hooks_routes(
                                 )
                                 if lapsed_aid:
                                     oc_pending_msg += f" (Note: prior grant #{lapsed_aid} expired before re-issue.)"
+                                if (
+                                    oc_advice_plan.append_self_prompt
+                                    and opencode_decision.degree != "blind"
+                                ):
+                                    oc_pending_msg += build_self_advice_prompt(
+                                        session_id,
+                                        oc_eid,
+                                        approval_class=opencode_decision.approval_class,
+                                    )
                                 add_audit_attrs(
                                     policy_verdict="POLICY_ACTION_DENY",
                                     policy_phase=phase.value,
@@ -4316,6 +4478,24 @@ def register_hooks_routes(
                     codex_decision.timeout_action if codex_decision is not None else "deny"
                 ),
                 approval_class=codex_class,
+                card_decision=codex_decision,
+                user_preferences_store=user_preferences_store,
+                owner_id=await asyncio.to_thread(
+                    _approval_timeout_owner,
+                    session_id,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                ),
+            )
+        if codex_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                codex_request.params,
+                session_id=session_id,
+                decision=codex_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=dict(codex_request.codex_params),
             )
         result = await _publish_and_wait_for_harness_elicitation(
             request,
@@ -4503,6 +4683,14 @@ def register_hooks_routes(
         agy_decision, _ = await _resolve_hook_card_decision(session_id, agy_class)
         agy_timeout_policy: HarnessTimeoutPolicy | None = None
         if agy_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=agy_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+            )
             agy_timeout_s = min(
                 agy_decision.timeout_s,
                 float(_sf._ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S),
@@ -4873,6 +5061,15 @@ def register_hooks_routes(
 
         cursor_class = classify_approval_class(params)
         cursor_decision, _ = await _resolve_hook_card_decision(session_id, cursor_class)
+        if cursor_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=cursor_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+            )
         cursor_timeout_s = (
             min(cursor_decision.timeout_s, float(_sf._CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S))
             if cursor_decision is not None
@@ -5029,6 +5226,15 @@ def register_hooks_routes(
 
         native_class = classify_approval_class(params)
         native_decision, _ = await _resolve_hook_card_decision(session_id, native_class)
+        if native_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=native_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+            )
         native_timeout_s = (
             min(native_decision.timeout_s, float(_sf._NATIVE_PERMISSION_HOOK_TIMEOUT_S))
             if native_decision is not None
@@ -5136,6 +5342,16 @@ def register_hooks_routes(
 
         pi_ui_class = classify_approval_class(params)
         pi_ui_decision, _ = await _resolve_hook_card_decision(session_id, pi_ui_class)
+        if pi_ui_decision is not None:
+            await asyncio.to_thread(
+                _prepare_hook_card_advice,
+                params,
+                session_id=session_id,
+                decision=pi_ui_decision,
+                conversation_store=conversation_store,
+                is_async=False,
+                tool_input=raw_request,
+            )
         raw_pi_ui_timeout = timeout_seconds(raw_request) or _sf._PI_EXTENSION_UI_HOOK_TIMEOUT_S
         pi_ui_timeout_s = min(
             raw_pi_ui_timeout,

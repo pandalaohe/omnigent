@@ -82,9 +82,13 @@ APPROVAL_CLASSES: tuple[ApprovalClass, ...] = ("C1", "C2", "C3", "C4", "C5")
 HARD_LOCKED_NO_AUTO: frozenset[ApprovalClass] = frozenset({"C4", "C5"})
 HARD_LOCKED_NO_TIMEOUT_APPROVE: frozenset[ApprovalClass] = frozenset({"C4", "C5"})
 
-#: Server-owned tools restricted strictly to human decisions (C5).
+#: Server-owned tools restricted strictly to human decisions (C5 / user-only).
 USER_ONLY_TOOLS: frozenset[str] = frozenset(
     {
+        "AskUserQuestion",
+        "ExitPlanMode",
+        "EnterPlanMode",
+        "request_user_input",
         "sys_host_restart",
         "sys_terminal_access",
         "sys_add_policy",
@@ -93,6 +97,11 @@ USER_ONLY_TOOLS: frozenset[str] = frozenset(
         "sys_update_instructions",
         "sys_update_project_settings",
         "sys_update_session_choice",
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
+        "sys_mcp_service_upsert",
+        "sys_mcp_service_delete",
     }
 )
 
@@ -118,7 +127,9 @@ _NON_PERMISSION_POLICIES: frozenset[str] = frozenset(
 )
 
 _NON_PERMISSION_PHASES: frozenset[str] = frozenset({"async_question", "plan_review"})
-_NON_PERMISSION_TOOLS: frozenset[str] = frozenset({"AskUserQuestion", "ExitPlanMode"})
+_NON_PERMISSION_TOOLS: frozenset[str] = frozenset(
+    {"AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "request_user_input"}
+)
 
 CLASS_METADATA: dict[ApprovalClass, dict[str, Any]] = {
     "C1": {
