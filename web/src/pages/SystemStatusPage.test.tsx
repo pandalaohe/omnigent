@@ -909,8 +909,11 @@ describe("SystemStatusPage host load", () => {
 
     const input = screen.getByLabelText("Heavy work (per core)");
     expect(input).toHaveValue(4);
+    const editorForm = screen.getByTestId("host-line-form-heavy");
+    expect(editorForm).toHaveTextContent("advisory hold for discretionary work");
+    expect(editorForm).toHaveTextContent("test queues manage test admission separately");
     fireEvent.change(input, { target: { value: "3" } });
-    fireEvent.submit(screen.getByTestId("host-line-form-heavy"));
+    fireEvent.submit(editorForm);
 
     expect(mocks.update.mutate).toHaveBeenCalledWith(
       { load_lines: { hosts: { host_1: { heavy: 3, new_session: 5 } } } },

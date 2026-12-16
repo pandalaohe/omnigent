@@ -19,11 +19,11 @@ class SysHostLoadTool(Tool):
         return (
             "Read load and scheduling advice for visible hosts: connection, cores, CPU "
             "(10/60 s), memory and pressure, POSIX load/core, level and reason, hold lines, "
-            "GPU/VRAM, presence, idle, active_cpu_share cap, hooks, busiest process (100%/core, "
-            "saturated >=90%), queued children, and sample time. Admins also see server metrics "
-            "and hooks. Spare: capacity; heavy_hold: advisory for agent judgement; "
-            "new_session_hold: holds new children; unknown: stale/missing. Test admission "
-            "belongs to the test queue."
+            "GPU/VRAM, presence, idle, active_cpu_share cap, hooks, busiest Omnigent process "
+            "(100%/core, saturated >=90%), queued children, and sample time. Admins see "
+            "server metrics and hooks. Spare: capacity; heavy_hold: advisory for agent "
+            "judgement; new_session_hold: agent children queue if enabled; unknown: "
+            "stale/missing. Test queue owns test admission."
         )
 
     def get_schema(self) -> dict[str, Any]:

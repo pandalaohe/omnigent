@@ -135,6 +135,8 @@ describe("MonitorSettingsDialog", () => {
 
     const form = await screen.findByTestId("load-lines-form");
     expect(within(form).getByLabelText("Heavy work (per core)")).toHaveValue(4);
+    expect(form).toHaveTextContent("advisory hold for discretionary work");
+    expect(form).toHaveTextContent("test queues manage test admission separately");
     expect(within(form).getByLabelText("No new session (per core)")).toHaveValue(5);
     expect(within(form).getByRole("switch", { name: "Queue new child sessions" })).toBeChecked();
     expect(within(form).getByRole("button", { name: "Save" })).toBeDisabled();

@@ -121,7 +121,8 @@ async def test_host_load_returns_every_visible_host_with_current_load_and_advice
     assert "agent judgement" in advice[1]
     assert "test queue" in advice[1]
     assert "Advisory load hold" in advice[2]
-    assert "does not block test admission" in advice[2]
+    assert "use agent judgement about deferring discretionary heavy work" in advice[2]
+    assert "Submit tests through the test queue." in advice[2]
     assert "new child sessions" in advice[3]
     assert "test queue" in advice[3]
     assert "stale" in advice[4]
@@ -130,8 +131,9 @@ async def test_host_load_returns_every_visible_host_with_current_load_and_advice
 
     tool_desc = SysHostLoadTool.description()
     assert "advisory" in tool_desc
-    assert "new_session_hold" in tool_desc
-    assert "test queue" in tool_desc
+    assert "busiest Omnigent process" in tool_desc
+    assert "agent children queue if enabled" in tool_desc
+    assert "test queue" in tool_desc.lower()
     assert len(tool_desc) <= 508
 
 

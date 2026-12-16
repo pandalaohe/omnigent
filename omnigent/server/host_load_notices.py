@@ -60,17 +60,6 @@ def _status_text(entries: list[dict[str, Any]] | list[StatusHookEntry]) -> str:
     return ", ".join(parts)
 
 
-def _hosts_line_level(load: dict[str, Any]) -> str:
-    level = str(load["level"])
-    reason = load.get("reason")
-    reason_prefix = f"{reason}; " if reason else ""
-    if level == "heavy_hold":
-        return f"{level} ({reason_prefix}advisory; test queue handles tests)"
-    if level == "new_session_hold":
-        return f"{level} ({reason_prefix}new sessions held; test queue handles tests)"
-    return level
-
-
 def hosts_line(
     hub: SystemStatusHub,
     workspace_id: int,
@@ -80,10 +69,20 @@ def hosts_line(
     include_server: bool = True,
     server_entries: list[StatusHookEntry] | None = None,
 ) -> str:
+    notes = {
+        "heavy_hold": "advisory; test queue handles tests",
+        "new_session_hold": "agent children queue if enabled; test queue handles tests",
+    }
     rows = []
     for host in sorted(hosts):
         load = hub.host_load(workspace_id, host, now=now)
-        level_text = _hosts_line_level(load)
+        level = str(load["level"])
+        note = notes.get(level)
+        if note is not None:
+            reason_prefix = f"{load['reason']}; " if load.get("reason") else ""
+            level_text = f"{level} ({reason_prefix}{note})"
+        else:
+            level_text = level
         if load.get("level_basis") == "cpu":
             cpu_pct = load.get("cpu_pct") or {}
             cpu_val = cpu_pct.get("10s") if isinstance(cpu_pct, dict) else None

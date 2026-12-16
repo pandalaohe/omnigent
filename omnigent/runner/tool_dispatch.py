@@ -13187,13 +13187,13 @@ async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None
             "heavy work (test admission is managed separately by the test queue)."
         ),
         "heavy_hold": (
-            "Advisory load hold: use agent judgement and defer discretionary heavy work; "
-            "does not block test admission (managed separately by the test queue)."
+            "Advisory load hold: use agent judgement about deferring discretionary heavy work. "
+            "Submit tests through the test queue."
         ),
         "new_session_hold": (
             "New-session hold: avoid starting new child sessions here (queued when workspace "
-            "queuing is enabled) and defer discretionary heavy work; test admission is managed "
-            "separately by the test queue."
+            "queuing is enabled) and use agent judgement about discretionary heavy work; "
+            "submit tests through the test queue."
         ),
         "unknown": (
             "Load telemetry is unavailable, warming up, or stale. No load hold is confirmed; "

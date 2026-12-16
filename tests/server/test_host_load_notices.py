@@ -484,7 +484,10 @@ async def test_cpu_basis_notice_and_hosts_line_use_cpu_units(enabled_notices):
 
     _report(h, "new_session_hold", host=HOST_B, reason="load")
     line_both = hosts_line(h.hub, 0, {HOST_A, HOST_B}, now)
-    assert "new_session_hold (load; new sessions held; test queue handles tests)" in line_both
+    assert (
+        "new_session_hold (load; agent children queue if enabled; test queue handles tests)"
+        in line_both
+    )
 
 
 def _status(h, values, *, host=HOST_A, reason="from the writer"):
