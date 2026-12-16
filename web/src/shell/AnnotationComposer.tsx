@@ -20,7 +20,9 @@ import {
   ownsShortcutKey,
   resolveShortcutBindings,
 } from "@/lib/keyboardShortcutPreferences";
+import { commentDelivery } from "@/lib/commentDelivery";
 import { cn } from "@/lib/utils";
+import type { AnnotationSubmitAction } from "./annotate/useAnnotationSubmit";
 
 export interface AnnotationComposerProps {
   /** Full element/region label, shown on one truncated mono line. */
@@ -31,7 +33,7 @@ export interface AnnotationComposerProps {
   previewRef: RefObject<HTMLDivElement | null>;
   /** The frame the picked rect belongs to; null when the rect is relative to the preview. */
   iframe: HTMLIFrameElement | null;
-  onSubmit: (note: string, action: "stack" | "send") => void;
+  onSubmit: (note: string, action: AnnotationSubmitAction) => void;
   onCancel: () => void;
 }
 
@@ -88,6 +90,7 @@ export function AnnotationComposer({
   // While a dictation take is live its keys commit or discard the take, so the
   // box's own keys and buttons stand down.
   const [listening, setListening] = useState(false);
+  const insert = commentDelivery.use() === "cursor";
   const stackShortcut = useShortcutHint("stackComment");
   const sendsOnEnter =
     !isShortcutActionEnabled("stackComment") ||
@@ -176,7 +179,7 @@ export function AnnotationComposer({
     if (!stack && !isPlainEnter(event)) return;
     event.preventDefault();
     event.stopPropagation();
-    onSubmit(note, stack ? "stack" : "send");
+    onSubmit(note, insert ? "insert" : stack ? "stack" : "send");
   };
 
   const docked = layout?.docked === true;
@@ -244,6 +247,7 @@ export function AnnotationComposer({
         <button
           type="button"
           disabled={listening}
+          hidden={insert}
           aria-keyshortcuts={stackShortcut.aria}
           className={cn(buttonClass, "bg-popover hover:bg-secondary")}
           onClick={() => onSubmit(note, "stack")}
@@ -253,11 +257,12 @@ export function AnnotationComposer({
         <button
           type="button"
           disabled={listening}
-          aria-keyshortcuts={sendsOnEnter ? "Enter" : undefined}
+          aria-keyshortcuts={insert || sendsOnEnter ? "Enter" : undefined}
           className={cn(buttonClass, "bg-secondary hover:bg-secondary/80")}
-          onClick={() => onSubmit(note, "send")}
+          onClick={() => onSubmit(note, insert ? "insert" : "send")}
         >
-          Send{sendsOnEnter && " ↵"}
+          {insert ? "Insert" : "Send"}
+          {(insert || sendsOnEnter) && " ↵"}
         </button>
       </div>
     </div>

@@ -3,6 +3,8 @@ import { CheckIcon, Link2Icon, WandSparklesIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
+import { showToast } from "@/components/ui/toast";
+import { commentDelivery } from "@/lib/commentDelivery";
 import { commentAuthorLabel, isVisitorAuthor } from "@/lib/comments";
 import { replaceEmojiShortcodes } from "@/lib/emojiShortcodes";
 import { getCurrentAuthorId } from "@/lib/identity";
@@ -137,6 +139,9 @@ export function CommentsPanel({
   resizable = true,
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
+  const mode = commentDelivery.use();
+  const showDelivery = canEdit && !!conversationId && !!commentPath;
+  const insert = showDelivery && mode === "cursor";
   const [body, setBody] = useState("");
   const [tab, setTab] = useState<Tab>("open");
   const addCommentTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -367,7 +372,7 @@ export function CommentsPanel({
       <div className="flex h-11 shrink-0 items-center justify-between px-3 border-b border-border">
         <span className="text-sm font-semibold">Comments</span>
         <div className="flex items-center gap-1">
-          {tab === "open" && (
+          {tab === "open" && !insert && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -412,6 +417,26 @@ export function CommentsPanel({
           )}
         </div>
       </div>
+
+      {showDelivery && (
+        <label className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs">
+          This device
+          <select
+            aria-label="Comment delivery on this device"
+            className="min-w-0 rounded-md border border-border bg-background px-2 py-1 text-sm"
+            value={mode}
+            onChange={(event) => {
+              if (!commentDelivery.write(event.target.value === "cursor" ? "cursor" : "batch")) {
+                event.target.value = mode;
+                showToast("Couldn't save comment delivery on this device.");
+              }
+            }}
+          >
+            <option value="batch">Send together</option>
+            <option value="cursor">Insert at cursor</option>
+          </select>
+        </label>
+      )}
 
       {addressError && (
         <p
@@ -508,7 +533,7 @@ export function CommentsPanel({
                 disabled={!body.trim() || saving}
                 onClick={submitComment}
               >
-                {saving ? "Saving…" : "Add Comment"}
+                {saving ? "Saving…" : insert ? "Insert comment" : "Add Comment"}
               </Button>
             </div>
           ) : null)}

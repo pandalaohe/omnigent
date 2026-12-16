@@ -16,7 +16,7 @@ import {
 } from "@/lib/keyboardShortcutPreferences";
 import { type ElementAnchorV1, decodeElementAnchor, isElementAnchor } from "./annotationAnchor";
 import { loadRuntimeSources, type AnnotateRuntimePart } from "./annotate/runtimeSources";
-import { useAnnotationSubmit } from "./annotate/useAnnotationSubmit";
+import { type AnnotationSubmitAction, useAnnotationSubmit } from "./annotate/useAnnotationSubmit";
 import {
   ANNOTATE_MSG,
   ANNOTATE_SOURCE,
@@ -57,7 +57,7 @@ export interface UseHtmlAnnotateResult {
   /** Set after a pick; the composer edits this pick's note. */
   pendingPick: PendingPick | null;
   /** Save the pending pick, then send its batch when action is "send". */
-  submitPick: (note: string, action: "stack" | "send") => void;
+  submitPick: (note: string, action: AnnotationSubmitAction) => void;
   /** Drop the pending pick without saving it. */
   cancelPick: () => void;
 }
@@ -279,7 +279,7 @@ export function useHtmlAnnotate({
   );
 
   const submitPick = useCallback(
-    (note: string, action: "stack" | "send"): void => {
+    (note: string, action: AnnotationSubmitAction): void => {
       const picked = pendingPickRef.current;
       if (!picked) return;
       dismissPendingPick();

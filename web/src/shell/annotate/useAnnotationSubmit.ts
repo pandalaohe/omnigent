@@ -7,6 +7,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useRef } from "rea
 import { showToast } from "@/components/ui/toast";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { commentsQueryKey, type Comment } from "@/hooks/useComments";
+import { captureCommentInsertion } from "@/lib/commentDelivery";
 import { uploadFile } from "@/lib/filesApi";
 import { authenticatedFetch } from "@/lib/identity";
 import {
@@ -24,7 +25,7 @@ export interface AnnotationScreenshot {
   height: number;
 }
 
-export type AnnotationSubmitAction = "stack" | "send";
+export type AnnotationSubmitAction = "stack" | "send" | "insert";
 
 export interface UseAnnotationSubmitArgs {
   sessionId: string;
@@ -210,6 +211,8 @@ export function useAnnotationSubmit({
       const pickedSessionId = sessionIdRef.current;
       const pickedPath = pathRef.current;
       const pickedSender = senderRef.current;
+      const insert =
+        action === "insert" ? captureCommentInsertion(pickedSessionId, "cursor") : null;
       const body = note.trim().slice(0, MAX_NOTE_CHARS);
       const stillShown = () =>
         sessionIdRef.current === pickedSessionId && pathRef.current === pickedPath;
@@ -235,6 +238,10 @@ export function useAnnotationSubmit({
         void queryClient?.invalidateQueries({
           queryKey: commentsQueryKey(pickedSessionId, pickedPath),
         });
+        if (insert) {
+          await insert(saved.id);
+          return;
+        }
         savedRowsRef.current.set(saved.id, {
           sessionId: pickedSessionId,
           path: pickedPath,

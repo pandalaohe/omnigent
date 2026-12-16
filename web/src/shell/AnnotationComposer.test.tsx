@@ -6,6 +6,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { commentDelivery } from "@/lib/commentDelivery";
 import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import { AnnotationComposer, type AnnotationComposerProps } from "./AnnotationComposer";
 
@@ -119,6 +120,16 @@ describe("AnnotationComposer position", () => {
 });
 
 describe("AnnotationComposer content and keys", () => {
+  it.each(["button", "Enter"])("binds Insert to the displayed action via %s", (source) => {
+    commentDelivery.write("cursor");
+    const { textarea, onSubmit } = renderComposer();
+    // Another window changed the preference, before this window got the storage event.
+    localStorage.removeItem(commentDelivery.storageKey);
+    if (source === "button") fireEvent.click(screen.getByRole("button", { name: /Insert/ }));
+    else fireEvent.keyDown(textarea, { key: "Enter", code: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith("", "insert");
+  });
+
   it("shows the full label on a truncated mono line and autofocuses the textarea", () => {
     const { composer, textarea } = renderComposer();
 

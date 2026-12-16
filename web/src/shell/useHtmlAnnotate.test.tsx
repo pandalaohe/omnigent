@@ -290,7 +290,7 @@ describe("useHtmlAnnotate handshake and shortcut", () => {
 
     expect(result.current.available).toBe(true);
     expect(lastType(frame, "annotate:setShortcut")?.bindings).toEqual([
-      { code: "Period", ctrl: true, meta: false, alt: false, shift: true },
+      { code: "Period", ctrl: false, meta: false, alt: true, shift: true },
     ]);
   });
 
@@ -511,7 +511,7 @@ describe("useHtmlAnnotate mode", () => {
     await sendFromFrame(frame, { type: "annotate:ready" });
 
     await act(async () => {
-      fireEvent.keyDown(window, { key: ".", code: "Period", ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(window, { key: ".", code: "Period", altKey: true, shiftKey: true });
       await flush();
     });
 

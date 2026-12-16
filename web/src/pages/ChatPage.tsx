@@ -254,6 +254,7 @@ import {
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
 import {
+  applyFieldEdit,
   assignLabels,
   attachmentBadges,
   deleteTokenAt,
@@ -263,6 +264,7 @@ import {
   removeFileTokens,
   restoreRecordDraft,
   tokenAt,
+  tokenInsertion,
   tokenText,
 } from "@/lib/composerTokens";
 import { composerPartsToText, type ComposerDraftPart } from "@/lib/composerContent";
@@ -338,6 +340,8 @@ import {
 } from "@/lib/spaceRailTabs";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
+import { validateAttachments } from "@/lib/attachments";
+import { useCommentInput } from "@/lib/commentDelivery";
 import { insertIntoQuestionCard, quoteForQuestionCard } from "@/lib/questionCardInput";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import {
@@ -5529,6 +5533,42 @@ function ComposerImpl(
     pendingCaretRef.current = { fieldId, caret: outcome.caret };
   };
 
+  const rememberCommentTarget = useCommentInput(conversationId, null, (text, incoming) => {
+    const field = activeField();
+    if (!canTakeQuoteNow || !field?.isConnected || dictating) return false;
+    const info = serverInfo === "loading" ? null : serverInfo;
+    const { errors } = validateAttachments(
+      incoming,
+      info?.filesystem_attachments,
+      info?.attachment_limits,
+    );
+    if (errors.length) return false;
+
+    // CodeMirror holds the entire document, including quote cards. Insert at
+    // the live selection's end without consuming the selected text.
+    const original = field.value;
+    const at = focusedFieldRef.current ? field.selectionEnd : original.length;
+    const before = original.slice(0, at);
+    const after = original.slice(at);
+    let block = before && !before.endsWith("\n") ? "\n\n" + text : text;
+    if (incoming.length) {
+      assignLabels(incoming, files);
+      block += tokenInsertion(block, block.length, block.length, incoming).insert;
+    }
+    if (after && !after.startsWith("\n")) block += "\n\n";
+    const outcome = applyFieldEdit(
+      isMobile && isComposerTextarea(field) ? null : field,
+      original,
+      { start: at, end: at },
+      block,
+    );
+    if (outcome.text === original) return false;
+    commitFieldEdit(activeTextId, outcome);
+    if (incoming.length) restoreFiles([...files, ...incoming]);
+    dirtyRef.current = true;
+    return true;
+  });
+
   // Files dropped anywhere in the chat column attach here, not just on the
   // composer box. Scoped to the column so the sidebar and workspace rail keep
   // their own drag behavior; with no such ancestor the card is the target.
@@ -6150,6 +6190,7 @@ function ComposerImpl(
   const handleTextFocus = (id: string | null, element: ComposerTextTarget) => {
     textareaRef.current = element;
     focusedFieldRef.current = true;
+    rememberCommentTarget();
     focusText(id);
     dictation.noteFocus();
   };

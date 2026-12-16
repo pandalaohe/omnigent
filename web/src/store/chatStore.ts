@@ -224,6 +224,7 @@ import {
 } from "./uploadProgress";
 import type { ActiveResponse, UploadFailure } from "./types";
 import { mentionItemPath, mentionMarkerFor } from "@/lib/composerMentions";
+import { addressInsertedComments } from "@/lib/commentDelivery";
 import { insertIntoQuestionCard } from "@/lib/questionCardInput";
 import {
   composerAttachments,
@@ -3409,7 +3410,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             toSentViewingSource(delivery.viewingBaseDraft),
           );
         }
-        await postConversationEvent(conversationId, {
+        const result = await postConversationEvent(conversationId, {
           type: "message",
           data: {
             role: "user",
@@ -3418,6 +3419,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             delivery_mode: "queue",
           },
         });
+        if (postDeliveredInput(result)) {
+          void addressInsertedComments(
+            conversationId,
+            delivery.text,
+            head.files ?? composerAttachments(deliveryParts),
+            queryClient,
+          );
+        }
       })()
         .catch(requeue)
         .finally(() => {
@@ -4112,6 +4121,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // bubble. Settle local state from the POST response instead of
       // depending on the live stream being connected.
       const accepted = postDeliveredInput(postResult);
+      if ((accepted || inFlightSends.get(stableId) === true) && !opts?.external) {
+        void addressInsertedComments(sessionId, text, uploadFiles, queryClient);
+      }
       if (nativeDeliveryDeadline !== undefined && !accepted && !postResult.denied) {
         if (inFlightSends.get(stableId) === true) return true;
         if (nativeSendWait) stopNativeSendWait(nativeSendWait);
@@ -4368,6 +4380,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         refusedThisAttempt = true;
       }
       if (inFlightSends.get(stableId) === true) deliveredDespiteFailure = true;
+      if (deliveredDespiteFailure && draftSessionId !== null && !opts?.external) {
+        void addressInsertedComments(draftSessionId, text, uploadFiles, queryClient);
+      }
       if (!heldForHost && opts?.external && !deliveredDespiteFailure) {
         opts.onError?.(message, refusedThisAttempt);
       }
