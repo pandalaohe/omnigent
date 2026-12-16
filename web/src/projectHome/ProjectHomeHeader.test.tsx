@@ -117,7 +117,10 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("ProjectHomeTitle", () => {
   function ProjectIdentity() {
@@ -129,7 +132,13 @@ describe("ProjectHomeTitle", () => {
     sharedLevel,
     factoryAvailable = false,
     loading = false,
-  }: { sharedLevel?: number; factoryAvailable?: boolean; loading?: boolean } = {}) {
+    checks = false,
+  }: {
+    sharedLevel?: number;
+    factoryAvailable?: boolean;
+    loading?: boolean;
+    checks?: boolean;
+  } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["projects"], mocks.projects);
     if (sharedLevel !== undefined) {
@@ -147,7 +156,7 @@ describe("ProjectHomeTitle", () => {
               : {
                   ...FALLBACK_SERVER_INFO,
                   factory_available: factoryAvailable,
-                  features: { factory: true, quick_pick_palette: true },
+                  features: { factory: true, quick_pick_palette: true, check_handbacks: checks },
                 }
           }
         >
@@ -316,6 +325,85 @@ describe("ProjectHomeTitle", () => {
     expect(
       [...actions.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
     ).toEqual(["New session", "Project settings", "Project actions for Payments"]);
+  });
+
+  it("hides Checks without the check_handbacks flag and makes no checks request", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    renderTitle();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(screen.queryByRole("menuitem", { name: "Checks" })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("opens Checks for the owner when the flag is on and reads only after it opens", async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL) =>
+        new Response(
+          JSON.stringify({
+            checks: [],
+            sessions: [],
+            watches: [],
+            defaults: { ci: null, github: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    renderTitle({ checks: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "Rename project",
+      "Checks",
+      "Delete project",
+    ]);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Checks" }));
+    await screen.findByRole("dialog", { name: "Project checks" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/v1/projects/project-1/checks");
+  });
+
+  it("hides Checks on a shared project even when the flag is on", () => {
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    mocks.projects = [];
+    renderTitle({ sharedLevel: 2, factoryAvailable: true, checks: true });
+    const action = screen.getByRole("button", { name: "Project actions for Payments" });
+    fireEvent.pointerDown(action, { button: 0 });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "Edit stages",
+    ]);
+    expect(screen.queryByRole("menuitem", { name: "Checks" })).toBeNull();
+  });
+
+  it("shows Checks in the phone project actions for the owner when the flag is on", async () => {
+    mocks.isMobile = true;
+    const client = new QueryClient();
+    client.setQueryData(["projects"], mocks.projects);
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { check_handbacks: true } }}
+        >
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <TooltipProvider>
+              <nav aria-label="Header actions">
+                <ProjectHomeHeaderActions projectName="Payments" />
+              </nav>
+            </TooltipProvider>
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(await screen.findByRole("menuitem", { name: "Checks" })).toBeInTheDocument();
   });
 });
 

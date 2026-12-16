@@ -1724,6 +1724,13 @@ class HarnessProcessManager:
         entry = self._entries.get(conversation_id)
         return entry.client if entry is not None else None
 
+    def running_client(self, conversation_id: str) -> httpx.AsyncClient | None:
+        """Return a live registered subprocess client without creating a worker."""
+        entry = self._entries.get(conversation_id)
+        if entry is None or entry.process.returncode is not None or entry.client.is_closed:
+            return None
+        return entry.client
+
     def has_active_turn(self, conversation_id: str) -> bool:
         """
         Check whether the given conversation has an in-flight

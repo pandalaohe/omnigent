@@ -231,8 +231,10 @@ from omnigent.runner.session_instructions import (
     remember_session_instructions,
 )
 from omnigent.runner.session_runtime_lifecycle import (
+    CHECK_HANDBACK_WARM_SUFFIX,
     SessionRuntimeLifecycle,
     SessionRuntimeLock,
+    warm_runtime_state,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -11604,6 +11606,10 @@ def create_runner_app(
         msg_body: _JsonObject,
         conv: str,
         expected_turn_token: str,
+        *,
+        live_client: httpx.AsyncClient | None = None,
+        live_runtime_token: str | None = None,
+        live_guard: asyncio.Future[str] | None = None,
     ) -> None:
         _subagent_wake_pending.discard(conv)
         # Capture our own task so the finally floor can identity-compare before
@@ -11638,11 +11644,24 @@ def create_runner_app(
                 # cancels first, which is what makes the wait short), while a
                 # handshake arriving mid-turn is answered rather than queued.
                 async with _cli_runtime_lock(conv).shared():
+                    if live_client is not None:
+                        warm = warm_runtime_state(
+                            _cli_runtime_lifecycle,
+                            process_manager,
+                            conv,
+                            expected_runtime_token=live_runtime_token,
+                        )
+                        if warm.status != "ready" or warm.client is not live_client:
+                            if live_guard is not None and not live_guard.done():
+                                live_guard.set_result("cold")
+                            return
                     stale_cancel = _is_stale_for_cancel(conv, msg_body)
                     start_error = _cli_runtime_lifecycle.turn_start_error(
                         conv, expected_turn_token
                     )
                     if stale_cancel or start_error is not None:
+                        if live_guard is not None and not live_guard.done():
+                            live_guard.set_result("cold")
                         if stale_cancel or _cli_runtime_lifecycle.turn_superseded_by_cancel(
                             conv, expected_turn_token
                         ):
@@ -11653,14 +11672,24 @@ def create_runner_app(
                     if _should_claim_approval_notice(
                         conv, msg_body
                     ) and not await _claim_queued_approval_notice(conv, msg_body):
+                        if live_guard is not None and not live_guard.done():
+                            live_guard.set_result("refused")
                         _refuse_approval_notice_claim(conv, msg_body)
                         return
                     _turn_stamp[conv] = _record_input_stamp(conv, msg_body)
                     if _own_task is not None:
                         _setup_phase_turns[conv] = _own_task
-                    _cli_runtime_lifecycle.mark_starting(conv)
-                    _cli_runtime_lifecycle.mark_live(conv)
-                    await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
+                    if live_client is None:
+                        _cli_runtime_lifecycle.mark_starting(conv)
+                        _cli_runtime_lifecycle.mark_live(conv)
+                    await _run_turn_bg_setup_and_stream(
+                        msg_body,
+                        conv,
+                        handed_off,
+                        live_client=live_client,
+                        live_runtime_token=live_runtime_token,
+                        live_guard=live_guard,
+                    )
             except _ContextWindowOverflow:
                 # Re-raise so the streaming-phase handler (which publishes the
                 # error event) is never shadowed by the generic except below.
@@ -11744,6 +11773,8 @@ def create_runner_app(
                     _on_proxy_stream_end(conv)
                 if _turn_message_bodies.get(conv) is msg_body:
                     _turn_message_bodies.pop(conv, None)
+                if live_guard is not None and not live_guard.done():
+                    live_guard.set_result("cold")
 
     def _turn_reasoning(conv: str, msg_body: _JsonObject) -> _JsonObject | None:
         """Reasoning block to forward on a turn, or ``None`` when unset.
@@ -11770,13 +11801,18 @@ def create_runner_app(
         msg_body: _JsonObject,
         conv: str,
         handed_off: list[bool],
+        *,
+        live_client: httpx.AsyncClient | None = None,
+        live_runtime_token: str | None = None,
+        live_guard: asyncio.Future[str] | None = None,
     ) -> None:
         _dispatched_agent_id = cast(
             str | None, msg_body.get("agent_id")
         ) or _session_agent_ids.get(conv)
-        await _sync_session_agent(
-            conv, _dispatched_agent_id, cast(str | None, msg_body.get("agent_revision"))
-        )
+        if live_client is None:
+            await _sync_session_agent(
+                conv, _dispatched_agent_id, cast(str | None, msg_body.get("agent_revision"))
+            )
         _note_session_harness_override(conv, cast(str | None, msg_body.get("harness_override")))
         spec_cache_generation = _session_cache_generation(conv)
 
@@ -12355,18 +12391,19 @@ def create_runner_app(
             and name not in _spec_names
         )
 
-        await _ensure_native_terminal_for_turn(conv, harness_name, lifecycle_locked=True)
+        if live_client is None:
+            await _ensure_native_terminal_for_turn(conv, harness_name, lifecycle_locked=True)
 
         startup_envelope = _fresh_session_init_envelope(conv)
         startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
 
-        if harness_name == "claude-native":
+        if live_client is None and harness_name == "claude-native":
             await _ensure_comment_relay_started(
                 conv,
                 await_notify=False,
                 session_labels=startup_labels,
             )
-        elif harness_name == "codex-native":
+        elif live_client is None and harness_name == "codex-native":
             from omnigent.harnesses.codex_native.bridge import (
                 CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
                 write_mcp_bridge_config,
@@ -12394,7 +12431,7 @@ def create_runner_app(
                 explicit_bridge_dir=codex_bdir,
                 await_notify=False,
             )
-        elif harness_name == "antigravity-native":
+        elif live_client is None and harness_name == "antigravity-native":
             from omnigent.runner.native.orchestration import (
                 _ensure_antigravity_comment_relay,
             )
@@ -12407,7 +12444,7 @@ def create_runner_app(
             await _ensure_antigravity_comment_relay(
                 conv, antigravity_labels, _ensure_comment_relay_started
             )
-        elif harness_name == "hermes":
+        elif live_client is None and harness_name == "hermes":
             from omnigent.harnesses.hermes_native.bridge import (
                 bridge_dir_for_session_id as hermes_bridge_dir_for_session,
             )
@@ -12417,14 +12454,18 @@ def create_runner_app(
                 explicit_bridge_dir=hermes_bridge_dir_for_session(conv),
                 await_notify=False,
             )
-        elif binding := _session_comment_relays.get(conv):
+        elif live_client is None and (binding := _session_comment_relays.get(conv)):
             await _ensure_comment_relay_started(
                 conv, explicit_bridge_dir=binding.bridge_dir, await_notify=False
             )
 
         # A stable spec can still have an incomplete relay after a gateway outage.
         # Retry on a new turn without making repeated terminal launches rediscover tools.
-        if (binding := _session_comment_relays.get(conv)) and binding.mcp_discovery_failed:
+        if (
+            live_client is None
+            and (binding := _session_comment_relays.get(conv))
+            and binding.mcp_discovery_failed
+        ):
             await _ensure_comment_relay_started(
                 conv,
                 explicit_bridge_dir=binding.bridge_dir,
@@ -12437,6 +12478,9 @@ def create_runner_app(
                 conv,
                 dispatch=ctx,
                 workflow_run_id=msg_body.get("workflow_run_id"),
+                live_client=live_client,
+                live_runtime_token=live_runtime_token,
+                live_guard=live_guard,
             )
         finally:
             _session_init_envelopes.pop(conv, None)
@@ -12519,7 +12563,22 @@ def create_runner_app(
         dispatch: TurnDispatch | None = None,
         *,
         workflow_run_id: object = None,
+        live_client: httpx.AsyncClient | None = None,
+        live_runtime_token: str | None = None,
+        live_guard: asyncio.Future[str] | None = None,
     ) -> Response:
+        if live_client is not None:
+            warm = warm_runtime_state(
+                _cli_runtime_lifecycle,
+                process_manager,
+                conv_id,
+                expected_runtime_token=live_runtime_token,
+            )
+            if warm.status != "ready" or warm.client is not live_client:
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "cold", "reason": "runtime_replaced"},
+                )
         if not await _settle_abandoned_inputs(conv_id):
             return JSONResponse(status_code=409, content={"error": "input_acceptance_unresolved"})
         stream_epoch = _turn_bind_epoch.get(conv_id)
@@ -12579,11 +12638,12 @@ def create_runner_app(
             if dispatch
             else cast(str | None, body.get("agent_id")) or _session_agent_ids.get(conv_id)
         )
-        await _sync_session_agent(
-            conv_id,
-            _ds_agent_id,
-            None if dispatch else cast(str | None, body.get("agent_revision")),
-        )
+        if live_client is None:
+            await _sync_session_agent(
+                conv_id,
+                _ds_agent_id,
+                None if dispatch else cast(str | None, body.get("agent_revision")),
+            )
         startup_envelope = _fresh_session_init_envelope(conv_id)
         startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
         if not harness_name or (dispatch is None and spec_resolver is not None):
@@ -12727,7 +12787,7 @@ def create_runner_app(
 
         if legacy_model_env and spec_resolver is None:
             spawn_env = {**(spawn_env or {}), **legacy_model_env}
-        if dispatch is None:
+        if live_client is None and dispatch is None:
             try:
                 await _ensure_native_terminal_for_turn(
                     conv_id, harness_name, lifecycle_locked=True
@@ -12746,13 +12806,13 @@ def create_runner_app(
         agent_version = (
             dispatch.agent_version if dispatch else cast(int | None, body.get("agent_version"))
         )
-        if agent_version is not None and conv_id in _version_cache:
+        if live_client is None and agent_version is not None and conv_id in _version_cache:
             if agent_version > _version_cache[conv_id]:
                 await manager.release(conv_id)
         if agent_version is not None:
             _version_cache[conv_id] = agent_version
 
-        if harness_name == "opencode-native":
+        if live_client is None and harness_name == "opencode-native":
             # Turn-path cold-boot: ensure the terminal exists before the turn.
             # A launch failure here aborts the turn with a 503 (reraise=True),
             # unlike the create-session arms that publish a start-error event.
@@ -12813,16 +12873,19 @@ def create_runner_app(
             spawn_env = await _with_claude_sdk_auto_mode(
                 spawn_env, harness_name, conv_id, server_client
             )
-        try:
-            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
-        except RuntimeError as exc:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "harness_spawn_failed",
-                    "detail": _client_safe_error_detail(exc, context="harness spawn"),
-                },
-            )
+        if live_client is not None:
+            client = live_client
+        else:
+            try:
+                client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+            except RuntimeError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "harness_spawn_failed",
+                        "detail": _client_safe_error_detail(exc, context="harness spawn"),
+                    },
+                )
 
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
@@ -13365,6 +13428,15 @@ def create_runner_app(
                     return
                 if _setup_phase_turns.get(conv_id) is asyncio.current_task():
                     _setup_phase_turns.pop(conv_id, None)
+                if live_client is not None:
+                    warm = warm_runtime_state(
+                        _cli_runtime_lifecycle,
+                        process_manager,
+                        conv_id,
+                        expected_runtime_token=live_runtime_token,
+                    )
+                    if warm.status != "ready" or warm.client is not live_client:
+                        return
                 dispatched = True
                 async with client.stream(
                     "POST",
@@ -13372,6 +13444,10 @@ def create_runner_app(
                     json=event_body,
                     timeout=None,
                 ) as harness_resp:
+                    if live_guard is not None and not live_guard.done():
+                        live_guard.set_result(
+                            "started" if harness_resp.status_code == 200 else "refused"
+                        )
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
                             return
@@ -14202,6 +14278,8 @@ def create_runner_app(
                 raise
 
             finally:
+                if live_guard is not None and not live_guard.done():
+                    live_guard.set_result("unconfirmed" if dispatched else "cold")
                 if acceptance_request is not None:
                     _subagent_work.finish_subagent_child_acceptance(acceptance_request)
                 if _response_id is not None:
@@ -14271,12 +14349,40 @@ def create_runner_app(
         response.headers["X-Omnigent-Pending-Input-Claim"] = "1"
         return response
 
+    @app.get(f"/v1/sessions/{{conversation_id}}{CHECK_HANDBACK_WARM_SUFFIX}")
+    async def get_check_handback_warm(conversation_id: str) -> JSONResponse:
+        if process_manager is None:
+            return JSONResponse(status_code=501, content={"error": "not_implemented"})
+        async with _cli_runtime_lock(conversation_id).shared():
+            warm = warm_runtime_state(
+                _cli_runtime_lifecycle,
+                process_manager,
+                conversation_id,
+                busy=_check_handback_busy(conversation_id),
+            )
+        return JSONResponse(status_code=200, content={"status": warm.status})
+
+    @app.post(f"/v1/sessions/{{conversation_id}}{CHECK_HANDBACK_WARM_SUFFIX}")
+    async def post_check_handback_warm(conversation_id: str, request: Request) -> Response:
+        return await _post_session_events(conversation_id, request, False, live_only=True)
+
+    def _check_handback_busy(conversation_id: str) -> bool:
+        return (
+            conversation_id in _active_turns
+            or (process_manager is not None and process_manager.has_active_turn(conversation_id))
+            or _native_turn_in_flight(conversation_id)
+            or conversation_id in _session_message_buffers
+            or conversation_id in _live_response_id
+            or pending_approvals.has_pending(conversation_id)
+        )
+
     async def _post_session_events(
         conversation_id: str,
         request: Request,
         stream: bool,
         *,
         workflow_control: bool = False,
+        live_only: bool = False,
     ) -> Response:
         if process_manager is None:
             return JSONResponse(
@@ -14292,6 +14398,8 @@ def create_runner_app(
             )
 
         body = await request.json()
+        live_client: httpx.AsyncClient | None = None
+        live_runtime_token: str | None = None
         if workflow_control and (
             not isinstance(body, dict)
             or body.get("type") != "message"
@@ -14299,6 +14407,25 @@ def create_runner_app(
             or body.get("codex_side_thread_id") is not None
         ):
             return JSONResponse(status_code=422, content={"error": "invalid_workflow_control"})
+        if live_only:
+            if (
+                not isinstance(body, dict)
+                or body.get("type", "message") != "message"
+                or not isinstance(body.get("stable_id"), str)
+                or re.fullmatch(r"[0-9a-f]{32}", body["stable_id"]) is None
+            ):
+                return JSONResponse(status_code=422, content={"error": "invalid_warm_message"})
+            async with _cli_runtime_lock(conversation_id).shared():
+                warm = warm_runtime_state(
+                    _cli_runtime_lifecycle,
+                    process_manager,
+                    conversation_id,
+                    busy=_check_handback_busy(conversation_id),
+                )
+            if warm.status != "ready":
+                return JSONResponse(status_code=409, content={"error": warm.status})
+            live_client = warm.client
+            live_runtime_token = warm.runtime_token
         if isinstance(body, dict):
             from omnigent.harnesses.codex_native.shell_input import (
                 CODEX_SHELL_AUTHORIZED_HEADER,
@@ -15703,6 +15830,8 @@ def create_runner_app(
                     )
 
                 if conversation_id in _active_turns:
+                    if live_only:
+                        return JSONResponse(status_code=409, content={"error": "busy"})
                     if _is_stale_for_cancel(conversation_id, message_body):
                         return _stale_cancel_response()
                     _record_input_stamp(conversation_id, message_body)
@@ -15826,6 +15955,8 @@ def create_runner_app(
                     and _session_harness_name(conversation_id) == "antigravity-native"
                     and _agy_observed_running(conversation_id)
                 ):
+                    if live_only:
+                        return JSONResponse(status_code=409, content={"error": "busy"})
                     if conversation_id not in _session_histories:
                         _session_histories[conversation_id] = await _load_history_as_input(
                             conversation_id, drop_item_id=message_body.get("persisted_item_id")
@@ -15849,6 +15980,8 @@ def create_runner_app(
                             conversation_id, message_body
                         )
                     if has_queued_messages or pending_bridge_dir is not None:
+                        if live_only:
+                            return JSONResponse(status_code=409, content={"error": "busy"})
                         loaded_claude_history: list[_JsonObject] | None = None
                         if conversation_id not in _session_histories:
                             loaded_claude_history = await _load_history_as_input(
@@ -15886,6 +16019,8 @@ def create_runner_app(
                 if _peer_delivery is None and (
                     queued := _session_message_buffers.get(conversation_id)
                 ):
+                    if live_only:
+                        return JSONResponse(status_code=409, content={"error": "busy"})
                     if _is_stale_for_cancel(conversation_id, message_body):
                         return _stale_cancel_response()
                     _record_input_stamp(conversation_id, message_body)
@@ -15943,6 +16078,19 @@ def create_runner_app(
                     history = loaded
 
                 async with _cli_runtime_lock(conversation_id).shared():
+                    if live_only:
+                        warm = warm_runtime_state(
+                            _cli_runtime_lifecycle,
+                            process_manager,
+                            conversation_id,
+                            busy=_check_handback_busy(conversation_id),
+                            expected_runtime_token=live_runtime_token,
+                        )
+                        if warm.status != "ready" or warm.client is not live_client:
+                            return JSONResponse(
+                                status_code=409,
+                                content={"error": "cold" if warm.status == "cold" else "busy"},
+                            )
                     # Reserve the turn before releasing the lock that permission switches own.
                     if refusal := await _permission_turn_refusal(conversation_id):
                         return refusal
@@ -16039,11 +16187,17 @@ def create_runner_app(
                     return JSONResponse(status_code=404, content={"error": "session_deleted"})
                 if _session_harness_name(conversation_id) == "pi-native":
                     _awaiting_native_turn_idle.add(conversation_id)
+                live_guard: asyncio.Future[str] | None = None
+                if live_only:
+                    live_guard = asyncio.get_running_loop().create_future()
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(
                         message_body,
                         conversation_id,
                         _cli_runtime_lifecycle.turn_token(conversation_id),
+                        live_client=live_client,
+                        live_runtime_token=live_runtime_token,
+                        live_guard=live_guard,
                     ),
                     name=f"turn-{conversation_id}",
                 )
@@ -16052,6 +16206,24 @@ def create_runner_app(
                     _background_tasks.discard,
                 )
                 _background_tasks.add(_turn_task)
+                if live_guard is not None:
+                    try:
+                        live_outcome = await asyncio.wait_for(
+                            asyncio.shield(live_guard), timeout=12.0
+                        )
+                    except TimeoutError:
+                        live_outcome = "unconfirmed"
+                    if live_outcome == "cold":
+                        return JSONResponse(
+                            status_code=409,
+                            content={"error": "cold", "reason": "runtime_changed"},
+                        )
+                    if live_outcome == "refused":
+                        return JSONResponse(status_code=422, content={"error": "warm_refused"})
+                    if live_outcome == "unconfirmed":
+                        return JSONResponse(
+                            status_code=202, content={"delivery_outcome": "unconfirmed"}
+                        )
 
                 return JSONResponse(
                     status_code=202,

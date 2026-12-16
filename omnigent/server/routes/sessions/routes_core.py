@@ -4442,6 +4442,11 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
+        conversation_id: str | None = None,
+        created_by_session_id: str | None = None,
+        created_by_project_id: str | None = None,
+        created_by: Conversation | None = None,
+        suppress_default_public: bool = False,
     ) -> SessionResponse | JSONResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -4484,14 +4489,23 @@ def register_core_routes(
                     background_title_coordinator=background_title_coordinator,
                     project_store=project_store,
                     host_load_hold=hold,
-                    created_by_session_id=source.id if source is not None else None,
-                    created_by_project_id=source.project_id if source is not None else None,
+                    conversation_id=conversation_id,
+                    created_by_session_id=(
+                        created_by_session_id
+                        if created_by_session_id is not None
+                        else (source.id if source is not None else None)
+                    ),
+                    created_by_project_id=(
+                        created_by_project_id
+                        if created_by_project_id is not None
+                        else (source.project_id if source is not None else None)
+                    ),
                     created_by_scheduled_task_id=(
                         source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
                         if source is not None
                         else None
                     ),
-                    created_by=source,
+                    created_by=created_by if created_by is not None else source,
                     launched_by_scheduled_task_id=(
                         launching_task.id if launching_task is not None else None
                     ),
@@ -4695,6 +4709,7 @@ def register_core_routes(
             and body.parent_session_id is None
             and orchestration_source is None
             and body.sibling_source_id is None
+            and not suppress_default_public
         ):
             await _grant_default_public(
                 request.app.state,
@@ -4760,6 +4775,10 @@ def register_core_routes(
         body: SessionCreateInput,
         *,
         identity_source: str | None = None,
+        conversation_id: str | None = None,
+        created_by_session_id: str | None = None,
+        created_by_project_id: str | None = None,
+        suppress_default_public: bool = False,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
@@ -4784,6 +4803,10 @@ def register_core_routes(
                     launching_task=None,
                     identity_source=identity_source,
                     propagate_identity_race=True,
+                    conversation_id=conversation_id,
+                    created_by_session_id=created_by_session_id,
+                    created_by_project_id=created_by_project_id,
+                    suppress_default_public=suppress_default_public,
                 ),
                 name="create-session",
             ),

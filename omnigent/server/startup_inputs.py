@@ -416,6 +416,7 @@ class ManagedStartupInputs:
         automatic: str | None = None,
         runtime_notice: bool = False,
         notice_markers: bool = False,
+        stable_id: str | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -425,6 +426,8 @@ class ManagedStartupInputs:
         :param runtime_notice: The server's own notice; it leaves turn recovery alone.
         :param notice_markers: The event route validated *event*'s notice markers, so
             its replay keeps them.
+        :param stable_id: A caller-supplied 32-hex stable identity for this input,
+            overriding the first-input or event-carried identity when provided.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -456,15 +459,23 @@ class ManagedStartupInputs:
         if not runtime_notice:
             await cancel_turn_recovery(self.conversations, session_id)
         raw_id = event.data.get("stable_id")
-        input_id = (
-            initial_input_id(session_id)
-            if first
-            else (
-                raw_id
-                if isinstance(raw_id, str) and re.fullmatch(r"[0-9a-f]{32}", raw_id)
-                else uuid4().hex
+        if stable_id is not None:
+            if not isinstance(stable_id, str) or re.fullmatch(r"[0-9a-f]{32}", stable_id) is None:
+                raise OmnigentError(
+                    "stable_id must be 32 lowercase hex characters",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            input_id = stable_id
+        else:
+            input_id = (
+                initial_input_id(session_id)
+                if first
+                else (
+                    raw_id
+                    if isinstance(raw_id, str) and re.fullmatch(r"[0-9a-f]{32}", raw_id)
+                    else uuid4().hex
+                )
             )
-        )
         if event.type == "slash_command":
             event = event.model_copy(
                 update={"data": {"agent": "pending", "arguments": "", **event.data}}
@@ -1430,6 +1441,12 @@ class ManagedStartupInputs:
             return "unconfirmed" if uncertain else "not_dispatched"
         finally:
             self._deliveries.pop(key, None)
+
+    async def deliver_saved(
+        self, app: Any, session_id: str, item: ConversationItem
+    ) -> Literal["submitted", "not_dispatched", "unconfirmed"]:
+        """Deliver one already-persisted input through the normal dispatch."""
+        return await self._deliver(app, session_id, item)
 
     async def deliver_session(self, app: Any, session_id: str) -> int:
         """Drain saved inputs in order, including hostless children on a parent runner."""

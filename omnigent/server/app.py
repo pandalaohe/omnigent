@@ -3651,10 +3651,20 @@ def create_app(
             if liveness is not None
             else None
         )
+        check_handbacks = getattr(app_inst.state, "check_handbacks", None)
+        check_worker = (
+            asyncio.create_task(check_handbacks.run(), name="project-check-handbacks")
+            if check_handbacks is not None and check_handbacks.enabled()
+            else None
+        )
         try:
             with monitor_event_loop(on_delay=server_metrics.record_loop_delay):
                 yield
         finally:
+            if check_worker is not None:
+                check_worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await check_worker
             if liveness_seed is not None:
                 liveness_seed_stop.set()
                 await liveness_seed
@@ -7088,6 +7098,15 @@ def create_app(
                 scheduled_task_store=scheduled_task_store,
                 runner_router=runner_router,
             ),
+            prefix="/v1",
+            tags=["projects"],
+        )
+        from omnigent.server.check_handback import CheckHandbackService
+        from omnigent.server.routes.project_checks import create_project_checks_router
+
+        app.state.check_handbacks = CheckHandbackService(app, project_store.storage_location)
+        app.include_router(
+            create_project_checks_router(app.state.check_handbacks, auth_provider),
             prefix="/v1",
             tags=["projects"],
         )

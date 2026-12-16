@@ -2,6 +2,7 @@ import {
   BellIcon,
   BellOffIcon,
   Columns3Icon,
+  ListChecksIcon,
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -30,6 +31,7 @@ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNavigate } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
@@ -39,6 +41,7 @@ import { projectHomePath } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
+import { ProjectChecksDialog } from "./ProjectChecksDialog";
 
 interface ProjectComposerState {
   open: boolean;
@@ -209,12 +212,20 @@ function ProjectHomeActionsMenu({
   const factory = useFactoryProject(projectName);
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
+  const serverInfo = useServerInfo();
+  const checksProjectId =
+    ownerActions && projectId !== null && isFeatureEnabled(serverInfo, "check_handbacks")
+      ? projectId
+      : null;
   // The project the stage dialog opened for; losing access to it, or another project,
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
   if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
+  const [editingChecks, setEditingChecks] = useState<string | null>(null);
+  if (editingChecks !== null && editingChecks !== checksProjectId) setEditingChecks(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
   const openingStages = useRef(false);
+  const openingChecks = useRef(false);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -252,6 +263,7 @@ function ProjectHomeActionsMenu({
         onOpenChange={(open) => {
           if (open) {
             openingStages.current = false;
+            openingChecks.current = false;
             actions.onMenuOpen();
           } else {
             actions.onMenuClose();
@@ -279,6 +291,12 @@ function ProjectHomeActionsMenu({
             isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
           )}
           onCloseAutoFocus={(event) => {
+            if (openingChecks.current) {
+              event.preventDefault();
+              openingChecks.current = false;
+              setEditingChecks(checksProjectId);
+              return;
+            }
             if (!openingStages.current) {
               actions.onCloseAutoFocus(event);
               return;
@@ -304,6 +322,18 @@ function ProjectHomeActionsMenu({
             >
               <Columns3Icon className="size-3.5" />
               Edit stages
+            </DropdownMenuItem>
+          )}
+          {checksProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              data-testid="project-checks-menu-item"
+              onSelect={() => {
+                openingChecks.current = true;
+              }}
+            >
+              <ListChecksIcon className="size-3.5" />
+              Checks
             </DropdownMenuItem>
           )}
           {ownerActions && actions.mute && (
@@ -343,6 +373,9 @@ function ProjectHomeActionsMenu({
           owner={factory.owner}
           onClose={() => setEditingStages(null)}
         />
+      )}
+      {editingChecks !== null && editingChecks === checksProjectId && (
+        <ProjectChecksDialog projectId={editingChecks} onClose={() => setEditingChecks(null)} />
       )}
     </div>
   );

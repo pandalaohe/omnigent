@@ -33,6 +33,8 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     GetCapabilitiesRequest,
     GetCapabilitiesResponse,
     PullRequestFailure,
+    ResolveRepositoryContextRequest,
+    ResolveRepositoryContextResponse,
 )
 from omnigent.host.frames import (
     HostWorkspaceCallFrame,
@@ -303,6 +305,13 @@ class HostWorkspaceService(WorkspaceServiceMethods):
     def _check_served(self, method: WorkspaceMethod) -> None:
         if method.name == _CONTENT_SEARCH_METHOD and not self._content_search:
             raise ConnectError(Code.UNIMPLEMENTED, "Workspace content search is disabled")
+
+    async def repository_context(
+        self, request: ResolveRepositoryContextRequest
+    ) -> ResolveRepositoryContextResponse:
+        """Read the repository at an already authorized host workspace."""
+        payload = await self._unary("ResolveRepositoryContext", request)
+        return ResolveRepositoryContextResponse.FromString(payload)
 
     async def _unary(
         self,

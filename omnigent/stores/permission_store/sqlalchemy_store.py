@@ -27,6 +27,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import (
     SqlAnnotationReceiver,
+    SqlConversation,
     SqlConversationMetadata,
     SqlScheduledTask,
     SqlScheduledTaskShare,
@@ -761,6 +762,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
+            session.get(
+                SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
+            )
             dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
@@ -832,6 +836,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
+            session.get(
+                SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
+            )
             held = session.execute(
                 select(SqlSessionPermission.level)
                 .where(

@@ -2068,6 +2068,103 @@
         "title": "ArchivedSessionFacetsResponse",
         "type": "object"
       },
+      "Arrangement": {
+        "additionalProperties": false,
+        "properties": {
+          "local_time": {
+            "anyOf": [
+              {
+                "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Local Time"
+          },
+          "mode": {
+            "enum": [
+              "now",
+              "daily"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "parent_session_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Session Id"
+          },
+          "target": {
+            "enum": [
+              "original",
+              "new_session",
+              "child"
+            ],
+            "title": "Target",
+            "type": "string"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          }
+        },
+        "required": [
+          "mode",
+          "target"
+        ],
+        "title": "Arrangement",
+        "type": "object"
+      },
+      "ArrangementPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "arrangement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Arrangement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "save_default": {
+            "default": false,
+            "title": "Save Default",
+            "type": "boolean"
+          },
+          "version": {
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "arrangement"
+        ],
+        "title": "ArrangementPatch",
+        "type": "object"
+      },
       "ArtifactOpenRequestEvent": {
         "description": "Request that the web UI open a workspace file in the preview panel.\n\nEmitted by the server `POST /v1/sessions/{id}/artifacts/open` route\nwhen the runner-side `open_in_panel` tool asks the web client to show\na file. The event fans out on the session stream to every subscribed\nclient; each client mints its own artifact link for `path` with its\nown authorization, so the event carries no URL and grants no file\naccess by itself.",
         "properties": {
@@ -3478,6 +3575,86 @@
           "label"
         ],
         "title": "ChartSource",
+        "type": "object"
+      },
+      "CheckObservation": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Attempt",
+            "type": "string"
+          },
+          "check_key": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Check Key",
+            "type": "string"
+          },
+          "excerpt": {
+            "default": "",
+            "maxLength": 32768,
+            "title": "Excerpt",
+            "type": "string"
+          },
+          "original_session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Original Session Id",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "running",
+              "passed",
+              "failed",
+              "timed_out",
+              "execution_error"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "sequence": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "title": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "original_session_id",
+          "check_key",
+          "attempt",
+          "sequence",
+          "revision",
+          "outcome",
+          "title"
+        ],
+        "title": "CheckObservation",
         "type": "object"
       },
       "ChecklistAdd": {
@@ -6483,6 +6660,26 @@
           "day"
         ],
         "title": "DailyCost",
+        "type": "object"
+      },
+      "DefaultPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "arrangement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Arrangement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "arrangement"
+        ],
+        "title": "DefaultPatch",
         "type": "object"
       },
       "DictationPunctuationRequest": {
@@ -13555,6 +13752,235 @@
           }
         },
         "title": "ProjectAttentionSettings",
+        "type": "object"
+      },
+      "ProjectCheck": {
+        "properties": {
+          "arrangement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Arrangement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "due_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due At"
+          },
+          "excerpt": {
+            "title": "Excerpt",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "original_session_id": {
+            "title": "Original Session Id",
+            "type": "string"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "ci",
+              "github"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Session Id"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "version": {
+            "format": "int64",
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "title",
+          "source",
+          "url",
+          "revision",
+          "original_session_id",
+          "status",
+          "reason",
+          "due_at",
+          "target_session_id",
+          "arrangement",
+          "outcome",
+          "excerpt"
+        ],
+        "title": "ProjectCheck",
+        "type": "object"
+      },
+      "ProjectCheckInbox": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectCheck"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "defaults": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Arrangement"
+            },
+            "propertyNames": {
+              "enum": [
+                "ci",
+                "github"
+              ]
+            },
+            "title": "Defaults",
+            "type": "object"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectCheckSession"
+            },
+            "title": "Sessions",
+            "type": "array"
+          },
+          "watches": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectCheckWatch"
+            },
+            "title": "Watches",
+            "type": "array"
+          }
+        },
+        "required": [
+          "checks",
+          "sessions",
+          "watches",
+          "defaults"
+        ],
+        "title": "ProjectCheckInbox",
+        "type": "object"
+      },
+      "ProjectCheckSession": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_parent": {
+            "title": "Is Parent",
+            "type": "boolean"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "is_parent"
+        ],
+        "title": "ProjectCheckSession",
+        "type": "object"
+      },
+      "ProjectCheckWatch": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "original_session_id": {
+            "title": "Original Session Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url",
+          "original_session_id",
+          "reason"
+        ],
+        "title": "ProjectCheckWatch",
         "type": "object"
       },
       "ProjectList": {
@@ -31363,6 +31789,43 @@
           "row"
         ],
         "title": "VoiceTestRequest",
+        "type": "object"
+      },
+      "WakeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "title": "WakeRequest",
+        "type": "object"
+      },
+      "WatchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "original_session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Original Session Id",
+            "type": "string"
+          },
+          "url": {
+            "maxLength": 512,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "original_session_id",
+          "url"
+        ],
+        "title": "WatchRequest",
         "type": "object"
       },
       "WorkflowDeleted": {
@@ -52395,6 +52858,465 @@
           }
         },
         "summary": "Patch Project Calling Defaults",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks": {
+      "get": {
+        "operationId": "get_project_checks_v1_projects__project_id__checks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCheckInbox"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Checks",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/defaults/{source}": {
+      "put": {
+        "operationId": "set_check_default_v1_projects__project_id__checks_defaults__source__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "enum": [
+                "ci",
+                "github"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Check Default",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/observations": {
+      "post": {
+        "operationId": "report_project_check_v1_projects__project_id__checks_observations_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckObservation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProjectCheck"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Report Project Check V1 Projects  Project Id  Checks Observations Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Report Project Check",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/schedule-preview": {
+      "get": {
+        "operationId": "preview_check_schedule_v1_projects__project_id__checks_schedule_preview_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "local_time",
+            "required": true,
+            "schema": {
+              "maxLength": 5,
+              "title": "Local Time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "timezone",
+            "required": true,
+            "schema": {
+              "maxLength": 80,
+              "title": "Timezone",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "title": "Response Preview Check Schedule V1 Projects  Project Id  Checks Schedule Preview Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Check Schedule",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/watches": {
+      "post": {
+        "operationId": "watch_project_check_v1_projects__project_id__checks_watches_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Watch Project Check V1 Projects  Project Id  Checks Watches Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Watch Project Check",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/watches/{watch_id}": {
+      "delete": {
+        "operationId": "unwatch_project_check_v1_projects__project_id__checks_watches__watch_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "watch_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Watch Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unwatch Project Check",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/{case_id}/arrangement": {
+      "put": {
+        "operationId": "arrange_project_check_v1_projects__project_id__checks__case_id__arrangement_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArrangementPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCheck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Arrange Project Check",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/checks/{case_id}/wake": {
+      "post": {
+        "operationId": "wake_check_session_v1_projects__project_id__checks__case_id__wake_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WakeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCheck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Wake Check Session",
         "tags": [
           "projects"
         ]

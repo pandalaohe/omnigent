@@ -5,13 +5,36 @@ from __future__ import annotations
 import asyncio
 import uuid
 from pathlib import Path
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from omnigent.runner.session_runtime_lifecycle import (
+    CHECK_HANDBACK_WARM_SUFFIX,
     SessionRuntimeLifecycle,
     SessionRuntimeLock,
 )
+
+
+@pytest.mark.asyncio
+async def test_cold_check_handback_cannot_create_a_runtime() -> None:
+    from omnigent.runner.app import create_runner_app
+
+    session = "a" * 32
+    manager = Mock()
+    manager.running_client.return_value = None
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(process_manager=manager, server_client=server)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner.test"
+        ) as runner:
+            path = f"/v1/sessions/{session}{CHECK_HANDBACK_WARM_SUFFIX}"
+            assert (await runner.get(path)).json() == {"status": "cold"}
+            response = await runner.post(path, json={"type": "message", "stable_id": "b" * 32})
+    assert response.status_code == 409
+    assert response.json() == {"error": "cold"}
+    manager.get_client.assert_not_called()
 
 
 @pytest.mark.asyncio
