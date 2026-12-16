@@ -820,9 +820,29 @@ async def test_the_agents_tools_write_and_read_through_the_runner(
 
 
 async def test_replacing_plan_with_unfinished_steps_warns_without_leaking_to_journal_or_sse(
-    client: httpx.AsyncClient, db_uri: str
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
 ) -> None:
+    from fastapi.routing import APIRoute
+
     from omnigent.runner.journal_tools import execute_journal_tool
+    from omnigent.server.schemas import SessionJournalAppendResponse, SessionJournalEntry
+
+    append_route = next(
+        route
+        for route in app.routes
+        if isinstance(route, APIRoute)
+        and route.path == "/v1/sessions/{session_id}/journal"
+        and "POST" in route.methods
+    )
+    assert append_route.response_model_exclude_unset is True
+    assert (
+        getattr(
+            SessionJournalAppendResponse.model_fields["dropped_unfinished_steps"],
+            "exclude_if",
+            None,
+        )
+        is None
+    )
 
     session_id = _session(db_uri, title="Lead session")
     client.headers.update(_runner(session_id))
@@ -896,7 +916,7 @@ async def test_replacing_plan_with_unfinished_steps_warns_without_leaking_to_jou
         headers=_runner(session_id),
     )
     assert http_merged.status_code == 200
-    assert "dropped_unfinished_steps" not in http_merged.json()
+    assert set(http_merged.json()) == set(SessionJournalEntry.model_fields)
 
     http_clear = await client.post(
         f"/v1/sessions/{session_id}/journal",
@@ -904,7 +924,7 @@ async def test_replacing_plan_with_unfinished_steps_warns_without_leaking_to_jou
         headers=_runner(session_id),
     )
     assert http_clear.status_code == 200
-    assert "dropped_unfinished_steps" not in http_clear.json()
+    assert set(http_clear.json()) == set(SessionJournalEntry.model_fields)
 
 
 _DEPLOY_QUESTION = {

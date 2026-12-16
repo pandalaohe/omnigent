@@ -4145,7 +4145,6 @@ class SessionJournalAppendResponse(SessionJournalEntry):
         description=(
             "Unfinished steps from the previous active plan omitted by a non-clear plan write."
         ),
-        exclude_if=lambda value: value is None,
     )
 
 

@@ -595,6 +595,7 @@ def create_session_journal_router(
     @router.post(
         "/sessions/{session_id}/journal",
         response_model=SessionJournalAppendResponse,
+        response_model_exclude_unset=True,
     )
     async def append_session_journal_entry(
         request: Request, session_id: str, body: SessionJournalAppendRequest
@@ -636,17 +637,17 @@ def create_session_journal_router(
             start_run=body.start_run,
         )
         base = (await asyncio.to_thread(_entries_to_responses, _store(), [appended.entry]))[0]
-        return SessionJournalAppendResponse(
-            **base.model_dump(),
-            dropped_unfinished_steps=(
-                [
+        extra: dict[str, Any] = (
+            {
+                "dropped_unfinished_steps": [
                     DroppedPlanStep(id=s.id, name=s.name, status=s.status)
                     for s in appended.dropped_unfinished_steps
                 ]
-                if appended.dropped_unfinished_steps
-                else None
-            ),
+            }
+            if appended.dropped_unfinished_steps
+            else {}
         )
+        return SessionJournalAppendResponse(**base.model_dump(), **extra)
 
     async def _require_workflow(request: Request, kind: str, workflow_id: str) -> None:
         """Refuse a workflow on anything but a plan, or one the caller can't run."""
