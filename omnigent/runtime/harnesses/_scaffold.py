@@ -734,7 +734,7 @@ class TurnContext:
         elicitation_id: str,
         params: ElicitationRequestParams,
         *,
-        timeout_s: float | None = None,
+        timeout_s: float | None = 86400.0,
     ) -> ElicitationResult:
         """
         Emit an elicitation request and park until the reply.

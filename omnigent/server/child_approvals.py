@@ -2126,6 +2126,8 @@ def will_offer_to_mother(
     session_id: str,
     params: Mapping[str, Any],
     store: ConversationStore,
+    *,
+    raise_on_error: bool = False,
 ) -> Literal["answer", "note_only"] | None:
     """Return whether a card for *session_id* will be offered to an active mother session."""
     if params.get("approval_blind") is True or params.get("approval_mother_first") is False:
@@ -2138,6 +2140,8 @@ def will_offer_to_mother(
     try:
         eligible = _find_eligible_root(session_id, store)
     except Exception:
+        if raise_on_error:
+            raise
         logger.warning(
             "Child approval eligibility lookup failed for %s", session_id, exc_info=True
         )
@@ -3203,13 +3207,15 @@ async def answer(
             elif _offered_entry(target_id, elicitation_id, offer_id) is None:
                 return {"status": "already_resolved"}
             elif body.decision == "pass_to_user":
+                clean_pass_note = body.note if (body.note or "").strip() else None
                 passed_event = _end_offer_and_publish_locked(
                     target_id,
                     elicitation_id,
                     offer_id,
                     state="passed",
-                    note=body.note,
+                    note=clean_pass_note,
                     recommend=body.recommend,
+                    clear_loading_advice=clean_pass_note is None,
                 )
                 if passed_event is None:
                     return {"status": "already_resolved"}
@@ -3346,7 +3352,10 @@ async def answer(
         await persist_advice_to_detached_card(store, target_id, elicitation_id, post_lock_advice)
     if post_lock_event is not None:
         await _mirror_to_ancestors_best_effort(store, target_id, post_lock_event)
-        if post_lock_kind in {"receipt_failed", "delivery_failed"}:
+        if post_lock_kind in {"receipt_failed", "delivery_failed"} or (
+            post_lock_kind == "passed"
+            and (post_lock_advice or {}).get("status") in {"loading", "unavailable"}
+        ):
             await _apply_mother_fallback_advice(target_id, elicitation_id, post_lock_event, store)
     if post_lock_kind == "advised":
         return {"status": "advised"}

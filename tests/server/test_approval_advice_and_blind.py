@@ -32,6 +32,7 @@ from omnigent.server.model_connections import ResolvedConnection
 from omnigent.server.permission_reviewer import ReviewerSettings
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_hooks as hooks_routes
+from omnigent.server.schemas import ElicitationRequestParams
 from omnigent.server.standing_approval import StandingApprovalService
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -1276,5 +1277,326 @@ async def test_pi_and_ag_policy_and_mother_first_gate_before_reviewer(
     )
     assert res_child.action == Verdict.DENY
     assert reviewer_calls == []
+    await cancel_all_advice_tasks()
+    await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tightening(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AGENT_SESSION_HEADER blocked; C4 redaction & blind answer safe; store error tightened."""
+    from omnigent.permission_tiers import Verdict
+    from omnigent.server import permission_gate as gate
+    from omnigent.server.permission_tiers import (
+        PERMISSION_CAPABILITY_LABEL_KEY,
+        PERMISSION_CAPABILITY_VALUE,
+        BoundToolCall,
+        ConfirmedPermissionState,
+    )
+    from omnigent.server.session_collab import AGENT_SESSION_HEADER
+
+    pending_elicitations.reset_for_tests()
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", AsyncMockReturn(True))
+
+    # 1. X-Omnigent-Agent-Session is recognized as agent caller across write/read routes
+    agent = await create_test_agent(client, "r2-agent-header")
+    session_id = await create_session_for_agent(client, agent["id"])
+    nested_secret = "tok_secret_value_nested_99887766"
+    blind_eid = f"elicit_r2_hdr_{uuid.uuid4().hex}"
+    c4_eid = f"elicit_r2_c4_{uuid.uuid4().hex}"
+    session_stream.publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": blind_eid,
+            "params": {
+                "mode": "form",
+                "message": "Read secret token?",
+                "phase": "pre_tool_use",
+                "approval_class": {"code": "C4", "key": "secrets"},
+                "approval_blind": True,
+            },
+        },
+    )
+    session_stream.publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": c4_eid,
+            "params": {
+                "mode": "form",
+                "message": f"Run curl -H 'Authorization: Bearer {nested_secret}'",
+                "phase": "pre_tool_use",
+                "approval_class": {"code": "C4", "key": "secrets"},
+                "approval_blind": False,
+                "approval_advice": {"source": "model", "status": "ready", "c4_redacted": True},
+                "tool_input": {
+                    "nested": {"headers": [f"API_KEY={nested_secret}"]},
+                },
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "secretField": {"title": f"token={nested_secret}"},
+                    },
+                },
+                "unallowlisted_extra": nested_secret,
+            },
+        },
+    )
+    agent_hdr = {AGENT_SESSION_HEADER: "sess_caller_other"}
+    assert (
+        await client.patch(
+            f"/v1/sessions/{session_id}/approval-card-mode",
+            headers=agent_hdr,
+            json={"mode": "advise_only"},
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{blind_eid}/resolve",
+            headers=agent_hdr,
+            json={"action": "accept"},
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            f"/v1/sessions/{session_id}/events",
+            headers=agent_hdr,
+            json={"type": "approval", "elicitation_id": blind_eid, "action": "accept"},
+        )
+    ).status_code == 403
+
+    # 2. C4 allowlisted recursive projection hides nested strings, schema, & unallowlisted extras
+    c4_read = await client.get(
+        f"/v1/sessions/{session_id}/elicitations/{c4_eid}",
+        headers=agent_hdr,
+    )
+    assert c4_read.status_code == 200
+    c4_body = c4_read.json()
+    assert nested_secret not in json.dumps(c4_body)
+    assert "unallowlisted_extra" not in c4_body
+
+    # 3. _persist_elicitation_answer hides blind card prompt & answer content from agent history
+    blind_answer_params = {
+        "mode": "form",
+        "message": f"Secret prompt {nested_secret}",
+        "approval_blind": True,
+        "requestedSchema": {"properties": {"choice": {"title": f"Pick {nested_secret}"}}},
+    }
+    store_inst = app.state.conversation_store
+    await orchestration._persist_elicitation_answer(
+        session_id,
+        blind_eid,
+        blind_answer_params,
+        hooks_routes.ElicitationResult(
+            action="accept", content={"choice": f"val={nested_secret}"}
+        ),
+        store_inst,
+    )
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    rendered_all = json.dumps(items)
+    assert nested_secret not in rendered_all
+    assert "hidden" in rendered_all.lower()
+    pending_elicitations.resolve(session_id, blind_eid)
+    pending_elicitations.resolve(session_id, c4_eid)
+
+    # 4. Transient _find_eligible_root store failure suppresses auto-reviewer + tightening works
+    store = SqlAlchemyConversationStore(db_uri)
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "timeoutMinutes": 60,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 60,
+                "async_approvals": False,
+                "mother_first_for_children": True,
+                "classes": {
+                    "C2": {"degree": "auto", "advice_source": "off", "timeout_action": "deny"}
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(
+        permission_reviewer,
+        "read_owner_reviewer_settings",
+        lambda *_a, **_kw: ReviewerSettings(enabled=True, model_name="fake-reviewer"),
+    )
+    pi_state = ConfirmedPermissionState("ask", 2, "ready")
+    mother = store.create_conversation(
+        conversation_id=uuid.uuid4().hex, title="Mother", host_id=None
+    )
+    child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="ChildErr",
+        host_id=None,
+        workspace="/opt/work/project",
+        parent_conversation_id=mother.id,
+        labels={
+            **pi_state.labels("pi"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    reviewer_calls: list[str] = []
+
+    async def _boom_or_allow(*_a: Any, **_kw: Any) -> permission_reviewer.ReviewOutcome:
+        reviewer_calls.append("called")
+        return permission_reviewer.ReviewOutcome(
+            decision="allow", reason="ok", model=None, latency_ms=1, prompt_digest="d"
+        )
+
+    monkeypatch.setattr(permission_reviewer, "answer_with_reviewer", _boom_or_allow)
+    monkeypatch.setattr(
+        child_approvals,
+        "_find_eligible_root",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("db blip")),
+    )
+    ins_err = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=child.id,
+            host_id="local",
+            tier_revision=2,
+            name="bash",
+            arguments={"command": "rm -rf /tmp/r2"},
+            call_id="r2_err_1",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "C2 ask", rule_id=None),
+    )
+
+    published_fallback: list[ElicitationRequestParams] = []
+
+    async def _cap_fallback(
+        _req: Any, *, params: ElicitationRequestParams, **_kw: Any
+    ) -> hooks_routes.ElicitationResult:
+        published_fallback.append(params)
+        return hooks_routes.ElicitationResult(action="decline")
+
+    monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", _cap_fallback)
+    await gate.authorize_permission_call(
+        ins_err,
+        request=None,
+        harness="pi",
+        arguments={"command": "rm -rf /tmp/r2"},
+        conversation_store=store,
+        runner_router=None,
+        conversation=child,
+        user_preferences_store=prefs_store,
+    )
+    assert reviewer_calls == []
+    assert published_fallback
+
+    # 5. Mid-review tightening to blind_all rejects reviewer ALLOW & marks fallback card blind
+    published_fallback.clear()
+    top = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="TopTight",
+        host_id=None,
+        workspace="/opt/work/project",
+        labels={
+            **pi_state.labels("pi"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+
+    async def _tighten_during_review(*_a: Any, **_kw: Any) -> permission_reviewer.ReviewOutcome:
+        store.set_labels(top.id, {"omnigent.approval_card_mode": "blind_all"})
+        return permission_reviewer.ReviewOutcome(
+            decision="allow", reason="ok", model=None, latency_ms=1, prompt_digest="d"
+        )
+
+    monkeypatch.setattr(permission_reviewer, "answer_with_reviewer", _tighten_during_review)
+    ins_tight = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=top.id,
+            host_id="local",
+            tier_revision=2,
+            name="bash",
+            arguments={"command": "rm -rf /tmp/tight"},
+            call_id="r2_tight_1",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "C2 ask", rule_id=None),
+    )
+    res_tight = await gate.authorize_permission_call(
+        ins_tight,
+        request=None,
+        harness="pi",
+        arguments={"command": "rm -rf /tmp/tight"},
+        conversation_store=store,
+        runner_router=None,
+        conversation=top,
+        user_preferences_store=prefs_store,
+    )
+    assert res_tight.action == Verdict.DENY
+    assert published_fallback and published_fallback[0].approval_blind is True
+
+    # 6. Note-free parent pass_to_user triggers fallback instead of stuck loading
+    StandingApprovalService(store).change(
+        mother, "grant", ["answer-child-approvals"], source="test"
+    )
+    child_pass = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="ChildPass",
+        host_id=None,
+        workspace="/opt/work/project",
+        parent_conversation_id=mother.id,
+    )
+    pass_eid = f"elicit_pass_{uuid.uuid4().hex}"
+    session_stream.publish(
+        child_pass.id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": pass_eid,
+            "params": {
+                "mode": "form",
+                "message": "Run script?",
+                "phase": "pre_tool_use",
+                "policy_name": "claude_native_permission",
+                "tool_name": "Bash",
+                "command": "echo hi",
+                "tool_input": {
+                    "command": "echo hi",
+                    "description": "Fallback after empty parent pass",
+                },
+                "approval_class": {"code": "C2", "key": "destructive"},
+                "approval_advice": {"source": "mother", "status": "loading", "c4_redacted": False},
+                "approval_mother_first": True,
+                "approval_policy_degree": "advise",
+                "approval_advice_source": "session_explanation",
+                "triage": {
+                    "state": "unanswered",
+                    "mode": "note_only",
+                    "offer_id": "offer_pass_empty",
+                    "root_session_id": mother.id,
+                },
+            },
+        },
+    )
+    child_approvals._active_offer_ids[(child_pass.id, pass_eid)] = "offer_pass_empty"
+    pass_res = await child_approvals.answer(
+        mother,
+        child_pass.id,
+        pass_eid,
+        ApprovalAnswer.model_construct(
+            decision="pass_to_user",
+            reason="handoff",
+            note=None,
+            recommend=None,
+        ),
+        store,
+    )
+    assert pass_res == {"status": "passed"}
+    pass_live = pending_elicitations.lookup(pass_eid, conversation_id=child_pass.id)
+    assert pass_live is not None
+    assert pass_live[1]["params"]["approval_advice"]["status"] == "fallback"
+    pending_elicitations.resolve(child_pass.id, pass_eid)
+    session_stream.close(child_pass.id)
+    session_stream.close(child.id)
+    session_stream.close(top.id)
     await cancel_all_advice_tasks()
     await orchestration.cancel_detached_elicitation_tasks()

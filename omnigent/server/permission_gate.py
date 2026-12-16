@@ -164,6 +164,10 @@ _SETTLED_AUTHORIZATIONS_MAX = 2048
 _settled_authorizations: WorkspaceScopedCache[str, TierDecision] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=_SETTLED_AUTHORIZATIONS_MAX)
 )
+_settled_authorization_deadlines: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
+_settled_approval_ids_by_call: WorkspaceScopedCache[tuple[str, str, int], set[str]] = (
+    WorkspaceScopedCache()
+)
 
 
 class _JoinedRequestGroup:
@@ -250,7 +254,15 @@ async def finish_permission_call(
         )
         response.raise_for_status()
         body = response.json()
-        return isinstance(body, dict) and body.get("finished") is True
+        finished = isinstance(body, dict) and body.get("finished") is True
+        if finished:
+            retired_ids = _settled_approval_ids_by_call.pop(
+                (conversation.id, call_id, revision), ()
+            )
+            for aid in retired_ids:
+                _settled_authorizations.pop(aid, None)
+                _settled_authorization_deadlines.pop(aid, None)
+        return finished
     except Exception:  # noqa: BLE001 - retain the fence when completion is unconfirmed
         return False
 
@@ -485,7 +497,17 @@ async def authorize_permission_call(
             "approval_mother_first": fresh_decision.mother_first_for_children,
             "approval_policy_degree": fresh_decision.degree,
         }
-        return will_offer_to_mother(binding.session_id, probe_params, conversation_store) is None
+        return (
+            will_offer_to_mother(
+                binding.session_id, probe_params, conversation_store, raise_on_error=True
+            )
+            is None
+        )
+
+    prior_deadline = _settled_authorization_deadlines.get(approval_id)
+    if prior_deadline is not None and time.time() >= prior_deadline:
+        _settled_authorizations.pop(approval_id, None)
+        _settled_authorization_deadlines.pop(approval_id, None)
 
     prior_settled = _settled_authorizations.get(approval_id)
     if prior_settled is not None:
@@ -534,7 +556,7 @@ async def authorize_permission_call(
 
     req_group = _JoinedRequestGroup(request) if request is not None else None
 
-    async def _settle() -> TierDecision:
+    async def _run_settle() -> TierDecision:
         from omnigent.server.approval_advice import (
             build_self_advice_prompt,
             start_advice_background_task,
@@ -550,6 +572,7 @@ async def authorize_permission_call(
             permission_gate_grant_key,
         )
         from omnigent.server.routes._sessions.orchestration import HarnessTimeoutPolicy
+        from omnigent.server.routes.sessions import routes_hooks as _rh
         from omnigent.server.routes.sessions.routes_hooks import (
             _APPROVAL_PENDING_TEXT,
             _approval_action_label,
@@ -588,7 +611,16 @@ async def authorize_permission_call(
             ask_cwd_str,
         )
         if harness == "pi-native" and can_approve:
-            granted = await _consume_grant(binding.session_id, grant_key, conversation_store)
+            if _consume_grant is _rh._consume_grant:
+                grant_bundle = await _rh._consume_grant_with_expiry(
+                    binding.session_id, grant_key, conversation_store
+                )
+                granted, grant_expires_at = (
+                    grant_bundle if grant_bundle is not None else (None, None)
+                )
+            else:
+                granted = await _consume_grant(binding.session_id, grant_key, conversation_store)
+                grant_expires_at = None
             if granted is not None:
 
                 def _verify_grant_revision() -> bool:
@@ -610,6 +642,13 @@ async def authorize_permission_call(
                         Verdict.ALLOW, "deferred-approval:grant", rule_id="deferred_approval"
                     )
                     _settled_authorizations[approval_id] = grant_decision
+                    if grant_expires_at is not None:
+                        _settled_authorization_deadlines[approval_id] = grant_expires_at
+                    else:
+                        _settled_authorization_deadlines.pop(approval_id, None)
+                    _settled_approval_ids_by_call.setdefault(
+                        (binding.session_id, binding.call_id, binding.tier_revision), set()
+                    ).add(approval_id)
                     return grant_decision
 
         conv_row: Conversation | None = conversation
@@ -648,7 +687,11 @@ async def authorize_permission_call(
             }
             try:
                 mother_offer = await asyncio.to_thread(
-                    will_offer_to_mother, binding.session_id, probe_params, conversation_store
+                    will_offer_to_mother,
+                    binding.session_id,
+                    probe_params,
+                    conversation_store,
+                    raise_on_error=True,
                 )
             except Exception:
                 _logger.warning(
@@ -798,7 +841,10 @@ async def authorize_permission_call(
                                 }
                                 if (
                                     will_offer_to_mother(
-                                        binding.session_id, fresh_probe, conversation_store
+                                        binding.session_id,
+                                        fresh_probe,
+                                        conversation_store,
+                                        raise_on_error=True,
                                     )
                                     is not None
                                 ):
@@ -846,6 +892,33 @@ async def authorize_permission_call(
                             outcome, forbidden_arguments=arguments
                         )
 
+            def _reload_fallback_policy() -> Any:
+                fresh_conv = conversation_store.get_conversation(binding.session_id) or conv_row
+                fresh_owner = (
+                    collab_owner_for(fresh_conv, conversation_store, perm_store)
+                    if fresh_conv is not None
+                    else None
+                ) or owner_resolved
+                return _resolve_gate_card_policy(
+                    session_id=binding.session_id,
+                    approval_class=approval_class,
+                    conv_row=fresh_conv,
+                    conversation_store=conversation_store,
+                    prefs_store=prefs_store,
+                    project_store=project_store,
+                    owner_id=fresh_owner,
+                )
+
+            try:
+                resolved_policy, resolved_owner_id = await asyncio.to_thread(
+                    _reload_fallback_policy
+                )
+            except Exception:
+                _logger.warning(
+                    "Fallback policy reload failed for session=%s; keeping initial policy",
+                    binding.session_id,
+                    exc_info=True,
+                )
             window_label = format_expiry_window(resolved_policy.timeout_s)
             blind = resolved_policy.degree == "blind"
             base_tool = binding.name.removeprefix("mcp__omnigent__")
@@ -1032,6 +1105,16 @@ async def authorize_permission_call(
             accept_decision = TierDecision(Verdict.ALLOW)
             _settled_authorizations[approval_id] = accept_decision
             return accept_decision
+        finally:
+            if req_group is not None:
+                req_group.close()
+            current = _inflight_authorizations.get(approval_id)
+            if current is not None and current[1] is asyncio.current_task():
+                _inflight_authorizations.pop(approval_id, None)
+
+    async def _settle() -> TierDecision:
+        try:
+            return await _run_settle()
         finally:
             if req_group is not None:
                 req_group.close()

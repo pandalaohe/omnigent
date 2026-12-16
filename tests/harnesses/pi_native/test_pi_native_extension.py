@@ -4655,6 +4655,51 @@ def test_policy_fast_error_racing_abort_is_bounded_and_denies(
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
+def test_policy_post_card_4xx_and_slow_body_past_deadline_deny(
+    tmp_path: Path,
+) -> None:
+    """Post-card 4xx auth failure and slow body crossing parkDeadline fail CLOSED."""
+    body = r"""
+(async () => {
+  // 1. After POLICY_ACTION_ASK enters card flow, 403/401 must deny (not allowFallback).
+  evalCallCount = 0;
+  responders = [
+    (_b) => makeJsonResponse({ result: "POLICY_ACTION_ASK" }),
+    (_b) => makeJsonResponse({}, 403),
+  ];
+  const postAsk403 = await runToolCall();
+  assert.ok(postAsk403 && postAsk403.block === true, JSON.stringify(postAsk403));
+
+  evalCallCount = 0;
+  responders = [
+    (_b) => makeJsonResponse({ result: "POLICY_ACTION_ASK" }),
+    (_b) => makeJsonResponse({}, 401),
+  ];
+  const postAsk401 = await runToolCall();
+  assert.ok(postAsk401 && postAsk401.block === true, JSON.stringify(postAsk401));
+
+  // 2. A 200 ALLOW whose body read completes after the 24h parkDeadline must fail CLOSED.
+  evalCallCount = 0;
+  responders = [
+    (_b) => ({
+      ok: true,
+      status: 200,
+      text: async () => {
+        fakeNow += 24 * 60 * 60 * 1000 + 1000;
+        return JSON.stringify({ result: "POLICY_ACTION_ALLOW" });
+      },
+    }),
+  ];
+  const slowAllow = await runToolCall();
+  assert.ok(slowAllow && slowAllow.block === true, JSON.stringify(slowAllow));
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    _run_policy_node_script(_extension_path(), tmp_path, body)
+
+
 def test_outbound_requests_reread_refreshed_bearer(tmp_path: Path) -> None:
     """Each outbound POST re-reads ``authHeaders``, picking up the runner's re-mint.
 

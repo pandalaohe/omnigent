@@ -1481,7 +1481,15 @@ async def _publish_and_wait_for_harness_elicitation(
                 elicitation_id, request_fingerprint, timeout_policy
             )
         if params.approval_class is None:
-            raw_cls = classify_approval_class(params)
+            raw_cls = (
+                getattr(timeout_policy, "approval_class", None)
+                if timeout_policy is not None
+                else None
+            ) or classify_approval_class(
+                params,
+                tool_name=tool_name,
+                tool_input=tool_input if isinstance(tool_input, dict) else None,
+            )
             if raw_cls is not None and not getattr(params, "ask_user_question", None):
 
                 def _stamp_sync() -> tuple[Any, str | None]:
@@ -1981,7 +1989,8 @@ _relay_elicitation_expiry_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
 def _cancel_relay_elicitation_expiry_timer(session_id: str, elicitation_id: str) -> None:
     """Cancel any armed server-side expiry timer for a relayed/MCP elicitation."""
     task = _relay_elicitation_expiry_tasks.pop((session_id, elicitation_id), None)
-    if task is not None and not task.done():
+    current = asyncio.current_task()
+    if task is not None and task is not current and not task.done():
         task.cancel()
 
 
@@ -2042,14 +2051,6 @@ def _schedule_relay_elicitation_expiry_timer(
             live_params = live[1].get("params")
             params_map = live_params if isinstance(live_params, Mapping) else {}
             if effective_action == "approve":
-                if conversation_store is not None:
-                    await _persist_approval_timeout_notice(
-                        session_id,
-                        elicitation_id,
-                        conversation_store,
-                        outcome="approved",
-                        window_label=window_label,
-                    )
                 resolve_data: dict[str, Any] = {
                     "elicitation_id": elicitation_id,
                     "action": "accept",
@@ -2058,6 +2059,7 @@ def _schedule_relay_elicitation_expiry_timer(
                 acp_content = _acp_timeout_approve_content(params_map)
                 if acp_content is not None:
                     resolve_data["content"] = acp_content
+                notice_outcome: Literal["approved", "denied"] = "approved"
             else:
                 deny_reason = (
                     "Approval reached the 24h maximum wait without an answer and was denied."
@@ -2067,14 +2069,6 @@ def _schedule_relay_elicitation_expiry_timer(
                         "and was automatically denied."
                     )
                 )
-                if conversation_store is not None:
-                    await _persist_approval_timeout_notice(
-                        session_id,
-                        elicitation_id,
-                        conversation_store,
-                        outcome="denied",
-                        window_label=window_label,
-                    )
                 resolve_data = {
                     "elicitation_id": elicitation_id,
                     "action": "decline",
@@ -2084,12 +2078,21 @@ def _schedule_relay_elicitation_expiry_timer(
                         "omnigent_timeout_action": effective_action,
                     },
                 }
-            await _resolve_elicitation(
+                notice_outcome = "denied"
+            outcome = await _resolve_elicitation_with_outcome(
                 session_id,
                 resolve_data,
                 get_server_runner_router(),
                 conversation_store,
             )
+            if outcome != "already_resolved" and conversation_store is not None:
+                await _persist_approval_timeout_notice(
+                    session_id,
+                    elicitation_id,
+                    conversation_store,
+                    outcome=notice_outcome,
+                    window_label=window_label,
+                )
         except asyncio.CancelledError:
             raise
         except (
@@ -5619,6 +5622,11 @@ async def _persist_elicitation_answer(
     content = result.content or {}
     if not content and not _question_card_image_ids(result):
         return
+    from omnigent.runtime.pending_elicitations import redact_for_c4_text
+    from omnigent.server.approval_advice import _is_c4_event_params
+
+    is_blind = params.get("approval_blind") is True
+    is_c4 = not is_blind and _is_c4_event_params(params)
     answers: list[dict[str, str]] = []
     used: set[str] = set()
     question_payload = params.get("ask_user_question")
@@ -5635,14 +5643,20 @@ async def _persist_elicitation_answer(
         if isinstance(question_id, str):
             used.add(question_id)
         value = content[key]
-        answer = (
-            "[redacted]"
-            if question.get("isSecret") is True
-            else "; ".join(value)
-            if isinstance(value, list)
-            else str(value)
-        )
-        entry = {"question": text, "answer": answer}
+        if is_blind:
+            text_out = "Approval request (hidden from agent)."
+            answer = "[hidden]"
+        else:
+            raw_ans = (
+                "[redacted]"
+                if question.get("isSecret") is True
+                else "; ".join(value)
+                if isinstance(value, list)
+                else str(value)
+            )
+            text_out = redact_for_c4_text(text) if is_c4 else text
+            answer = redact_for_c4_text(raw_ans) if is_c4 and raw_ans != "[redacted]" else raw_ans
+        entry = {"question": text_out, "answer": answer}
         if isinstance(question_id, str):
             entry["id"] = question_id
         answers.append(entry)
@@ -5650,6 +5664,11 @@ async def _persist_elicitation_answer(
     properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
     for key, value in content.items():
         if key in used:
+            continue
+        if is_blind:
+            answers.append(
+                {"question": "Approval request (hidden from agent).", "answer": "[hidden]"}
+            )
             continue
         field = properties.get(key, {}) if isinstance(properties, dict) else {}
         title = field.get("title") if isinstance(field, dict) else None
@@ -5664,10 +5683,12 @@ async def _persist_elicitation_answer(
         secret = isinstance(field, dict) and (
             field.get("writeOnly") is True or field.get("format") == "password"
         )
-        answer = (
+        raw_ans = (
             "[redacted]" if secret else "; ".join(value) if isinstance(value, list) else str(value)
         )
-        answers.append({"question": text, "answer": answer})
+        text_out = redact_for_c4_text(text) if is_c4 else text
+        answer = redact_for_c4_text(raw_ans) if is_c4 and raw_ans != "[redacted]" else raw_ans
+        answers.append({"question": text_out, "answer": answer})
     actor = (result.meta or {}).get("omnigent_answered_by")
     payload = {"elicitation_id": elicitation_id, "action": result.action, "answers": answers}
     if params.get("phase") == "workflow_request_input" and params.get("journal_entry_id"):
@@ -5800,6 +5821,22 @@ async def _resolve_native_delivery(
     return True
 
 
+async def _resolve_elicitation_with_outcome(
+    session_id: str,
+    data: dict[str, Any],
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore | None = None,
+    file_store: FileStore | None = None,
+) -> Literal["won", "already_resolved"]:
+    """Serialize a card's durable receipt and verdict; unused locks are collected."""
+    key = (session_id, str(data.get("elicitation_id", "")))
+    lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        return await _resolve_elicitation_locked(
+            session_id, data, runner_router, conversation_store, file_store
+        )
+
+
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -5808,12 +5845,9 @@ async def _resolve_elicitation(
     file_store: FileStore | None = None,
 ) -> None:
     """Serialize a card's durable receipt and verdict; unused locks are collected."""
-    key = (session_id, str(data.get("elicitation_id", "")))
-    lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
-    async with lock:
-        await _resolve_elicitation_locked(
-            session_id, data, runner_router, conversation_store, file_store
-        )
+    await _resolve_elicitation_with_outcome(
+        session_id, data, runner_router, conversation_store, file_store
+    )
 
 
 async def _resolve_elicitation_locked(
@@ -5921,6 +5955,13 @@ async def _resolve_elicitation_locked(
         None,
     )
     if answered_by is not None and pending_entry is None:
+        return "already_resolved"
+    incoming_meta = data.get("_meta")
+    if (
+        isinstance(incoming_meta, Mapping)
+        and incoming_meta.get("omnigent_timeout") is True
+        and pending_entry is None
+    ):
         return "already_resolved"
     if isinstance(elicitation_id, str) and elicitation_id:
         from omnigent.server.approval_advice import cancel_advice_task
@@ -6367,7 +6408,7 @@ async def _hold_native_ask_gate_impl(
         engine=engine,
         result=result,
         tool_name=tool_name if isinstance(tool_name, str) else None,
-        tool_input=preview_tool_input if isinstance(preview_tool_input, dict) else None,
+        tool_input=raw_tool_input if isinstance(raw_tool_input, dict) else None,
     )
     # Use the caller-supplied id when present (hook retries re-attach to
     # the same elicitation); otherwise mint a fresh one so we can surface
@@ -6385,7 +6426,7 @@ async def _hold_native_ask_gate_impl(
         elicitation_id=elicitation_id,
         conversation_store=conversation_store,
         tool_name=tool_name if isinstance(tool_name, str) else None,
-        tool_input=preview_tool_input if isinstance(preview_tool_input, dict) else None,
+        tool_input=raw_tool_input if isinstance(raw_tool_input, dict) else None,
         timeout_policy=timeout_policy,
     )
     if verdict is not None and (verdict.meta or {}).get("omnigent_timeout") is True:
@@ -17276,10 +17317,20 @@ async def _relay_runner_stream_once(
                         )
                         from omnigent.server.child_approvals import publish_request
 
-                        # Only the server stamps offers. Reconnects adopt a live
-                        # indexed stamp; a runner cannot choose its answerer.
+                        # Only the server stamps offers and policy metadata. Strip runner-supplied
+                        # policy fields on ingress; reconnects adopt the live indexed stamp.
                         event = {**event, "params": {**event.get("params", {})}}
-                        event["params"].pop("triage", None)
+                        for server_only_k in (
+                            "triage",
+                            "approval_class",
+                            "approval_advice",
+                            "approval_expiry",
+                            "approval_blind",
+                            "approval_mother_first",
+                            "approval_policy_degree",
+                            "approval_advice_source",
+                        ):
+                            event["params"].pop(server_only_k, None)
                         raw_eid = event.get("elicitation_id")
                         relay_decision: Any = None
                         relay_plan: Any = None
@@ -17313,14 +17364,19 @@ async def _relay_runner_stream_once(
                                 "approval_policy_degree",
                                 "approval_advice_source",
                             ):
-                                if stamp_k in existing_params and stamp_k not in event["params"]:
+                                if stamp_k in existing_params:
                                     event["params"][stamp_k] = copy.deepcopy(
                                         existing_params[stamp_k]
                                     )
-                        elif event["params"].get("approval_class") is None and not event[
-                            "params"
-                        ].get("ask_user_question"):
-                            raw_cls = classify_approval_class(event["params"])
+                        elif not event["params"].get("ask_user_question"):
+                            raw_tool_input = event["params"].get("tool_input")
+                            raw_cls = classify_approval_class(
+                                event["params"],
+                                tool_name=event["params"].get("tool_name"),
+                                tool_input=raw_tool_input
+                                if isinstance(raw_tool_input, dict)
+                                else None,
+                            )
                             if raw_cls is not None:
 
                                 def _stamp_relayed_card(
@@ -17723,7 +17779,7 @@ async def _register_policy_elicitation(
     *,
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
-    ask_timeout_s: float = 86400,
+    ask_timeout_s: float | None = None,
     pending_writes: _PendingPolicyAskWrites | None = None,
     params_override: ElicitationRequestParams | None = None,
     prefs_store: Any | None = None,
@@ -17839,9 +17895,19 @@ async def _register_policy_elicitation(
     )
     from omnigent.server.terminal_agent_access import terminal_access_card_fields
 
+    effective_ask_timeout_s = (
+        ask_timeout_s
+        if ask_timeout_s is not None
+        else (policy_decision.timeout_s if policy_decision is not None else 86400.0)
+    )
     _elicit_event["params"].update(
         await terminal_access_card_fields(
-            session_id, elicitation_id, tool_name, tool_input, conversation_store, ask_timeout_s
+            session_id,
+            elicitation_id,
+            tool_name,
+            tool_input,
+            conversation_store,
+            effective_ask_timeout_s,
         )
     )
     from omnigent.server.child_approvals import _schedule_mirror_to_ancestors

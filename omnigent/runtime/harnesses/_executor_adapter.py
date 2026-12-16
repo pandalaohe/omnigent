@@ -1407,6 +1407,20 @@ class ExecutorAdapter(HarnessApp):
             {"ask_user_question": question_payload} if question_payload else {}
         )
         extras["tool_name"] = tool_name
+
+        def _bound_structured(value: Any) -> Any:
+            if isinstance(value, str):
+                return value[:4096]
+            if isinstance(value, dict):
+                return {str(k): _bound_structured(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [_bound_structured(v) for v in value]
+            if isinstance(value, (bool, int, float)) or value is None:
+                return value
+            return str(value)[:4096]
+
+        if isinstance(tool_input, dict):
+            extras["tool_input"] = _bound_structured(tool_input)
         acp_permission = self._startup_source == "acp" and phase == "tool_call"
         if acp_permission or _strip_mcp_tool_prefix(tool_name) in SHELL_TOOLS:
             command = tool_input.get("command")

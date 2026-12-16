@@ -574,7 +574,10 @@ _PEEK_FLAG_SECRET_RE = re.compile(
 )
 
 
-def _redact_c4_peek_text(text: str) -> str:
+def redact_for_c4_text(text: str) -> str:
+    """Scrub likely credentials and secret values before exposing C4 text to agents."""
+    if not text:
+        return ""
     scrubbed = _PEEK_PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     scrubbed = _PEEK_KNOWN_SECRET_RE.sub("[REDACTED]", scrubbed)
     scrubbed = _PEEK_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", scrubbed)
@@ -582,6 +585,22 @@ def _redact_c4_peek_text(text: str) -> str:
         lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", scrubbed
     )
     return _PEEK_FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", scrubbed)
+
+
+def redact_value_for_c4(value: Any) -> Any:
+    """Recursively scrub likely secrets across nested strings, lists, and mappings."""
+    if isinstance(value, str):
+        return redact_for_c4_text(value)
+    if isinstance(value, Mapping):
+        return {k: redact_value_for_c4(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_value_for_c4(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value_for_c4(v) for v in value)
+    return value
+
+
+_redact_c4_peek_text = redact_for_c4_text
 
 
 def _is_c4_peek_params(params: Mapping[str, Any]) -> bool:
@@ -636,7 +655,7 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     prompt = params.get("message")
     c4_redacted = _is_c4_peek_params(params)
     if c4_redacted and isinstance(prompt, str):
-        prompt = _redact_c4_peek_text(prompt)
+        prompt = redact_for_c4_text(prompt)
     item: dict[str, Any] = {
         "type": "pending_elicitation",
         "elicitation_id": event.get("elicitation_id"),

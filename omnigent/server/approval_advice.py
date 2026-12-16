@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import re
 import time
 import uuid
 from collections.abc import Mapping
@@ -17,11 +16,13 @@ from fastapi import Request
 from omnigent.entities import MessageData
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_elicitations, session_stream
+from omnigent.runtime.pending_elicitations import redact_for_c4_text, redact_value_for_c4
 from omnigent.server.approval_card_policy import (
     ResolvedClassDecision,
     approval_class_metadata,
     format_expiry_window,
 )
+from omnigent.server.session_collab import AGENT_SESSION_HEADER
 
 if TYPE_CHECKING:
     from omnigent.server.routes._sessions.orchestration import ElicitationRequestParams
@@ -39,23 +40,6 @@ _ADVICE_TASK_REF_ATTR = "approval_advice"
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by (session_id, elicitation_id)
 _advice_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
 
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.IGNORECASE,
-)
-_KNOWN_SECRET_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}"
-    r"|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})"
-)
-_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
-_ASSIGNED_SECRET_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*)"
-    r"\s*([=:])\s*([^\s'\"`]+|['\"][^'\"]{1,200}['\"])"
-)
-_FLAG_SECRET_RE = re.compile(
-    r"(?i)(--?(?:token|secret|password|passwd|api-key|apikey)\s+)([^\s]+)"
-)
-
 
 @dataclass(frozen=True)
 class AdvicePlan:
@@ -66,15 +50,7 @@ class AdvicePlan:
     c4_redacted: bool
 
 
-def redact_for_c4_advice(text: str) -> str:
-    """Scrub likely credentials and secret values before sharing C4 context with agents."""
-    if not text:
-        return ""
-    scrubbed = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
-    scrubbed = _KNOWN_SECRET_RE.sub("[REDACTED]", scrubbed)
-    scrubbed = _BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", scrubbed)
-    scrubbed = _ASSIGNED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", scrubbed)
-    return _FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", scrubbed)
+redact_for_c4_advice = redact_for_c4_text
 
 
 def _same_detached_session(stored_session_id: str, session_id: str) -> bool:
@@ -573,7 +549,7 @@ def is_agent_http_request(request: Request | None) -> bool:
         return False
     if (headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip():
         return True
-    if ORCHESTRATION_SOURCE_HEADER in headers:
+    if ORCHESTRATION_SOURCE_HEADER in headers or AGENT_SESSION_HEADER in headers:
         return True
     return bool((headers.get(AGENT_CONVERSATION_HEADER) or "").strip())
 
@@ -604,28 +580,52 @@ def _is_c4_event_params(params: Mapping[str, Any]) -> bool:
     return isinstance(advice, Mapping) and advice.get("c4_redacted") is True
 
 
+_C4_ALLOWLISTED_META_KEYS = (
+    "mode",
+    "url",
+    "phase",
+    "policy_name",
+    "tool_name",
+    "approval_class",
+    "approval_expiry",
+    "approval_advice",
+    "approval_blind",
+    "approval_mother_first",
+    "approval_policy_degree",
+    "approval_advice_source",
+    "async_kind",
+    "approval_ref",
+    "triage",
+)
+_C4_ALLOWLISTED_SCRUB_KEYS = (
+    "message",
+    "content_preview",
+    "command",
+    "file_edit",
+    "tool_input",
+    "requestedSchema",
+    "ask_user_question",
+    "cwd",
+)
+
+
 def redact_c4_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
-    """Scrub likely secrets from C4 approval prompts/previews before returning to agents."""
+    """Allowlist and recursively scrub C4 approval params before returning to agents."""
     params = event.get("params")
     if not isinstance(params, Mapping) or not _is_c4_event_params(params):
         return event
+    scrubbed_params: dict[str, Any] = {}
+    for key in _C4_ALLOWLISTED_META_KEYS:
+        if key in params:
+            val = copy.deepcopy(params[key])
+            scrubbed_params[key] = (
+                redact_value_for_c4(val) if key in {"approval_advice", "triage"} else val
+            )
+    for key in _C4_ALLOWLISTED_SCRUB_KEYS:
+        if key in params:
+            scrubbed_params[key] = redact_value_for_c4(copy.deepcopy(params[key]))
     cloned = copy.deepcopy(event)
-    cparams = cloned["params"]
-    for key in ("message", "content_preview", "command"):
-        val = cparams.get(key)
-        if isinstance(val, str) and val:
-            cparams[key] = redact_for_c4_advice(val)
-    file_edit = cparams.get("file_edit")
-    if isinstance(file_edit, dict):
-        for key in ("before", "after", "diff", "content", "snippet"):
-            val = file_edit.get(key)
-            if isinstance(val, str) and val:
-                file_edit[key] = redact_for_c4_advice(val)
-    tool_input = cparams.get("tool_input")
-    if isinstance(tool_input, dict):
-        for k, v in list(tool_input.items()):
-            if isinstance(v, str) and v:
-                tool_input[k] = redact_for_c4_advice(v)
+    cloned["params"] = scrubbed_params
     return cloned
 
 

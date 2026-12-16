@@ -789,7 +789,7 @@ async def test_scaffold_and_relay_unified_policy_stamps_and_expiry(
     from omnigent.runtime.policies.engine import PolicyEngine
     from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
 
-    assert inspect.signature(TurnContext.elicit).parameters["timeout_s"].default is None
+    assert inspect.signature(TurnContext.elicit).parameters["timeout_s"].default == 86400.0
 
     prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
     app.state.user_preferences_store = prefs_store
@@ -851,14 +851,13 @@ async def test_scaffold_and_relay_unified_policy_stamps_and_expiry(
     assert mcp_tp is not None and mcp_tp.approval_class == "C2"
 
     # 2. _relay_runner_stream_once stamps permission elicitation & fires expiry resolver
-    resolved_calls: list[dict[str, Any]] = []
-    orig_resolve_elicitation = orchestration._resolve_elicitation
+    # without self-cancelling before card clear, timeout persistence, and runner delivery.
+    runner_forwards: list[tuple[str, dict[str, Any]]] = []
 
-    async def _spy_resolve(sid: str, data: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-        resolved_calls.append({"session_id": sid, **data})
-        return await orig_resolve_elicitation(sid, data, *args, **kwargs)
+    async def _fake_runner_forward(sid: str, data: dict[str, Any], *_args: Any) -> None:
+        runner_forwards.append((sid, dict(data)))
 
-    monkeypatch.setattr(orchestration, "_resolve_elicitation", _spy_resolve)
+    monkeypatch.setattr(orchestration, "_forward_approval_to_runner", _fake_runner_forward)
     from dataclasses import replace as dc_replace
 
     from omnigent.server import approval_card_policy
@@ -882,6 +881,9 @@ async def test_scaffold_and_relay_unified_policy_stamps_and_expiry(
                 "phase": "acp_permission",
                 "tool_name": "Bash",
                 "command": "rm -rf /tmp/demo",
+                # Spoofed runner stamps must be stripped by server ingress.
+                "approval_class": {"code": "C1", "key": "routine"},
+                "approval_blind": False,
             },
         }
     )
@@ -937,11 +939,43 @@ async def test_scaffold_and_relay_unified_policy_stamps_and_expiry(
         assert "approval_class" not in form_live[1]["params"]
 
         deadline = time.monotonic() + budget(3.0)
-        while not resolved_calls and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            items_after = store.list_items(session_id).data
+            if runner_forwards and any(
+                getattr(item.data, "code", None) == "approval_timed_out" for item in items_after
+            ):
+                break
             await asyncio.sleep(0.02)
-        assert resolved_calls and resolved_calls[0]["elicitation_id"] == perm_eid
-        assert resolved_calls[0]["action"] == "decline"
-        assert "expired" in resolved_calls[0]["content"]["reason"].lower()
+        assert runner_forwards and runner_forwards[0][1]["elicitation_id"] == perm_eid
+        assert runner_forwards[0][1]["action"] == "decline"
+        assert "expired" in runner_forwards[0][1]["content"]["reason"].lower()
+        assert pending_elicitations.lookup(perm_eid, conversation_id=session_id) is None
+        items_after = store.list_items(session_id).data
+        assert any(
+            getattr(item.data, "code", None) == "approval_timed_out" for item in items_after
+        )
+
+        # MCP _register_policy_elicitation expiry clears card & delivers decline to runner
+        mcp_eid = await orchestration._register_policy_elicitation(
+            session_id,
+            PolicyResult(action=PolicyAction.ASK, reason="confirm", deciding_policies=["ask_os"]),
+            "rm -rf /tmp/mcp",
+            store,
+            tool_name="Bash",
+            tool_input={"command": "rm -rf /tmp/mcp"},
+            app_state=app.state,
+        )
+        deadline_mcp = time.monotonic() + budget(3.0)
+        while (
+            pending_elicitations.lookup(mcp_eid, conversation_id=session_id) is not None
+            and time.monotonic() < deadline_mcp
+        ):
+            await asyncio.sleep(0.02)
+        assert pending_elicitations.lookup(mcp_eid, conversation_id=session_id) is None
+        assert any(
+            fwd_data.get("elicitation_id") == mcp_eid and fwd_data.get("action") == "decline"
+            for _, fwd_data in runner_forwards
+        )
     finally:
         pending_elicitations.resolve(session_id, perm_eid)
         pending_elicitations.resolve(session_id, form_eid)
@@ -1190,3 +1224,300 @@ async def test_restore_detached_self_fallback_and_generation_scoped_advice_cance
     finally:
         await approval_advice.cancel_all_advice_tasks()
         await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_round2_native_c4_parity_sdk_form_budget_and_settled_grant_ttl(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native C4 timeout/blind parity, ACP >300-char C4, 24h form budget, & Pi grant cache TTL."""
+    from omnigent.policies.types import Phase, PolicyAction, PolicyResult
+    from omnigent.runtime import session_stream
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.approval_card_policy import classify_approval_class
+    from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
+
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    app.state.user_preferences_store = prefs_store
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "timeoutMinutes": 30,
+            "asyncApprovals": False,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 30,
+                "async_approvals": False,
+                "classes": {
+                    "C1": {
+                        "degree": "auto",
+                        "advice_source": "inherit",
+                        "timeout_action": "approve",
+                    },
+                    "C4": {
+                        "degree": "blind",
+                        "advice_source": "inherit",
+                        "timeout_action": "deny",
+                    },
+                },
+            },
+        },
+    )
+    agent = await create_test_agent(client, "test-round2-expiry")
+    session_id = await create_session_for_agent(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    # 1. Native ASK on secret path: timeout class == published card class == C4 (blind + deny)
+    seen_cards: list[tuple[ElicitationRequestParams, Any]] = []
+
+    async def _fake_park(
+        _req: Any,
+        *,
+        params: ElicitationRequestParams,
+        timeout_policy: Any = None,
+        **_kw: Any,
+    ) -> None:
+        seen_cards.append((params, timeout_policy))
+
+    monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", _fake_park)
+    monkeypatch.setattr(
+        orchestration,
+        "_spawn_native_approval_popup_forward",
+        lambda *_a, **_kw: None,
+    )
+    engine = PolicyEngine(
+        policies=[],
+        label_defs={},
+        ask_timeout=DEFAULT_ASK_TIMEOUT,
+        conversation_id=session_id,
+        initial_labels={},
+        conversation_store=store,
+    )
+    ok = await orchestration._hold_native_ask_gate_impl(
+        None,  # type: ignore[arg-type]
+        session_id=session_id,
+        phase=Phase.TOOL_CALL,
+        data={"name": "Bash", "arguments": {"command": "cat /opt/work/project/.env"}},
+        engine=engine,
+        result=PolicyResult(
+            action=PolicyAction.ASK, reason="ask", deciding_policies=["custom_ask"]
+        ),
+        conversation_store=store,
+    )
+    assert ok is False
+    assert seen_cards and seen_cards[0][1] is not None
+    assert seen_cards[0][1].approval_class == "C4"
+    assert seen_cards[0][1].timeout_action == "deny"
+
+    # 2. ACP/SDK _permission_card preserves structured tool_input past 300-char preview
+    adapter = ExecutorAdapter(executor_factory=lambda: None, harness_label="Claude")  # type: ignore[arg-type,return-value]
+    long_args = {
+        "note": "x" * 350,
+        "path": "/opt/work/project/.secrets/api_key.txt",
+    }
+    sdk_card = adapter._permission_card("Read", long_args)
+    assert classify_approval_class(sdk_card) == "C4"
+
+    # 3. SDK form and AskUserQuestion retain 86400s budget via TurnContext.elicit default
+    from omnigent.runtime.harnesses import _scaffold
+    from omnigent.runtime.harnesses._scaffold import TurnContext as _RealTurnContext
+
+    seen_elicit_timeouts: list[float | None] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _rec_wait_for(aw: Any, *, timeout: float | None = None) -> Any:
+        seen_elicit_timeouts.append(timeout)
+        if isinstance(aw, asyncio.Future):
+            aw.cancel()
+            return hooks_routes.ElicitationResult(action="decline")
+        return await real_wait_for(aw, timeout=timeout)
+
+    monkeypatch.setattr(_scaffold.asyncio, "wait_for", _rec_wait_for)
+    form_ctx = _RealTurnContext("resp_form_budget", asyncio.Queue(), asyncio.Event())
+    adapter._current_ctx = form_ctx
+    await adapter._stable_form_elicitation_handler(
+        "elicit_form_timeout",
+        ElicitationRequestParams(mode="form", message="Fill form", requestedSchema={}),
+    )
+    await adapter._stable_ask_question_handler(
+        {
+            "questions": [
+                {
+                    "question": "Which env?",
+                    "options": [{"label": "Dev"}, {"label": "Prod"}],
+                    "multiSelect": False,
+                }
+            ]
+        }
+    )
+    assert seen_elicit_timeouts == [86400.0, 86400.0]
+
+    # 4. Pi consumed grant cache in permission_gate expires at grant TTL and retires on finish
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "approval_timeout",
+        {
+            "timeoutMinutes": 30,
+            "asyncApprovals": True,
+            "policy": {
+                "mode": "advanced",
+                "timeout_minutes": 30,
+                "async_approvals": True,
+                "classes": {
+                    "C1": {"degree": "advise", "advice_source": "off", "timeout_action": "deny"},
+                },
+            },
+        },
+    )
+    gate._settled_authorizations.clear()
+    gate._settled_authorization_deadlines.clear()
+    gate._settled_approval_ids_by_call.clear()
+    gate._consumed_approvals.clear()
+    conv_pi = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Pi Grant TTL",
+        host_id=None,
+        workspace="/opt/work/project",
+        labels={
+            **ConfirmedPermissionState("ask", 2, "ready").labels("pi-native"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    rev = ConfirmedPermissionState("ask", 2, "ready").revision
+    args_pi: dict[str, object] = {"command": "echo cached-grant"}
+    ins_1 = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=conv_pi.id,
+            host_id="local",
+            tier_revision=rev,
+            name="bash",
+            arguments=args_pi,
+            call_id="pi_call_ttl",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "Ask", rule_id=None),
+    )
+    fixed_t = 1_700_000_000.0
+    monkeypatch.setattr(gate.time, "time", lambda: fixed_t)
+    grant_exp_time = fixed_t + 60.0
+    consume_calls = 0
+
+    async def _fake_consume_with_exp(_sid: str, _gk: Any, _st: Any) -> tuple[Any, float] | None:
+        nonlocal consume_calls
+        consume_calls += 1
+        if consume_calls == 1:
+            return hooks_routes.ElicitationResult(action="accept"), grant_exp_time
+        return None
+
+    monkeypatch.setattr(hooks_routes, "_consume_grant_with_expiry", _fake_consume_with_exp)
+    d1 = await gate.authorize_permission_call(
+        ins_1,
+        request=None,
+        harness="pi-native",
+        arguments=args_pi,
+        conversation_store=store,
+        runner_router=None,
+        conversation=conv_pi,
+        user_preferences_store=prefs_store,
+    )
+    assert d1.action == Verdict.ALLOW and d1.rule_id == "deferred_approval"
+
+    # Before finish_permission_call & before expiry -> cached ALLOW replays cleanly
+    d2 = await gate.authorize_permission_call(
+        ins_1,
+        request=None,
+        harness="pi-native",
+        arguments=args_pi,
+        conversation_store=store,
+        runner_router=None,
+        conversation=conv_pi,
+        user_preferences_store=prefs_store,
+    )
+    assert d2.action == Verdict.ALLOW and consume_calls == 1
+
+    # Advance clock past grant_exp_time -> cache must NOT replay ALLOW; falls through to ask/deny
+    fixed_t = grant_exp_time + 1.0
+    d3 = await gate.authorize_permission_call(
+        ins_1,
+        request=None,
+        harness="pi-native",
+        arguments=args_pi,
+        conversation_store=store,
+        runner_router=None,
+        conversation=conv_pi,
+        user_preferences_store=prefs_store,
+    )
+    assert d3.action == Verdict.DENY and d3.rule_id == "deferred_approval", (
+        f"got {d3!r}, consume_calls={consume_calls}, "
+        f"dl={gate._settled_authorization_deadlines.get(ins_1.binding.approval_id())}"
+    )
+
+    # finish_permission_call retires cached approval_id immediately upon completion
+    fixed_t = 1_700_000_000.0
+    consume_calls = 0
+    ins_2 = gate.InspectedPermissionCall(
+        binding=BoundToolCall.bind(
+            session_id=conv_pi.id,
+            host_id="local",
+            tier_revision=rev,
+            name="bash",
+            arguments={"command": "echo finish-retire"},
+            call_id="pi_call_retire",
+        ),
+        decision=gate.TierDecision(Verdict.ASK, "Ask", rule_id=None),
+    )
+    d4 = await gate.authorize_permission_call(
+        ins_2,
+        request=None,
+        harness="pi-native",
+        arguments={"command": "echo finish-retire"},
+        conversation_store=store,
+        runner_router=None,
+        conversation=conv_pi,
+        user_preferences_store=prefs_store,
+    )
+    assert d4.action == Verdict.ALLOW and d4.rule_id == "deferred_approval"
+
+    class _FakeFinishResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"finished": True}
+
+    class _FakeFinishClient:
+        async def post(self, *_a: Any, **_kw: Any) -> _FakeFinishResp:
+            return _FakeFinishResp()
+
+    class _FakeFinishRouter:
+        async def get_client(self, *_a: Any, **_kw: Any) -> _FakeFinishClient:
+            return _FakeFinishClient()
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._get_runner_client",
+        AsyncMock(return_value=_FakeFinishClient()),
+    )
+    assert await gate.finish_permission_call(
+        conv_pi,
+        call_id="pi_call_retire",
+        revision=rev,
+        runner_router=_FakeFinishRouter(),  # type: ignore[arg-type]
+    )
+    d5 = await gate.authorize_permission_call(
+        ins_2,
+        request=None,
+        harness="pi-native",
+        arguments={"command": "echo finish-retire"},
+        conversation_store=store,
+        runner_router=None,
+        conversation=conv_pi,
+        user_preferences_store=prefs_store,
+    )
+    assert d5.action == Verdict.DENY and d5.rule_id == "deferred_approval"
+    session_stream.close(conv_pi.id)
+    session_stream.close(session_id)
+    pending_elicitations.reset_for_tests()
+    await orchestration.cancel_detached_elicitation_tasks()

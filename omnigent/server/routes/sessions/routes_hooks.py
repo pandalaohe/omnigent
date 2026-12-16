@@ -284,7 +284,10 @@ def _agy_policy_allows_reviewer(
         "approval_mother_first": decision.mother_first_for_children,
         "approval_policy_degree": decision.degree,
     }
-    return will_offer_to_mother(session_id, probe_params, conversation_store) is None
+    return (
+        will_offer_to_mother(session_id, probe_params, conversation_store, raise_on_error=True)
+        is None
+    )
 
 
 def _agy_recheck_state_before_allow(
@@ -468,12 +471,70 @@ async def _settle_agy_elicitation_request(
         card_params = (
             params.model_copy(update={"reviewer_reason": reviewer_reason})
             if reviewer_reason
-            else params
+            else params.model_copy()
         )
+        effective_timeout_policy = timeout_policy
+        effective_stop_on_timeout = interrupt_on_timeout
+        if timeout_policy is not None:
+
+            def _reload_agy_decision() -> ResolvedClassDecision:
+                raw_cls = timeout_policy.approval_class
+                if raw_cls in ("C1", "C2", "C3", "C4", "C5"):
+                    agy_cls: ApprovalClass = raw_cls
+                else:
+                    agy_cls = (
+                        classify_approval_class(
+                            card_params,
+                            tool_name="run_command",
+                            tool_input=_agy_review_arguments_from_params(card_params),
+                        )
+                        or "C2"
+                    )
+                pol, s_mode, _owner = resolve_session_approval_policy(
+                    session_id,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    auth_provider=auth_provider,
+                    user_preferences_store=prefs_store,
+                    project_store=project_store,
+                )
+                dec = resolve_class_decision(pol, agy_cls, session_mode=s_mode)
+                prepare_card_advice_for_decision(
+                    card_params,
+                    session_id=session_id,
+                    decision=dec,
+                    conversation_store=conversation_store,
+                    is_async=False,
+                )
+                return dec
+
+            try:
+                fresh_dec = await asyncio.to_thread(_reload_agy_decision)
+            except Exception:
+                fresh_dec = None
+            if fresh_dec is not None:
+                from omnigent.server.routes import sessions as _sf
+                from omnigent.server.user_preferences_store import (
+                    read_approval_timeout as _real_read_approval_timeout,
+                )
+
+                legacy_override = _sf.read_approval_timeout is not _real_read_approval_timeout
+                reloaded_timeout_s = (
+                    timeout_policy.timeout_s if legacy_override else fresh_dec.timeout_s
+                )
+                effective_stop_on_timeout = bool(fresh_dec.stop_turn)
+                effective_timeout_policy = HarnessTimeoutPolicy(
+                    timeout_s=reloaded_timeout_s,
+                    timeout_action=fresh_dec.timeout_action,
+                    approval_class=fresh_dec.approval_class,
+                    window_label=format_expiry_window(reloaded_timeout_s),
+                )
         bounded_remaining = remaining_card - 1.0 if remaining_card > 2.0 else remaining_card
         card_timeout_s = min(
             hook_timeout_s,
-            timeout_policy.timeout_s if timeout_policy is not None else hook_timeout_s,
+            effective_timeout_policy.timeout_s
+            if effective_timeout_policy is not None
+            else hook_timeout_s,
             bounded_remaining,
         )
         # Let _publish_and_wait_for_harness_elicitation enforce card_timeout_s
@@ -486,7 +547,7 @@ async def _settle_agy_elicitation_request(
             timeout_s=card_timeout_s,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
-            timeout_policy=timeout_policy,
+            timeout_policy=effective_timeout_policy,
             user_preferences_store=prefs_store,
         )
         if card_result is None:
@@ -494,7 +555,9 @@ async def _settle_agy_elicitation_request(
         is_timeout_verdict = bool((card_result.meta or {}).get("omnigent_timeout"))
         if not is_timeout_verdict:
             get_default_breaker().card_answered(session_id)
-        if card_result.action == "decline" and (not is_timeout_verdict or interrupt_on_timeout):
+        if card_result.action == "decline" and (
+            not is_timeout_verdict or effective_stop_on_timeout
+        ):
             remaining_post = effective_deadline - time.monotonic()
             if remaining_post <= 0:
                 if is_timeout_verdict:
@@ -1873,13 +1936,13 @@ def _prepare_hook_card_advice(
     )
 
 
-async def _consume_grant(
+async def _consume_grant_with_expiry(
     session_id: str,
     grant_key: tuple[str, ...],
     conversation_store: ConversationStore,
-) -> ElicitationResult | None:
+) -> tuple[ElicitationResult, float] | None:
     """
-    Consume a live grant for a re-issued call, durably.
+    Consume a live grant for a re-issued call, durably, returning its deadline.
 
     The record is dropped before the allow is returned, so a restart can
     never re-arm a grant that was already used; when that fails the call is
@@ -1889,7 +1952,7 @@ async def _consume_grant(
     :param session_id: Session the incoming call belongs to.
     :param grant_key: Match key of the incoming call.
     :param conversation_store: Store holding the grant's record.
-    :returns: The stored verdict, or ``None`` when no grant matches.
+    :returns: ``(verdict, expires_at)``, or ``None`` when no grant matches.
     """
     grant = approval_grants.consume_with_source(session_id, grant_key)
     if grant is None:
@@ -1948,7 +2011,17 @@ async def _consume_grant(
         # An allowance fails closed: the call is asked again instead.
         _logger.warning("Could not drop a consumed grant's record", exc_info=True)
         return None
-    return granted
+    return granted, float(record.expires_at)
+
+
+async def _consume_grant(
+    session_id: str,
+    grant_key: tuple[str, ...],
+    conversation_store: ConversationStore,
+) -> ElicitationResult | None:
+    """Consume a live grant for a re-issued call, returning only its verdict."""
+    consumed = await _consume_grant_with_expiry(session_id, grant_key, conversation_store)
+    return consumed[0] if consumed is not None else None
 
 
 async def restore_detached_cards(
