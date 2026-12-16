@@ -36,6 +36,7 @@ import {
   parseTerminalAccess,
 } from "@/lib/terminalAccess";
 import { formatPreview } from "@/lib/previewFormat";
+import { parseApprovalAdvice, parseApprovalClassStamp, parseApprovalExpiryStamp } from "@/lib/sse";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
 interface ElicitationData {
@@ -49,6 +50,10 @@ interface ElicitationData {
   approval_request_fingerprint?: string;
   permission_directories?: string[];
   file_edit?: unknown;
+  approval_class?: unknown;
+  approval_advice?: unknown;
+  approval_expiry?: unknown;
+  approval_blind?: boolean;
 }
 
 type PageState =
@@ -186,10 +191,21 @@ export function ApprovePage() {
   );
 
   const fileEdit = state.kind === "pending" ? fileEditRequestFromWire(state.data.file_edit) : null;
+  const approvalClass =
+    state.kind === "pending" ? parseApprovalClassStamp(state.data.approval_class) : undefined;
+  const approvalAdvice =
+    state.kind === "pending" ? parseApprovalAdvice(state.data.approval_advice) : undefined;
+  const approvalExpiry =
+    state.kind === "pending" ? parseApprovalExpiryStamp(state.data.approval_expiry) : undefined;
+  const approvalBlind = state.kind === "pending" ? state.data.approval_blind === true : false;
   const usesApprovalCard =
     state.kind === "pending" &&
     (Boolean(state.data.native_delivery) ||
       Boolean(state.data.permission_directories?.length) ||
+      Boolean(approvalClass) ||
+      Boolean(approvalAdvice) ||
+      Boolean(approvalExpiry) ||
+      approvalBlind ||
       isTerminalAccessPolicyName(state.data.policy_name ?? "") ||
       (isSingleUserWithoutBrowserApproval(serverInfo) &&
         isHostRestartPolicyName(state.data.policy_name ?? "")) ||
@@ -252,6 +268,10 @@ export function ApprovePage() {
       {state.kind === "pending" && usesApprovalCard && (
         <ApprovalCard
           elicitationId={elicitationId!}
+          approvalClass={approvalClass}
+          approvalAdvice={approvalAdvice}
+          approvalExpiry={approvalExpiry}
+          approvalBlind={approvalBlind}
           message={state.data.message ?? ""}
           phase={state.data.phase ?? ""}
           policyName={state.data.policy_name ?? ""}

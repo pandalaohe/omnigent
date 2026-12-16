@@ -211,6 +211,12 @@ export function PendingApprovalCard({
   return (
     <ApprovalCard
       elicitationId={item.elicitation.elicitationId}
+      triage={item.elicitation.triage}
+      reviewerReason={item.elicitation.reviewerReason}
+      approvalClass={item.elicitation.approvalClass}
+      approvalAdvice={item.elicitation.approvalAdvice}
+      approvalExpiry={item.elicitation.approvalExpiry}
+      approvalBlind={item.elicitation.approvalBlind}
       message={item.elicitation.message}
       phase={item.elicitation.phase}
       policyName={item.elicitation.policyName}

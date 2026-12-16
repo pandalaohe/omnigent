@@ -1,9 +1,30 @@
-import { PlusIcon, XIcon } from "lucide-react";
+import { PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 import { HelpTip } from "@/components/HelpTip";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { useSessionCollabPreferences } from "@/hooks/useSessionCollabPreferences";
+import {
+  APPROVAL_CLASSES,
+  createDefaultApprovalCardPolicy,
+  DEFAULT_APPROVAL_TIMEOUT_MINUTES,
+  HARD_LOCKED_APPROVAL_CLASSES,
+  MAX_APPROVAL_TIMEOUT_MINUTES,
+  MIN_APPROVAL_TIMEOUT_MINUTES,
+  clampApprovalClassRule,
+  normalizeApprovalCardPolicy,
+  normalizeTimeoutMinutes,
+  type AdviceSource,
+  type ApprovalClass,
+  type ApprovalClassRule,
+  type ApprovalDegree,
+  type ClassAdviceSource,
+  type ProjectApprovalPolicyOverride,
+  type SimpleTimeoutAction,
+  type TimeoutAction,
+} from "@/lib/approvalTimeoutPreferences";
+import { interfaceText } from "@/lib/interfaceText";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import {
   STANDING_APPROVAL_ITEM_MAX_CHARS,
@@ -20,6 +41,7 @@ export interface ProjectOrchestrationDraft {
   child_cap?: number | "none";
   session_choice?: ProjectChoiceOverride;
   standing_approval?: { remove?: string[]; exceptions?: string[] };
+  approval_policy?: ProjectApprovalPolicyOverride;
 }
 
 const KNOWN_APPROVAL_KEYS = ["install", "merge", "release", "answer-child-approvals"] as const;
@@ -43,6 +65,10 @@ export function seedOrchestrationDraft(
             ...(remove?.length ? { remove } : {}),
             ...(exceptions?.length ? { exceptions } : {}),
           }
+        : undefined,
+    approval_policy:
+      orchestration.approval_policy && !orchestration.approval_policy.follow_account
+        ? orchestration.approval_policy
         : undefined,
   });
 }
@@ -70,6 +96,21 @@ export function normalizeOrchestrationDraft(
     next.standing_approval = {
       ...(remove.length > 0 ? { remove } : {}),
       ...(exceptions.length > 0 ? { exceptions } : {}),
+    };
+  }
+  if (draft.approval_policy && draft.approval_policy.follow_account === false) {
+    const resolved = normalizeApprovalCardPolicy(draft.approval_policy);
+    next.approval_policy = {
+      follow_account: false,
+      mode: resolved.mode,
+      timeout_minutes: resolved.timeout_minutes,
+      stop_turn: resolved.stop_turn,
+      async_approvals: resolved.async_approvals,
+      mother_first_for_children: resolved.mother_first_for_children,
+      advice_source: resolved.advice_source,
+      c4_redacted_advice: resolved.c4_redacted_advice,
+      simple_timeout_action: resolved.simple_timeout_action,
+      ...(resolved.mode === "advanced" ? { classes: resolved.classes } : {}),
     };
   }
   return Object.keys(next).length > 0 ? next : undefined;
@@ -110,6 +151,60 @@ export function ProjectOrchestrationView({
   const removedKinds = normalized?.standing_approval?.remove ?? [];
   const exceptions = normalized?.standing_approval?.exceptions ?? [];
   const presets = choiceDoc.data?.settings?.presets ?? [];
+  const policyOverride = normalized?.approval_policy;
+  const effectiveOverridePolicy = policyOverride
+    ? normalizeApprovalCardPolicy(policyOverride)
+    : createDefaultApprovalCardPolicy();
+  const [policyMinutesDraft, setPolicyMinutesDraft] = useState(() =>
+    String(policyOverride?.timeout_minutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES),
+  );
+
+  const setFollowAccountApprovalPolicy = (follow: boolean) => {
+    if (follow) {
+      updateDraft({ approval_policy: undefined });
+      return;
+    }
+    const base = createDefaultApprovalCardPolicy();
+    setPolicyMinutesDraft(String(base.timeout_minutes));
+    updateDraft({
+      approval_policy: {
+        follow_account: false,
+        ...base,
+      },
+    });
+  };
+
+  const patchProjectPolicy = (patch: Partial<ProjectApprovalPolicyOverride>) => {
+    const merged = normalizeApprovalCardPolicy({
+      ...effectiveOverridePolicy,
+      ...patch,
+    });
+    updateDraft({
+      approval_policy: {
+        follow_account: false,
+        mode: merged.mode,
+        timeout_minutes: merged.timeout_minutes,
+        stop_turn: merged.stop_turn,
+        async_approvals: merged.async_approvals,
+        mother_first_for_children: merged.mother_first_for_children,
+        advice_source: merged.advice_source,
+        c4_redacted_advice: merged.c4_redacted_advice,
+        simple_timeout_action: merged.simple_timeout_action,
+        ...(merged.mode === "advanced" ? { classes: merged.classes } : {}),
+      },
+    });
+  };
+
+  const patchProjectClassRule = (cls: ApprovalClass, patch: Partial<ApprovalClassRule>) => {
+    const cur = effectiveOverridePolicy.classes[cls];
+    const nextRule = clampApprovalClassRule(cls, { ...cur, ...patch }, cur);
+    patchProjectPolicy({
+      classes: {
+        ...effectiveOverridePolicy.classes,
+        [cls]: nextRule,
+      },
+    });
+  };
 
   const capMode: "inherit" | "none" | "custom" =
     normalized?.child_cap === "none"
@@ -255,6 +350,15 @@ export function ProjectOrchestrationView({
               {exceptions.length > 0 && (
                 <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                   Approval exceptions: {exceptions.length}
+                </span>
+              )}
+              {policyOverride && (
+                <span
+                  data-testid="project-orchestration-approval-chip"
+                  className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+                >
+                  Approval policy: {effectiveOverridePolicy.mode} ·{" "}
+                  {effectiveOverridePolicy.timeout_minutes}m
                 </span>
               )}
             </div>
@@ -442,6 +546,225 @@ export function ProjectOrchestrationView({
                   ? `Enter an exception with 1–${MAX_EXCEPTION_LEN} characters.`
                   : `At most ${MAX_EXCEPTIONS} exceptions are allowed.`}
               </p>
+            )}
+          </div>
+
+          <div className="space-y-3 border-t pt-3" data-testid="project-approval-policy-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-ui font-medium">Approval policy</div>
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={!policyOverride ? "secondary" : "outline"}
+                  aria-pressed={!policyOverride}
+                  disabled={disabled}
+                  data-testid="project-approval-policy-follow"
+                  onClick={() => setFollowAccountApprovalPolicy(true)}
+                >
+                  Follow account default
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={policyOverride ? "secondary" : "outline"}
+                  aria-pressed={Boolean(policyOverride)}
+                  disabled={disabled}
+                  data-testid="project-approval-policy-custom"
+                  onClick={() => setFollowAccountApprovalPolicy(false)}
+                >
+                  Customize for project
+                </Button>
+              </div>
+            </div>
+            {policyOverride && (
+              <div className="space-y-3 rounded-md bg-muted/40 p-3 text-sm">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex items-center justify-between gap-2">
+                    <span>Mode</span>
+                    <select
+                      aria-label="Project approval mode"
+                      data-testid="project-approval-policy-mode"
+                      disabled={disabled}
+                      value={effectiveOverridePolicy.mode}
+                      onChange={(e) =>
+                        patchProjectPolicy({ mode: e.target.value as "simple" | "advanced" })
+                      }
+                      className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                    >
+                      <option value="simple">Simple</option>
+                      <option value="advanced">Advanced</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span>Expiry (min)</span>
+                    <Input
+                      type="number"
+                      min={MIN_APPROVAL_TIMEOUT_MINUTES}
+                      max={MAX_APPROVAL_TIMEOUT_MINUTES}
+                      aria-label="Project approval expiry minutes"
+                      data-testid="project-approval-policy-minutes"
+                      disabled={disabled}
+                      value={policyMinutesDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setPolicyMinutesDraft(raw);
+                        if (!/^\d+$/.test(raw)) return;
+                        const num = Number(raw);
+                        if (
+                          num >= MIN_APPROVAL_TIMEOUT_MINUTES &&
+                          num <= MAX_APPROVAL_TIMEOUT_MINUTES
+                        ) {
+                          patchProjectPolicy({ timeout_minutes: normalizeTimeoutMinutes(num) });
+                        }
+                      }}
+                      className="h-8 w-24"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span>Advice source</span>
+                    <select
+                      aria-label="Project advice source"
+                      data-testid="project-approval-policy-advice"
+                      disabled={disabled}
+                      value={effectiveOverridePolicy.advice_source}
+                      onChange={(e) =>
+                        patchProjectPolicy({ advice_source: e.target.value as AdviceSource })
+                      }
+                      className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                    >
+                      <option value="session_explanation">Own session</option>
+                      <option value="model">Configured model</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </label>
+                  {effectiveOverridePolicy.mode === "simple" && (
+                    <label className="flex items-center justify-between gap-2">
+                      <span>On expiry</span>
+                      <select
+                        aria-label="Project approval on expiry"
+                        data-testid="project-approval-policy-timeout-action"
+                        disabled={disabled}
+                        value={effectiveOverridePolicy.simple_timeout_action}
+                        onChange={(e) =>
+                          patchProjectPolicy({
+                            simple_timeout_action: e.target.value as SimpleTimeoutAction,
+                          })
+                        }
+                        className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                      >
+                        <option value="deny">Deny on expiry</option>
+                        <option value="keep_waiting">Keep waiting</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <label className="inline-flex items-center gap-2">
+                    <Switch
+                      checked={effectiveOverridePolicy.mother_first_for_children}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        patchProjectPolicy({ mother_first_for_children: checked })
+                      }
+                    />
+                    <span>Mother-first for children</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2">
+                    <Switch
+                      checked={effectiveOverridePolicy.async_approvals}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        patchProjectPolicy({ async_approvals: checked })
+                      }
+                    />
+                    <span>Async approvals</span>
+                  </label>
+                  {effectiveOverridePolicy.mode === "simple" && (
+                    <label className="inline-flex items-center gap-2">
+                      <Switch
+                        checked={effectiveOverridePolicy.c4_redacted_advice}
+                        disabled={disabled}
+                        data-testid="project-approval-c4-redacted"
+                        onCheckedChange={(checked) =>
+                          patchProjectPolicy({ c4_redacted_advice: checked })
+                        }
+                      />
+                      <span>{interfaceText("approvalC4RedactedLabel")}</span>
+                    </label>
+                  )}
+                </div>
+                {effectiveOverridePolicy.mode === "advanced" && (
+                  <div className="space-y-1.5">
+                    {APPROVAL_CLASSES.map((cls) => {
+                      const rule = effectiveOverridePolicy.classes[cls];
+                      const locked = HARD_LOCKED_APPROVAL_CLASSES.has(cls);
+                      return (
+                        <div
+                          key={cls}
+                          className="grid grid-cols-1 gap-1.5 rounded border border-border bg-background p-2 text-xs sm:grid-cols-4 sm:items-center"
+                        >
+                          <span className="font-medium">{cls}</span>
+                          <select
+                            aria-label={`Project ${cls} handling`}
+                            disabled={disabled}
+                            value={rule.degree}
+                            onChange={(e) =>
+                              patchProjectClassRule(cls, {
+                                degree: e.target.value as ApprovalDegree,
+                              })
+                            }
+                            className="h-7 rounded border border-input bg-background px-1.5"
+                          >
+                            {!locked && <option value="auto">Auto</option>}
+                            <option value="advise">Advise</option>
+                            <option value="blind">Blind</option>
+                          </select>
+                          <select
+                            aria-label={`Project ${cls} advice`}
+                            disabled={disabled}
+                            value={rule.advice_source}
+                            onChange={(e) =>
+                              patchProjectClassRule(cls, {
+                                advice_source: e.target.value as ClassAdviceSource,
+                              })
+                            }
+                            className="h-7 rounded border border-input bg-background px-1.5"
+                          >
+                            <option value="inherit">Account default</option>
+                            <option value="session_explanation">Own session</option>
+                            <option value="model">Configured model</option>
+                            <option value="off">Off</option>
+                          </select>
+                          <select
+                            aria-label={`Project ${cls} expiry`}
+                            disabled={disabled}
+                            value={rule.timeout_action}
+                            onChange={(e) =>
+                              patchProjectClassRule(cls, {
+                                timeout_action: e.target.value as TimeoutAction,
+                              })
+                            }
+                            className="h-7 rounded border border-input bg-background px-1.5"
+                          >
+                            <option value="deny">Deny</option>
+                            <option value="keep_waiting">Keep waiting</option>
+                            {!locked && <option value="approve">Approve</option>}
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {(effectiveOverridePolicy.mode === "simple"
+                  ? effectiveOverridePolicy.c4_redacted_advice
+                  : effectiveOverridePolicy.classes.C4.degree === "advise") && (
+                  <p className="flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-300">
+                    <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                    <span>{interfaceText("approvalC4RedactedWarning")}</span>
+                  </p>
+                )}
+              </div>
             )}
           </div>
 

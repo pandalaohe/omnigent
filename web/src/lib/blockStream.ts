@@ -995,6 +995,10 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         toolName: event.toolName,
         cwd: event.cwd,
         agyPermission: event.agyPermission,
+        ...(event.approvalClass !== undefined ? { approvalClass: event.approvalClass } : {}),
+        ...(event.approvalAdvice !== undefined ? { approvalAdvice: event.approvalAdvice } : {}),
+        ...(event.approvalExpiry !== undefined ? { approvalExpiry: event.approvalExpiry } : {}),
+        ...(event.approvalBlind ? { approvalBlind: true } : {}),
       } satisfies ElicitationBlock;
       return;
     }

@@ -23,8 +23,11 @@ import { WORKFLOW_QUESTION_PHASE } from "./sessionJournal";
 import type { RoutingDecisionExtras } from "./routingDecision";
 import type {
   AgyPermission,
-  ApprovalTriage,
+  ApprovalAdvice,
   ApprovalAnswerer,
+  ApprovalClassStamp,
+  ApprovalExpiryStamp,
+  ApprovalTriage,
   CodexPersistMode,
   ElicitationSource,
   FileEditRequest,
@@ -877,6 +880,10 @@ export interface ElicitationBlock {
    * the card can render them. Null for every other elicitation.
    */
   agyPermission?: AgyPermission | null;
+  approvalClass?: ApprovalClassStamp | null;
+  approvalAdvice?: ApprovalAdvice | null;
+  approvalExpiry?: ApprovalExpiryStamp | null;
+  approvalBlind?: boolean;
 }
 
 /** Union of all block types. */

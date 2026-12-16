@@ -61,6 +61,7 @@ import {
   ExternalLinkIcon,
   InfoIcon,
   MessageCircleQuestionMark,
+  ShieldAlertIcon,
   SquareIcon,
   TerminalIcon,
   XIcon,
@@ -100,8 +101,11 @@ import { WORKFLOW_QUESTION_PHASE } from "@/lib/sessionJournal";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type {
   AgyPermission,
-  ApprovalTriage,
+  ApprovalAdvice,
   ApprovalAnswerer,
+  ApprovalClassStamp,
+  ApprovalExpiryStamp,
+  ApprovalTriage,
   CodexPersistMode,
   ElicitationSource,
   FileEditRequest,
@@ -447,6 +451,10 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 interface ApprovalCardProps {
   triage?: ApprovalTriage;
   reviewerReason?: string | null;
+  approvalClass?: ApprovalClassStamp | null;
+  approvalAdvice?: ApprovalAdvice | null;
+  approvalExpiry?: ApprovalExpiryStamp | null;
+  approvalBlind?: boolean;
   terminalAccess?: TerminalAccessRequest | null;
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
@@ -640,6 +648,10 @@ function TerminalAccessActions({
 export function ApprovalCard({
   triage,
   reviewerReason,
+  approvalClass,
+  approvalAdvice,
+  approvalExpiry,
+  approvalBlind = false,
   terminalAccess,
   inChat = false,
   nativeDelivery,
@@ -1383,6 +1395,54 @@ export function ApprovalCard({
           : "The parent session did not complete this approval."
         : null;
 
+  const classLabelMap = {
+    C1: interfaceText("approvalClassC1"),
+    C2: interfaceText("approvalClassC2"),
+    C3: interfaceText("approvalClassC3"),
+    C4: interfaceText("approvalClassC4"),
+    C5: interfaceText("approvalClassC5"),
+  } as const;
+  const classBadgeTone =
+    approvalClass?.code === "C4" || approvalClass?.code === "C5"
+      ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
+      : approvalClass?.code === "C2" || approvalClass?.code === "C3"
+        ? "bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30"
+        : "bg-muted text-muted-foreground border-border";
+  const expiryActionLabel =
+    approvalExpiry?.timeoutAction === "approve"
+      ? interfaceText("approvalExpiryApprove")
+      : approvalExpiry?.timeoutAction === "keep_waiting"
+        ? interfaceText("approvalExpiryKeepWaiting")
+        : interfaceText("approvalExpiryDeny");
+  const windowLabel =
+    approvalExpiry?.windowLabel ||
+    (typeof approvalExpiry?.timeoutS === "number"
+      ? `${Math.max(1, Math.round(approvalExpiry.timeoutS / 60))}m`
+      : null);
+  const motherAlreadyShownInTriage =
+    triage?.state === "passed" &&
+    approvalAdvice?.source === "mother" &&
+    (approvalAdvice.status === "ready" || approvalAdvice.status === "fallback");
+  const showStructuredAdvice =
+    !approvalBlind &&
+    Boolean(approvalAdvice) &&
+    approvalAdvice!.source !== "off" &&
+    approvalAdvice!.source !== "blind" &&
+    !motherAlreadyShownInTriage;
+  const modelAdviceText = approvalAdvice?.explanation ?? approvalAdvice?.reason ?? null;
+  const hideLegacyReviewerReason =
+    showStructuredAdvice &&
+    approvalAdvice?.source === "model" &&
+    Boolean(modelAdviceText) &&
+    Boolean(reviewerReason) &&
+    modelAdviceText === reviewerReason;
+  const adviceSourceLabel =
+    approvalAdvice?.source === "mother"
+      ? interfaceText("approvalAdviceSourceMother")
+      : approvalAdvice?.source === "model"
+        ? interfaceText("approvalAdviceSourceModel")
+        : interfaceText("approvalAdviceSourceSelf");
+
   // Pending state.
   const card = (
     <Alert
@@ -1391,14 +1451,123 @@ export function ApprovalCard({
       data-async-kind={asyncKind ?? undefined}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
+      {(approvalClass || approvalExpiry) && (
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          data-testid="approval-card-policy-stamps"
+        >
+          {approvalClass && (
+            <span
+              data-testid="approval-card-class-badge"
+              className={cn(
+                "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium",
+                classBadgeTone,
+              )}
+            >
+              {classLabelMap[approvalClass.code]}
+            </span>
+          )}
+          {approvalExpiry && (
+            <span
+              data-testid="approval-card-expiry-badge"
+              className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground"
+            >
+              <ClockIcon className="size-3" aria-hidden="true" />
+              <span>
+                {windowLabel
+                  ? `${interfaceText("approvalExpiryBadge", { window: windowLabel })} · ${expiryActionLabel}`
+                  : expiryActionLabel}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+      {approvalBlind && (
+        <div
+          data-testid="approval-card-blind-banner"
+          role="note"
+          className="flex items-center gap-1.5 rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground"
+        >
+          <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>{interfaceText("approvalBlindNotice")}</span>
+        </div>
+      )}
       {triage?.state === "passed" && (
         <div className="space-y-1 text-sm" role="note">
           <p className="font-medium">Parent session passed this to you</p>
           {triage.note && <p className="break-words whitespace-pre-wrap">{triage.note}</p>}
-          {triage.recommend && (
-            <span className="inline-flex rounded bg-muted px-2 py-1 text-xs font-medium">
-              Parent recommends: {triage.recommend === "approve" ? "approve" : "reject"}
-            </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {triage.recommend && (
+              <span className="inline-flex rounded bg-muted px-2 py-1 text-xs font-medium">
+                Parent recommends: {triage.recommend === "approve" ? "approve" : "reject"}
+              </span>
+            )}
+            {approvalAdvice?.c4Redacted && (
+              <span className="inline-flex rounded bg-amber-500/10 px-2 py-0.5 text-xs text-amber-800 dark:text-amber-300">
+                {interfaceText("approvalAdviceC4Redacted")}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+      {showStructuredAdvice && approvalAdvice && (
+        <div
+          data-testid="approval-card-advice"
+          role="note"
+          className="space-y-1 rounded-md border border-border/70 bg-muted/50 px-2.5 py-2 text-sm"
+        >
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="font-medium text-muted-foreground">{adviceSourceLabel}</span>
+            {approvalAdvice.source === "model" && approvalAdvice.model && (
+              <span className="text-muted-foreground">· {approvalAdvice.model}</span>
+            )}
+            {approvalAdvice.recommendation && (
+              <span
+                className={cn(
+                  "rounded px-1.5 py-0.5 font-medium",
+                  approvalAdvice.recommendation === "approve"
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                    : "bg-red-500/15 text-red-700 dark:text-red-300",
+                )}
+              >
+                {approvalAdvice.recommendation === "approve"
+                  ? interfaceText("approvalAdviceRecommendApprove")
+                  : interfaceText("approvalAdviceRecommendDecline")}
+              </span>
+            )}
+            {approvalAdvice.status === "fallback" && (
+              <span className="text-muted-foreground">
+                · {interfaceText("approvalAdviceFallbackNote")}
+              </span>
+            )}
+            {approvalAdvice.c4Redacted && (
+              <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-800 dark:text-amber-300">
+                {interfaceText("approvalAdviceC4Redacted")}
+              </span>
+            )}
+          </div>
+          {approvalAdvice.status === "awaiting_self" && (
+            <p className="text-xs text-muted-foreground">
+              {interfaceText("approvalAdviceAwaitingSelf")}
+            </p>
+          )}
+          {approvalAdvice.status === "loading" && (
+            <p className="text-xs text-muted-foreground">
+              {interfaceText("approvalAdviceLoading")}
+            </p>
+          )}
+          {(approvalAdvice.status === "ready" || approvalAdvice.status === "fallback") &&
+            (approvalAdvice.explanation || approvalAdvice.reason) && (
+              <p className="break-words whitespace-pre-wrap text-foreground">
+                {approvalAdvice.explanation ?? approvalAdvice.reason}
+              </p>
+            )}
+          {approvalAdvice.status === "unavailable" && (
+            <p className="text-xs text-muted-foreground">
+              {approvalAdvice.reason
+                ? `${interfaceText("approvalAdviceUnavailable")}: ${approvalAdvice.reason}`
+                : interfaceText("approvalAdviceUnavailable")}
+            </p>
           )}
         </div>
       )}
@@ -1408,7 +1577,7 @@ export function ApprovalCard({
           <p className="text-muted-foreground">{userOnlyReason}</p>
         </div>
       )}
-      {reviewerReason && (
+      {reviewerReason && !hideLegacyReviewerReason && (
         <div
           data-testid="approval-card-reviewer-reason"
           role="note"
@@ -1650,6 +1819,10 @@ export function ElicitationCard({
       elicitationId={item.elicitationId}
       triage={item.triage}
       reviewerReason={item.reviewerReason}
+      approvalClass={item.approvalClass}
+      approvalAdvice={item.approvalAdvice}
+      approvalExpiry={item.approvalExpiry}
+      approvalBlind={item.approvalBlind}
       targetSessionId={item.targetSessionId}
       nativeDelivery={item.nativeDelivery}
       message={item.message}

@@ -1622,19 +1622,28 @@ describe("user preference synchronization", () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
     await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
 
-    const preferences = { timeoutMinutes: 10, stopTurn: false, asyncApprovals: false };
-    writeApprovalTimeoutPreferences(preferences);
+    const custom = {
+      timeoutMinutes: 45,
+      stopTurn: false,
+      asyncApprovals: false,
+    };
+    writeApprovalTimeoutPreferences(custom);
+    const saved = readApprovalTimeoutPreferences();
+    expect(saved.timeoutMinutes).toBe(45);
+    expect(saved.stopTurn).toBe(false);
+    expect(saved.asyncApprovals).toBe(false);
+    expect(saved.policy.timeout_minutes).toBe(45);
     await vi.advanceTimersByTimeAsync(251);
-    expect(collectLocalUserPreferences().settings.approval_timeout).toEqual(preferences);
+    expect(collectLocalUserPreferences().settings.approval_timeout).toEqual(saved);
     expect(fetcher).toHaveBeenCalledWith(
       "/v1/me/preferences/approval_timeout",
       expect.objectContaining({
         method: "PATCH",
-        body: JSON.stringify({ value: preferences }),
+        body: JSON.stringify({ value: saved }),
       }),
     );
 
-    writeApprovalTimeoutPreferences({ timeoutMinutes: 50, stopTurn: true, asyncApprovals: true });
+    writeApprovalTimeoutPreferences({ timeoutMinutes: 60, stopTurn: true, asyncApprovals: true });
     await vi.advanceTimersByTimeAsync(500);
     expect(localStorage.getItem("omnigent:approval-timeout")).toBeNull();
     expect(fetcher).toHaveBeenLastCalledWith(
@@ -1644,15 +1653,26 @@ describe("user preference synchronization", () => {
 
     resetUserPreferencesSyncForTests();
     await initializeUserPreferencesSync(
-      { version: 1, settings: { approval_timeout: { timeoutMinutes: 5, stopTurn: false } } },
+      {
+        version: 1,
+        settings: {
+          approval_timeout: {
+            timeoutMinutes: 5,
+            stopTurn: false,
+            policy: { advice_source: "model", c4_redacted_advice: true },
+          },
+        },
+      },
       vi.fn(),
       "alice",
     );
-    expect(readApprovalTimeoutPreferences()).toEqual({
-      timeoutMinutes: 5,
-      stopTurn: false,
-      asyncApprovals: true,
-    });
+    const hydrated = readApprovalTimeoutPreferences();
+    expect(hydrated.timeoutMinutes).toBe(30);
+    expect(hydrated.stopTurn).toBe(false);
+    expect(hydrated.asyncApprovals).toBe(true);
+    expect(hydrated.policy.advice_source).toBe("model");
+    expect(hydrated.policy.c4_redacted_advice).toBe(true);
+    expect(hydrated.policy.classes.C4.degree).toBe("advise");
   });
 
   it("collects and hydrates the Agent pins namespace", async () => {

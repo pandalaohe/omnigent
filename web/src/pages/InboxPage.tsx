@@ -1035,6 +1035,10 @@ export function InboxPage() {
           <ApprovalCard
             triage={item.elicitation.triage}
             reviewerReason={item.elicitation.reviewerReason}
+            approvalClass={item.elicitation.approvalClass}
+            approvalAdvice={item.elicitation.approvalAdvice}
+            approvalExpiry={item.elicitation.approvalExpiry}
+            approvalBlind={item.elicitation.approvalBlind}
             elicitationId={elicitationId}
             message={item.elicitation.message}
             phase={item.elicitation.phase}

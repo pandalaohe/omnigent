@@ -83,6 +83,7 @@ import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { ReceiveAnnotationsButton } from "@/components/ReceiveAnnotationsButton";
 import { AutoRotationChip } from "@/components/AutoRotationChip";
 import { StandingApprovalChip } from "@/components/StandingApprovalChip";
+import { sessionApprovalCardModeFromLabels } from "@/lib/approvalTimeoutPreferences";
 import { SessionChoiceCard } from "@/pages/settings/sessionChoice/SessionChoiceCard";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
@@ -941,6 +942,8 @@ export function ChatHeader({
               sessionId={conversationId}
               appearance={isMobile ? "bar" : "chip"}
               readOnly={isChildSession || archived || !isEditorLevel(permissionLevel ?? null)}
+              approvalCardMode={sessionApprovalCardModeFromLabels(actionConversation?.labels)}
+              canEditApprovalCardMode={!archived && isEditorLevel(permissionLevel ?? null)}
             />
             <AutoRotationChip
               key={`auto-rotation:${conversationId}`}

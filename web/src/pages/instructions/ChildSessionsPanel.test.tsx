@@ -360,4 +360,12 @@ describe("ChildSessionsPanel", () => {
     );
     expect(screen.getByRole("alert")).toHaveTextContent("server rejected");
   });
+
+  it("points standing approval defaults to centralized Settings", () => {
+    renderChildPanel();
+    expect(screen.getByTestId("standing-approval-moved-hint")).toHaveTextContent(
+      "Settings → General → Permissions & Approvals",
+    );
+    expect(screen.queryByTestId("standing-approval-defaults")).toBeNull();
+  });
 });

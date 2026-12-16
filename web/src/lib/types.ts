@@ -60,6 +60,31 @@ export interface ApprovalAnswerer {
   reason: string;
 }
 
+export interface ApprovalClassStamp {
+  code: "C1" | "C2" | "C3" | "C4" | "C5";
+  key?: string;
+  hardLockedNoAuto?: boolean;
+  hardLockedNoTimeoutApprove?: boolean;
+}
+
+export interface ApprovalAdvice {
+  source: "mother" | "self" | "model" | "off" | "blind";
+  status: "awaiting_self" | "loading" | "ready" | "fallback" | "unavailable" | "off" | "blind";
+  recommendation?: "approve" | "decline" | null;
+  explanation?: string | null;
+  reason?: string | null;
+  c4Redacted?: boolean;
+  model?: string | null;
+  updatedAt?: number | null;
+}
+
+export interface ApprovalExpiryStamp {
+  expiresAt?: number | null;
+  timeoutS?: number | null;
+  timeoutAction?: "deny" | "approve" | "keep_waiting";
+  windowLabel?: string | null;
+}
+
 /**
  * System-stamped provenance of a mirrored elicitation card: which
  * session asked, what it is called, and (when resolvable) its agent,

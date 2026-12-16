@@ -368,6 +368,7 @@ import {
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { PhoneBarScroller } from "@/components/composer/PhoneBarScroller";
 import { StandingApprovalChip } from "@/components/StandingApprovalChip";
+import { sessionApprovalCardModeFromLabels } from "@/lib/approvalTimeoutPreferences";
 import { AutoRotationChip } from "@/components/AutoRotationChip";
 import { ModelResolutionChip } from "@/components/ModelResolutionChip";
 import {
@@ -6472,6 +6473,13 @@ function ComposerImpl(
                             composerSession?.parentSessionId != null ||
                             composerSession?.archived === true ||
                             !isEditorLevel(permissionLevel ?? null)
+                          }
+                          approvalCardMode={sessionApprovalCardModeFromLabels(
+                            composerSession?.labels,
+                          )}
+                          canEditApprovalCardMode={
+                            composerSession?.archived !== true &&
+                            isEditorLevel(permissionLevel ?? null)
                           }
                         />
                         <AutoRotationChip

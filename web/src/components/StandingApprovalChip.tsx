@@ -1,9 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheckIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Segmented } from "@/components/ui/segmented";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import type { SessionApprovalCardMode } from "@/lib/approvalTimeoutPreferences";
+import { interfaceText } from "@/lib/interfaceText";
+import { patchSessionApprovalCardMode } from "@/lib/sessionsApi";
 import { changeStandingApproval, getStandingApproval } from "@/lib/standingApprovalApi";
 import { cn } from "@/lib/utils";
 
@@ -14,11 +18,15 @@ export function StandingApprovalChip({
   sessionId,
   readOnly = false,
   appearance = "chip",
+  approvalCardMode = "inherit",
+  canEditApprovalCardMode = false,
 }: {
   sessionId: string;
   readOnly?: boolean;
   /** "bar" drops the border to sit among the phone composer bar's indicators. */
   appearance?: "chip" | "bar";
+  approvalCardMode?: SessionApprovalCardMode;
+  canEditApprovalCardMode?: boolean;
 }) {
   const client = useQueryClient();
   const query = useQuery({
@@ -27,6 +35,21 @@ export function StandingApprovalChip({
     retry: false,
   });
   const [error, setError] = useState<string | null>(null);
+  const [cardMode, setCardMode] = useState<SessionApprovalCardMode>(approvalCardMode);
+  useEffect(() => {
+    setCardMode(approvalCardMode);
+  }, [approvalCardMode]);
+  const changeCardMode = useMutation({
+    mutationFn: (mode: SessionApprovalCardMode) => patchSessionApprovalCardMode(sessionId, mode),
+    onSuccess: (res) => {
+      setCardMode(res.mode);
+      setError(null);
+      void client.invalidateQueries({ queryKey: ["session", sessionId] });
+      void client.invalidateQueries({ queryKey: ["conversations"] });
+    },
+    onError: (reason) =>
+      setError(reason instanceof Error ? reason.message : "Could not change approval card mode."),
+  });
   const change = useMutation({
     mutationFn: ({ op, kind }: { op: "revoke" | "grant"; kind: string }) =>
       changeStandingApproval(sessionId, op, kind),
@@ -158,6 +181,41 @@ export function StandingApprovalChip({
               Actions that always require approval remain subject to approval.
             </p>
           </>
+        )}
+        {(canEditApprovalCardMode || cardMode !== "inherit") && (
+          <div className="mt-3 space-y-1.5 border-t border-border pt-3">
+            <div className="text-xs font-medium">{interfaceText("sessionApprovalModeTitle")}</div>
+            <p className="text-xs text-muted-foreground">
+              {interfaceText("sessionApprovalModeHint")}
+            </p>
+            <Segmented<SessionApprovalCardMode>
+              label={interfaceText("sessionApprovalModeTitle")}
+              compact
+              disabled={!canEditApprovalCardMode || changeCardMode.isPending}
+              value={cardMode}
+              options={[
+                {
+                  value: "inherit",
+                  label: interfaceText("sessionApprovalModeInherit"),
+                  testId: "session-approval-mode-inherit",
+                },
+                {
+                  value: "advise_only",
+                  label: interfaceText("sessionApprovalModeAdviseOnly"),
+                  testId: "session-approval-mode-advise-only",
+                },
+                {
+                  value: "blind_all",
+                  label: interfaceText("sessionApprovalModeBlindAll"),
+                  testId: "session-approval-mode-blind-all",
+                },
+              ]}
+              onChange={(mode) => {
+                setError(null);
+                changeCardMode.mutate(mode);
+              }}
+            />
+          </div>
         )}
         {change.isPending && (
           <p role="status">

@@ -2,7 +2,6 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ChildIdleSettings } from "@/components/ChildIdleSettings";
 import { OfflineHostArchiveSettings } from "@/components/OfflineHostArchiveSettings";
 import { SettingRow } from "@/components/SettingsFields";
-import { StandingApprovalDefaults } from "@/components/StandingApprovalDefaults";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -165,7 +164,10 @@ export function ChildSessionsPanel({ openingControls }: { openingControls?: Reac
             {error}
           </p>
         )}
-        <StandingApprovalDefaults />
+        <p className="text-xs text-muted-foreground" data-testid="standing-approval-moved-hint">
+          Standing approval defaults are configured in Settings → General → Permissions &amp;
+          Approvals.
+        </p>
         {openingControls}
       </section>
       <section

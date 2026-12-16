@@ -186,4 +186,36 @@ describe("standing approval chip", () => {
     expect(screen.getByRole("button", { name: "Revoke install" })).not.toBeDisabled();
     expect(screen.getByRole("button", { name: "Standing approval: 2 active" })).toBeInTheDocument();
   });
+
+  it("lets a human user tighten approval card mode on this session", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider delayDuration={0}>
+          <StandingApprovalChip
+            sessionId="child"
+            readOnly
+            approvalCardMode="inherit"
+            canEditApprovalCardMode
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Standing approval: 2 active" }));
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ session_id: "child", mode: "blind_all" }),
+    });
+    fireEvent.click(screen.getByTestId("session-approval-mode-blind-all"));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        "/v1/sessions/child/approval-card-mode",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ mode: "blind_all" }),
+        }),
+      ),
+    );
+  });
 });
