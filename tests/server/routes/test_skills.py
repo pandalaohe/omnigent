@@ -27,10 +27,14 @@ from omnigent.host.frames import (
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.skills import HostSkillDiscovery
 from omnigent.memory_availability import without_memory_tools
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import FeatureFlags, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
 from omnigent.server.routes.skills import create_skills_router
@@ -86,6 +90,9 @@ def skills_app(db_uri: str, tmp_path: Path):
     app.state.host_store = hosts
     app.state.agent_cache = AgentCache(artifacts, tmp_path / "cache")
     app.state.agent_store = agents
+    app.state.conversation_store = conversations
+    app.state.permission_store = permissions
+    app.state.feature_flags = FeatureFlags()
     router = APIRouter()
     register_agent_routes(
         router,
@@ -124,20 +131,35 @@ def presession_app(skills_app):
     return skills_app
 
 
-async def test_skill_inventory_authorizes_the_owned_host_and_session(presession_app, db_uri):
-    app, _, conn, session, _, _ = presession_app
+async def test_skill_inventory_authorizes_the_owned_host_and_session(presession_app):
+    app, _, conn, shared_session, agent, _ = presession_app
     conn.hello.capabilities = [CAP_SKILL_INVENTORY]
     app.state.runner_tunnel_tokens = None
-    SqlAlchemyConversationStore(db_uri).set_runner_id(session.id, "test-runner")
+    runner_credential = "fixture-runner-credential"
+    conversations = app.state.conversation_store
+    session = conversations.create_conversation(
+        agent_id=agent.id, host_id=conn.host_id, workspace="/opt/work/inventory"
+    )
+    app.state.permission_store.grant("owner", session.id, LEVEL_OWNER)
+    for item in (session, shared_session):
+        assert conversations.set_runner_id(item.id, token_bound_runner_id(runner_credential))
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=app, client=("192.0.2.10", 1234)),
+        base_url="http://test",
     ) as client:
         endpoint = f"/v1/sessions/{session.id}/skill-inventory"
         params = {"harness": "codex-native"}
-        headers = {"x-test-user": "owner", ORCHESTRATION_SOURCE_HEADER: session.id}
-        shared = await client.get(endpoint, params=params, headers=headers)
+        headers = {
+            "x-test-user": "owner",
+            ORCHESTRATION_SOURCE_HEADER: session.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: runner_credential,
+        }
+        shared = await client.get(
+            f"/v1/sessions/{shared_session.id}/skill-inventory",
+            params=params,
+            headers={**headers, ORCHESTRATION_SOURCE_HEADER: shared_session.id},
+        )
         assert shared.status_code == 403
-        SqlAlchemyPermissionStore(db_uri).revoke("editor", session.id)
         forbidden = await client.get(
             "/v1/skill-inventory", params={"host_id": conn.host_id}, headers=headers
         )
@@ -152,29 +174,43 @@ async def test_skill_inventory_authorizes_the_owned_host_and_session(presession_
         assert switched.status_code == 403
         assert conn.outbound_queue.empty()
         task = asyncio.create_task(client.get(endpoint, params=params, headers=headers))
-        frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
-        )
-        assert isinstance(frame, HostSkillsFrame)
-        assert frame.inventory_projects == {"session-workspace": [session.workspace]}
-        conn.pending_skills[frame.request_id].set_result(
-            HostSkillsResultFrame(
-                frame.request_id,
-                "ok",
-                inventory=[
-                    {
-                        "name": name,
-                        "path": f"/opt/work/fixture/{name}",
-                        "readers": readers,
-                        "scope": "project",
-                        "project_ids": ["session-workspace"],
-                        "status": "ready",
-                    }
-                    for name, readers in (("shared", ["codex", "pi"]), ("other", ["pi"]))
-                ],
+        outbound = asyncio.create_task(conn.outbound_queue.get())
+        try:
+            done, _ = await asyncio.wait(
+                (task, outbound), timeout=budget(2), return_when=asyncio.FIRST_COMPLETED
             )
-        )
-        assert [item["name"] for item in (await task).json()["items"]] == ["shared"]
+            if task in done:
+                response = task.result()
+                pytest.fail(
+                    f"Inventory returned {response.status_code} before the host replied: "
+                    f"{response.text}"
+                )
+            assert outbound in done, "Inventory did not send a frame to the host"
+            frame = decode_host_frame(outbound.result().data)
+            assert isinstance(frame, HostSkillsFrame)
+            assert frame.inventory_projects == {"session-workspace": [session.workspace]}
+            conn.pending_skills[frame.request_id].set_result(
+                HostSkillsResultFrame(
+                    frame.request_id,
+                    "ok",
+                    inventory=[
+                        {
+                            "name": name,
+                            "path": f"/opt/work/fixture/{name}",
+                            "readers": readers,
+                            "scope": "project",
+                            "project_ids": ["session-workspace"],
+                            "status": "ready",
+                        }
+                        for name, readers in (("shared", ["codex", "pi"]), ("other", ["pi"]))
+                    ],
+                )
+            )
+            assert [item["name"] for item in (await task).json()["items"]] == ["shared"]
+        finally:
+            outbound.cancel()
+            task.cancel()
+            await asyncio.gather(outbound, task, return_exceptions=True)
     assert not conn.pending_skills
 
 
