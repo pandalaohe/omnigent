@@ -979,11 +979,16 @@ async def test_detached_grant_ttl_honors_window_and_restart_sweep_approves_c1_on
         created_at=int(time.time()),
         expires_at=int(time.time() + 1800),
     )
-    now_before = time.time()
-    hooks_routes._observe_card_answer(card_30m, hooks_routes.ElicitationResult(action="accept"))
+    with monkeypatch.context() as mp:
+        fixed_now = 1_700_000_000.0
+        mp.setattr(hooks_routes.time, "time", lambda: fixed_now)
+        mp.setattr(hooks_routes.time, "time_ns", lambda: int(fixed_now * 1_000_000_000))
+        hooks_routes._observe_card_answer(
+            card_30m, hooks_routes.ElicitationResult(action="accept")
+        )
     _, _, grant_exp = hooks_routes._resolving_answers[card_30m.elicitation_id]
     hooks_routes._resolving_answers.pop(card_30m.elicitation_id, None)
-    assert grant_exp - now_before <= 1805
+    assert grant_exp == int(fixed_now + float(card_30m.payload["timeout_s"]))
 
     # 2. Startup sweep honors timeout_action='approve' for explicit C1, forces deny on C5.
     # add_detached_card keeps one pending card per session_id, so use separate sessions.
