@@ -122,6 +122,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Host restart](./host-restart.md) covers restart previews, ownership, draining, reconnect deadlines and result notices.
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.
+- [Project checks](./project-checks.md) covers CI and linked GitHub failure intake,
+  owner-selected handoff, and delivery receipts.
 
 - [Automation sharing](./automation-sharing.md) covers the owner's Share action on
   the detail page and row menus, the read-only share dialog, the warning on a

@@ -80,6 +80,7 @@ export type FeatureKey =
   | "workflows"
   | "session_overview"
   | "project_kanban"
+  | "check_handbacks"
   | "vega_lite_charts"
   | "project_repository_creation"
   | "workspace_direct_access"

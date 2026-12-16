@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -21,6 +23,7 @@ from cachetools import LRUCache
 from omnigent.db.utils import now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.check_handback_models import Outcome, evidence_url, stable_id
 
 #: How long an account's read is reused: a glance, not a feed.
 CACHE_TTL_S = 60.0
@@ -54,6 +57,8 @@ _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None
 # Until when GitHub has refused the server's reads without credentials, in epoch seconds.
 # The allowance is the server's own, whichever workspace spent it.
 _public_paused_until = 0.0
+_PUBLIC_HANDOFF_READS_PER_HOUR = 40
+_public_handoff_reads: deque[float] = deque()
 
 #: Reads one GitHub REST path, raising :class:`GitHubReadError` when it can't.
 Fetch = Callable[[str], Awaitable[Any]]
@@ -116,7 +121,7 @@ def _pause_public(response: httpx.Response) -> None:
     _public_paused_until = max(_public_paused_until, min(until, now + _PAUSE_MAX_S))
 
 
-def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
+def _client_fetch(client: httpx.AsyncClient, token: str | None, *, handoff: bool = False) -> Fetch:
     """Read paths as *token*'s account, then without credentials when it can't see them."""
     accept = {"Accept": "application/vnd.github+json"}
     reads = asyncio.Semaphore(_CONCURRENT_READS)
@@ -126,6 +131,13 @@ def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
             # Checked as each read starts, so reads queued behind a refused one don't go out.
             if public and time.time() < _public_paused_until:
                 return None
+            if public and handoff:
+                now = time.monotonic()
+                while _public_handoff_reads and _public_handoff_reads[0] <= now - 3600:
+                    _public_handoff_reads.popleft()
+                if len(_public_handoff_reads) >= _PUBLIC_HANDOFF_READS_PER_HOUR:
+                    return None
+                _public_handoff_reads.append(now)
             try:
                 response = await client.get(path, headers=headers)
             except httpx.HTTPError:
@@ -324,8 +336,188 @@ async def pull_request_statuses(
     return [status for status in statuses if status is not None]
 
 
+@dataclass(frozen=True)
+class GitHubCheck:
+    key: str
+    attempt: str
+    title: str
+    outcome: Outcome
+    url: str
+    excerpt: str = ""
+
+
+@dataclass(frozen=True)
+class GitHubCheckSnapshot:
+    head: str | None
+    checks: tuple[GitHubCheck, ...] = ()
+
+
+_HANDOFF_CONCLUSIONS: dict[str, Outcome] = {
+    "success": "passed",
+    "neutral": "passed",
+    "skipped": "passed",
+    "failure": "failed",
+    "timed_out": "timed_out",
+    "cancelled": "execution_error",
+    "action_required": "execution_error",
+    "stale": "execution_error",
+    "startup_failure": "execution_error",
+}
+_HANDOFF_STATUSES: dict[str, Outcome] = {
+    "success": "passed",
+    "pending": "running",
+    "failure": "failed",
+    "error": "execution_error",
+}
+
+
+def _handoff_url(raw: Any, fallback: str) -> str:
+    try:
+        return (
+            evidence_url(raw) if isinstance(raw, str) and len(raw) <= 480 else None
+        ) or fallback
+    except ValueError:
+        return fallback
+
+
+def _complete_entries(payload: Any, field: str) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict) or not isinstance(entries := payload.get(field), list):
+        raise GitHubReadError("missing check results")
+    if payload.get("total_count") != len(entries) or any(
+        not isinstance(entry, dict) for entry in entries
+    ):
+        raise GitHubReadError("partial check results")
+    return entries
+
+
+def _handoff_check(url: str, entry: dict[str, Any], *, run: bool) -> GitHubCheck:
+    identity = entry.get("id")
+    if type(identity) is not int or identity <= 0:
+        raise GitHubReadError("missing check identity")
+    if run:
+        app = entry.get("app")
+        title = entry.get("name")
+        publisher = app.get("id") if isinstance(app, dict) else None
+        state = entry.get("status")
+        outcome = (
+            _HANDOFF_CONCLUSIONS.get(str(entry.get("conclusion")))
+            if state == "completed"
+            else "running"
+            if state in ("queued", "in_progress", "pending", "requested", "waiting")
+            else None
+        )
+        link = entry.get("details_url")
+        output = entry.get("output")
+        excerpt = output.get("summary") if isinstance(output, dict) else None
+    else:
+        title = entry.get("context")
+        publisher = "commit status"
+        outcome = _HANDOFF_STATUSES.get(str(entry.get("state")))
+        link = entry.get("target_url")
+        excerpt = entry.get("description")
+    if (
+        not isinstance(title, str)
+        or not title
+        or not isinstance(publisher, (str, int))
+        or outcome is None
+    ):
+        raise GitHubReadError("ambiguous check result")
+    return GitHubCheck(
+        stable_id("run" if run else "status", title, publisher),
+        str(identity),
+        title[:512],
+        outcome,
+        _handoff_url(link, url),
+        excerpt[-32768:] if isinstance(excerpt, str) else "",
+    )
+
+
+async def check_handoff_snapshot(
+    url: str,
+    *,
+    token: str | None = None,
+    fetch: Fetch | None = None,
+) -> GitHubCheckSnapshot | None:
+    """Read complete current attempts without reusing the display cache."""
+    match = _PR_URL.fullmatch(url)
+    if match is None:
+        return None
+    if fetch is None:
+        async with httpx.AsyncClient(base_url=_API_BASE, timeout=_FETCH_TIMEOUT_S) as client:
+            return await check_handoff_snapshot(
+                url, fetch=_client_fetch(client, token, handoff=True)
+            )
+    repo = f"repos/{match['owner']}/{match['repo']}"
+    pull = f"{repo}/pulls/{match['number']}"
+
+    async def read_head() -> str | None:
+        response = await fetch(pull)
+        if not isinstance(response, dict):
+            raise GitHubReadError("missing pull request")
+        if response.get("state") == "closed":
+            return None
+        head = response.get("head")
+        sha = head.get("sha") if isinstance(head, dict) else None
+        if (
+            response.get("state") != "open"
+            or not isinstance(sha, str)
+            or _SHA.fullmatch(sha) is None
+        ):
+            raise GitHubReadError("unknown pull request revision")
+        return sha
+
+    try:
+        async with asyncio.timeout(STATUS_DEADLINE_S):
+            head = await read_head()
+            if head is None:
+                return GitHubCheckSnapshot(None)
+            commits = f"{repo}/commits/{head}"
+            runs, statuses = await asyncio.gather(
+                fetch(f"{commits}/check-runs?per_page=100&filter=latest"),
+                fetch(f"{commits}/status?per_page=100"),
+            )
+            checks = tuple(
+                _handoff_check(url, entry, run=run)
+                for entries, run in (
+                    (_complete_entries(runs, "check_runs"), True),
+                    (_complete_entries(statuses, "statuses"), False),
+                )
+                for entry in entries
+            )
+            if statuses.get("state") in _FAILED_STATES and not any(
+                entry.get("state") in _FAILED_STATES for entry in statuses["statuses"]
+            ):
+                return None
+            if len({check.key for check in checks}) != len(checks) or await read_head() != head:
+                return None
+            return GitHubCheckSnapshot(head, checks)
+    except (GitHubReadError, TimeoutError):
+        return None
+
+
+_observation_cache: WorkspaceScopedCache[
+    tuple[str, str], tuple[float, GitHubCheckSnapshot | None]
+] = WorkspaceScopedCache(lambda: LRUCache(maxsize=512))
+
+
+async def observe_check_handoffs(
+    url: str, *, scope: str, token: str | None
+) -> GitHubCheckSnapshot | None:
+    """Reuse a recent watch observation within the viewer's account and workspace."""
+    key = (scope, url)
+    cached = _observation_cache.get(key)
+    if cached is not None and time.monotonic() < cached[0]:
+        return cached[1]
+    snapshot = await check_handoff_snapshot(url, token=token)
+    ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
+    _observation_cache[key] = (time.monotonic() + ttl, snapshot)
+    return snapshot
+
+
 def clear_cache() -> None:
     """Forget cached statuses and any rate-limit pause (tests)."""
     global _public_paused_until
     _cache.clear()
+    _observation_cache.clear()
+    _public_handoff_reads.clear()
     _public_paused_until = 0.0

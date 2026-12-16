@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.server import github_pr_status
 
 pytestmark = pytest.mark.asyncio
@@ -75,6 +76,67 @@ async def test_open_pr_buckets_check_runs_and_statuses() -> None:
         "checks_supported": True,
         "checks": {"failing": 2, "pending": 1, "total": 5, "partial": False},
     }
+
+
+async def test_handoff_snapshot_distinguishes_a_new_attempt_at_the_same_head() -> None:
+    responses = {
+        PR_PATH: _pr(),
+        f"{RUNS_PATH}&filter=latest": {
+            "total_count": 1,
+            "check_runs": [
+                {
+                    "id": 42,
+                    "app": {"id": 11},
+                    "name": "Build",
+                    "status": "completed",
+                    "conclusion": "failure",
+                }
+            ],
+        },
+        STATUS_PATH: {"total_count": 0, "statuses": []},
+    }
+    calls, fetch = _reader(responses)
+    failed = await github_pr_status.check_handoff_snapshot(URL, fetch=fetch)
+    assert failed is not None and failed.head == SHA and failed.checks[0].outcome == "failed"
+    assert calls.count(PR_PATH) == 2
+    responses[f"{RUNS_PATH}&filter=latest"]["check_runs"][0].update(
+        id=43, status="queued", conclusion=None
+    )
+    rerun = await github_pr_status.check_handoff_snapshot(URL, fetch=fetch)
+    assert rerun is not None and rerun.head == SHA and rerun.checks[0].outcome == "running"
+    assert rerun.checks[0].key == failed.checks[0].key
+    assert rerun.checks[0].attempt != failed.checks[0].attempt
+
+
+@pytest.mark.parametrize("condition", ["partial", "changed-head", "ambiguous"])
+async def test_handoff_snapshot_requires_complete_unambiguous_current_checks(
+    condition: str,
+) -> None:
+    check = {
+        "id": 42,
+        "app": {"id": 11},
+        "name": "Build",
+        "status": "completed",
+        "conclusion": "failure",
+    }
+    runs = {"total_count": 1, "check_runs": [check]}
+    responses = {
+        PR_PATH: _pr(),
+        f"{RUNS_PATH}&filter=latest": runs,
+        STATUS_PATH: {"total_count": 0, "statuses": []},
+    }
+    if condition == "partial":
+        runs["total_count"] = 2
+    if condition == "ambiguous":
+        runs.update(total_count=2, check_runs=[check, {**check, "id": 43}])
+    calls, read = _reader(responses)
+
+    async def fetch(path: str) -> Any:
+        if condition == "changed-head" and path == PR_PATH and PR_PATH in calls:
+            return _pr(head={"sha": "a" * 40})
+        return await read(path)
+
+    assert await github_pr_status.check_handoff_snapshot(URL, fetch=fetch) is None
 
 
 @pytest.mark.parametrize(
@@ -152,6 +214,64 @@ async def test_only_github_pr_urls_are_read() -> None:
     ):
         assert await _one(url, fetch=fetch) is None
     assert calls == []
+
+
+async def test_check_observations_cache_public_reads_and_partition_accounts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls, fetch = _reader(
+        {
+            PR_PATH: _pr(),
+            f"{RUNS_PATH}&filter=latest": {"total_count": 0, "check_runs": []},
+            STATUS_PATH: {"total_count": 0, "statuses": []},
+        }
+    )
+    snapshot = github_pr_status.check_handoff_snapshot
+    monkeypatch.setattr(
+        github_pr_status, "check_handoff_snapshot", lambda url, **_: snapshot(url, fetch=fetch)
+    )
+    clock = [0.0]
+    monkeypatch.setattr(github_pr_status, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    for elapsed in (0, 120, 240):
+        clock[0] = elapsed
+        assert await github_pr_status.observe_check_handoffs(URL, scope=PUBLIC, token=None)
+    assert len(calls) == 4
+    clock[0] = 300
+    assert await github_pr_status.observe_check_handoffs(URL, scope=PUBLIC, token=None)
+    assert len(calls) == 8
+    assert await github_pr_status.observe_check_handoffs(URL, scope="user:alice", token=None)
+    with workspace_scope(24):
+        assert await github_pr_status.observe_check_handoffs(URL, scope="user:alice", token=None)
+    assert len(calls) == 16
+
+
+async def test_public_check_handoff_reads_are_bounded_across_viewers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_pr_status, "_PUBLIC_HANDOFF_READS_PER_HOUR", 2)
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"state": "open"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="https://api.github.test"
+    ) as client:
+        fetch = github_pr_status._client_fetch(client, None, handoff=True)
+        await fetch("checks/first")
+        with workspace_scope(7):
+            await fetch("checks/second")
+            with pytest.raises(github_pr_status.GitHubReadError):
+                await fetch("checks/third")
+        await github_pr_status._client_fetch(client, "synthetic", handoff=True)("checks/private")
+        await github_pr_status._client_fetch(client, None)("checks/display")
+    assert [request.url.path for request in calls] == [
+        "/checks/first",
+        "/checks/second",
+        "/checks/private",
+        "/checks/display",
+    ]
 
 
 async def test_reads_past_the_deadline_stop_uncached_and_the_finished_ones_show() -> None:

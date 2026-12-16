@@ -8,9 +8,12 @@ from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 RuntimePhase = Literal["absent", "starting", "live", "reclaiming"]
+
+# The runner-side route that accepts a message only into an already-live runtime.
+CHECK_HANDBACK_WARM_SUFFIX = "/check-handback"
 
 
 class SessionRuntimeLock:
@@ -334,3 +337,50 @@ class SessionRuntimeLifecycle:
 
     def phase(self, session_id: str) -> RuntimePhase:
         return self._state(session_id).phase
+
+
+@dataclass(frozen=True)
+class WarmRuntime:
+    """A no-create snapshot of one session's warm runtime.
+
+    :param status: ``ready`` for a live registered harness, ``busy`` while its
+        turn slot is occupied, or ``cold`` when anything is absent or replaced.
+    :param client: The registered harness client when ready, else ``None``.
+    :param runtime_token: The lifecycle runtime token the snapshot was checked
+        against, for a later late guard.
+    """
+
+    status: Literal["ready", "busy", "cold"]
+    client: Any | None = None
+    runtime_token: str | None = None
+
+
+def warm_runtime_state(
+    lifecycle: SessionRuntimeLifecycle,
+    process_manager: Any | None,
+    session_id: str,
+    *,
+    busy: bool = False,
+    expected_runtime_token: str | None = None,
+) -> WarmRuntime:
+    """Snapshot whether a session runtime is live without initializing it.
+
+    Only the registered client snapshot is consulted; a missing, dead, or
+    replaced runtime reads as ``cold`` and is never spawned, relaunched, or
+    inferred from a turn generation token alone.
+    """
+    if not lifecycle.runtime_start_allowed(session_id):
+        return WarmRuntime("cold")
+    if lifecycle.phase(session_id) != "live":
+        return WarmRuntime("cold")
+    token = lifecycle.runtime_token(session_id)
+    if expected_runtime_token is not None and token != expected_runtime_token:
+        return WarmRuntime("cold")
+    if process_manager is None:
+        return WarmRuntime("cold")
+    client = process_manager.running_client(session_id)
+    if client is None:
+        return WarmRuntime("cold")
+    if busy:
+        return WarmRuntime("busy", None, token)
+    return WarmRuntime("ready", client, token)

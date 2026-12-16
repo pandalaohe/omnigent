@@ -61,6 +61,7 @@ class Feature(StrEnum):
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
     PROJECT_KANBAN = "project_kanban"
+    CHECK_HANDBACKS = "check_handbacks"
     VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
@@ -386,6 +387,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.27.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.CHECK_HANDBACKS,
+        description="Collect project check failures and hand them to a session the owner selects",
+        owner="server",
+        review_by_release="0.30.0",
     ),
     FeatureDefinition(
         feature=Feature.VEGA_LITE_CHARTS,
