@@ -929,7 +929,19 @@ async def test_forwarder_posts_queue_operations_before_the_items_after_them(
     """An edited native input keeps its pending identity through an unavailable server."""
     pending_inputs.reset_for_tests()
     pending_id = pending_inputs.record(
-        "conv_abc", [{"type": "input_text", "text": "Then summarize"}], stable_id="a" * 32
+        "conv_abc",
+        [{"type": "input_text", "text": "Then summarize"}],
+        stable_id="a" * 32,
+        native_harness="claude-native",
+    )
+    assert pending_inputs.claim_runner_input("conv_abc", pending_id, "test-claim")
+    attempt = pending_inputs.delivery_attributes_for("conv_abc", pending_id)
+    pending_inputs.mark_lifecycle(
+        "conv_abc",
+        pending_id=pending_id,
+        delivery_attempt_id=str(attempt["delivery_attempt_id"]),
+        stage="native_turn_completed",
+        input_received=True,
     )
     transcript_path = tmp_path / "session.jsonl"
     state = _transcript_state(

@@ -3855,7 +3855,7 @@ def test_queued_edit_never_claims_a_new_terminal_prompt_after_its_original_was_c
     bridge_dir, pane = _queued_prompt_pane(tmp_path, monkeypatch, ["Then summarize"])
     owner = claude_native_bridge._MessagePane(
         bridge_dir,
-        _TEST_TMUX_SOCKET,
+        str(_TEST_TMUX_SOCKET),
         "claude:0.0",
         None,
         "claude-session",
@@ -3863,6 +3863,7 @@ def test_queued_edit_never_claims_a_new_terminal_prompt_after_its_original_was_c
         queue_attempt_id="edit-entry",
     )
     owner.capture_receipt_boundary()
+    assert owner.transcript_boundary is not None
     enqueue = {
         "type": "queue-operation",
         "operation": "enqueue",
