@@ -347,6 +347,7 @@ async def test_organizer_settings_library_agent_validation_and_toolless_calls(
 
 
 async def test_organizer_batch_output_strict_and_filtering_on_preview_and_commit(
+    runtime_init: None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -459,6 +460,7 @@ async def test_organizer_batch_output_strict_and_filtering_on_preview_and_commit
 
 
 async def test_worker_sweep_once_disabled_rows_do_not_starve_and_live_claim_uses_fresh_time(
+    runtime_init: None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
