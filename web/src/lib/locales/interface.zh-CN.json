@@ -310,7 +310,7 @@
   "modelUsageFeatureVoiceInput": "语音输入",
   "modelUsageSlotModel": "主模型",
   "modelUsageSlotFallback": "备用模型",
-  "modelUsageSlotCleanup": "清理",
+  "modelUsageSlotCleanup": "整理",
   "modelUsageSlotSpeechToText": "语音转文字",
   "mcpAddService": "添加服务",
   "mcpSaveChanges": "保存更改",
