@@ -171,7 +171,7 @@ export function SmartRoutingCard({ arguments: args, output, state }: SmartRoutin
       data-testid="smart-routing-card"
       data-state-kind={judging ? "judging" : failed ? "failed" : "sized"}
     >
-      <div className="flex items-center gap-1.5 text-sm">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
         <BrainIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">Smart routing</span>
         {judging ? (
@@ -194,25 +194,30 @@ export function SmartRoutingCard({ arguments: args, output, state }: SmartRoutin
         )}
       </div>
       {failed ? (
-        <p className="text-sm text-muted-foreground" data-testid="smart-routing-error">
+        <p
+          className="min-w-0 wrap-anywhere text-sm text-muted-foreground"
+          data-testid="smart-routing-error"
+        >
           {output ?? "No routing decision was recorded for this fan-out."}
         </p>
       ) : (
         tasks.map((task, i) => {
           const rec = recommendations?.get(task.title) ?? null;
           return (
-            <div key={task.title} className="flex flex-col gap-0.5">
-              <div className="flex items-center gap-2 text-sm">
+            <div key={task.title} className="flex min-w-0 flex-col gap-0.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
                 <span className="min-w-0 truncate font-mono text-foreground">{task.title}</span>
                 {(rec?.agent ?? task.agent).length > 0 && (
-                  <span className="shrink-0 text-muted-foreground/70">
+                  <span className="min-w-0 truncate text-muted-foreground/70">
                     → {rec?.agent ?? task.agent}
                   </span>
                 )}
-                <span className="ml-auto shrink-0">
+                <span className="ml-auto min-w-0 max-w-full">
                   {rec !== null ? (
-                    <span className="inline-flex items-center whitespace-nowrap rounded-full border border-border bg-muted px-1.5 py-0.5 font-mono text-sm font-medium leading-none text-foreground">
-                      {shortModelName(rec.model)}
+                    <span className="inline-flex max-w-full min-w-0 items-center rounded-full border border-border bg-muted px-1.5 py-0.5 font-mono text-sm font-medium leading-none text-foreground">
+                      <span className="min-w-0 truncate" title={shortModelName(rec.model)}>
+                        {shortModelName(rec.model)}
+                      </span>
                     </span>
                   ) : judging ? (
                     <Shimmer as="span" className="text-sm">
@@ -224,14 +229,16 @@ export function SmartRoutingCard({ arguments: args, output, state }: SmartRoutin
                 </span>
               </div>
               {rec !== null && rec.rationale.length > 0 && (
-                <p className="text-sm leading-snug text-muted-foreground">{rec.rationale}</p>
+                <p className="min-w-0 wrap-anywhere text-sm leading-snug text-muted-foreground">
+                  {rec.rationale}
+                </p>
               )}
             </div>
           );
         })
       )}
       {prettyOutput !== null && (
-        <CollapsibleContent className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
+        <CollapsibleContent className="min-w-0 max-w-full data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
           <CodeBlock code={prettyOutput} language="json">
             <CodeBlockHeader>
               <CodeBlockTitle className="min-w-0">

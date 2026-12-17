@@ -343,7 +343,7 @@ export const CodeBlockContainer = ({
 }: HTMLAttributes<HTMLDivElement> & { language: string }) => (
   <div
     className={cn(
-      "group relative w-full overflow-hidden rounded-md border bg-background text-foreground",
+      "group relative w-full min-w-0 max-w-full overflow-hidden rounded-md border bg-background text-foreground",
       className,
     )}
     data-language={language}
@@ -359,7 +359,7 @@ export const CodeBlockHeader = ({
 }: HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      "flex items-center justify-between border-b bg-muted/80 px-3 py-2 text-muted-foreground text-sm",
+      "flex min-w-0 items-center justify-between border-b bg-muted/80 px-3 py-2 text-muted-foreground text-sm",
       className,
     )}
     {...props}
@@ -460,7 +460,7 @@ export const CodeBlockContent = ({
 
   return (
     <div
-      className="relative overflow-auto"
+      className="relative min-w-0 max-w-full overflow-auto"
       data-code-highlighted={tokenized === rawTokens ? "false" : "true"}
     >
       {leading}

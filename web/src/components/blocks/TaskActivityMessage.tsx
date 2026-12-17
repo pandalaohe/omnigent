@@ -124,7 +124,7 @@ export function TaskActivityMessage({ activity }: { activity: TaskActivity }) {
         )}
       >
         <ListChecksIcon aria-hidden="true" className="size-4 shrink-0" />
-        <span className="min-w-0 break-words">{content}</span>
+        <span className="min-w-0 break-words wrap-anywhere">{content}</span>
       </div>
       <span aria-hidden="true" className="min-w-0 flex-1 border-t border-dashed border-border" />
     </div>

@@ -2528,6 +2528,10 @@ html[data-electron-mac] .breadcrumb-folder {
   body:has(.app-shell) {
     overflow: hidden;
   }
+  html:not(:has(.app-shell)),
+  body:not(:has(.app-shell)) {
+    overflow-x: clip;
+  }
   html {
     /* Font family for the whole inherited UI. Can't `@apply font-sans`: Tailwind
      * v4's `@theme inline` inlines the literal stack, so a runtime `--font-sans`
@@ -2950,6 +2954,31 @@ body {
 /* Prose shares one limit in ordinary replies and replies with wide content. */
 .chat-markdown > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6) {
   max-width: var(--chat-prose-width, 80ch);
+}
+
+/* Keep code blocks and non-Streamdown tables scrolling inside themselves
+ * rather than widening the chat transcript or alert cards. Exclude
+ * Streamdown and Shiki code-block bodies so their own outer scrollers
+ * keep owning horizontal scroll when word-wrap is turned off. */
+.chat-conversation-content [data-streamdown="code-block"],
+.chat-conversation-content [data-streamdown="code-block-body"],
+[data-side-chat-pane] [data-streamdown="code-block"],
+[data-side-chat-pane] [data-streamdown="code-block-body"] {
+  max-width: 100%;
+  min-width: 0;
+}
+
+:is(.chat-conversation-content, [data-side-chat-pane], [data-slot="alert"])
+  pre:not([data-streamdown="code-block-body"] pre):not([data-code-highlighted] > pre) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+:is(.chat-conversation-content, [data-side-chat-pane], [data-slot="alert"])
+  table:not([data-streamdown="table"]) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 /* Streamdown puts list markers inside the text, so a wrapped line starts under the

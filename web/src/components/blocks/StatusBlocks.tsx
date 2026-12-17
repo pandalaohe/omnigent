@@ -656,7 +656,7 @@ export function ErrorBanner({
                 className={cn(
                   "min-w-0 leading-6",
                   code === SESSION_ROTATION_FAILED_CODE || sendRecovery
-                    ? "break-words whitespace-normal"
+                    ? "break-words wrap-anywhere whitespace-normal"
                     : "truncate whitespace-nowrap",
                   warning ? "text-warning" : neutral ? "text-foreground" : "text-destructive",
                 )}
@@ -1052,9 +1052,9 @@ export function RetryIndicator({
   delaySeconds,
 }: RetryIndicatorProps) {
   return (
-    <div className="flex items-center gap-2 text-muted-foreground text-sm">
-      <RotateCcwIcon className="size-3" />
-      <span>
+    <div className="flex min-w-0 max-w-full items-center gap-2 text-muted-foreground text-sm">
+      <RotateCcwIcon className="size-3 shrink-0" />
+      <span className="min-w-0 wrap-anywhere">
         Retrying {source} · attempt {attempt}/{maxAttempts}
         {delaySeconds > 0 ? ` · waiting ${delaySeconds.toFixed(1)}s` : ""}
       </span>
@@ -1118,11 +1118,11 @@ export function HandoverNote({
 export function ApprovalTimeoutNotice({ message }: { message: string }) {
   return (
     <div
-      className="flex items-center gap-2 text-muted-foreground text-sm italic"
+      className="flex min-w-0 max-w-full items-center gap-2 text-muted-foreground text-sm italic"
       data-testid="approval-timeout-notice"
     >
-      <ClockIcon className="size-3" />
-      <span>{message}</span>
+      <ClockIcon className="size-3 shrink-0" />
+      <span className="min-w-0 wrap-anywhere">{message}</span>
     </div>
   );
 }
@@ -1230,7 +1230,7 @@ export function RoutingDecisionCard({
       data-testid="routing-decision-card"
       data-applied={applied ? "true" : "false"}
     >
-      <div className="flex items-center gap-1.5 text-sm">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">Smart routing</span>
         {routerSource === "databricks-aigw" ? (
@@ -1244,14 +1244,22 @@ export function RoutingDecisionCard({
             <DatabricksIcon className="size-3 shrink-0" />
           </span>
         ) : null}
-        <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        <span className="min-w-0 wrap-anywhere text-muted-foreground">
+          {applied ? "· applied" : "· advisory"}
+        </span>
         {harnessLabel ? (
-          <span className="text-muted-foreground" data-testid="routing-decision-harness">
+          <span
+            className="min-w-0 wrap-anywhere text-muted-foreground"
+            data-testid="routing-decision-harness"
+          >
             · {harnessLabel}
           </span>
         ) : null}
         {scopeLabel ? (
-          <span className="text-muted-foreground" data-testid="routing-decision-scope">
+          <span
+            className="min-w-0 wrap-anywhere text-muted-foreground"
+            data-testid="routing-decision-scope"
+          >
             · {scopeLabel}
           </span>
         ) : null}
@@ -1263,7 +1271,7 @@ export function RoutingDecisionCard({
           <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
         </CollapsibleTrigger>
       </div>
-      <div className="flex items-center gap-2 text-sm">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
         {taskDescription ? (
           // Name the work even when sibling spawns share a type and rationale.
           <span
@@ -1280,7 +1288,7 @@ export function RoutingDecisionCard({
           // The spawn named its own model and the router picked another — the
           // substitution is the whole point of the row, so it shows at a glance.
           <span
-            className="ml-auto shrink-0 whitespace-nowrap font-mono text-sm text-muted-foreground line-through"
+            className="ml-auto min-w-0 max-w-full truncate font-mono text-sm text-muted-foreground line-through"
             data-testid="routing-decision-attempted-override"
             title="The spawn asked for this model; Smart Routing picked the one on the right."
           >
@@ -1292,7 +1300,7 @@ export function RoutingDecisionCard({
           // show what the router said next to what actually ran.
           <span
             className={cn(
-              "shrink-0 whitespace-nowrap font-mono text-sm text-muted-foreground",
+              "min-w-0 max-w-full truncate font-mono text-sm text-muted-foreground",
               !attemptedShort && "ml-auto",
             )}
             data-testid="routing-decision-raw-model"
@@ -1302,17 +1310,21 @@ export function RoutingDecisionCard({
         ) : null}
         <span
           className={cn(
-            "shrink-0 inline-flex items-center whitespace-nowrap rounded-full border border-border bg-muted px-1.5 py-0.5 font-mono text-sm font-medium leading-none text-foreground",
+            "min-w-0 max-w-full inline-flex items-center rounded-full border border-border bg-muted px-1.5 py-0.5 font-mono text-sm font-medium leading-none text-foreground",
             !rawShort && !attemptedShort && "ml-auto",
           )}
         >
-          {short}
+          <span className="min-w-0 truncate" title={short}>
+            {short}
+          </span>
         </span>
       </div>
       {rationale.length > 0 && (
-        <p className="text-sm leading-snug text-muted-foreground">{rationale}</p>
+        <p className="min-w-0 wrap-anywhere text-sm leading-snug text-muted-foreground">
+          {rationale}
+        </p>
       )}
-      <CollapsibleContent className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
+      <CollapsibleContent className="min-w-0 max-w-full data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
         <CodeBlock code={prettyOutput} language="json">
           <CodeBlockHeader>
             <CodeBlockTitle className="min-w-0">

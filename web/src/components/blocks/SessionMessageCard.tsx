@@ -55,14 +55,17 @@ export function SessionMessageLabel({
   return (
     <div
       data-testid={testId}
-      className={cn("flex shrink-0 items-center gap-1 text-xs text-muted-foreground", className)}
+      className={cn(
+        "flex min-w-0 max-w-full shrink items-center gap-1 text-xs text-muted-foreground",
+        className,
+      )}
     >
       <Icon className={cn("size-3 shrink-0", iconClassName)} />
       <span className="shrink-0 whitespace-nowrap">{verb}</span>
       <SessionReference
         sessionId={sessionId}
         currentSessionId={currentSessionId}
-        pillClassName={pillClassName}
+        pillClassName={cn("min-w-0", pillClassName)}
       />
     </div>
   );
@@ -126,7 +129,7 @@ const UNSENT_ROWS: Record<UnsentStatus, UnsentRow> = {
 };
 
 // Outline only: a fill marks what this chat received (user bubbles, From…).
-const SENT_SURFACE = "flex w-fit max-w-[min(100%,640px)] px-3 ring-1 ring-border";
+const SENT_SURFACE = "flex w-fit min-w-0 max-w-[min(100%,640px)] px-3 ring-1 ring-border";
 const TOGGLE_CLASS = cn(
   "rounded-sm text-muted-foreground outline-none transition-colors hover:text-foreground",
   "focus-visible:ring-3 focus-visible:ring-ring/50",
@@ -236,9 +239,9 @@ function ExpandedSentMessage({
     <div
       data-testid="outbound-session-message"
       data-status="sent"
-      className={cn(SENT_SURFACE, "flex-col gap-2 rounded-2xl py-2")}
+      className={cn(SENT_SURFACE, "min-w-0 flex-col gap-2 rounded-2xl py-2")}
     >
-      <div className="mb-1 flex items-center justify-between gap-2">
+      <div className="mb-1 flex min-w-0 max-w-full items-center justify-between gap-2">
         {label}
         <button
           type="button"
@@ -273,7 +276,7 @@ function UnsentMessage({
   const note = status === "not_sent" ? message.error : row.note;
   return (
     <div data-testid="outbound-session-message" data-status={status} className="w-full">
-      <div className="flex w-full items-center gap-1.5 py-0.5 text-muted-foreground text-ui">
+      <div className="flex w-full min-w-0 items-center gap-1.5 py-0.5 text-muted-foreground text-ui">
         <Icon className={cn("size-3.5 shrink-0", row.iconClassName)} />
         <span data-testid="message-destination" className="flex min-w-0 items-center gap-1.5">
           <span className="shrink-0 whitespace-nowrap font-medium text-foreground">{row.verb}</span>

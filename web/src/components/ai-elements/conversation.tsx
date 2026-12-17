@@ -423,7 +423,7 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
 
 export const Conversation = ({ className, children, ...props }: ConversationProps) => (
   <StickToBottom
-    className={cn("relative flex-1 overflow-y-hidden", className)}
+    className={cn("relative min-w-0 flex-1 overflow-clip", className)}
     initial="instant"
     resize="instant"
     role="log"
@@ -439,8 +439,16 @@ export const Conversation = ({ className, children, ...props }: ConversationProp
 
 export type ConversationContentProps = ComponentProps<typeof StickToBottom.Content>;
 
-export const ConversationContent = ({ className, ...props }: ConversationContentProps) => (
-  <StickToBottom.Content className={cn("flex flex-col gap-8 px-6 py-4", className)} {...props} />
+export const ConversationContent = ({
+  className,
+  scrollClassName,
+  ...props
+}: ConversationContentProps) => (
+  <StickToBottom.Content
+    scrollClassName={cn("overflow-y-auto overflow-x-clip overscroll-x-none", scrollClassName)}
+    className={cn("flex min-w-0 flex-col gap-8 px-6 py-4", className)}
+    {...props}
+  />
 );
 
 export type ConversationEmptyStateProps = ComponentProps<"div"> & {

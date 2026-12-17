@@ -88,7 +88,7 @@ export const MessageContent = ({ children, className, ...props }: MessageContent
     className={cn(
       // User and assistant prose share the settings-driven interface text
       // token, so their size and line-height stay in lockstep.
-      "is-user:dark flex w-fit min-w-0 max-w-full flex-col gap-2 text-ui",
+      "is-user:dark flex w-fit min-w-0 max-w-full flex-col gap-2 text-ui wrap-anywhere",
       "group-[.is-user]:ml-auto group-[.is-user]:overflow-hidden group-[.is-user]:rounded-2xl group-[.is-user]:bg-muted group-[.is-user]:px-3 group-[.is-user]:py-2 group-[.is-user]:text-foreground group-[.is-user]:ring-1 group-[.is-user]:ring-border/60",
       // Tighter than the user bubble's gap-2 so muted single-line tool
       // ("See N steps") / reasoning rows don't look orphaned between prose.
@@ -224,7 +224,7 @@ export const MessageBranch = ({
 
   return (
     <MessageBranchContext.Provider value={contextValue}>
-      <div className={cn("grid w-full gap-2 [&>div]:pb-0", className)} {...props} />
+      <div className={cn("grid w-full min-w-0 gap-2 [&>div]:pb-0", className)} {...props} />
     </MessageBranchContext.Provider>
   );
 };
@@ -558,7 +558,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
 
   return (
     <div
-      className="my-4 flex flex-col gap-2 rounded-lg border border-border bg-sidebar p-2"
+      className="my-4 flex min-w-0 max-w-full flex-col gap-2 rounded-lg border border-border bg-sidebar p-2"
       data-streamdown="table-wrapper"
     >
       {showControls && (
@@ -578,7 +578,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
           )}
         </div>
       )}
-      <div className="border-collapse overflow-x-auto overflow-y-auto rounded-md border border-border bg-background">
+      <div className="min-w-0 max-w-full border-collapse overflow-x-auto overflow-y-auto rounded-md border border-border bg-background">
         <table
           className={cn("w-full divide-y divide-border", className)}
           data-streamdown="table"
@@ -777,7 +777,7 @@ export function ChatCodeBlockPre({
   const codeBlock = (body: ReactNode) => (
     <div
       className={cn(
-        "chat-code-block relative",
+        "chat-code-block relative min-w-0 max-w-full",
         wrap && "chat-code-wrap",
         showShellAction && "[&_[data-streamdown=code-block-header]]:pr-32",
       )}

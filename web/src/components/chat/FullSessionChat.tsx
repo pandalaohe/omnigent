@@ -20,7 +20,7 @@ export function FullSessionChat({
   const readOnlyReason = readOnlyReasonForSessionLabels(session, null);
   return (
     <>
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 min-w-0 flex-1">
         <SideChatPane
           childId={sessionId}
           fullSession

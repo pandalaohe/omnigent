@@ -32,9 +32,11 @@ export function PeerMessageView({ message, onCollapse }: PeerMessageViewProps) {
       data-peer-sender={message.senderId}
       className="max-w-[640px]"
     >
-      <div className="ml-auto flex w-fit max-w-full flex-col items-end">
-        <div className="mb-1 mr-1 flex items-center gap-2 text-sm text-muted-foreground">
-          <span title={message.senderId}>{label}</span>
+      <div className="ml-auto flex w-fit min-w-0 max-w-full flex-col items-end">
+        <div className="mb-1 mr-1 flex min-w-0 max-w-full items-center gap-2 text-sm text-muted-foreground">
+          <span className="min-w-0 wrap-anywhere" title={message.senderId}>
+            {label}
+          </span>
           {onCollapse && (
             <button
               type="button"

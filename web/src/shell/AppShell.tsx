@@ -4362,7 +4362,7 @@ function AppShellImpl() {
         sidebar below the traffic lights and supplies a drag strip in the
         freed space. */}
           <div
-            className="app-shell relative flex h-dvh bg-sidebar text-foreground"
+            className="app-shell relative flex h-dvh overflow-x-clip bg-sidebar text-foreground"
             style={
               {
                 "--app-sidebar-width": `${sidebarOpen ? sidebarWidth : 0}px`,

@@ -202,7 +202,7 @@ export function ToolCard({
     <Collapsible
       defaultOpen={false}
       onOpenChange={handleOpenChange}
-      className="group not-prose w-full"
+      className="group not-prose w-full min-w-0 max-w-full"
     >
       <ToolTriggerRow
         title={title}
@@ -220,7 +220,7 @@ export function ToolCard({
       {bodyMounted && (
         <CollapsibleContent
           ref={bodyRef}
-          className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+          className="mt-1 ml-2 min-w-0 max-w-full space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
         >
           {permissionReview && <PermissionReviewDetail review={permissionReview} />}
           <DefaultToolBody call={call} duration={displayDuration} view={view} />
@@ -288,7 +288,7 @@ function GenericToolBody({ call, duration, view: toolView }: ToolCardBodyProps) 
       value={view}
       onValueChange={(value) => setView(value === "raw" ? "raw" : "fields")}
       componentId="diagnostics.tool.body_view"
-      className="gap-1"
+      className="min-w-0 max-w-full gap-1"
     >
       <div className="flex min-h-6 items-center gap-2">
         {view === "fields" && ViewBody === undefined && (
@@ -309,7 +309,9 @@ function GenericToolBody({ call, duration, view: toolView }: ToolCardBodyProps) 
       <TabsContent
         value="fields"
         className={
-          ViewBody === undefined ? "grid grid-cols-[auto_minmax(0,1fr)] gap-y-2" : "space-y-2"
+          ViewBody === undefined
+            ? "grid min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)] gap-y-2"
+            : "min-w-0 max-w-full space-y-2"
         }
       >
         {ViewBody !== undefined ? (
@@ -322,7 +324,7 @@ function GenericToolBody({ call, duration, view: toolView }: ToolCardBodyProps) 
           <>
             {hasInput ? <ToolValueView value={args} subgrid /> : gridResult}
             {hasInput && hasResult && (
-              <section className="col-span-2 grid grid-cols-subgrid gap-y-1">
+              <section className="col-span-2 grid min-w-0 grid-cols-subgrid gap-y-1">
                 <ToolSectionLabel className="col-span-2">Result</ToolSectionLabel>
                 {gridResult}
               </section>
@@ -330,7 +332,7 @@ function GenericToolBody({ call, duration, view: toolView }: ToolCardBodyProps) 
           </>
         )}
       </TabsContent>
-      <TabsContent value="raw" className="space-y-2">
+      <TabsContent value="raw" className="min-w-0 max-w-full space-y-2">
         <CodePanel title="Input" text={inputJson} copyText={inputJson} copyLabel="Copy input" />
         {output === null ? (
           result
@@ -431,7 +433,11 @@ function ToolResultView({
   switch (presentation.kind) {
     case "error":
       return (
-        <div className={subgrid ? "col-span-2 grid grid-cols-subgrid gap-y-2" : "space-y-2"}>
+        <div
+          className={
+            subgrid ? "col-span-2 grid min-w-0 grid-cols-subgrid gap-y-2" : "min-w-0 space-y-2"
+          }
+        >
           <ToolErrorBox className="col-span-2">{presentation.message}</ToolErrorBox>
           {presentation.fields !== null && (
             <ToolValueView value={presentation.fields} subgrid={subgrid} />
@@ -488,7 +494,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
     <Collapsible
       defaultOpen={false}
       onOpenChange={handleOpenChange}
-      className="group/tool-summary not-prose w-full"
+      className="group/tool-summary not-prose w-full min-w-0 max-w-full"
     >
       <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
         <span>{label}</span>
@@ -497,7 +503,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
       {bodyMounted && (
         <CollapsibleContent
           ref={bodyRef}
-          className="mt-1 ml-2 space-y-1 border-l pl-3 pt-1 pb-0 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+          className="mt-1 ml-2 min-w-0 max-w-full space-y-1 border-l pl-3 pt-1 pb-0 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
         >
           {tools.map((item) => {
             if (item.kind === "tool") {
@@ -652,7 +658,9 @@ function PermissionReviewDetail({ review }: { review: PermissionReviewRecord }) 
         )}
       </div>
       {review.reason && (
-        <p className="mt-1 break-words whitespace-pre-wrap text-foreground">{review.reason}</p>
+        <p className="mt-1 min-w-0 break-words wrap-anywhere whitespace-pre-wrap text-foreground">
+          {review.reason}
+        </p>
       )}
     </div>
   );
@@ -689,9 +697,9 @@ function ToolTriggerRow({
   return (
     <CollapsibleTrigger
       title={tooltip}
-      className="block w-full cursor-pointer py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-app:flex mobile-touch-target mobile-app:flex-col mobile-app:justify-center"
+      className="block w-full min-w-0 cursor-pointer py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-app:flex mobile-touch-target mobile-app:flex-col mobile-app:justify-center"
     >
-      <span className="flex w-full flex-wrap items-center gap-x-1.5 gap-y-1 sm:flex-nowrap">
+      <span className="flex w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 sm:flex-nowrap">
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {agentRequestStatus === "pending" ? (
             <ClockIcon className="size-3.5 shrink-0" />
@@ -721,14 +729,14 @@ function ToolTriggerRow({
             {lineCounts !== null && <ToolLineCounts counts={lineCounts} />}
           </span>
         </span>
-        <span className="flex shrink-0 items-center gap-1.5 max-sm:ml-5 max-sm:max-w-[calc(100%-1.25rem)]">
+        <span className="flex min-w-0 max-w-full shrink-0 items-center gap-1.5 max-sm:ml-5 max-sm:max-w-[calc(100%-1.25rem)]">
           {permissionReview && <PermissionReviewMark review={permissionReview} />}
           {title.server !== undefined && (
             <Badge
               variant="outline"
-              className="h-[1.15rem] shrink-0 rounded px-1 font-normal text-muted-foreground text-sm"
+              className="h-[1.15rem] min-w-0 max-w-full shrink rounded px-1 font-normal text-muted-foreground text-sm"
             >
-              {mcpServerDisplayName(title.server)}
+              <span className="truncate">{mcpServerDisplayName(title.server)}</span>
             </Badge>
           )}
           {agentRequestStatus !== null && (

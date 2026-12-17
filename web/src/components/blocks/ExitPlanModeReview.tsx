@@ -68,13 +68,13 @@ export function ExitPlanModeReview({
   );
 
   return (
-    <div className="flex flex-col gap-2" data-testid="exit-plan-mode-review">
+    <div className="flex min-w-0 max-w-full flex-col gap-2" data-testid="exit-plan-mode-review">
       {/* text-foreground: the plan body is the card's primary content, so it
           renders in normal text color like a regular assistant message —
           escaping AlertDescription's muted default (which otherwise washes
           the whole plan out). The short lead-in caption above stays muted
           for hierarchy, matching the Codex command card. */}
-      <div className="text-ui text-foreground">
+      <div className="min-w-0 max-w-full text-ui text-foreground">
         <FilePathAwareMessageResponse>{plan}</FilePathAwareMessageResponse>
       </div>
       {rejecting ? (
