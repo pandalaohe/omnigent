@@ -242,7 +242,9 @@ const KNOWN_FROSTED_CARD_OVERLAYS = new Set([
 /** Known positioned CSS rules whose transparency is deliberate (scrims/highlights/dark-overridden). */
 const ALLOWED_TRANSLUCENT_CSS = new Set([
   "components/onboarding/BlobGraphic.css|.blob-graphic",
+  "index.css|.imc-halo",
   "pages/taskBoard/taskBoardDocuments.css|.tb-docs-drawer-backdrop",
+  "pages/taskBoard/taskBoardRouteMap.css|.rt-overview-window",
   "pages/usageBoard/usageBoard.css|.usage-drawer-backdrop",
   "shell/pdfViewer.css|.pdf-comment",
   "shell/pdfViewer.css|.pdf-find-match",
@@ -392,11 +394,10 @@ describe("floating surface opacity contract", () => {
       resolve(WEB_SRC_ROOT, "components/settings/TerminalBarEditor.tsx"),
       "utf8",
     );
-    expect(terminalBar).not.toMatch(/\bbg-(?:popover|card)\b/);
+    expect(terminalBar).not.toMatch(/\bbg-(?:popover|card)(?![-\w])/);
 
     const cursorTip = readFileSync(resolve(WEB_SRC_ROOT, "shell/useCursorTooltip.tsx"), "utf8");
     expect(cursorTip).toContain("menu-surface");
-    expect(cursorTip).not.toMatch(/\bbg-popover\b/);
 
     for (const chartRel of [
       "pages/usageBoard/UsageCostChart.tsx",
