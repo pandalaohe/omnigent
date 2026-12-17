@@ -32,6 +32,7 @@
 // Dictation must never delete or displace text it didn't write.
 
 import { type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
+import { editDiff, mapSpanThroughEdit, shiftCaretAcrossReplacement } from "@/lib/dictationSpans";
 import {
   isComposerTargetFocused,
   type ComposerTextTarget,
@@ -61,41 +62,21 @@ interface Produced {
   externalEdit?: boolean;
 }
 
-/** Map previously dictated segments across an external draft edit.
+/**
+ * Map previously dictated segments across an external draft edit.
  *
- * An edit strictly between segments shifts later spans; an edit touching a
- * segment (its text or either boundary) drops only that segment's span.
+ * Edits outside a segment shift it (an insertion at either boundary leaves the
+ * segment text intact); an edit inside a segment drops only that segment.
  */
 function reconcileProduced(previous: Produced, draft: string): Produced | null {
   if (previous.value === draft) return previous;
-  const old = previous.value;
-  const shortest = Math.min(old.length, draft.length);
-  let prefix = 0;
-  while (prefix < shortest && old[prefix] === draft[prefix]) prefix += 1;
-  let suffix = 0;
-  while (
-    suffix < shortest - prefix &&
-    old[old.length - 1 - suffix] === draft[draft.length - 1 - suffix]
-  )
-    suffix += 1;
-  const changeStart = prefix;
-  const changeEnd = old.length - suffix;
-  const delta = draft.length - old.length;
+  const edit = editDiff(previous.value, draft);
   const segments = previous.segments.map((span) => {
-    if (span.length === 0) return span;
-    const end = span.start + span.length;
-    if (end < changeStart) return span;
-    if (span.start > changeEnd) return { start: span.start + delta, length: span.length };
-    return { start: span.start, length: 0 };
+    const mapped = mapSpanThroughEdit(span, edit);
+    return mapped ?? { start: span.start, length: 0 };
   });
   if (!segments.some((span) => span.length > 0)) return null;
-  return {
-    value: draft,
-    region: null,
-    tail: draft.length,
-    segments,
-    externalEdit: true,
-  };
+  return { value: draft, region: null, tail: draft.length, segments, externalEdit: true };
 }
 
 /** What follows the insertion point when no separating space belongs after the
@@ -458,14 +439,25 @@ export function useDictationInsert(
           }
         : null;
       const nextTail = mine.tail + (mine.tail >= end ? delta : 0);
+      const externalEdit = mine.externalEdit === true;
       draftRef.current = next;
       producedRef.current = {
         value: next,
         region: nextRegion,
         tail: nextTail,
         segments: nextSegments,
+        ...(externalEdit ? { externalEdit: true } : {}),
       };
-      wantCaretRef.current = nextTail;
+      if (externalEdit) {
+        const ta = textareaRef?.current;
+        const currentCaret = ta && focusedRef.current ? ta.selectionStart : null;
+        wantCaretRef.current =
+          currentCaret === null
+            ? null
+            : shiftCaretAcrossReplacement(currentCaret, start, end, replacement.length);
+      } else {
+        wantCaretRef.current = nextTail;
+      }
       const written = setDraft(next, { from: start, to: end, insert: replacement }, true) ?? next;
       draftRef.current = written;
       if (written !== next) {
@@ -474,10 +466,11 @@ export function useDictationInsert(
           region: nextRegion,
           tail: nextTail,
           segments: nextSegments,
+          ...(externalEdit ? { externalEdit: true } : {}),
         };
       }
     },
-    [setDraft],
+    [setDraft, textareaRef],
   );
 
   return {

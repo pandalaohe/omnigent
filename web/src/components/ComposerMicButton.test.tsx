@@ -2041,6 +2041,44 @@ it("cleans each finalized server segment in the background with the previous seg
   consoleSpy.mockRestore();
 });
 
+it("logs stop-to-last-replacement timing when punctuation delays the tail cleanup", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  let resolvePunctuation!: (value: string) => void;
+  punctuationMock = vi.fn(
+    () =>
+      new Promise<string>((resolve) => {
+        resolvePunctuation = resolve;
+      }),
+  );
+  vi.mocked(voiceApi.cleanupDictation).mockResolvedValue({ text: "Tail words!" });
+  const consoleSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+  render(
+    <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
+      <ComposerMicButton onTranscript={vi.fn()} onReplaceTranscript={vi.fn()} />
+    </CapabilitiesContext.Provider>,
+  );
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+  act(() => handlers.start?.({}));
+  act(() => handlers.result?.(resultEvent("tail words")));
+  fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+  await act(async () => handlers.end?.({}));
+  expect(voiceApi.cleanupDictation).not.toHaveBeenCalled();
+  await act(async () => resolvePunctuation("tail words."));
+  expect(voiceApi.cleanupDictation).toHaveBeenCalledWith(
+    "tail words.",
+    expect.any(AbortSignal),
+    undefined,
+  );
+  expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("stop to last replacement"));
+  consoleSpy.mockRestore();
+});
+
 function MainVoiceComposer() {
   const [draft, setDraft] = useState("");
   const field = useRef<HTMLTextAreaElement>(null);
@@ -2320,7 +2358,13 @@ it.each(["edit", "failure", "success"])(
       if (scenario === "failure") reject(new Error("unavailable"));
       else resolve({ text: "Edited voice." });
     });
-    expect(answer).toHaveValue(scenario === "success" ? "Edited voice." : "spoken original typed");
+    expect(answer).toHaveValue(
+      scenario === "success"
+        ? "Edited voice."
+        : scenario === "edit"
+          ? "Edited voice. typed"
+          : "spoken original typed",
+    );
     expect(voiceApi.cleanupDictation).toHaveBeenCalledOnce();
   },
 );

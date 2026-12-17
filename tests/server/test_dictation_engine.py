@@ -349,9 +349,7 @@ def test_hotwords_from_word_list_builds_deduplicated_lines() -> None:
         "ExampleApp may be heard as example app, example app\n\n# comment\n"
         "语音识别\n语音识别\nAnotherTerm\n"
     )
-    assert dictation.hotwords_from_word_list(raw) == (
-        "ExampleApp\nexample app\n语音识别\nAnotherTerm\n"
-    )
+    assert dictation.hotwords_from_word_list(raw) == ("ExampleApp\n语音识别\nAnotherTerm\n")
     assert dictation.hotwords_from_word_list("  \n") == ""
 
 
@@ -385,6 +383,7 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
     engine._modeling_unit = "cjkchar"
     engine._hotword_recognizers = {}
     engine._hotword_order = []
+    engine._hotword_files = {}
     engine._hotwords_dir = None
     engine._native_punctuation = False
     engine._punct = None
@@ -403,6 +402,10 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
     assert kwargs["modeling_unit"] == "cjkchar"
     hotwords_file = Path(str(kwargs["hotwords_file"]))
     assert hotwords_file.read_text(encoding="utf-8") == "语音识别\nExampleApp"
+
+    engine.create_stream(hotwords="第三词组")
+    engine.create_stream(hotwords="第四词组")
+    assert not hotwords_file.exists()
 
 
 def test_sherpa_engine_transcribes_test_wav() -> None:

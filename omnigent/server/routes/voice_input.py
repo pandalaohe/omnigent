@@ -333,7 +333,11 @@ def create_voice_input_router(
             if not settings.model.strip() or settings.mode == "off":
                 outcome, kind = "rejected", "off"
                 raise HTTPException(409, "Voice cleanup is off")
-            if rule_gate_skips(body.text):
+            if rule_gate_skips(
+                body.text,
+                words=settings.words,
+                instructions=settings.instructions,
+            ):
                 outcome, kind = "skipped", "gate"
                 return {"text": body.text}
             if slots.locked():

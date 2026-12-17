@@ -382,7 +382,32 @@ def test_stream_passes_word_list_hotwords_to_engine() -> None:
         assert json.loads(ws.receive_text()) == {"type": "ready"}
         ws.send_text(json.dumps({"type": "stop"}))
         assert json.loads(ws.receive_text())["type"] == "stopped"
-    assert seen == ["ExampleApp\nexample app\n"]
+    assert seen == ["ExampleApp\n"]
+
+
+def test_stream_falls_back_when_hotwords_fail() -> None:
+    """A hotwords build failure still serves the take with the plain recognizer."""
+    from omnigent.server.voice_input import VoiceInputSettings
+
+    calls: list[str] = []
+
+    class FailingHotwordsEngine:
+        def create_stream(self, hotwords: str = "") -> object:
+            if hotwords:
+                calls.append("hotwords")
+                raise RuntimeError("bad word list")
+            calls.append("plain")
+            return FakeDictationEngine().create_stream()
+
+    app = _fake_app(
+        engine_provider=FailingHotwordsEngine,
+        settings_loader=lambda owner: VoiceInputSettings(words="ExampleApp"),
+    )
+    with TestClient(app) as tc, tc.websocket_connect("/v1/dictation/stream") as ws:
+        assert json.loads(ws.receive_text()) == {"type": "ready"}
+        ws.send_text(json.dumps({"type": "stop"}))
+        assert json.loads(ws.receive_text())["type"] == "stopped"
+    assert calls == ["hotwords", "plain"]
 
 
 def test_stream_closes_take_on_abrupt_disconnect() -> None:

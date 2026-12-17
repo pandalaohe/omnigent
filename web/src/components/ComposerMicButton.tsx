@@ -551,12 +551,11 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     // Text is already on screen; notify end immediately so nothing blocks the user.
     onVoiceEndRef.current?.();
     const stoppedAt = stopStartedAtRef.current ?? performance.now();
-    const logTiming = takeHadCleanupRef.current;
     void punctuationQueueRef.current.then(async () => {
       const tasks = [...cleanupTasksRef.current];
       if (tasks.length) await Promise.allSettled(tasks);
       if (generation !== takeGenerationRef.current) return;
-      if (logTiming) {
+      if (takeHadCleanupRef.current) {
         const elapsed = Math.round(performance.now() - stoppedAt);
         console.info(`[voice-cleanup] stop to last replacement ${elapsed} ms`);
       }
@@ -927,9 +926,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
               tail,
               typeof stopped === "string" ? undefined : stopped,
             );
-          else if (stopFailed && pending)
-            deliverTranscript(pending, undefined, serverOneStepRef.current);
-          else onInterimRef.current?.("");
+          else if (stopFailed && pending) {
+            const entry = deliverTranscript(pending, undefined, serverOneStepRef.current);
+            startSegmentCleanup(entry);
+          } else onInterimRef.current?.("");
         }
         if (generation !== takeGenerationRef.current) return;
         if (typeof stopped !== "string" && stopped.undelivered?.segments) {
@@ -999,7 +999,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
             const pending = interimRef.current.trim();
             interimRef.current = "";
             if (pending && !disabledRef.current && !discardingRef.current) {
-              deliverTranscript(pending, undefined, serverOneStepRef.current);
+              const entry = deliverTranscript(pending, undefined, serverOneStepRef.current);
+              startSegmentCleanup(entry);
             } else {
               onInterimRef.current?.("");
             }
@@ -1053,6 +1054,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       deliverTranscript,
       captureTakeInput,
       resetTakeCleanup,
+      startSegmentCleanup,
     ],
   );
   toggleServerRef.current = toggleServer;

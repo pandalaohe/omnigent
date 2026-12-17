@@ -439,6 +439,41 @@ def test_rule_gate(text: str, expected: bool) -> None:
     assert rule_gate_skips(text) is expected
 
 
+def test_rule_gate_respects_word_list_and_custom_instructions() -> None:
+    from omnigent.server.voice_input import _LEGACY_CLEANUP_RULES, CLEANUP_RULES
+
+    words = "ExampleApp may be heard as example app"
+    assert rule_gate_skips("example app works.", words=words) is False
+    assert rule_gate_skips("ExampleApp works.", words=words) is True
+    assert rule_gate_skips("exampleapp works.", words=words) is False
+    assert rule_gate_skips("今天天气不错。", instructions="Keep short sentences.") is False
+    assert rule_gate_skips("今天天气不错。", instructions=CLEANUP_RULES) is True
+    assert rule_gate_skips("今天天气不错。", instructions=_LEGACY_CLEANUP_RULES) is True
+    assert rule_gate_skips("嗯嗯", words=words, instructions="Keep short sentences.") is True
+
+
+def test_cleanup_route_gate_uses_saved_word_list(voice_store, llm) -> None:
+    save_settings(
+        voice_store,
+        VoiceInputSettings(
+            model="openai/test-cleanup",
+            mode="automatic",
+            words="ExampleApp may be heard as example app",
+        ).model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.return_value.output[0].content[0].text = json.dumps(
+        {"complete": True, "text": "ExampleApp works."}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/dictation/cleanup", json={"text": "example app works."})
+    assert response.status_code == 200
+    assert response.json() == {"text": "ExampleApp works."}
+    llm.responses.create.assert_called_once()
+
+
 async def test_cleanup_gate_skips_llm_and_logs_outcome(voice_store, llm, caplog) -> None:
     caplog.set_level("INFO", logger=voice_input.__name__)
     save_settings(

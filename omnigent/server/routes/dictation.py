@@ -291,9 +291,14 @@ def create_dictation_router(
                     if hotwords:
                         try:
                             return engine.create_stream(hotwords=hotwords)  # type: ignore[call-arg]
-                        except TypeError as exc:
-                            if "hotwords" not in str(exc):
-                                raise
+                        except Exception as exc:  # noqa: BLE001 - trial feature falls back to plain ASR
+                            if isinstance(exc, TypeError) and "hotwords" in str(exc):
+                                pass  # engine without hotwords support
+                            else:
+                                _logger.warning(
+                                    "dictation hotwords unavailable (%s); using plain recognizer",
+                                    type(exc).__name__,
+                                )
                 return engine.create_stream()
 
             try:

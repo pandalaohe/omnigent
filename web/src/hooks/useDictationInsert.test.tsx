@@ -401,6 +401,18 @@ describe("useDictationInsert", () => {
       expect(composer.value).toBe("prefix Cleaned. typed");
     });
 
+    it("keeps segments replaceable after an insertion after the draft and preserves the caret", () => {
+      const composer = renderComposer();
+      composer.click(0);
+      composer.appendFinal("raw first");
+      composer.appendFinal("raw second");
+      composer.setRaw("raw first raw second typed");
+      act(() =>
+        composer.rawApi.replaceTail("raw second", "Second.", { startIndex: 1, endIndex: 1 }),
+      );
+      expect(composer.value).toBe("raw first Second. typed");
+    });
+
     it("targets exact repeated segment by range while keeping live interim replaceable", () => {
       const composer = renderComposer("hello ");
       composer.click(6);
