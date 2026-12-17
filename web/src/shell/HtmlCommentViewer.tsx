@@ -1050,7 +1050,7 @@ export function HtmlCommentViewer({
           data-testid="html-preview-zoom"
           className={
             zoomBadgeVisible
-              ? "pointer-events-none absolute right-3 top-3 rounded-md border border-border bg-popover px-2 py-1 text-xs font-medium tabular-nums text-popover-foreground shadow-md"
+              ? "pointer-events-none absolute right-3 top-3 rounded-md border border-border bg-card-solid px-2 py-1 text-xs font-medium tabular-nums text-popover-foreground shadow-md"
               : "sr-only"
           }
         >

@@ -50,8 +50,8 @@ export function UsageModelsPage({ accountId: selected }: { accountId?: string } 
   }
   const title = t("modelsPageTitle", { name: query.data?.display_name ?? t("accountLabel") });
   return (
-    <section aria-label={title}>
-      <h3 className="mb-2 text-sm font-semibold">{title}</h3>
+    <section className="space-y-2" aria-label={title}>
+      <h3 className="text-sm font-semibold">{title}</h3>
       <UsageRangeControl />
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-muted-foreground">

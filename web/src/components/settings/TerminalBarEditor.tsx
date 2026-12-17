@@ -703,7 +703,7 @@ function SurfaceEditor({
                               style={{
                                 left: `clamp(0.625rem, ${(pack.pinned.reduce((sum, key) => sum + key.width, 0) / ROW_CELLS) * 100}%, calc(100% - 0.625rem))`,
                               }}
-                              className="absolute top-0 z-10 flex h-4 w-5 -translate-x-1/2 items-center justify-center rounded border border-border bg-card text-muted-foreground touch-none"
+                              className="absolute top-0 z-10 flex h-4 w-5 -translate-x-1/2 items-center justify-center rounded border border-border bg-card-solid text-muted-foreground touch-none"
                             >
                               <MenuIcon className="size-4" aria-hidden />
                             </button>
@@ -846,7 +846,7 @@ function SurfaceEditor({
         </SortableContext>
         <DragOverlay dropAnimation={null}>
           {draggingId ? (
-            <div className="flex h-11 items-center justify-center rounded-[7px] border border-primary bg-popover px-1 font-mono text-xs text-popover-foreground shadow-lg">
+            <div className="flex h-11 items-center justify-center rounded-[7px] border border-primary bg-card-solid px-1 font-mono text-xs text-popover-foreground shadow-lg">
               {[...bar.top.keys, ...bar.bottom.keys].find((key) => key.id === draggingId)?.label}
             </div>
           ) : null}

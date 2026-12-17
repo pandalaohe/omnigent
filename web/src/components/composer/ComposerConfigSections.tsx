@@ -185,7 +185,7 @@ function ModelCatalogChoices({
   return (
     <>
       {/* Pinned over the menu's top padding; rows keep a matching scroll margin. */}
-      <div className="sticky -top-2 z-10 bg-popover py-1">
+      <div className="sticky -top-2 z-10 bg-card-solid py-1">
         <Input
           ref={searchRef}
           className="mobile-touch-target"

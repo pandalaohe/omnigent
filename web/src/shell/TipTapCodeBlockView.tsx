@@ -128,7 +128,7 @@ export function TipTapCodeBlockView({
       contentEditable={false}
       aria-label="Code block language"
       className={cn(
-        "tiptap-code-block-lang rounded border border-border bg-popover px-1.5 py-0.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100",
+        "tiptap-code-block-lang rounded border border-border bg-card-solid px-1.5 py-0.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100",
         !isMermaid && "absolute right-2 top-2 z-10",
       )}
       value={selectValue}

@@ -191,7 +191,7 @@ export function PrimaryNavMenu({
             }
           }}
         >
-          <div className="sticky top-0 z-10 flex items-center justify-between bg-sidebar pl-2 text-ui font-medium">
+          <div className="sticky top-0 z-10 flex items-center justify-between bg-card-solid pl-2 text-ui font-medium">
             {title}
             <Button
               type="button"

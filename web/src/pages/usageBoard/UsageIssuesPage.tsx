@@ -103,7 +103,7 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
             aria-label={t("failuresLabel")}
           >
             <h2 className="mb-2 text-sm font-semibold">{t("failuresLabel")}</h2>
-            <p className="text-xs text-muted-foreground">
+            <p className="mb-2 text-xs text-muted-foreground">
               {t("showingCountOf", { shown: shownFailures.length, total: failures.length })}
             </p>
             <div className="max-h-96 overflow-auto">
@@ -148,7 +148,7 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
             aria-label={t("unpricedModels")}
           >
             <h2 className="mb-2 text-sm font-semibold">{t("unpricedModels")}</h2>
-            <p className="text-xs text-muted-foreground">
+            <p className="mb-2 text-xs text-muted-foreground">
               {t("showingCountOf", { shown: shownUnpriced.length, total: unpriced.length })}
             </p>
             <div className="max-h-96 overflow-auto">
@@ -172,7 +172,7 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
             aria-label={t("sourceReports")}
           >
             <h2 className="mb-2 text-sm font-semibold">{t("sourceReports")}</h2>
-            <p className="text-xs text-muted-foreground">
+            <p className="mb-2 text-xs text-muted-foreground">
               {t("showingCountOf", {
                 shown: shownReports.length + shownPrices.length,
                 total: reports.length + priceSources.length,
@@ -212,8 +212,8 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
     ) : null;
   if (accountId) {
     return (
-      <section aria-label={title}>
-        <h3 className="mb-2 text-sm font-semibold">{title}</h3>
+      <section className="space-y-3" aria-label={title}>
+        <h3 className="text-sm font-semibold">{title}</h3>
         <UsageRangeControl />
         {query.isPending || query.error ? (
           <p className="usage-caption" role={query.error ? "alert" : "status"}>

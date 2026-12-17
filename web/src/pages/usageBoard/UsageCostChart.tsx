@@ -44,7 +44,7 @@ function AnalysisChartTooltip({
 }) {
   const point = payload?.[0]?.payload;
   return active && point ? (
-    <div className="rounded-lg border border-border bg-popover p-2.5 shadow-md">
+    <div className="rounded-lg border border-border bg-card-solid p-2.5 shadow-md">
       <UsageTipCard
         model={{
           title: new Date(point.at * 1000).toLocaleString(),
@@ -208,7 +208,7 @@ function ChartTip({
       : formatMoney(value);
   };
   return (
-    <div className="rounded-lg border border-border bg-popover p-2.5 shadow-md">
+    <div className="rounded-lg border border-border bg-card-solid p-2.5 shadow-md">
       <UsageTipCard
         model={{
           title: new Date(point.at * 1000).toLocaleString(usageLocaleCode(), {
