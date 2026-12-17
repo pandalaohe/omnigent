@@ -7118,13 +7118,14 @@ async def test_auto_create_antigravity_strips_server_mode_and_falls_back_when_au
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_mode", ["conflict_409", "timeout"])
-async def test_auto_create_codex_terminal_resolves_profile_endpoint_and_blocks_before_start(
+@pytest.mark.parametrize("outcome", ["conflict_409", "timeout", "transport_error", "ok_200"])
+async def test_auto_create_codex_terminal_resolves_profile_endpoint_before_start(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    failure_mode: str,
+    caplog: pytest.LogCaptureFixture,
+    outcome: str,
 ) -> None:
-    """Profile endpoint admission runs before backend startup and aborts on 409 or timeout."""
+    """Profile endpoint admission runs before startup, refusing 409 and surviving timeouts."""
     from types import SimpleNamespace
 
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
@@ -7159,10 +7160,14 @@ async def test_auto_create_codex_terminal_resolves_profile_endpoint_and_blocks_b
         lambda **_k: codex_app_mod.NativeCodexLaunch([], None, None),
     )
 
+    class _ReachedBackendStart(Exception):
+        pass
+
     started_backends: list[str] = []
 
     async def fake_start_backend(session_id: str, harness: str, _backend: Any) -> None:
         started_backends.append(f"{session_id}:{harness}")
+        raise _ReachedBackendStart()
 
     class _FakeServer:
         workspace_profile = None
@@ -7177,8 +7182,9 @@ async def test_auto_create_codex_terminal_resolves_profile_endpoint_and_blocks_b
     monkeypatch.setattr(native_orch, "_start_native_backend", fake_start_backend)
 
     patched: list[dict[str, Any]] = []
+    patch_timeouts: list[object] = []
 
-    class _BlockingClient:
+    class _FakeClient:
         async def get(self, url: str, **_k: Any) -> httpx.Response:
             return httpx.Response(
                 200,
@@ -7186,22 +7192,42 @@ async def test_auto_create_codex_terminal_resolves_profile_endpoint_and_blocks_b
                 request=httpx.Request("GET", url),
             )
 
-        async def patch(self, url: str, *, json: dict[str, Any], **_k: Any) -> httpx.Response:
+        async def patch(self, url: str, *, json: dict[str, Any], **kwargs: Any) -> httpx.Response:
             patched.append(json)
-            if failure_mode == "timeout":
+            patch_timeouts.append(kwargs.get("timeout"))
+            if outcome == "timeout":
                 raise httpx.ReadTimeout("timed out", request=httpx.Request("PATCH", url))
-            return httpx.Response(409, json={}, request=httpx.Request("PATCH", url))
+            if outcome == "transport_error":
+                raise httpx.ConnectError("connect failed", request=httpx.Request("PATCH", url))
+            if outcome == "conflict_409":
+                return httpx.Response(409, json={}, request=httpx.Request("PATCH", url))
+            return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
-    expected_exc = httpx.ReadTimeout if failure_mode == "timeout" else RuntimeError
-    with pytest.raises(expected_exc) as exc_info:
-        await _auto_create_codex_terminal(
-            "s1",
-            cast(SessionResourceRegistry, SimpleNamespace(client_surface_env=lambda _sid: {})),
-            lambda _sid, _ev: None,
-            server_client=cast(httpx.AsyncClient, _BlockingClient()),
-        )
-    if failure_mode == "conflict_409":
-        assert "Provider route" in str(exc_info.value)
+    registry = cast(
+        SessionResourceRegistry,
+        SimpleNamespace(client_surface_env=lambda _sid: {}),
+    )
+    with caplog.at_level(logging.WARNING):
+        if outcome == "conflict_409":
+            with pytest.raises(RuntimeError, match="Provider route"):
+                await _auto_create_codex_terminal(
+                    "s1",
+                    registry,
+                    lambda _sid, _ev: None,
+                    server_client=cast(httpx.AsyncClient, _FakeClient()),
+                )
+            assert started_backends == []
+        else:
+            with pytest.raises(_ReachedBackendStart):
+                await _auto_create_codex_terminal(
+                    "s1",
+                    registry,
+                    lambda _sid, _ev: None,
+                    server_client=cast(httpx.AsyncClient, _FakeClient()),
+                )
+            assert started_backends == ["s1:codex-native"]
+            if outcome in {"timeout", "transport_error"}:
+                assert any("s1" in record.getMessage() for record in caplog.records)
 
     assert patched == [{"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint_id(profile_url)}}]
-    assert started_backends == []
+    assert patch_timeouts == [10.0]

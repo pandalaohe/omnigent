@@ -7571,15 +7571,26 @@ async def _auto_create_codex_terminal(
         ):
             from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
-            response = await server_client.patch(
-                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                json={"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint}},
-                params={"include_usage": "false"},
-                timeout=2.0,
-            )
-            if response.status_code == 409:
-                raise RuntimeError(f"Provider route {endpoint!r} is limited")
-            response.raise_for_status()
+            # Timeouts (TimeoutException) and network failures subclass TransportError;
+            # keep launching the Codex terminal if the server is slow or unreachable.
+            try:
+                response = await server_client.patch(
+                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                    json={"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint}},
+                    params={"include_usage": "false"},
+                    timeout=10.0,
+                )
+            except httpx.TransportError:
+                _logger.warning(
+                    "Could not record launched Codex endpoint for session %s; continuing launch",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+            else:
+                if response.status_code == 409:
+                    raise RuntimeError(f"Provider route {endpoint!r} is limited")
+                response.raise_for_status()
         # Codex can list tools during startup or resume, before the first turn.
         # Publish the relay first so its initial tools/list sees the session's
         # tool surface. Keep notification asynchronous: its lazy MCP server may

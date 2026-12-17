@@ -2455,6 +2455,41 @@ def test_repeated_overview_and_pool_reads_do_not_write(db_uri):
         event.remove(engine, "after_cursor_execute", observe)
 
 
+def test_tier_recorder_failure_is_logged_and_reads_continue(db_uri, monkeypatch, caplog):
+    from omnigent.stores.usage_evidence_store import UsageEvidenceStore
+
+    service = service_with_store(db_uri)
+    service.event_store = UsageEvidenceStore(db_uri)
+
+    def fail(*_args):
+        raise RuntimeError("tier store unavailable")
+
+    monkeypatch.setattr(service.event_store, "record_quota_tiers", fail)
+    now = int(time.time())
+    service.report_account(
+        OWNER,
+        "a",
+        UsageReport.model_validate(
+            {
+                "observed_at": now,
+                "fresh_until": now + 300,
+                "windows": [
+                    {
+                        "id": "day",
+                        "percent_used": 90,
+                        "window_minutes": 1440,
+                        "resets_at": now + 86400,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    assert "a" in [account.id for account in service.overview(OWNER, now=now).accounts]
+    assert "a" in service.pool_readings(QuotaContext(OWNER, HOST), now=now)
+    assert "Recording quota tier changes failed" in caplog.text
+
+
 @pytest.mark.parametrize(
     "native_limits,expected_ids",
     [

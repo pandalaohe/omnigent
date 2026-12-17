@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
-Account = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")]
+ACCOUNT_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"
+Account = Annotated[str, Field(pattern=ACCOUNT_PATTERN)]
 Source = Annotated[str, Field(min_length=1, max_length=128)]
 Severity = Literal["error", "warn", "info", "recover"]
 SourceState = Literal[
