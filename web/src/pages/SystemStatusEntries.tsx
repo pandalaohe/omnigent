@@ -285,6 +285,7 @@ function TestPoolFields({
   return (
     <>
       <StatusMetrics
+        compact
         metrics={[
           [text("Running", "运行中"), running ?? blank],
           [text("Queued", "排队"), queued ?? blank],
@@ -414,7 +415,10 @@ export function StatusEntries({
   const monitoring = reports.filter(({ entry }) => entry !== poolReport);
   return (
     <div className="contents" data-testid={entries.length ? `${testIdPrefix}-entries` : undefined}>
-      <div className="row-start-4 grid min-w-0 gap-1.5" data-status-row="work-slots">
+      <div
+        className="grid min-w-0 gap-1.5 @min-[34rem]/status-cards:col-span-full @min-[34rem]/status-cards:row-start-3 @min-[52rem]/status-cards:col-start-1 @min-[52rem]/status-cards:col-span-1 @min-[52rem]/status-cards:row-start-3"
+        data-status-row="work-slots"
+      >
         {poolReport?.presentation?.slots ? (
           <StatusEntry
             key={poolReport.writer}
@@ -442,7 +446,7 @@ export function StatusEntries({
         )}
       </div>
       <div
-        className="row-start-5 flex min-w-0 flex-col gap-1.5 [&>div:only-child]:grow"
+        className="flex min-w-0 flex-col gap-1.5 @min-[34rem]/status-cards:col-start-1 @min-[34rem]/status-cards:row-start-4 @min-[52rem]/status-cards:col-start-2 @min-[52rem]/status-cards:col-span-1 @min-[52rem]/status-cards:row-start-3"
         data-status-row="monitoring"
       >
         {monitoring.length ? (

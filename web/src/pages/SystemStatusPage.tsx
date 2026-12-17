@@ -171,10 +171,12 @@ function Metric({
   emptyReason?: string;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/40 p-2 wrap-anywhere">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="text-base font-semibold tabular-nums">{value ?? "—"}</dd>
-      {value == null && <dd className="text-xs text-muted-foreground">{emptyReason}</dd>}
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/40 p-2">
+      <dt className="text-xs break-words text-muted-foreground">{label}</dt>
+      <dd className="text-base font-semibold whitespace-nowrap tabular-nums">{value ?? "—"}</dd>
+      {value == null && (
+        <dd className="text-xs break-words text-muted-foreground">{emptyReason}</dd>
+      )}
       {detail !== undefined && (
         <dd className="text-xs break-words text-muted-foreground">{detail}</dd>
       )}
@@ -287,7 +289,7 @@ function MetricAlert({
           type="button"
           data-testid={`alert-${field}`}
           aria-label={`Alert line for ${isHostCpuAlert ? "host CPU" : spec.metric}, currently ${formatThreshold(threshold)} percent`}
-          className="mt-1 inline-flex min-h-6 items-center gap-1 rounded-sm text-xs text-amber-700 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-400"
+          className="mt-1 inline-flex min-h-6 items-center gap-1 rounded-sm text-xs whitespace-nowrap text-amber-700 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-400"
         >
           {isHostCpuAlert ? "host alert" : "alert"}{" "}
           <span className="tabular-nums">{formatThreshold(threshold)}%</span>
@@ -401,10 +403,12 @@ function Freshness({
   sampledAtMs,
   staleAfterS,
   nowMs,
+  className,
 }: {
   sampledAtMs: number;
   staleAfterS: number;
   nowMs: number;
+  className?: string;
 }) {
   const age = (nowMs - sampledAtMs) / 1000;
   const stale = isStale(sampledAtMs, staleAfterS, nowMs);
@@ -416,6 +420,7 @@ function Freshness({
       className={cn(
         "ml-auto text-xs tabular-nums",
         stale ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground",
+        className,
       )}
     >
       {stale
@@ -614,7 +619,8 @@ const PRESENCE_LABELS = {
   live_play: statusText("Full screen or gaming", "全屏或游戏"),
   unknown: NOT_ENOUGH_DATA,
 };
-const CARD_CLASS = "grid min-w-0 content-start gap-3 rounded-lg border bg-card p-4";
+const CARD_CLASS =
+  "col-span-full grid min-w-0 grid-cols-subgrid items-start content-start gap-3 rounded-lg border bg-card p-4";
 function CardResources({
   memoryPct,
   memoryUsed,
@@ -639,59 +645,63 @@ function CardResources({
   gpuEmptyReason?: string;
 }) {
   return (
-    <dl
-      className="row-start-3 grid grid-cols-2 items-stretch gap-2 sm:grid-cols-4 [&>div]:min-h-[4.75rem]"
-      data-status-row="resources"
-    >
-      <Metric
-        label={statusText("Memory", "内存")}
-        value={memoryPct === null ? null : formatPct(memoryPct)}
-        detail={
-          memoryUsed != null && memoryTotal != null && memoryTotal > 0
-            ? `${statusBytes(memoryUsed)} / ${statusBytes(memoryTotal)}`
-            : undefined
-        }
-        alert={settings && <MetricAlert field="mem_pct" threshold={settings.mem_pct} />}
-      />
-      <Metric
-        label={statusText("Disk", "磁盘")}
-        value={diskPct === null ? null : formatPct(diskPct)}
-        alert={settings && <MetricAlert field="disk_pct" threshold={settings.disk_pct} />}
-      />
-      <Metric
-        label="GPU"
-        value={gpu ? formatPct(gpu.util_pct, 0) : null}
-        detail={
-          gpu
-            ? statusText("VRAM ", "显存 ") + formatVram(gpu.vram_used_mb, gpu.vram_total_mb)
-            : undefined
-        }
-        emptyReason={gpuEmptyReason ?? statusText("No GPU reading", "暂无 GPU 读数")}
-      />
-      <Metric
-        label={statusText("Swap space", "交换空间")}
-        value={
-          swapTotal === 0
-            ? statusText("None", "未启用")
-            : swapUsed == null
-              ? null
-              : statusBytes(swapUsed)
-        }
-        detail={
-          <>
-            {swapTotal != null && swapTotal > 0 && (
-              <ReadingPair name={statusText("Total", "总量")}>{statusBytes(swapTotal)}</ReadingPair>
-            )}
-            {swapoutPerS != null && (
-              <ReadingPair name={statusText("Swap out", "换出")}>
-                {statusBytes(Math.round(swapoutPerS))}
-                {statusText("/s", "/秒")}
-              </ReadingPair>
-            )}
-          </>
-        }
-      />
-    </dl>
+    <div className="@container/resources min-w-0 @min-[34rem]/status-cards:col-start-2 @min-[34rem]/status-cards:row-start-2 @min-[52rem]/status-cards:col-start-2 @min-[52rem]/status-cards:col-span-2 @min-[52rem]/status-cards:row-start-2">
+      <dl
+        className="grid grid-cols-2 items-stretch gap-2 @min-[29rem]/resources:grid-cols-4 [&>div]:min-h-[4.75rem]"
+        data-status-row="resources"
+      >
+        <Metric
+          label={statusText("Memory", "内存")}
+          value={memoryPct === null ? null : formatPct(memoryPct)}
+          detail={
+            memoryUsed != null && memoryTotal != null && memoryTotal > 0
+              ? `${statusBytes(memoryUsed)} / ${statusBytes(memoryTotal)}`
+              : undefined
+          }
+          alert={settings && <MetricAlert field="mem_pct" threshold={settings.mem_pct} />}
+        />
+        <Metric
+          label={statusText("Disk", "磁盘")}
+          value={diskPct === null ? null : formatPct(diskPct)}
+          alert={settings && <MetricAlert field="disk_pct" threshold={settings.disk_pct} />}
+        />
+        <Metric
+          label="GPU"
+          value={gpu ? formatPct(gpu.util_pct, 0) : null}
+          detail={
+            gpu
+              ? statusText("VRAM ", "显存 ") + formatVram(gpu.vram_used_mb, gpu.vram_total_mb)
+              : undefined
+          }
+          emptyReason={gpuEmptyReason ?? statusText("No GPU reading", "暂无 GPU 读数")}
+        />
+        <Metric
+          label={statusText("Swap space", "交换空间")}
+          value={
+            swapTotal === 0
+              ? statusText("None", "未启用")
+              : swapUsed == null
+                ? null
+                : statusBytes(swapUsed)
+          }
+          detail={
+            <>
+              {swapTotal != null && swapTotal > 0 && (
+                <ReadingPair name={statusText("Total", "总量")}>
+                  {statusBytes(swapTotal)}
+                </ReadingPair>
+              )}
+              {swapoutPerS != null && (
+                <ReadingPair name={statusText("Swap out", "换出")}>
+                  {statusBytes(Math.round(swapoutPerS))}
+                  {statusText("/s", "/秒")}
+                </ReadingPair>
+              )}
+            </>
+          }
+        />
+      </dl>
+    </div>
   );
 }
 
@@ -703,7 +713,10 @@ function CardService({
   settings?: SystemStatusSettings | null;
 }) {
   return (
-    <div className="row-start-6 min-w-0 rounded-lg border p-3" data-status-row="service">
+    <div
+      className="min-w-0 rounded-lg border p-3 @min-[34rem]/status-cards:col-start-2 @min-[34rem]/status-cards:row-start-4 @min-[52rem]/status-cards:col-start-3 @min-[52rem]/status-cards:col-span-1 @min-[52rem]/status-cards:row-start-3"
+      data-status-row="service"
+    >
       <h3 className="text-sm font-semibold">{statusText("Service", "服务")}</h3>
       {point === undefined ? (
         <p className="mt-1 text-xs text-muted-foreground">
@@ -753,21 +766,14 @@ function CardService({
   );
 }
 
-export function StatusCardGrid({
-  children,
-  three = false,
-}: {
-  children: ReactNode;
-  three?: boolean;
-}) {
+export function StatusCardGrid({ children }: { children: ReactNode }) {
   return (
-    <div className="@container/status-cards">
+    <div className="@container/status-cards" data-testid="system-status-grid">
       <div
         className={cn(
-          "grid gap-3",
-          three
-            ? "@min-[54rem]/status-cards:grid-cols-3 @min-[54rem]/status-cards:[&>section]:row-span-6 @min-[54rem]/status-cards:[&>section]:grid-rows-subgrid"
-            : "@min-[42rem]/status-cards:grid-cols-2 @min-[42rem]/status-cards:[&>section]:row-span-6 @min-[42rem]/status-cards:[&>section]:grid-rows-subgrid",
+          "grid grid-cols-1 gap-3",
+          "@min-[34rem]/status-cards:grid-cols-2",
+          "@min-[52rem]/status-cards:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.05fr)]",
         )}
       >
         {children}
@@ -809,10 +815,7 @@ function WorkCapacity({
 }) {
   const timestamp = Number.isFinite(sampledAtMs) ? new Date(sampledAtMs) : null;
   return (
-    <details
-      className="group/cpu h-full min-w-0 rounded-lg border bg-muted/20"
-      data-testid="cpu-capacity"
-    >
+    <details className="group/cpu min-w-0 rounded-lg border bg-muted/20" data-testid="cpu-capacity">
       <summary className="grid min-h-11 cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 px-3 py-2 [&::-webkit-details-marker]:hidden">
         <span
           className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"
@@ -825,7 +828,7 @@ function WorkCapacity({
             </span>
           )}
         </span>
-        <span className="inline-flex items-center gap-1 py-1 text-xs font-medium text-primary">
+        <span className="inline-flex shrink-0 items-center gap-1 py-1 text-xs font-medium whitespace-nowrap text-primary">
           {statusText("CPU details", "详情")}
           <ChevronDownIcon className="size-3.5 group-open/cpu:rotate-180" aria-hidden="true" />
         </span>
@@ -986,7 +989,7 @@ export function ServerCard({
   return (
     <section className={CARD_CLASS} data-testid="system-status-server-card">
       <div
-        className="row-start-1 flex flex-wrap content-start items-center gap-2"
+        className="col-span-full flex min-w-0 flex-wrap content-start items-center gap-x-3 gap-y-2 border-b border-border/60 pb-2.5"
         data-status-row="header"
       >
         <h2 className="text-ui font-semibold">{statusText("Server", "服务端")}</h2>
@@ -995,7 +998,10 @@ export function ServerCard({
           <Freshness sampledAtMs={sampledAtMs} staleAfterS={SERVER_STALE_AFTER_S} nowMs={nowMs} />
         )}
       </div>
-      <div className="row-start-2" data-status-row="cpu">
+      <div
+        className="min-w-0 @min-[34rem]/status-cards:col-start-1 @min-[34rem]/status-cards:row-start-2 @min-[52rem]/status-cards:col-start-1 @min-[52rem]/status-cards:col-span-1 @min-[52rem]/status-cards:row-start-2"
+        data-status-row="cpu"
+      >
         <WorkCapacity
           signal={AGENT_SESSION_SIGNAL.unknown}
           cpu={cpu}
@@ -1931,27 +1937,41 @@ export function HostCard({
   const activeStatusEntries = filterActiveStatusEntries(host.status_entries, nowMs);
   return (
     <section className={CARD_CLASS} data-testid={`host-card-${host.host_id}`}>
-      <div className="row-start-1" data-status-row="header">
+      <div
+        className="col-span-full min-w-0 border-b border-border/60 pb-2.5"
+        data-status-row="header"
+      >
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="min-w-0 text-ui font-semibold wrap-anywhere">{name}</h2>
-          <StatePill state={host.state} />
-          {showFreshness && (
-            <Freshness sampledAtMs={sampledAtMs} staleAfterS={staleAfterS} nowMs={nowMs} />
-          )}
-          {controlHost && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h2 className="min-w-0 text-ui font-semibold wrap-anywhere">{name}</h2>
+            <StatePill state={host.state} />
+          </div>
+          {(showFreshness || controlHost) && (
             <div
               className={cn(
-                "flex items-center gap-2 [&>button]:ml-0 max-md:[&>button]:min-h-10",
-                isMobileViewport ? "w-full" : "ml-auto",
+                "flex flex-wrap items-center gap-2",
+                isMobileViewport && controlHost ? "w-full justify-between" : "ml-auto",
               )}
             >
-              <HostTerminalLink host={controlHost} />
-              <HostRestartControl host={controlHost} sessionTitles={sessionTitles} />
+              {showFreshness && (
+                <Freshness
+                  sampledAtMs={sampledAtMs}
+                  staleAfterS={staleAfterS}
+                  nowMs={nowMs}
+                  className="ml-0"
+                />
+              )}
+              {controlHost && (
+                <div className="flex items-center gap-2 [&>button]:ml-0 max-md:[&>button]:min-h-10">
+                  <HostTerminalLink host={controlHost} />
+                  <HostRestartControl host={controlHost} sessionTitles={sessionTitles} />
+                </div>
+              )}
             </div>
           )}
         </div>
         {host.state === "offline" && (
-          <p className="mb-3 text-sm text-muted-foreground">
+          <p className="mt-1.5 text-sm text-muted-foreground">
             {host.since === null
               ? "Never connected."
               : statusText(
@@ -1961,10 +1981,13 @@ export function HostCard({
           </p>
         )}
         {host.state === "needs_update" && machine === null && (
-          <p className="mb-3 text-sm text-muted-foreground">Update host to see resources.</p>
+          <p className="mt-1.5 text-sm text-muted-foreground">Update host to see resources.</p>
         )}
       </div>
-      <div className="row-start-2" data-status-row="cpu">
+      <div
+        className="min-w-0 @min-[34rem]/status-cards:col-start-1 @min-[34rem]/status-cards:row-start-2 @min-[52rem]/status-cards:col-start-1 @min-[52rem]/status-cards:col-span-1 @min-[52rem]/status-cards:row-start-2"
+        data-status-row="cpu"
+      >
         <WorkCapacity
           signal={AGENT_SESSION_SIGNAL[level]}
           cpu={cpu}
@@ -2084,14 +2107,14 @@ export function SystemStatusPage() {
 
   if (status.isLoading) {
     return (
-      <PageScroll contentClassName="px-8">
+      <PageScroll contentClassName="px-4 lg:px-8">
         <p className="text-ui text-muted-foreground">Loading system status…</p>
       </PageScroll>
     );
   }
   if (status.data === undefined) {
     return (
-      <PageScroll contentClassName="px-8">
+      <PageScroll contentClassName="px-4 lg:px-8">
         <p
           role="alert"
           className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
@@ -2107,7 +2130,7 @@ export function SystemStatusPage() {
   const threshold = settings.data?.cpu_pct ?? null;
   const thresholdLabel = threshold === null ? undefined : `${formatThreshold(threshold)}%`;
   return (
-    <PageScroll maxWidthClassName="max-w-5xl" contentClassName="px-8">
+    <PageScroll maxWidthClassName="max-w-7xl" contentClassName="px-4 lg:px-8">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-medium">System status</h1>
         <div className="flex flex-wrap items-center gap-2">
@@ -2154,7 +2177,7 @@ export function SystemStatusPage() {
       {data.hosts.length === 0 && (
         <p className="mb-3 text-ui text-muted-foreground">No hosts connected.</p>
       )}
-      <StatusCardGrid three={data.server !== null && data.hosts.length > 1}>
+      <StatusCardGrid>
         {data.server !== null && (
           <ServerCard
             server={data.server}

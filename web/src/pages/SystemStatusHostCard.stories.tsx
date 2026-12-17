@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { SystemHostSnapshot, SystemStatusHost } from "@/hooks/useSystemStatus";
 import { StoryQueryRouter } from "@/storybook/StoryProviders";
-import { HostCard } from "./SystemStatusPage";
+import { HostCard, StatusCardGrid } from "./SystemStatusPage";
 
 const GB = 1024 * 1024 * 1024;
 
@@ -124,18 +124,20 @@ function HostGrid({ isAdmin }: { isAdmin: boolean }) {
         }
       }}
     >
-      <div className="grid w-[min(960px,calc(100vw-3rem))] gap-3 lg:grid-cols-2">
-        {HOSTS.map((entry) => (
-          <HostCard
-            key={entry.host_id}
-            host={entry}
-            threshold={85}
-            thresholdLabel="85%"
-            sessionTitles={new Map()}
-            nowMs={Date.now()}
-            isAdmin={isAdmin}
-          />
-        ))}
+      <div className="mx-auto w-full max-w-7xl p-4 lg:p-6">
+        <StatusCardGrid>
+          {HOSTS.map((entry) => (
+            <HostCard
+              key={entry.host_id}
+              host={entry}
+              threshold={85}
+              thresholdLabel="85%"
+              sessionTitles={new Map()}
+              nowMs={Date.now()}
+              isAdmin={isAdmin}
+            />
+          ))}
+        </StatusCardGrid>
       </div>
     </StoryQueryRouter>
   );

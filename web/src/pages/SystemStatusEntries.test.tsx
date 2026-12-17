@@ -225,3 +225,36 @@ it("uses the selected language for typed values and retains a literal suggestion
   fireEvent.click(screen.getByText("查看详情"));
   expect(screen.getByText(/查看 <em>日志<\/em>/)).toBeVisible();
 });
+
+it("keeps compact 4-column test pool counts distinct from wider 3-metric and 4-metric blocks", () => {
+  const { container } = render(
+    <div>
+      <StatusEntries entries={[report("worker", 4)]} nowMs={nowMs} />
+      <StatusEntry
+        entry={{
+          writer: "host-watch",
+          label: "host_watch",
+          value: "2 alerts",
+          reason: null,
+          since: null,
+          expires_at: "2026-12-14T00:00:00Z",
+          presentation: {
+            label: "主机监控",
+            state: "alert",
+            metrics: [
+              { label: "告警", unit: "count", value: 2 },
+              { label: "单元重启", unit: "count", value: 2 },
+              { label: "内存耗尽（1 小时）", unit: "count", value: 0 },
+            ],
+          },
+        }}
+        nowMs={nowMs}
+        testId="three-metrics"
+      />
+    </div>,
+  );
+  const poolMetrics = container.querySelector('[data-status-row="work-slots"] dl')!;
+  expect(poolMetrics).toHaveClass("grid-cols-2", "@[21rem]/status:grid-cols-4");
+  const threeMetrics = screen.getByTestId("three-metrics").querySelector("dl")!;
+  expect(threeMetrics).toHaveClass("grid-cols-2", "@[22rem]/status:grid-cols-3");
+});
