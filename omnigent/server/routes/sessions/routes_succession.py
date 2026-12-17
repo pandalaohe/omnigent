@@ -492,24 +492,18 @@ def register_succession_routes(
             host_id=source.host_id,
             harness=effort_harness,
         )
-        agent_row = (
-            await asyncio.to_thread(agent_store.get, source.agent_id)
-            if agent_store is not None
-            else None
+        # Rotation replays the source session's existing settings rather than
+        # choosing a new effort, so record effort_source without refusing.
+        _, effort_source = require_session_effort(
+            agent_label=source.agent_id,
+            harness=effort_harness,
+            model=source_model,
+            reasoning_effort=source.reasoning_effort,
+            effort_source="inherited" if source.reasoning_effort is not None else None,
+            catalog_models=effort_catalog,
+            enforce=False,
+            allow_codex_persistent=True,
         )
-        try:
-            _, effort_source = require_session_effort(
-                agent_label=getattr(agent_row, "name", None) or source.agent_id,
-                harness=effort_harness,
-                model=source_model,
-                reasoning_effort=source.reasoning_effort,
-                effort_source="inherited" if source.reasoning_effort is not None else None,
-                catalog_models=effort_catalog,
-                enforce=EFFORT_SOURCE_LABEL_KEY in source.labels,
-                allow_codex_persistent=True,
-            )
-        except OmnigentError as exc:
-            return _successor_refused(session_id, "missing_reasoning_effort", exc.message)
         try:
             successor = await _retry_host_admission_lease(
                 conversation_store.create_session_successor,

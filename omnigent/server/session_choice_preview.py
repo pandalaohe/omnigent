@@ -326,36 +326,38 @@ async def validate_link_efforts(
         resolve_model_effort_support,
     )
 
-    stored_effortless: Counter[tuple[str | None, str, str | None]] = Counter()
+    stored_effortless: Counter[tuple[str | None, str, str, str | None]] = Counter()
     if stored is not None:
         for preset in stored.presets:
             for link in preset.links:
                 if not (link.effort or "").strip():
-                    stored_effortless[(None, link.agent_id, link.model)] += 1
+                    stored_effortless[(None, preset.id, link.agent_id, link.model)] += 1
         for host_id, tiers_by_wt in stored.hosts.items():
-            for tiers in tiers_by_wt.values():
+            for work_type_id, tiers in tiers_by_wt.items():
                 for tier in tiers:
                     for row in tier:
                         for link in row.links:
                             if not (link.effort or "").strip():
-                                stored_effortless[(host_id, link.agent_id, link.model)] += 1
+                                stored_effortless[
+                                    (host_id, work_type_id, link.agent_id, link.model)
+                                ] += 1
 
     scoped_links: list[tuple[str | None, Link]] = []
     for preset in settings.presets:
         for link in preset.links:
             if not (link.effort or "").strip():
-                key = (None, link.agent_id, link.model)
+                key = (None, preset.id, link.agent_id, link.model)
                 if stored_effortless[key] > 0:
                     stored_effortless[key] -= 1
                 else:
                     scoped_links.append((None, link))
     for host_id in sorted(settings.hosts):
-        for tiers in settings.hosts[host_id].values():
+        for work_type_id, tiers in settings.hosts[host_id].items():
             for tier in tiers:
                 for row in tier:
                     for link in row.links:
                         if not (link.effort or "").strip():
-                            key = (host_id, link.agent_id, link.model)
+                            key = (host_id, work_type_id, link.agent_id, link.model)
                             if stored_effortless[key] > 0:
                                 stored_effortless[key] -= 1
                             else:

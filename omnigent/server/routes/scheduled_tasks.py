@@ -1967,6 +1967,136 @@ def create_scheduled_tasks_router(
             create = create.model_copy(update={"overlap_mode": "allow"})
         return await _create_task(request, create, cloned_from=task)
 
+    async def _enforce_agent_scheduled_effort(
+        request: Request,
+        *,
+        owner_id: str | None,
+        project_owner: str | None,
+        agent_id: str,
+        agent: Agent | None,
+        library_spec: Any | None,
+        model_override: str | None,
+        reasoning_effort: str | None,
+        speed: str | None,
+        host_id: str | None,
+        project_id: str | None,
+        explicit_fields: set[str],
+        log_context: str,
+    ) -> None:
+        from omnigent.native.native_coding_agents import (
+            native_coding_agent_for_agent_name,
+            public_agent_name,
+        )
+
+        sched_harness: str | None = None
+        sched_model: str | None = model_override
+        sched_effort: str | None = reasoning_effort
+        sched_label: str = agent_id
+        if library_spec is not None:
+            lib_exec = getattr(library_spec, "executor", None)
+            sched_harness = preserve_acp_harness(
+                getattr(lib_exec, "harness_kind", None) if lib_exec else None,
+                spec=library_spec,
+            )
+            if sched_model is None and lib_exec is not None:
+                sched_model = getattr(lib_exec, "model", None)
+            if sched_effort is None:
+                sched_effort = getattr(lib_exec, "reasoning_effort", None) if lib_exec else None
+            sched_label = getattr(library_spec, "name", None) or agent_id
+        elif agent is not None:
+            sched_label = public_agent_name(agent.name) or agent.name or agent_id
+            sched_harness = await scheduled_agent_harness(agent, agent_cache)
+            if sched_harness is None:
+                native_meta = native_coding_agent_for_agent_name(agent.name)
+                if native_meta is not None:
+                    sched_harness = native_meta.harness
+            if agent_cache is not None and agent.bundle_location is not None:
+                try:
+                    loaded = await asyncio.to_thread(
+                        agent_cache.load,
+                        agent.id,
+                        agent.bundle_location,
+                        expand_env=agent.operator_authored,
+                    )
+                    spec = getattr(loaded, "spec", None)
+                    sched_harness = preserve_acp_harness(sched_harness, spec=spec)
+                    spec_exec = getattr(spec, "executor", None)
+                    if sched_model is None and spec_exec is not None:
+                        sched_model = getattr(spec_exec, "model", None)
+                    if sched_effort is None and spec_exec is not None:
+                        sched_effort = getattr(spec_exec, "reasoning_effort", None)
+                except (
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                    KeyError,
+                    AttributeError,
+                    ImportError,
+                ):
+                    _logger.warning(
+                        "%s: failed to load agent bundle %s for effort validation",
+                        log_context,
+                        agent.id,
+                        exc_info=True,
+                    )
+            if sched_model is None:
+                sched_model = await asyncio.to_thread(
+                    agent_default_model,
+                    agent.id,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+            if sched_effort is None:
+                project_row = (
+                    await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
+                    if project_id is not None and project_store is not None
+                    else None
+                )
+                sched_host_store = getattr(request.app.state, "host_store", None)
+                sched_prefs_store = getattr(request.app.state, "user_preferences_store", None)
+                sched_catalog_store = getattr(
+                    request.app.state, "host_model_catalog_cache_store", None
+                )
+                resolution = await resolve_create_calling_stores(
+                    user_id=owner_id,
+                    project=project_row,
+                    host_id=host_id,
+                    explicit={
+                        "agent_id": agent_id,
+                        "model_override": model_override,
+                        "reasoning_effort": reasoning_effort,
+                        "speed": speed,
+                    },
+                    explicit_fields=explicit_fields,
+                    path_label="scheduled tasks",
+                    host_store=sched_host_store,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    preferences_store=sched_prefs_store,
+                    catalog_store=sched_catalog_store,
+                    permission_store=permission_store,
+                    conversation_store=conversation_store,
+                )
+                if resolution.model is not None and sched_model is None:
+                    sched_model = resolution.model
+                if resolution.effort is not None:
+                    sched_effort = resolution.effort
+        sched_catalog = await load_effort_catalog(
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            host_id=host_id,
+            harness=sched_harness,
+        )
+        require_session_effort(
+            agent_label=sched_label,
+            harness=sched_harness,
+            model=sched_model,
+            reasoning_effort=sched_effort,
+            effort_source="explicit" if sched_effort is not None else None,
+            catalog_models=sched_catalog,
+            enforce=True,
+            allow_codex_persistent=True,
+        )
+
     async def _create_task(
         request: Request,
         body: CreateScheduledTaskRequest,
@@ -2093,121 +2223,20 @@ def create_scheduled_tasks_router(
             and body.session_id is None
             and joined_sandbox is None
         ):
-            from omnigent.native.native_coding_agents import (
-                native_coding_agent_for_agent_name,
-                public_agent_name,
-            )
-
-            sched_harness: str | None = None
-            sched_model: str | None = model_override
-            sched_effort: str | None = reasoning_effort
-            sched_label: str = body.agent_id
-            if library_spec is not None:
-                lib_exec = getattr(library_spec, "executor", None)
-                sched_harness = preserve_acp_harness(
-                    getattr(lib_exec, "harness_kind", None) if lib_exec else None,
-                    spec=library_spec,
-                )
-                if sched_model is None and lib_exec is not None:
-                    sched_model = getattr(lib_exec, "model", None)
-                if sched_effort is None:
-                    sched_effort = (
-                        getattr(lib_exec, "reasoning_effort", None) if lib_exec else None
-                    )
-                sched_label = getattr(library_spec, "name", None) or body.agent_id
-            elif agent is not None:
-                sched_label = public_agent_name(agent.name) or agent.name or body.agent_id
-                sched_harness = await scheduled_agent_harness(agent, agent_cache)
-                if sched_harness is None:
-                    native_meta = native_coding_agent_for_agent_name(agent.name)
-                    if native_meta is not None:
-                        sched_harness = native_meta.harness
-                if agent_cache is not None and agent.bundle_location is not None:
-                    try:
-                        loaded = await asyncio.to_thread(
-                            agent_cache.load,
-                            agent.id,
-                            agent.bundle_location,
-                            expand_env=agent.operator_authored,
-                        )
-                        spec = getattr(loaded, "spec", None)
-                        sched_harness = preserve_acp_harness(sched_harness, spec=spec)
-                        spec_exec = getattr(spec, "executor", None)
-                        if sched_model is None and spec_exec is not None:
-                            sched_model = getattr(spec_exec, "model", None)
-                        if sched_effort is None and spec_exec is not None:
-                            sched_effort = getattr(spec_exec, "reasoning_effort", None)
-                    except (
-                        OSError,
-                        ValueError,
-                        RuntimeError,
-                        KeyError,
-                        AttributeError,
-                        ImportError,
-                    ):
-                        _logger.warning(
-                            "scheduled task create: failed to load agent bundle %s "
-                            "for effort validation",
-                            agent.id,
-                            exc_info=True,
-                        )
-                if sched_model is None:
-                    sched_model = await asyncio.to_thread(
-                        agent_default_model,
-                        agent.id,
-                        agent_store=agent_store,
-                        agent_cache=agent_cache,
-                    )
-                if sched_effort is None:
-                    project_row = (
-                        await asyncio.to_thread(project_store.get, project_id, user_id=owner_id)
-                        if project_id is not None and project_store is not None
-                        else None
-                    )
-                    sched_host_store = getattr(request.app.state, "host_store", None)
-                    sched_prefs_store = getattr(request.app.state, "user_preferences_store", None)
-                    sched_catalog_store = getattr(
-                        request.app.state, "host_model_catalog_cache_store", None
-                    )
-                    explicit_fields = set(body.model_fields_set) | {"agent_id"}
-                    resolution = await resolve_create_calling_stores(
-                        user_id=owner_id,
-                        project=project_row,
-                        host_id=body.host_id,
-                        explicit={
-                            "agent_id": body.agent_id,
-                            "model_override": model_override,
-                            "reasoning_effort": body.reasoning_effort,
-                            "speed": body.speed,
-                        },
-                        explicit_fields=explicit_fields,
-                        path_label="scheduled tasks",
-                        host_store=sched_host_store,
-                        agent_store=agent_store,
-                        agent_cache=agent_cache,
-                        preferences_store=sched_prefs_store,
-                        catalog_store=sched_catalog_store,
-                        permission_store=permission_store,
-                        conversation_store=conversation_store,
-                    )
-                    if resolution.model is not None and sched_model is None:
-                        sched_model = resolution.model
-                    if resolution.effort is not None:
-                        sched_effort = resolution.effort
-            sched_catalog = await load_effort_catalog(
-                catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            await _enforce_agent_scheduled_effort(
+                request,
+                owner_id=owner_id,
+                project_owner=_project_owner(owner),
+                agent_id=body.agent_id,
+                agent=agent,
+                library_spec=library_spec,
+                model_override=model_override,
+                reasoning_effort=reasoning_effort,
+                speed=body.speed,
                 host_id=body.host_id,
-                harness=sched_harness,
-            )
-            require_session_effort(
-                agent_label=sched_label,
-                harness=sched_harness,
-                model=sched_model,
-                reasoning_effort=sched_effort,
-                effort_source="explicit" if sched_effort is not None else None,
-                catalog_models=sched_catalog,
-                enforce=True,
-                allow_codex_persistent=True,
+                project_id=project_id,
+                explicit_fields=set(body.model_fields_set) | {"agent_id"},
+                log_context="scheduled task create",
             )
         if workflow is not None:
             prompt = await _workflow_run_message(
@@ -3300,6 +3329,58 @@ def create_scheduled_tasks_router(
                 raise OmnigentError(_SESSION_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
             # On the derived fields, so a session the update clears counts as a change.
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
+            effective_session_id = fields.get("session_id", existing.session_id)
+            from omnigent.server.permission_tiers import agent_originated_create
+
+            if (
+                (agent_originated_create(request.headers) or request_from_agent(request))
+                and effective_session_id is None
+                and not keeps_session_sandbox
+                and (
+                    agent_changed
+                    or "reasoning_effort" in fields
+                    or existing.session_id is not None
+                )
+            ):
+                await require_automation_scope(
+                    request,
+                    fields.get("session_id", existing.session_id),
+                    fields.get("project_id", existing.project_id),
+                    rrule=fields.get("rrule", existing.rrule),
+                )
+                patch_agent, patch_library_spec = await _resolve_launch_agent(
+                    owner, target_agent_id
+                )
+                patch_model = fields.get("model_override", existing.model_override)
+                patch_effort = fields.get("reasoning_effort", existing.reasoning_effort)
+                patch_speed = fields.get("speed", existing.speed)
+                patch_host_id = fields.get("host_id", existing.host_id)
+                patch_project_id = fields.get("project_id", existing.project_id)
+                patch_explicit_fields = {
+                    k
+                    for k, v in (
+                        ("agent_id", target_agent_id),
+                        ("model_override", patch_model),
+                        ("reasoning_effort", patch_effort),
+                        ("speed", patch_speed),
+                    )
+                    if v is not None
+                } | explicit_nulls
+                await _enforce_agent_scheduled_effort(
+                    request,
+                    owner_id=owner_id,
+                    project_owner=_project_owner(owner),
+                    agent_id=target_agent_id,
+                    agent=patch_agent,
+                    library_spec=patch_library_spec,
+                    model_override=patch_model,
+                    reasoning_effort=patch_effort,
+                    speed=patch_speed,
+                    host_id=patch_host_id,
+                    project_id=patch_project_id,
+                    explicit_fields=patch_explicit_fields,
+                    log_context="scheduled task update",
+                )
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
             if agent_to_bind is not None:

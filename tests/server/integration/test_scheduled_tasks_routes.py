@@ -10723,3 +10723,84 @@ async def test_agent_scheduled_task_create_refuses_missing_reasoning_effort(
     )
     assert refused.status_code == 400, refused.text
     assert "supported reasoning_effort values" in refused.text
+
+
+async def test_agent_scheduled_task_patch_enforces_reasoning_effort(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    agent_headers = _agent_headers(db_uri)
+
+    # 1. Agent creates a valid automation with explicit reasoning_effort.
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(reasoning_effort="high"),
+        headers=agent_headers,
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+
+    # 2. Agent PATCH clearing reasoning_effort to null must refuse with 400.
+    cleared_fail = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"reasoning_effort": None},
+        headers=agent_headers,
+    )
+    assert cleared_fail.status_code == 400, cleared_fail.text
+    assert "supported reasoning_effort values" in cleared_fail.text
+
+    # 3. Agent PATCH switching agent_id (which resets effort) without effort refuses with 400.
+    codex_agent_id = builtin_agent_id(CODEX_NATIVE_AGENT_NAME)
+    switch_fail = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"agent_id": codex_agent_id},
+        headers=agent_headers,
+    )
+    assert switch_fail.status_code == 400, switch_fail.text
+    assert "supported reasoning_effort values" in switch_fail.text
+
+    # 4. Agent PATCH switching agent_id while providing a valid reasoning_effort succeeds.
+    switch_ok = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"agent_id": codex_agent_id, "reasoning_effort": "high"},
+        headers=agent_headers,
+    )
+    assert switch_ok.status_code == 200, switch_ok.text
+    assert switch_ok.json()["reasoning_effort"] == "high"
+
+    # 5. Human user PATCH clearing reasoning_effort to null stays allowed.
+    human_clear = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"reasoning_effort": None},
+        headers=_headers(),
+    )
+    assert human_clear.status_code == 200, human_clear.text
+    assert human_clear.json()["reasoning_effort"] is None
+
+    # 6. Unrelated agent PATCH on the now-effortless task stays allowed.
+    rename_ok = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"name": "Renamed automation"},
+        headers=agent_headers,
+    )
+    assert rename_ok.status_code == 200, rename_ok.text
+
+    # 7. Continuing-session task allows agent PATCH clearing reasoning_effort.
+    target = _owned_session(db_uri)
+    cont_created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=target,
+            reasoning_effort="high",
+        ),
+        headers=agent_headers,
+    )
+    assert cont_created.status_code == 200, cont_created.text
+    cont_id = cont_created.json()["id"]
+    cont_clear = await auth_client.patch(
+        f"/v1/scheduled-tasks/{cont_id}",
+        json={"reasoning_effort": None},
+        headers=agent_headers,
+    )
+    assert cont_clear.status_code == 200, cont_clear.text

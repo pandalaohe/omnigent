@@ -647,7 +647,7 @@ def create_session_choice_router(
                         )
                     stored_doc: SessionChoice | None = None
                     if raw_previous is not None:
-                        with suppress(ValidationError):
+                        with suppress(ValidationError, ValueError):
                             stored_doc = parse_session_choice(raw_previous)
                     await validate_link_efforts(request.app, owner, parsed, stored=stored_doc)
                 result = await asyncio.to_thread(

@@ -3304,11 +3304,14 @@ async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_not
 
 
 @pytest.mark.asyncio
-async def test_successor_preserves_effort_source_refuses_missing_and_allows_ag_o(
+async def test_successor_preserves_effort_source_and_rotates_unknown_after_catalog_sync(
+    succession_app: FastAPI,
     client: httpx.AsyncClient,
     store: SqlAlchemyConversationStore,
     runner: _FakeRunnerClient,
+    db_uri: str,
 ) -> None:
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
     from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
 
     # 1. Successor preserves effort and records inherited source across native label reset.
@@ -3341,19 +3344,45 @@ async def test_successor_preserves_effort_source_refuses_missing_and_allows_ag_o
     assert succ_legacy.reasoning_effort is None
     assert EFFORT_SOURCE_LABEL_KEY not in succ_legacy.labels
 
-    # 3. Post-upgrade source carrying EFFORT_SOURCE_LABEL_KEY with missing effort refuses rotation.
-    src_missing = store.create_conversation(
+    # 3. Unknown-sourced pi session keeps rotating even after catalog syncs effort levels.
+    host_id = "b" * 32
+    HostStore(db_uri).upsert_on_connect(host_id, "test-host", RESERVED_USER_LOCAL)
+    src_pi = store.create_conversation(
         agent_id="a" * 32,
+        host_id=host_id,
+        workspace="/opt/work/sample-app/tree",
         runner_id=RUNNER_ID,
-        harness_override="codex-native",
-        model_override="gpt-5.4",
+        harness_override="pi",
+        model_override="custom-pi-model",
         reasoning_effort=None,
-        labels={EFFORT_SOURCE_LABEL_KEY: "explicit"},
+        labels={
+            **ConfirmedPermissionState("plan", 3, "ready").labels("pi"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
     )
-    refused = await client.post(f"/v1/sessions/{src_missing.id}/successor")
-    assert refused.status_code == 409, refused.text
-    assert refused.json()["error"]["reason"] == "missing_reasoning_effort"
-    assert "gpt-5.4" in refused.json()["error"]["message"]
+    pi_hop1 = await client.post(f"/v1/sessions/{src_pi.id}/successor")
+    assert pi_hop1.status_code == 200, pi_hop1.text
+    succ_pi1 = store.get_conversation(pi_hop1.json()["id"])
+    assert succ_pi1 is not None
+    assert succ_pi1.reasoning_effort is None
+    assert succ_pi1.labels.get(EFFORT_SOURCE_LABEL_KEY) == "unknown"
+
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        host_id,
+        "pi",
+        [{"id": "custom-pi-model", "efforts": ["low", "high"]}],
+        int(time.time()),
+    )
+    succession_app.state.host_model_catalog_cache_store = catalogs
+    if succ_pi1.runner_id is None:
+        store.set_runner_id(succ_pi1.id, RUNNER_ID)
+    pi_hop2 = await client.post(f"/v1/sessions/{succ_pi1.id}/successor")
+    assert pi_hop2.status_code == 200, pi_hop2.text
+    succ_pi2 = store.get_conversation(pi_hop2.json()["id"])
+    assert succ_pi2 is not None
+    assert succ_pi2.reasoning_effort is None
+    assert succ_pi2.labels.get(EFFORT_SOURCE_LABEL_KEY) == "unknown"
 
     # 4. AG O mode passes without reasoning_effort and records allowlist source.
     src_ag_o = store.create_conversation(

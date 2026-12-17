@@ -2830,9 +2830,9 @@ async def _create_session_resources(
         if fire_harness is not None
         else None
     )
-    enforce_effort = task.kind == "reminder" or (
-        task.kind == "timer" and timer_origin(task.name) != "loop"
-    )
+    # Reminders always continue an existing session (_continue_session) and
+    # never enter _create_session_resources; agent automations are gated at POST/PATCH.
+    enforce_effort = task.kind == "timer" and timer_origin(task.name) != "loop"
     try:
         resolved_effort, resolved_effort_source = require_session_effort(
             agent_label=fire_agent_label,

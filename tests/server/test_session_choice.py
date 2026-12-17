@@ -4967,7 +4967,10 @@ async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_c
     legacy_doc = {
         "schemaVersion": 2,
         "enabled": True,
-        "workTypes": [{"id": "work", "label": "Work"}],
+        "workTypes": [
+            {"id": "work", "label": "Work"},
+            {"id": "review", "label": "Review"},
+        ],
         "limitRules": [],
         "presets": [
             {
@@ -4981,6 +4984,14 @@ async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_c
                 "links": [{"agent": "codex", "model": "gpt-5.4", "effort": "high"}],
             },
         ],
+        "hosts": {
+            "h-1": {
+                "work": [[{"links": [{"agent": "codex", "model": "gpt-5.4"}]}]],
+                "review": [
+                    [{"links": [{"agent": "codex", "model": "gpt-5.4", "effort": "high"}]}]
+                ],
+            }
+        },
     }
     rev0 = store.session_choice(OWNER)["revision"]
     stored = store.replace_session_choice(OWNER, legacy_doc, rev0)
@@ -4992,7 +5003,7 @@ async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_c
         base_url="http://test",
         headers={"X-Test-User": OWNER},
     ) as client:
-        # Unrelated rename keeps the stored effortless link grandfathered.
+        # Unrelated rename preserves effortless links across presets and workTypes.
         renamed = deepcopy(legacy_doc)
         renamed["presets"][0]["name"] = "Legacy Renamed"
         ok = await client.put(
@@ -5025,3 +5036,23 @@ async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_c
             json={"settings": cleared, "expected_revision": rev2},
         )
         assert clear_fail.status_code == 422, clear_fail.text
+
+        # Deleting a legacy effortless preset must not credit clearing effort in another preset.
+        cross_preset = deepcopy(renamed)
+        cross_preset["presets"][0]["links"] = []
+        cross_preset["presets"][1]["links"][0].pop("effort", None)
+        cross_preset_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": cross_preset, "expected_revision": rev2},
+        )
+        assert cross_preset_fail.status_code == 422, cross_preset_fail.text
+
+        # Deleting a legacy effortless host work-type link must not credit another work-type.
+        cross_wt = deepcopy(renamed)
+        cross_wt["hosts"]["h-1"]["work"] = [[{"links": []}]]
+        cross_wt["hosts"]["h-1"]["review"][0][0]["links"][0].pop("effort", None)
+        cross_wt_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": cross_wt, "expected_revision": rev2},
+        )
+        assert cross_wt_fail.status_code == 422, cross_wt_fail.text

@@ -7034,7 +7034,7 @@ async def test_fire_records_effort_source_label_for_spec_and_explicit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fire_allows_human_saved_effortless_automation_and_refuses_agent_reminder(
+async def test_fire_allows_human_saved_effortless_automation_and_refuses_agent_timer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def _launch(conv: Any, task: Any) -> None:
@@ -7055,8 +7055,8 @@ async def test_fire_allows_human_saved_effortless_automation_and_refuses_agent_r
     store_agent = FakeScheduledTaskStore(
         rows={
             "task_a": _task(
-                kind="reminder",
-                name="Reminder: check",
+                kind="timer",
+                name="Timer: check",
                 prompt="[System: timer task_a fired]\nnote: 'check'",
             )
         }
