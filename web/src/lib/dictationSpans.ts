@@ -11,6 +11,7 @@ export interface TextEdit {
   replacementEnd: number;
   delta: number;
   insertion: boolean;
+  inserted: string;
 }
 
 /** Locate one external edit between the text dictation produced and the draft now. */
@@ -33,40 +34,32 @@ export function editDiff(oldText: string, newText: string): TextEdit {
     replacementEnd,
     delta: newText.length - oldText.length,
     insertion: changeStart === changeEnd,
+    inserted: newText.slice(changeStart, replacementEnd),
   };
 }
 
-/** Map a dictated segment across an edit; touching or overlapping text drops it. */
+/** Map a dictated segment across an edit; touching, overlapping, or fused boundary text drops it. */
 export function mapSpanThroughEdit(span: Span, edit: TextEdit): Span | null {
   if (span.length === 0) return null;
   const end = span.start + span.length;
   if (edit.insertion) {
-    if (edit.changeStart <= span.start)
+    if (edit.changeStart < span.start) {
       return { start: span.start + edit.delta, length: span.length };
-    if (edit.changeStart >= end) return span;
+    }
+    if (edit.changeStart === span.start) {
+      return /\s$/.test(edit.inserted)
+        ? { start: span.start + edit.delta, length: span.length }
+        : null;
+    }
+    if (edit.changeStart > end) return span;
+    if (edit.changeStart === end) {
+      return /^\s/.test(edit.inserted) ? span : null;
+    }
     return null;
   }
   if (end <= edit.changeStart) return span;
   if (span.start >= edit.changeEnd) return { start: span.start + edit.delta, length: span.length };
   return null;
-}
-
-/** Map the edited boundaries of a span touched by an edit (for preserving user edits). */
-export function mapSpanBounds(span: Span, edit: TextEdit): { start: number; end: number } {
-  const end = span.start + span.length;
-  const mapStart = (position: number) =>
-    position <= edit.changeStart
-      ? position
-      : position >= edit.changeEnd
-        ? position + edit.delta
-        : edit.changeStart;
-  const mapEnd = (position: number) =>
-    position <= edit.changeStart
-      ? position
-      : position >= edit.changeEnd
-        ? position + edit.delta
-        : edit.replacementEnd;
-  return { start: mapStart(span.start), end: mapEnd(end) };
 }
 
 /** Keep a live caret where it was while a background replacement lands elsewhere. */

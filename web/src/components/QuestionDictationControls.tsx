@@ -2,7 +2,6 @@ import { type RefObject, useEffect, useRef, useState } from "react";
 import { ComposerMicButton } from "@/components/ComposerMicButton";
 import {
   editDiff,
-  mapSpanBounds,
   mapSpanThroughEdit,
   shiftCaretAcrossReplacement,
   type Span,
@@ -13,8 +12,10 @@ interface Take {
   after: string;
   replaced: string;
   segments: string[];
+  spans: (Span | null)[];
   expected: string;
   revision: number;
+  edited: boolean;
 }
 
 function joinTakeText(segments: string[]): string {
@@ -22,7 +23,7 @@ function joinTakeText(segments: string[]): string {
 }
 
 /** Old spans of non-empty segments inside `before + join + after`. */
-function segmentSpans(take: Take): ({ start: number; end: number } | null)[] {
+function segmentSpans(take: Take): (Span | null)[] {
   let cursor = take.before.length;
   let seen = false;
   return take.segments.map((segment) => {
@@ -31,7 +32,7 @@ function segmentSpans(take: Take): ({ start: number; end: number } | null)[] {
     const start = cursor;
     cursor += segment.length;
     seen = true;
-    return { start, end: cursor };
+    return { start, length: segment.length };
   });
 }
 
@@ -82,7 +83,8 @@ export function QuestionDictationControls({
     onChange(value, take.before.length + text.length);
     return value;
   };
-  const matches = (take: Take) => getText() === take.expected && getRevision() === take.revision;
+  const matches = (take: Take) =>
+    !take.edited && getText() === take.expected && getRevision() === take.revision;
 
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -102,8 +104,10 @@ export function QuestionDictationControls({
             after: value.slice(end),
             replaced: value.slice(start, end),
             segments: [],
+            spans: [],
             expected: value,
             revision: getRevision(),
+            edited: false,
           };
         }}
         onInterim={(partial) => {
@@ -123,14 +127,15 @@ export function QuestionDictationControls({
           setInterim("");
           take.segments.push(text);
           take.expected = apply(take, joinTakeText(take.segments));
+          take.spans = segmentSpans(take);
           take.revision = getRevision();
         }}
         onReplaceTranscript={(original, replacement, range) => {
           const take = takeRef.current;
           if (!aliveRef.current || !take || !original || original === replacement) return;
           const currentText = getText();
-          if (currentText === take.expected) {
-            if (getRevision() !== take.revision) return;
+          const currentRevision = getRevision();
+          if (!take.edited && currentText === take.expected && currentRevision === take.revision) {
             if (range) {
               if (
                 range.startIndex < 0 ||
@@ -153,68 +158,40 @@ export function QuestionDictationControls({
               take.segments[idx] = replacement;
             }
             take.expected = apply(take, joinTakeText(take.segments));
+            take.spans = segmentSpans(take);
             take.revision = getRevision();
             return;
           }
-          if (!range || range.startIndex !== range.endIndex) return;
-          const oldText = take.expected;
-          const spans = segmentSpans(take);
-          const target = spans[range.startIndex];
-          if (!target) return;
-          const edit = editDiff(oldText, currentText);
-          const targetSpan: Span = { start: target.start, length: target.end - target.start };
-          const mapped = mapSpanThroughEdit(targetSpan, edit);
-          if (!mapped) return;
-          const mappedEnd = mapped.start + mapped.length;
-          if (currentText.slice(mapped.start, mappedEnd) !== original) return;
-          const bounds: ({ start: number; end: number } | null)[] = [];
-          let previousEnd = -1;
-          let invalid = false;
-          const nextSegments = take.segments.map((segment, index) => {
-            const span = spans[index];
-            if (!span) {
-              bounds.push(null);
-              return segment;
-            }
-            const spanValue: Span = { start: span.start, length: span.end - span.start };
-            const next = mapSpanThroughEdit(spanValue, edit);
-            const [start, end] = next
-              ? [next.start, next.start + next.length]
-              : (() => {
-                  const mappedBounds = mapSpanBounds(spanValue, edit);
-                  return [mappedBounds.start, mappedBounds.end];
-                })();
-            if (end < start || (previousEnd >= 0 && start < previousEnd)) invalid = true;
-            previousEnd = end;
-            bounds.push({ start, end });
-            return currentText.slice(start, end);
-          });
-          if (invalid) return;
-          nextSegments[range.startIndex] = replacement;
-          const nextText =
-            currentText.slice(0, mapped.start) + replacement + currentText.slice(mappedEnd);
-          const firstSpanIndex = bounds.findIndex((item) => item !== null);
-          let lastSpanIndex = -1;
-          for (let index = bounds.length - 1; index >= 0; index -= 1) {
-            if (bounds[index] !== null) {
-              lastSpanIndex = index;
-              break;
-            }
+          if (currentText === take.expected && currentRevision !== take.revision) return;
+          if (currentText !== take.expected) {
+            const edit = editDiff(take.expected, currentText);
+            take.spans = take.spans.map((span) => (span ? mapSpanThroughEdit(span, edit) : null));
+            take.edited = true;
+            take.expected = currentText;
+            take.revision = currentRevision;
           }
-          const prefix =
-            firstSpanIndex === -1
-              ? take.before
-              : currentText.slice(0, bounds[firstSpanIndex]!.start);
-          const suffix =
-            lastSpanIndex === -1 ? take.after : currentText.slice(bounds[lastSpanIndex]!.end);
-          if (prefix + joinTakeText(nextSegments) + suffix !== nextText) return;
+          if (!range || range.startIndex !== range.endIndex) return;
+          const target = take.spans[range.startIndex];
+          if (!target) return;
+          const targetEnd = target.start + target.length;
+          if (currentText.slice(target.start, targetEnd) !== original) return;
+          const delta = replacement.length - target.length;
+          const nextText =
+            currentText.slice(0, target.start) + replacement + currentText.slice(targetEnd);
+          take.spans = take.spans.map((span, index) => {
+            if (!span) return null;
+            if (index === range.startIndex) {
+              return { start: target.start, length: replacement.length };
+            }
+            if (span.start >= targetEnd) return { start: span.start + delta, length: span.length };
+            return span;
+          });
           const caret = shiftCaretAcrossReplacement(
             getSelection().start,
-            mapped.start,
-            mappedEnd,
+            target.start,
+            targetEnd,
             replacement.length,
           );
-          take.segments = nextSegments;
           take.expected = nextText;
           onChange(nextText, caret);
           take.revision = getRevision();

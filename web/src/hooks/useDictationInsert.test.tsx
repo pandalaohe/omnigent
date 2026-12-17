@@ -407,10 +407,16 @@ describe("useDictationInsert", () => {
       composer.appendFinal("raw first");
       composer.appendFinal("raw second");
       composer.setRaw("raw first raw second typed");
+      composer.click("raw first raw second ty".length);
       act(() =>
         composer.rawApi.replaceTail("raw second", "Second.", { startIndex: 1, endIndex: 1 }),
       );
       expect(composer.value).toBe("raw first Second. typed");
+      expect(composer.caret).toBe("raw first Second. ty".length);
+
+      composer.setRaw("raw first. Second. typed");
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("raw first. Second. typed");
     });
 
     it("targets exact repeated segment by range while keeping live interim replaceable", () => {

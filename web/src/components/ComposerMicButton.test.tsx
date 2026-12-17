@@ -24,7 +24,7 @@ import type { DictationSessionEvents, DictationTail } from "@/lib/dictation";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { QuestionDictationControls } from "./QuestionDictationControls";
 import { useComposerVoiceCleanup } from "@/hooks/useComposerVoiceCleanup";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
@@ -1873,7 +1873,6 @@ it.each([false, true])(
       1,
       "whole take",
       expect.any(AbortSignal),
-      undefined,
     );
     expect(voiceApi.cleanupDictation).toHaveBeenNthCalledWith(
       2,
@@ -1993,11 +1992,7 @@ it("cleans each finalized server segment in the background with the previous seg
     "first segment",
     expect.objectContaining({ cleanupHandled: true }),
   );
-  expect(voiceApi.cleanupDictation).toHaveBeenCalledWith(
-    "first segment",
-    expect.any(AbortSignal),
-    undefined,
-  );
+  expect(voiceApi.cleanupDictation).toHaveBeenCalledWith("first segment", expect.any(AbortSignal));
   await act(async () => resolveCleanup({ text: "First segment." }));
   expect(onReplaceTranscript).toHaveBeenCalledWith("first segment", "First segment.", {
     startIndex: 0,
@@ -2070,11 +2065,7 @@ it("logs stop-to-last-replacement timing when punctuation delays the tail cleanu
   await act(async () => handlers.end?.({}));
   expect(voiceApi.cleanupDictation).not.toHaveBeenCalled();
   await act(async () => resolvePunctuation("tail words."));
-  expect(voiceApi.cleanupDictation).toHaveBeenCalledWith(
-    "tail words.",
-    expect.any(AbortSignal),
-    undefined,
-  );
+  expect(voiceApi.cleanupDictation).toHaveBeenCalledWith("tail words.", expect.any(AbortSignal));
   expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("stop to last replacement"));
   consoleSpy.mockRestore();
 });
@@ -2368,6 +2359,146 @@ it.each(["edit", "failure", "success"])(
     expect(voiceApi.cleanupDictation).toHaveBeenCalledOnce();
   },
 );
+
+it("discards only the edited segment and keeps external edits intact on QuestionDictationControls", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "server",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  const resolvers: ((value: { text: string }) => void)[] = [];
+  vi.mocked(voiceApi.cleanupDictation).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  render(
+    <CapabilitiesContext.Provider value={DICTATION_INFO}>
+      <QuestionVoiceAnswer />
+    </CapabilitiesContext.Provider>,
+  );
+  await act(async () => {});
+  await clickMic();
+  act(() => sessionEvents?.onFinal("first raw"));
+  act(() => sessionEvents?.onFinal("second raw"));
+  const answer = screen.getByRole("textbox", { name: "Answer" }) as HTMLTextAreaElement;
+  expect(answer).toHaveValue("first raw second raw");
+  expect(resolvers).toHaveLength(2);
+
+  fireEvent.change(answer, { target: { value: "first RAW second raw" } });
+  await act(async () => resolvers[0]({ text: "First." }));
+  expect(answer).toHaveValue("first RAW second raw");
+  await act(async () => resolvers[1]({ text: "Second." }));
+  expect(answer).toHaveValue("first RAW Second.");
+
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(answer).toHaveValue("first RAW Second.");
+});
+
+it("keeps both segments cleanable across prefix/suffix edits and shifts the caret in QuestionDictationControls", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "server",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  const resolvers: ((value: { text: string }) => void)[] = [];
+  vi.mocked(voiceApi.cleanupDictation).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  const caretUpdates: number[] = [];
+  function CaretQuestionVoiceAnswer() {
+    const [text, setText] = useState("");
+    const textRef = useRef("");
+    const inputRef = useRef<HTMLTextAreaElement>(null);
+    const pendingCaretRef = useRef<number | null>(null);
+    const revision = useRef(0);
+    useLayoutEffect(() => {
+      const pending = pendingCaretRef.current;
+      if (pending === null) return;
+      pendingCaretRef.current = null;
+      inputRef.current?.setSelectionRange(pending, pending);
+    }, [text]);
+    const applyChange = (next: string, caret?: number) => {
+      revision.current += 1;
+      textRef.current = next;
+      setText(next);
+      if (caret !== undefined) {
+        caretUpdates.push(caret);
+        pendingCaretRef.current = caret;
+      }
+    };
+    return (
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <textarea
+          aria-label="Answer"
+          ref={inputRef}
+          value={text}
+          onChange={(e) => applyChange(e.target.value)}
+        />
+        <QuestionDictationControls
+          inputRef={inputRef}
+          getText={() => textRef.current}
+          getRevision={() => revision.current}
+          getSelection={() => ({
+            start: inputRef.current?.selectionStart ?? 0,
+            end: inputRef.current?.selectionEnd ?? 0,
+          })}
+          onChange={(next, caret) => applyChange(next, caret)}
+        />
+      </CapabilitiesContext.Provider>
+    );
+  }
+  render(<CaretQuestionVoiceAnswer />);
+  await act(async () => {});
+  await clickMic();
+  act(() => sessionEvents?.onFinal("first raw"));
+  act(() => sessionEvents?.onFinal("second raw"));
+  const answer = screen.getByRole("textbox", { name: "Answer" }) as HTMLTextAreaElement;
+  expect(answer).toHaveValue("first raw second raw");
+
+  fireEvent.change(answer, { target: { value: "note: first raw second raw" } });
+  await act(async () => resolvers[0]({ text: "First." }));
+  expect(answer).toHaveValue("note: First. second raw");
+
+  fireEvent.change(answer, { target: { value: "note: First. second raw tail" } });
+  const caretInsideTail = "note: First. second raw ta".length;
+  answer.setSelectionRange(caretInsideTail, caretInsideTail);
+  await act(async () => resolvers[1]({ text: "Second." }));
+  expect(answer).toHaveValue("note: First. Second. tail");
+  expect(caretUpdates.at(-1)).toBe("note: First. Second. ta".length);
+  expect(answer.selectionStart).toBe("note: First. Second. ta".length);
+});
+
+it("discards cleanup when user types a fused non-whitespace suffix on QuestionDictationControls", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  let resolve!: (value: { text: string }) => void;
+  vi.mocked(voiceApi.cleanupDictation).mockReturnValue(
+    new Promise((yes) => {
+      resolve = yes;
+    }),
+  );
+  render(<QuestionVoiceAnswer />);
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+  act(() => handlers.start?.({}));
+  act(() => handlers.result?.(resultEvent("spoken original")));
+  await finishBrowserTake();
+  const answer = screen.getByRole("textbox", { name: "Answer" });
+  fireEvent.change(answer, { target: { value: "spoken originals" } });
+  await act(async () => resolve({ text: "Edited voice." }));
+  expect(answer).toHaveValue("spoken originals");
+});
 
 function RegionVoiceComposer() {
   const [region, setRegion] = useState(0);

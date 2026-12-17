@@ -400,11 +400,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       cleanupControllersRef.current.add(controller);
       const task = (async () => {
         try {
-          const result = await cleanupDictation(
-            input,
-            controller.signal,
-            entry.previous?.displayed.trim() || undefined,
-          );
+          const previousContext = entry.previous?.displayed.trim();
+          const result = await (previousContext
+            ? cleanupDictation(input, controller.signal, previousContext)
+            : cleanupDictation(input, controller.signal));
           if (controller.signal.aborted) return;
           if (
             !mountedRef.current ||

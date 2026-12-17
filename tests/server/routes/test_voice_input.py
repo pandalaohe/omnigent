@@ -452,7 +452,7 @@ def test_rule_gate_respects_word_list_and_custom_instructions() -> None:
     assert rule_gate_skips("嗯嗯", words=words, instructions="Keep short sentences.") is True
 
 
-def test_cleanup_route_gate_uses_saved_word_list(voice_store, llm) -> None:
+async def test_cleanup_route_gate_uses_saved_word_list(voice_store, llm) -> None:
     save_settings(
         voice_store,
         VoiceInputSettings(
