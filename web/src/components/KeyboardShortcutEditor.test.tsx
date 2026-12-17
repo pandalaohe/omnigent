@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyboardShortcutEditor } from "./KeyboardShortcutEditor";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { createPromptSnippet } from "@/lib/promptSnippetPreferences";
 import {
   isShortcutRecordingActive,
   readKeyboardShortcutPreferences,
@@ -876,5 +877,60 @@ describe("KeyboardShortcutEditor", () => {
 
     fireEvent.change(search, { target: { value: "alt+left" } });
     expect(screen.getByText("Press Alt+←")).toBeVisible();
+  });
+
+  it("rejects recording an app shortcut that collides with a saved prompt shortcut", () => {
+    createPromptSnippet({
+      title: "Deploy check",
+      content: "Check logs before deploy",
+      shortcut: { code: "KeyJ", modifiers: ["control", "shift"] },
+    });
+    renderExpandedEditor();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Record common shortcut for Open command palette" }),
+    );
+    fireEvent.keyDown(window, { key: "J", code: "KeyJ", ctrlKey: true, shiftKey: true });
+
+    expect(screen.getByText(/Saved prompt: Deploy check/i)).toBeTruthy();
+  });
+
+  it("blocks enabling a disabled app shortcut or restoring default when a saved prompt owns its chord", () => {
+    // First disable openModelPicker while clean, then bind its default chord (Ctrl+Shift+M) to a snippet.
+    writeShortcutPreference("openModelPicker", {
+      enabled: false,
+      common: [{ code: "KeyM", modifiers: ["control", "shift"] }],
+    });
+    createPromptSnippet({
+      title: "Model summary",
+      content: "Summarize model choice",
+      shortcut: { code: "KeyM", modifiers: ["control", "shift"] },
+    });
+    renderExpandedEditor("chats");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Enable Open model picker shortcut" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/Saved prompt: Model summary/i);
+    expect(
+      screen.getByRole("switch", { name: "Enable Open model picker shortcut" }),
+    ).not.toBeChecked();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Restore default shortcut for Open model picker" }),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Saved prompt: Model summary/i);
+
+    // Also test platform-level reset blocking when rebound elsewhere and overridden on macOS.
+    cleanup();
+    writeShortcutPreference("openModelPicker", {
+      enabled: true,
+      common: [{ code: "KeyY", modifiers: ["alt", "shift"] }],
+      platformOverrides: { macos: [{ code: "KeyY", modifiers: ["alt", "shift"] }] },
+    });
+    renderExpandedEditor("chats");
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Restore macOS shortcut for Open model picker" }),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Saved prompt: Model summary/i);
   });
 });

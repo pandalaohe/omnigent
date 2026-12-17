@@ -124,6 +124,7 @@ export type ShortcutActionId =
   | "recallNextPrompt"
   | "approvePrompt"
   | "openModelPicker"
+  | "openPromptSnippets"
   | "cycleModel"
   | "cycleEffort"
   | "cyclePermissionMode"
@@ -332,6 +333,13 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     group: "chats",
     scope: "global",
     defaultBindings: [chord("KeyM", ["control", "shift"])],
+  },
+  openPromptSnippets: {
+    id: "openPromptSnippets",
+    label: "Open saved prompts",
+    group: "chats",
+    scope: "global",
+    defaultBindings: [chord("KeyP", ["alt", "shift"])],
   },
   focusComposer: {
     id: "focusComposer",
@@ -629,7 +637,7 @@ function isModifier(value: unknown): value is ShortcutModifier {
   return MODIFIER_ORDER.includes(value as ShortcutModifier);
 }
 
-function normalizeChord(value: unknown): ShortcutChord | null {
+export function normalizeShortcutChord(value: unknown): ShortcutChord | null {
   if (!value || typeof value !== "object") return null;
   const raw = value as { code?: unknown; modifiers?: unknown };
   if (typeof raw.code !== "string" || raw.code.length === 0 || raw.code.length > 64) return null;
@@ -637,6 +645,10 @@ function normalizeChord(value: unknown): ShortcutChord | null {
   const rawModifiers = raw.modifiers as ShortcutModifier[];
   const modifiers = MODIFIER_ORDER.filter((modifier) => rawModifiers.includes(modifier));
   return { code: raw.code, modifiers };
+}
+
+function normalizeChord(value: unknown): ShortcutChord | null {
+  return normalizeShortcutChord(value);
 }
 
 function normalizeBindings(value: unknown): ShortcutChord[] | null {
@@ -1078,9 +1090,16 @@ export function resolvedShortcutChords(
   }));
 }
 
-function chordIdentity(binding: ShortcutChord, platform: ShortcutPlatform): string {
+export function shortcutChordIdentity(
+  binding: ShortcutChord,
+  platform = currentShortcutPlatform(),
+): string {
   const flags = resolvedModifierFlags(binding, platform);
   return `${flags.ctrl ? "C" : ""}${flags.meta ? "M" : ""}${flags.alt ? "A" : ""}${flags.shift ? "S" : ""}:${binding.code}`;
+}
+
+function chordIdentity(binding: ShortcutChord, platform: ShortcutPlatform): string {
+  return shortcutChordIdentity(binding, platform);
 }
 
 // Scopes fire under mutually exclusive focus: card actions only while focus is

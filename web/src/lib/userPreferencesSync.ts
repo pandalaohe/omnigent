@@ -33,6 +33,7 @@ export type UserPreferenceNamespace =
   | "sound_alerts"
   | "worktree_defaults"
   | "voice_input"
+  | "prompt_snippets"
   | "mobile_menu_pins";
 
 export interface UserPreferencesEnvelope {
@@ -158,6 +159,10 @@ const CATEGORY_CONFIG: Record<UserPreferenceNamespace, { storageKey: string; eve
       storageKey: "omnigent:voice-input",
       eventName: "omnigent:voice-input-changed",
     },
+    prompt_snippets: {
+      storageKey: "omnigent:prompt-snippets",
+      eventName: "omnigent:prompt-snippets-changed",
+    },
   };
 
 const USER_PREFERENCES_SCOPE_KEY = "omnigent:user-preferences-owner";
@@ -177,6 +182,9 @@ let syncGeneration = 0;
 let terminalKeyboardSaveVersion = 0;
 let usageSaveVersion = 0;
 let taskBoardSaveVersion = 0;
+let promptSnippetsSaveVersion = 0;
+let promptSnippetsScopeDeactivated = false;
+const PROMPT_SNIPPETS_WRITE_GEN_PREFIX = "omnigent:prompt-snippets-write-gen:";
 let taskBoardTimer: number | undefined;
 let taskBoardInFlight: number | undefined;
 let taskBoardImportRejected = false;
@@ -217,6 +225,63 @@ function settlePatchWaiters(namespace: UserPreferenceNamespace, serialized: stri
 
 function dirtyOwnerKey(): string {
   return `${activeServerId}:${activeOwnerId ?? "__local__"}`;
+}
+
+export function isPromptSnippetsScopeDeactivated(): boolean {
+  return promptSnippetsScopeDeactivated;
+}
+
+export function getUserPreferencesScopeKey(): string {
+  return promptSnippetsScopeDeactivated ? "__deactivated__" : dirtyOwnerKey();
+}
+
+export function getPromptSnippetsStorageKey(scope?: string): string {
+  const resolvedScope =
+    scope ?? (promptSnippetsScopeDeactivated ? "__deactivated__" : dirtyOwnerKey());
+  const base = CATEGORY_CONFIG.prompt_snippets.storageKey;
+  return resolvedScope === "__default__:__local__" ? base : `${base}:${resolvedScope}`;
+}
+
+function promptSnippetsWriteGenKey(scope = dirtyOwnerKey()): string {
+  return `${PROMPT_SNIPPETS_WRITE_GEN_PREFIX}${scope}`;
+}
+
+function readPromptSnippetsWriteGeneration(scope = dirtyOwnerKey()): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(promptSnippetsWriteGenKey(scope));
+  } catch {
+    return null;
+  }
+}
+
+function bumpPromptSnippetsWriteGeneration(scope = dirtyOwnerKey()): void {
+  promptSnippetsSaveVersion += 1;
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(promptSnippetsWriteGenKey(scope), `${Date.now()}:${randomUUID()}`);
+  } catch {
+    // Keep tab-local save version guard when storage is full or disabled.
+  }
+}
+
+function extractPromptSnippetMutationIds(value: unknown, includeDeletes: boolean): string[] {
+  const ids = new Set<string>();
+  if (isPromptSnippetDelta(value)) {
+    for (const item of Array.isArray(value.upserts) ? value.upserts : []) {
+      if (item && typeof item.id === "string") ids.add(item.id);
+    }
+    if (includeDeletes) {
+      for (const id of Array.isArray(value.deletes) ? value.deletes : []) {
+        if (typeof id === "string") ids.add(id);
+      }
+    }
+  } else {
+    for (const item of readSnippetEntryList(value)) {
+      ids.add(item.id);
+    }
+  }
+  return [...ids];
 }
 
 export function readLegacyCallingDefaultsDrafts(): unknown[] {
@@ -548,26 +613,170 @@ function mobileDeviceState(value: unknown): Record<string, unknown> {
   };
 }
 
+type PromptSnippetSyncEntry = Record<string, unknown> & { id: string };
+
+interface PromptSnippetDeltaPayload {
+  version: 1;
+  upserts: PromptSnippetSyncEntry[];
+  deletes: string[];
+}
+
+function isPromptSnippetDelta(value: unknown): value is PromptSnippetDeltaPayload {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return record.version === 1 && ("upserts" in record || "deletes" in record);
+}
+
+function readSnippetEntryList(value: unknown): PromptSnippetSyncEntry[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const raw = (value as { snippets?: unknown }).snippets;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is Record<string, unknown> & { id: string } =>
+      !!item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      typeof (item as { id?: unknown }).id === "string",
+  );
+}
+
+function applyPromptSnippetDelta(baseValue: unknown, patch: unknown): unknown {
+  if (patch === null) return null;
+  if (!isPromptSnippetDelta(patch)) return patch;
+  const baseItems = readSnippetEntryList(baseValue);
+  const deletes = new Set(
+    Array.isArray(patch.deletes)
+      ? patch.deletes.filter((id): id is string => typeof id === "string")
+      : [],
+  );
+  const rawUpserts = Array.isArray(patch.upserts)
+    ? patch.upserts.filter(
+        (item): item is Record<string, unknown> & { id: string } =>
+          !!item && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string",
+      )
+    : [];
+  const upsertsById = new Map<string, Record<string, unknown> & { id: string }>();
+  for (const item of rawUpserts) {
+    if (!deletes.has(item.id)) upsertsById.set(item.id, item);
+  }
+  const seenExisting = new Set<string>();
+  const kept: PromptSnippetSyncEntry[] = [];
+  for (const existing of baseItems) {
+    if (deletes.has(existing.id)) continue;
+    seenExisting.add(existing.id);
+    kept.push(upsertsById.get(existing.id) ?? existing);
+  }
+  const created: PromptSnippetSyncEntry[] = [];
+  const seenCreated = new Set<string>();
+  for (const item of rawUpserts) {
+    if (deletes.has(item.id) || seenExisting.has(item.id) || seenCreated.has(item.id)) continue;
+    seenCreated.add(item.id);
+    created.push(item);
+  }
+  return { version: 1, snippets: [...created, ...kept] };
+}
+
+function mergePromptSnippetDelta(previous: unknown, incoming: unknown): unknown {
+  if (incoming === null) return null;
+  if (!isPromptSnippetDelta(incoming)) return incoming;
+  if (previous == null) {
+    return {
+      version: 1,
+      upserts: Array.isArray(incoming.upserts) ? incoming.upserts : [],
+      deletes: Array.isArray(incoming.deletes) ? incoming.deletes : [],
+    };
+  }
+  if (!isPromptSnippetDelta(previous)) {
+    return applyPromptSnippetDelta(previous, incoming);
+  }
+  const deletes = new Set<string>(
+    Array.isArray(previous.deletes)
+      ? previous.deletes.filter((id): id is string => typeof id === "string")
+      : [],
+  );
+  const upserts = new Map<string, Record<string, unknown> & { id: string }>();
+  for (const item of Array.isArray(previous.upserts) ? previous.upserts : []) {
+    if (item && typeof item.id === "string") upserts.set(item.id, item);
+  }
+  for (const deletedId of Array.isArray(incoming.deletes) ? incoming.deletes : []) {
+    if (typeof deletedId !== "string") continue;
+    upserts.delete(deletedId);
+    deletes.add(deletedId);
+  }
+  const orderedUpserts: PromptSnippetSyncEntry[] = [];
+  const seenNew = new Set<string>();
+  for (const item of Array.isArray(incoming.upserts) ? incoming.upserts : []) {
+    if (!item || typeof item.id !== "string") continue;
+    deletes.delete(item.id);
+    upserts.set(item.id, item);
+    if (!seenNew.has(item.id)) {
+      seenNew.add(item.id);
+      orderedUpserts.push(item);
+    }
+  }
+  for (const [id, item] of upserts) {
+    if (!seenNew.has(id)) orderedUpserts.push(item);
+  }
+  return { version: 1, upserts: orderedUpserts, deletes: [...deletes] };
+}
+
+function pendingPromptSnippetDelta(current: unknown, acknowledged: unknown): unknown {
+  if (!isPromptSnippetDelta(current)) return current;
+  if (!isPromptSnippetDelta(acknowledged)) return current;
+  const ackUpserts = new Map<string, string>();
+  for (const item of Array.isArray(acknowledged.upserts) ? acknowledged.upserts : []) {
+    if (item && typeof item.id === "string") ackUpserts.set(item.id, JSON.stringify(item));
+  }
+  const ackDeletes = new Set(Array.isArray(acknowledged.deletes) ? acknowledged.deletes : []);
+  const remainingUpserts = (Array.isArray(current.upserts) ? current.upserts : []).filter(
+    (item) =>
+      item && typeof item.id === "string" && ackUpserts.get(item.id) !== JSON.stringify(item),
+  );
+  const remainingDeletes = (Array.isArray(current.deletes) ? current.deletes : []).filter(
+    (id) => typeof id === "string" && !ackDeletes.has(id),
+  );
+  if (remainingUpserts.length === 0 && remainingDeletes.length === 0) return null;
+  return { version: 1, upserts: remainingUpserts, deletes: remainingDeletes };
+}
+
 function localNamespaceValue(namespace: UserPreferenceNamespace): unknown | null {
   if (typeof window === "undefined") return null;
-  const { storageKey } = CATEGORY_CONFIG[namespace];
+  const storageKey =
+    namespace === "prompt_snippets"
+      ? getPromptSnippetsStorageKey()
+      : CATEGORY_CONFIG[namespace].storageKey;
   const raw = window.localStorage.getItem(storageKey);
   if (namespace === "context_indicator") return raw === "compact" ? "compact" : null;
   const parsed = safeParse(raw);
   return normalizedSyncValue(namespace, parsed);
 }
 
-export function collectLocalUserPreferences(): UserPreferencesEnvelope {
+export function collectLocalUserPreferences(
+  includeUnscopedSnippets = false,
+): UserPreferencesEnvelope {
   const settings: UserPreferencesEnvelope["settings"] = {};
   (Object.keys(CATEGORY_CONFIG) as UserPreferenceNamespace[]).forEach((namespace) => {
-    const value = localNamespaceValue(namespace);
+    let value = localNamespaceValue(namespace);
+    if (
+      value === null &&
+      namespace === "prompt_snippets" &&
+      includeUnscopedSnippets &&
+      typeof window !== "undefined"
+    ) {
+      value = normalizedSyncValue(
+        "prompt_snippets",
+        safeParse(window.localStorage.getItem(CATEGORY_CONFIG.prompt_snippets.storageKey)),
+      );
+    }
     if (value !== null) settings[namespace] = value;
   });
   return { version: 1, settings };
 }
 
 function applyNamespace(namespace: UserPreferenceNamespace, value: unknown | null): void {
-  const { storageKey, eventName } = CATEGORY_CONFIG[namespace];
+  const { storageKey: baseStorageKey, eventName } = CATEGORY_CONFIG[namespace];
+  const storageKey =
+    namespace === "prompt_snippets" ? getPromptSnippetsStorageKey() : baseStorageKey;
   let storedValue = normalizedSyncValue(namespace, value);
   if (namespace === "mobile_assistant") {
     const local = safeParse(window.localStorage.getItem(storageKey));
@@ -618,6 +827,7 @@ function hydrateServerEnvelope(
   skipMobile = false,
   skipUsage = false,
   skipTaskBoard = false,
+  skipPromptSnippets = false,
 ): void {
   const dirty = readDirtyNamespaces();
   const pendingDirty: UserPreferenceNamespace[] = [];
@@ -627,6 +837,7 @@ function hydrateServerEnvelope(
       if (skipMobile && namespace === "mobile_assistant") continue;
       if (skipUsage && namespace === "usage_context") continue;
       if (skipTaskBoard && namespace === "task_board") continue;
+      if (skipPromptSnippets && namespace === "prompt_snippets") continue;
       const serverNamespace = normalizedSyncValue(namespace, envelope.settings[namespace] ?? null);
       lastServerValues.set(namespace, serverNamespace);
       if (namespace === "task_board") {
@@ -666,7 +877,9 @@ function hydrateServerEnvelope(
               ? applyMobilePatch(serverNamespace, retained.value)
               : namespace === "usage_context"
                 ? mergeUsagePreferencePatch(serverNamespace, retained.value, true)
-                : retained.value,
+                : namespace === "prompt_snippets"
+                  ? applyPromptSnippetDelta(serverNamespace, retained.value)
+                  : retained.value,
           );
         }
         pendingDirty.push(namespace);
@@ -695,6 +908,9 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
   const keyboardSaveVersion = terminalKeyboardSaveVersion;
   const usageVersion = usageSaveVersion;
   const taskBoardVersion = taskBoardSaveVersion;
+  const promptSnippetsVersion = promptSnippetsSaveVersion;
+  const promptSnippetsScope = dirtyOwnerKey();
+  const promptSnippetsWriteGen = readPromptSnippetsWriteGeneration(promptSnippetsScope);
   try {
     const response = await fetcher("/v1/me", { cache: "no-store" });
     if (!isCurrentPreferenceGeneration(generation)) return;
@@ -712,8 +928,19 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
     const skipMobile = keyboardSaveVersion !== terminalKeyboardSaveVersion;
     const skipUsage = usageVersion !== usageSaveVersion;
     const skipTaskBoard = taskBoardVersion !== taskBoardSaveVersion;
-    hydrateServerEnvelope(data.preferences, skipMobile, skipUsage, skipTaskBoard);
-    if (skipMobile || skipUsage || skipTaskBoard) void refreshUserPreferencesFromServer();
+    const skipPromptSnippets =
+      promptSnippetsVersion !== promptSnippetsSaveVersion ||
+      promptSnippetsWriteGen !== readPromptSnippetsWriteGeneration(promptSnippetsScope);
+    hydrateServerEnvelope(
+      data.preferences,
+      skipMobile,
+      skipUsage,
+      skipTaskBoard,
+      skipPromptSnippets,
+    );
+    if (skipMobile || skipUsage || skipTaskBoard || skipPromptSnippets) {
+      void refreshUserPreferencesFromServer();
+    }
   } catch {
     // The durable dirty map retains offline edits for the next focus/reload.
   }
@@ -761,11 +988,14 @@ function downgradeToDeviceOnlyScope(): void {
   if (previousScope !== null && previousScope !== preferenceScope) {
     hydrateServerEnvelope({ version: 1, settings: {} });
     window.localStorage.removeItem("omnigent:always-use-worktree");
-  } else if (
-    localNamespaceValue("worktree_defaults") === null &&
-    window.localStorage.getItem("omnigent:always-use-worktree") === "true"
-  ) {
-    applyNamespace("worktree_defaults", { alwaysUseWorktree: true });
+  } else {
+    if (
+      localNamespaceValue("worktree_defaults") === null &&
+      window.localStorage.getItem("omnigent:always-use-worktree") === "true"
+    ) {
+      applyNamespace("worktree_defaults", { alwaysUseWorktree: true });
+    }
+    window.dispatchEvent(new Event(CATEGORY_CONFIG.prompt_snippets.eventName));
   }
 }
 
@@ -773,6 +1003,12 @@ export function deactivateUserPreferencesSync(): void {
   cancelPreferenceActivity();
   serverSupportsPreferences = false;
   preferenceFetcher = null;
+  if (!promptSnippetsScopeDeactivated) {
+    promptSnippetsScopeDeactivated = true;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event(CATEGORY_CONFIG.prompt_snippets.eventName));
+    }
+  }
 }
 
 function legacyTaskBoardPreferences(): Record<string, unknown> {
@@ -1129,6 +1365,7 @@ export async function initializeUserPreferencesSync(
   activeOwnerId = ownerId;
   activeServerId = serverId;
   activeConnectionId = connectionId;
+  promptSnippetsScopeDeactivated = false;
   preferenceFetcher = fetcher;
   preferenceConnectionIsCurrent = isCurrentConnection;
   taskBoardAuthPaused = false;
@@ -1183,7 +1420,7 @@ export async function initializeUserPreferencesSync(
       }
       const initialEnvelope = scopeChanged
         ? { version: 1 as const, settings: {} }
-        : collectLocalUserPreferences();
+        : collectLocalUserPreferences(previousScope === null);
       delete initialEnvelope.settings.task_board;
       const response = await fetcher("/v1/me/preferences", {
         method: "PUT",
@@ -1217,6 +1454,7 @@ function announceRejectedNamespace(
   namespace: UserPreferenceNamespace,
   detail?: unknown,
   terminalKeyboard = false,
+  extraDetail?: Record<string, unknown>,
 ): void {
   window.dispatchEvent(
     new CustomEvent(USER_PREFERENCES_PATCH_REJECTED_EVENT, {
@@ -1225,6 +1463,7 @@ function announceRejectedNamespace(
         status: 422,
         ...(terminalKeyboard ? { terminalKeyboard: true } : {}),
         ...(typeof detail === "string" ? { detail } : {}),
+        ...extraDetail,
       },
     }),
   );
@@ -1243,6 +1482,7 @@ function discardRejectedNamespace(
   namespace: UserPreferenceNamespace,
   detail?: unknown,
   terminalKeyboard = false,
+  extraDetail?: Record<string, unknown>,
 ): void {
   cancelQueuedPatch(namespace);
   const serverValue = lastServerValues.get(namespace) ?? null;
@@ -1254,7 +1494,7 @@ function discardRejectedNamespace(
   } finally {
     applyingServerPreferences = false;
   }
-  announceRejectedNamespace(namespace, detail, terminalKeyboard);
+  announceRejectedNamespace(namespace, detail, terminalKeyboard, extraDetail);
 }
 
 function schedulePatch(
@@ -1347,6 +1587,13 @@ function schedulePatch(
             const retryPending = retained
               ? retry !== null || (retained.found && retained.value === null)
               : currentSerialized !== serialized;
+            const rejectedExtra =
+              namespace === "prompt_snippets"
+                ? {
+                    scope: dirtyOwnerKey(),
+                    rejectedIds: extractPromptSnippetMutationIds(syncValue, false),
+                  }
+                : undefined;
             if (retryPending) {
               markDirty(namespace, retry);
               patchesAfterFlight.set(namespace, {
@@ -1366,17 +1613,20 @@ function schedulePatch(
                   applyingServerPreferences = false;
                 }
               }
-              announceRejectedNamespace(namespace, reason, terminalKeyboard);
+              announceRejectedNamespace(namespace, reason, terminalKeyboard, rejectedExtra);
             } else {
-              discardRejectedNamespace(namespace, reason, terminalKeyboard);
+              discardRejectedNamespace(namespace, reason, terminalKeyboard, rejectedExtra);
               if (terminalKeyboard) void refreshUserPreferencesFromServer();
             }
             return;
           }
           if (!response?.ok) throw new Error("preference patch failed");
           const usage = namespace === "usage_context" && syncValue !== null;
+          const promptSnippets = namespace === "prompt_snippets";
           const body =
-            mobile || usage ? ((await response.json().catch(() => null)) as unknown) : null;
+            mobile || usage || promptSnippets
+              ? ((await response.json().catch(() => null)) as unknown)
+              : null;
           if (!isCurrentPreferenceGeneration(generation)) return;
           const current = latestNamespaceValue(namespace);
           const currentSerialized = serializedNamespaceValue(namespace, current);
@@ -1387,6 +1637,8 @@ function schedulePatch(
               splitMobilePatch(current).keyboard);
           const refreshOverlapped =
             mergeKeyboard && serverBeforePatch !== lastServerValues.get(namespace);
+          const snippetRefreshOverlapped =
+            promptSnippets && serverBeforePatch !== lastServerValues.get(namespace);
           const serverValue = mobile
             ? isEnvelope(body)
               ? (body.settings.mobile_assistant ?? null)
@@ -1395,11 +1647,65 @@ function schedulePatch(
               ? isEnvelope(body)
                 ? (body.settings.usage_context ?? null)
                 : mergeUsagePreferencePatch(serverBeforePatch, syncValue, true)
-              : syncValue;
+              : promptSnippets
+                ? isEnvelope(body)
+                  ? normalizedSyncValue("prompt_snippets", body.settings.prompt_snippets ?? null)
+                  : applyPromptSnippetDelta(serverBeforePatch, syncValue)
+                : syncValue;
           lastAcknowledged.set(namespace, serialized);
           const usageOverlapped = usage && serverBeforePatch !== lastServerValues.get(namespace);
-          if (!refreshOverlapped && !usageOverlapped) lastServerValues.set(namespace, serverValue);
-          if (usage) {
+          if (!refreshOverlapped && !usageOverlapped && !snippetRefreshOverlapped) {
+            lastServerValues.set(namespace, serverValue);
+          }
+          let snippetAckDetail:
+            | { scope: string; acknowledgedIds: string[]; hasRemaining: boolean }
+            | undefined;
+          if (promptSnippets) {
+            bumpPromptSnippetsWriteGeneration();
+            const remaining =
+              currentSerialized === serialized
+                ? null
+                : pendingPromptSnippetDelta(current, syncValue);
+            const remainingIds = new Set(extractPromptSnippetMutationIds(remaining, true));
+            snippetAckDetail = {
+              scope: dirtyOwnerKey(),
+              acknowledgedIds: extractPromptSnippetMutationIds(syncValue, true).filter(
+                (id) => !remainingIds.has(id),
+              ),
+              hasRemaining: remaining !== null,
+            };
+            if (remaining === null) {
+              clearDirty(namespace);
+              cancelQueuedPatch(namespace);
+              lastAcknowledged.set(
+                namespace,
+                serializedNamespaceValue(namespace, lastServerValues.get(namespace)),
+              );
+            } else {
+              markDirty(namespace, remaining);
+              patchesAfterFlight.set(namespace, {
+                syncValue: remaining,
+                serialized: serializedNamespaceValue(namespace, remaining),
+                delayMs: 0,
+                attempt: 0,
+              });
+            }
+            if (snippetRefreshOverlapped) {
+              void refreshUserPreferencesFromServer();
+            } else {
+              applyingServerPreferences = true;
+              try {
+                applyNamespace(
+                  namespace,
+                  remaining !== null
+                    ? applyPromptSnippetDelta(serverValue, remaining)
+                    : serverValue,
+                );
+              } finally {
+                applyingServerPreferences = false;
+              }
+            }
+          } else if (usage) {
             usageSaveVersion += 1;
             const remaining = usagePreferenceDifference(syncValue, current, false);
             const deletePending = current === null && currentSerialized !== serialized;
@@ -1487,7 +1793,7 @@ function schedulePatch(
           settlePatchWaiters(namespace, serialized);
           window.dispatchEvent(
             new CustomEvent(USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT, {
-              detail: { namespace },
+              detail: { namespace, ...snippetAckDetail },
             }),
           );
         } catch {
@@ -1558,7 +1864,9 @@ export function queueUserPreferencePatch(
       ? mergeMobilePatch(readDirtyValue(namespace).value, value)
       : namespace === "usage_context"
         ? mergeUsagePreferencePatch(readDirtyValue(namespace).value, value)
-        : normalizedSyncValue(namespace, value);
+        : namespace === "prompt_snippets"
+          ? mergePromptSnippetDelta(readDirtyValue(namespace).value, value)
+          : normalizedSyncValue(namespace, value);
   const serialized = serializedNamespaceValue(namespace, syncValue);
   for (const waiter of patchWaiters) {
     if (waiter.namespace === namespace && waiter.serialized !== serialized) {
@@ -1567,6 +1875,7 @@ export function queueUserPreferencePatch(
   }
   if (lastAcknowledged.get(namespace) === serialized && !readDirtyNamespaces().has(namespace))
     return;
+  if (namespace === "prompt_snippets") bumpPromptSnippetsWriteGeneration();
   markDirty(namespace, syncValue);
   schedulePatch(namespace, syncValue, serialized, 250, 0);
 }
@@ -1720,6 +2029,8 @@ export function resetUserPreferencesSyncForTests(): void {
   usageBandWrites = Promise.resolve();
   usageSaveVersion = 0;
   taskBoardSaveVersion = 0;
+  promptSnippetsSaveVersion = 0;
+  promptSnippetsScopeDeactivated = false;
   preferenceFetcher = null;
   serverSupportsPreferences = false;
   applyingServerPreferences = false;

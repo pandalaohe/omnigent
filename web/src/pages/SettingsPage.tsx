@@ -35,6 +35,7 @@ import {
   ChatReserveWidthSetting,
   RememberedPanelWidthsSetting,
 } from "@/components/ChatReserveWidthSetting";
+import { PromptSnippetsSettings } from "@/components/PromptSnippetsSettings";
 import {
   getPanelSizePreferencesSnapshot,
   resetInlinePanelWidths,
@@ -2873,6 +2874,9 @@ function GeneralSection() {
           </div>
           <div className="mt-4 border-t border-border pt-4">
             <SendViewingMarkerControl />
+          </div>
+          <div className="mt-4 border-t border-border pt-4">
+            <PromptSnippetsSettings />
           </div>
         </SettingsGroup>
         {isFeatureEnabled(info, "project_kanban") && (

@@ -23,6 +23,53 @@ export const ALWAYS_STEER_ENTRY = settingsEntry({
   keywords: ["composer", "queue", "follow-up", "send", "interrupt", "running turn"],
 });
 
+export const PROMPT_SNIPPETS_ENTRY = settingsEntry({
+  id: "prompt-snippets",
+  section: "general",
+  label: "Saved prompts",
+  description:
+    "Save reusable prompts with short abbreviations and direct keyboard shortcuts for the chat composer.",
+  keywords: [
+    "prompt",
+    "prompts",
+    "snippet",
+    "snippets",
+    "saved",
+    "favorite",
+    "shortcut",
+    "abbreviation",
+    "composer",
+  ],
+  parts: {
+    add: "New prompt",
+    abbreviation: "Abbreviation",
+    title: "Title",
+    content: "Prompt text",
+    shortcut: "Shortcut",
+    clearShortcut: "Clear shortcut",
+    save: "Save prompt",
+    cancel: "Cancel",
+  },
+  presence: {
+    abbreviation: { states: ["editing"] },
+    title: { states: ["editing"] },
+    content: { states: ["editing"] },
+    shortcut: { states: ["editing"] },
+    clearShortcut: { states: ["editing", "has shortcut"] },
+    save: { states: ["editing"] },
+    cancel: { states: ["editing"] },
+  },
+  regions: {
+    items: {
+      rowActions: {
+        edit: { dataName: true },
+        delete: { dataName: true },
+      },
+    },
+  },
+  focus: "add",
+});
+
 export const SEND_VIEWING_MARKER_ENTRY = settingsEntry({
   id: "send-viewing-marker",
   section: "general",
@@ -644,6 +691,7 @@ export const GENERAL_SETTINGS = [
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
   SEND_VIEWING_MARKER_ENTRY,
+  PROMPT_SNIPPETS_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   SESSION_CHOICE_ENTRY,

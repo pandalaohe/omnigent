@@ -883,6 +883,26 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
     states: { ...GENERAL_STATES, "session-title-instructions": ["loaded"] },
+    inlineActions: [
+      {
+        name: "the saved prompt editor",
+        open: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "New prompt" }));
+          await userEvent.click(screen.getByRole("button", { name: "Shortcut" }));
+          fireEvent.keyDown(window, {
+            code: "Digit9",
+            key: "(",
+            altKey: true,
+            shiftKey: true,
+          });
+        },
+        witness: { label: "Clear shortcut" },
+        states: { "prompt-snippets": ["editing", "has shortcut"] },
+        close: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        },
+      },
+    ],
   },
   {
     section: "general",

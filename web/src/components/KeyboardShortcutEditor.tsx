@@ -20,6 +20,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { snippetDisplayTitle } from "@/lib/promptSnippetMatch";
+import { findSnippetConflictsForAppShortcut } from "@/lib/promptSnippetShortcuts";
 import { interfaceText } from "@/lib/interfaceText";
 import { escapeForDisplay, unescapeFromDisplay } from "@/lib/keySequence";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
@@ -684,6 +686,7 @@ export function KeyboardShortcutEditor() {
         ? [recording.platform]
         : (["macos", "windows", "linux"] as ShortcutPlatform[]);
       const conflicts = new Set<ShortcutActionId>();
+      const snippetConflicts = new Map<string, string>();
       for (const platform of platforms) {
         for (const conflict of findShortcutConflicts(
           recording.actionId,
@@ -693,11 +696,19 @@ export function KeyboardShortcutEditor() {
         )) {
           conflicts.add(conflict);
         }
+        for (const snippet of findSnippetConflictsForAppShortcut(
+          recording.actionId,
+          [chord],
+          platform,
+        )) {
+          snippetConflicts.set(snippet.id, `Saved prompt: ${snippetDisplayTitle(snippet)}`);
+        }
       }
-      if (conflicts.size > 0) {
-        const labels = [...conflicts].map(
-          (actionId) => DEFAULT_SHORTCUT_DEFINITIONS[actionId].label,
-        );
+      if (conflicts.size > 0 || snippetConflicts.size > 0) {
+        const labels = [
+          ...[...conflicts].map((actionId) => DEFAULT_SHORTCUT_DEFINITIONS[actionId].label),
+          ...snippetConflicts.values(),
+        ];
         setError(`That shortcut is already used by ${labels.join(", ")}.`);
         setShortcutRecordingActive(false);
         setRecording(null);
@@ -739,22 +750,89 @@ export function KeyboardShortcutEditor() {
     setError(null);
   };
 
+  const snippetConflictsForBindings = (
+    actionId: ShortcutActionId,
+    platforms: readonly ShortcutPlatform[],
+    bindingsForPlatform: (platform: ShortcutPlatform) => readonly ShortcutChord[],
+  ): string | null => {
+    const labels = new Set<string>();
+    for (const platform of platforms) {
+      for (const snippet of findSnippetConflictsForAppShortcut(
+        actionId,
+        bindingsForPlatform(platform),
+        platform,
+      )) {
+        labels.add(`Saved prompt: ${snippetDisplayTitle(snippet)}`);
+      }
+    }
+    if (labels.size === 0) return null;
+    return `That shortcut is already used by ${[...labels].join(", ")}.`;
+  };
+
   const resetPlatform = (actionId: ShortcutActionId, platform: ShortcutPlatform) => {
+    const defaults = defaultsFor(actionId, platform);
+    const snippetError = snippetConflictsForBindings(actionId, [platform], () => defaults);
+    if (snippetError) {
+      setError(snippetError);
+      return;
+    }
     const current = readKeyboardShortcutPreferences().actions[actionId] ?? {};
     writeShortcutPreference(actionId, {
       ...current,
       platformOverrides: {
         ...current.platformOverrides,
-        [platform]: defaultsFor(actionId, platform),
+        [platform]: defaults,
       },
     });
     setError(null);
   };
 
+  const resetToDefault = (actionId: ShortcutActionId) => {
+    stopRecording();
+    const platforms: ShortcutPlatform[] = ["macos", "windows", "linux"];
+    const snippetError = snippetConflictsForBindings(actionId, platforms, (platform) =>
+      defaultsFor(actionId, platform),
+    );
+    if (snippetError) {
+      setError(snippetError);
+      return;
+    }
+    resetShortcutPreference(actionId);
+    setError(null);
+  };
+
+  const deletePlatformOverride = (actionId: ShortcutActionId, platform: ShortcutPlatform) => {
+    const current = readKeyboardShortcutPreferences().actions[actionId] ?? {};
+    const fallback = current.common ?? defaultsFor(actionId, platform);
+    const snippetError = snippetConflictsForBindings(actionId, [platform], () => fallback);
+    if (snippetError) {
+      setError(snippetError);
+      return;
+    }
+    deleteShortcutPlatformOverride(actionId, platform);
+    setError(null);
+  };
+
   const setEnabled = (actionId: ShortcutActionId, enabled: boolean) => {
     const current = readKeyboardShortcutPreferences().actions[actionId] ?? {};
+    if (enabled) {
+      const platforms: ShortcutPlatform[] = ["macos", "windows", "linux"];
+      const snippetError = snippetConflictsForBindings(
+        actionId,
+        platforms,
+        (platform) =>
+          current.platformOverrides?.[platform] ??
+          current.common ??
+          defaultsFor(actionId, platform),
+      );
+      if (snippetError) {
+        setError(snippetError);
+        return;
+      }
+    }
     const { enabled: _removed, ...rest } = current;
     writeShortcutPreference(actionId, enabled ? rest : { ...rest, enabled: false });
+    setError(null);
   };
 
   const toolbar = (
@@ -957,11 +1035,7 @@ export function KeyboardShortcutEditor() {
                                 }}
                                 aria-label={`Restore default shortcut for ${definition.label}`}
                                 disabled={!isChanged(definition.id)}
-                                onClick={() => {
-                                  stopRecording();
-                                  resetShortcutPreference(definition.id);
-                                  setError(null);
-                                }}
+                                onClick={() => resetToDefault(definition.id)}
                               >
                                 <RotateCcwIcon />
                               </Button>
@@ -1061,7 +1135,7 @@ export function KeyboardShortcutEditor() {
                             ),
                           }}
                           aria-label={`Delete ${platform.label} override for ${definition.label}`}
-                          onClick={() => deleteShortcutPlatformOverride(definition.id, platform.id)}
+                          onClick={() => deletePlatformOverride(definition.id, platform.id)}
                         >
                           <Trash2Icon />
                         </Button>

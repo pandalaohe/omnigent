@@ -442,6 +442,7 @@ export function buildMergedShortcutGroups(
     // Keep paired fork actions adjacent to their natural neighbors.
     const insertAfter: Partial<Record<ShortcutActionId, ShortcutActionId>> = {
       findFile: "commandPalette",
+      openPromptSnippets: "openModelPicker",
       nextSuggestion: "previousSuggestion",
     };
     const neighbor = insertAfter[actionId];

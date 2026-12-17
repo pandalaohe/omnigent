@@ -4,6 +4,7 @@
 import { useMemo } from "react";
 import { toast } from "sonner";
 import {
+  BookmarkIcon,
   CalendarClockIcon,
   InboxIcon,
   type LucideIcon,
@@ -19,10 +20,17 @@ import {
   rightSidebarToggleShortcutKeys,
   settingsShortcutKeys,
   sidebarToggleShortcutKeys,
+  useKeyboardShortcutsVersion,
 } from "@/components/KeyboardShortcut";
+import { useActivePromptSnippetsOpener } from "@/hooks/usePromptSnippetHotkeys";
 import type { ProjectSummary } from "@/hooks/useConversations";
 import type { UseNewSessionTargetResult } from "@/hooks/useNewSessionTarget";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import {
+  isShortcutActionEnabled,
+  resolveShortcutBindings,
+  shortcutBindingLabels,
+} from "@/lib/keyboardShortcutPreferences";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canBootstrapQuickPick, writeUiFeatureOverride } from "@/lib/uiFeatureOverrides";
@@ -70,6 +78,14 @@ export function useAppCommands({
   const mobile = useIsMobileViewport();
   const info = useServerInfo();
   const canEnableQuickPick = canBootstrapQuickPick(info);
+  const openPromptSnippets = useActivePromptSnippetsOpener();
+  const shortcutVersion = useKeyboardShortcutsVersion();
+  const promptSnippetsShortcut = useMemo(() => {
+    void shortcutVersion;
+    if (!openPromptSnippets || !isShortcutActionEnabled("openPromptSnippets")) return undefined;
+    const primary = resolveShortcutBindings("openPromptSnippets")[0];
+    return primary ? shortcutBindingLabels(primary) : undefined;
+  }, [openPromptSnippets, shortcutVersion]);
   return useMemo<ActionCommand[]>(
     () => [
       {
@@ -141,6 +157,18 @@ export function useAppCommands({
         run: onToggleRightSidebar,
         shortcut: rightSidebarShortcutEnabled ? rightSidebarToggleShortcutKeys() : undefined,
       },
+      ...(openPromptSnippets
+        ? [
+            {
+              id: "open-prompt-snippets",
+              label: "Open saved prompts",
+              icon: BookmarkIcon,
+              keywords: ["snippet", "prompt", "saved", "favorite", "template", "abbreviation"],
+              run: () => queueMicrotask(openPromptSnippets),
+              ...(promptSnippetsShortcut ? { shortcut: promptSnippetsShortcut } : {}),
+            },
+          ]
+        : []),
       ...(canEnableQuickPick
         ? [
             {
@@ -175,6 +203,8 @@ export function useAppCommands({
       onToggleRightSidebar,
       projects,
       rightSidebarShortcutEnabled,
+      openPromptSnippets,
+      promptSnippetsShortcut,
       target,
       targetRoute,
       canEnableQuickPick,

@@ -31174,6 +31174,7 @@
                 "model_provider_aliases",
                 "mobile_menu_pins",
                 "agent_controls",
+                "prompt_snippets",
                 "task_board_organizer"
               ]
             },
@@ -38464,6 +38465,7 @@
                         "mobile_menu_pins",
                         "model_provider_aliases",
                         "project_host_agents",
+                        "prompt_snippets",
                         "runner_log_warnings",
                         "session_collab",
                         "session_navigation",
@@ -38653,6 +38655,7 @@
                 "model_provider_aliases",
                 "mobile_menu_pins",
                 "agent_controls",
+                "prompt_snippets",
                 "task_board_organizer"
               ],
               "title": "Namespace",

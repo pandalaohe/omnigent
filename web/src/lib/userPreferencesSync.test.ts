@@ -8,7 +8,10 @@ import * as uuidModule from "./randomUUID";
 
 import {
   collectLocalUserPreferences,
+  getPromptSnippetsStorageKey,
+  getUserPreferencesScopeKey,
   initializeUserPreferencesSync,
+  isPromptSnippetsScopeDeactivated,
   isUserPreferenceNamespaceDirty,
   readLegacyCallingDefaultsDrafts,
   queueUserPreferencePatch,
@@ -51,6 +54,14 @@ import {
   writeTerminalKeyboardPreferences,
   type TerminalKeyboardPreferences,
 } from "./terminalKeyboardPreferences";
+import {
+  createPromptSnippet,
+  PROMPT_SNIPPETS_CHANGED_EVENT,
+  PROMPT_SNIPPETS_STORAGE_KEY,
+  readPromptSnippetPreferences,
+  subscribePromptSnippetSyncRejection,
+  type PromptSnippetSyncRejection,
+} from "./promptSnippetPreferences";
 import {
   readKeyboardShortcutPreferences,
   resetShortcutPreference,
@@ -2674,5 +2685,381 @@ describe("phone session menu pins", () => {
       "/v1/me/preferences/mobile_menu_pins",
     );
     expect(readMobileMenuPinsPreferences().pinnedMenuItems).toEqual(["shells"]);
+  });
+
+  it("syncs prompt_snippets as per-ID deltas under a scoped key without disturbing pins", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn();
+    fetcher.mockResolvedValue(new Response(null, { status: 200 }));
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+
+    const created = createPromptSnippet({
+      abbreviation: "zhd",
+      title: "Summary",
+      content: "Summarize the diff.",
+    });
+    expect(created.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(251);
+
+    expect(requestPath(fetcher.mock.calls[0])).toBe("/v1/me/preferences/prompt_snippets");
+    expect(requestValue(fetcher.mock.calls[0])).toEqual({
+      version: 1,
+      upserts: [
+        expect.objectContaining({
+          abbreviation: "zhd",
+          title: "Summary",
+          content: "Summarize the diff.",
+        }),
+      ],
+      deletes: [],
+    });
+    expect(readPromptSnippetPreferences().snippets).toHaveLength(1);
+    const scopedKey = getPromptSnippetsStorageKey();
+    expect(scopedKey).toBe(`${PROMPT_SNIPPETS_STORAGE_KEY}:__default__:alice`);
+    expect(localStorage.getItem(scopedKey)).toContain("Summarize the diff.");
+    expect(localStorage.getItem(PROMPT_SNIPPETS_STORAGE_KEY)).toBeNull();
+  });
+
+  it("isolates prompt_snippets localStorage cache across accounts and servers", async () => {
+    const fetcherA = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    await initializeUserPreferencesSync(
+      {
+        version: 1,
+        settings: {
+          prompt_snippets: {
+            version: 1,
+            snippets: [
+              { id: "alice-1", title: "Alice private", content: "Alice body", updatedAt: 10 },
+            ],
+          },
+        },
+      },
+      fetcherA,
+      "alice",
+      "server-a",
+    );
+    const aliceKey = getPromptSnippetsStorageKey();
+    expect(getUserPreferencesScopeKey()).toBe("server-a:alice");
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.title)).toEqual(["Alice private"]);
+
+    const fetcherB = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    await initializeUserPreferencesSync(
+      {
+        version: 1,
+        settings: {
+          prompt_snippets: {
+            version: 1,
+            snippets: [{ id: "bob-1", title: "Bob prompt", content: "Bob body", updatedAt: 20 }],
+          },
+        },
+      },
+      fetcherB,
+      "bob",
+      "server-b",
+    );
+    const bobKey = getPromptSnippetsStorageKey();
+    expect(bobKey).not.toBe(aliceKey);
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.title)).toEqual(["Bob prompt"]);
+    expect(localStorage.getItem(aliceKey)).toContain("Alice private");
+    expect(localStorage.getItem(bobKey)).toContain("Bob prompt");
+  });
+
+  it("prevents a stale GET /v1/me started before a PATCH ack from hiding a newly saved snippet", async () => {
+    vi.useFakeTimers();
+    let resolveStaleGet!: (res: Response) => void;
+    let getCount = 0;
+    let savedSnippet: unknown = null;
+
+    const fetcher = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/v1/me") {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleGet = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            user_id: "alice",
+            preferences: {
+              version: 1,
+              settings: {
+                prompt_snippets: { version: 1, snippets: savedSnippet ? [savedSnippet] : [] },
+              },
+            },
+          }),
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          version: 1,
+          settings: {
+            prompt_snippets: { version: 1, snippets: savedSnippet ? [savedSnippet] : [] },
+          },
+        }),
+      );
+    });
+
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+    const refreshPromise = refreshUserPreferencesFromServer();
+
+    const created = createPromptSnippet({ abbreviation: "zhd", title: "Fresh", content: "New" });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    savedSnippet = created.snippet;
+
+    await vi.advanceTimersByTimeAsync(251);
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.title)).toEqual(["Fresh"]);
+
+    resolveStaleGet(
+      Response.json({
+        user_id: "alice",
+        preferences: { version: 1, settings: {} },
+      }),
+    );
+    await refreshPromise;
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.title)).toEqual(["Fresh"]);
+  });
+
+  it("merges concurrent server snippets returned in PATCH response with a local queued edit", async () => {
+    vi.useFakeTimers();
+    let releaseFirstPatch!: (res: Response) => void;
+    let patchCount = 0;
+    const remoteSnippet = {
+      id: "remote-phone",
+      title: "From phone",
+      content: "Phone snippet body",
+      updatedAt: 50,
+    };
+
+    let firstSnippet!: unknown;
+    let secondSnippet!: unknown;
+
+    const fetcher = vi.fn((_input: RequestInfo | URL) => {
+      patchCount += 1;
+      if (patchCount === 1) {
+        return new Promise<Response>((resolve) => {
+          releaseFirstPatch = resolve;
+        });
+      }
+      return Promise.resolve(
+        Response.json({
+          version: 1,
+          settings: {
+            prompt_snippets: { version: 1, snippets: [secondSnippet, firstSnippet, remoteSnippet] },
+          },
+        }),
+      );
+    });
+
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+
+    const first = createPromptSnippet({ title: "Local one", content: "Body one" });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    firstSnippet = first.snippet;
+
+    await vi.advanceTimersByTimeAsync(251);
+
+    const second = createPromptSnippet({ title: "Local two", content: "Body two" });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    secondSnippet = second.snippet;
+
+    releaseFirstPatch(
+      Response.json({
+        version: 1,
+        settings: {
+          prompt_snippets: { version: 1, snippets: [firstSnippet, remoteSnippet] },
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(patchCount).toBe(2);
+    expect(requestValue(fetcher.mock.calls[1]!)).toEqual({
+      version: 1,
+      upserts: [expect.objectContaining({ title: "Local two" })],
+      deletes: [],
+    });
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.id)).toEqual([
+      second.snippet.id,
+      first.snippet.id,
+      remoteSnippet.id,
+    ]);
+  });
+
+  it("rolls back prompt_snippets and emits rejection event on HTTP 422", async () => {
+    vi.useFakeTimers();
+    const serverSnippet = {
+      id: "srv-1",
+      title: "Server kept",
+      content: "Original body",
+      updatedAt: 100,
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(Response.json({ detail: "Prompt limit reached." }, { status: 422 }));
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { prompt_snippets: { version: 1, snippets: [serverSnippet] } } },
+      fetcher,
+      "alice",
+    );
+
+    const rejectedSpy = vi.fn();
+    window.addEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejectedSpy);
+
+    const created = createPromptSnippet({ title: "Rejected", content: "Bad payload" });
+    expect(created.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(251);
+
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.id)).toEqual(["srv-1"]);
+    expect(isUserPreferenceNamespaceDirty("prompt_snippets")).toBe(false);
+    expect(rejectedSpy).toHaveBeenCalledTimes(1);
+    const detail = (rejectedSpy.mock.calls[0]![0] as CustomEvent).detail as {
+      namespace: string;
+      status: number;
+      detail: string;
+    };
+    expect(detail).toMatchObject({
+      namespace: "prompt_snippets",
+      status: 422,
+      detail: "Prompt limit reached.",
+    });
+    window.removeEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejectedSpy);
+  });
+
+  it("hides prompt snippets immediately upon deactivation without affecting task_board scope", async () => {
+    const server = {
+      version: 1,
+      settings: {
+        prompt_snippets: {
+          version: 1,
+          snippets: [{ id: "alice-1", content: "Alice secret prompt", updatedAt: 1 }],
+        },
+        task_board: { doneMin: 2 },
+      },
+    };
+    await initializeUserPreferencesSync(server, vi.fn(), "alice", "server-a");
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.id)).toEqual(["alice-1"]);
+
+    const changed = vi.fn();
+    window.addEventListener(PROMPT_SNIPPETS_CHANGED_EVENT, changed);
+    deactivateUserPreferencesSync();
+    window.removeEventListener(PROMPT_SNIPPETS_CHANGED_EVENT, changed);
+
+    expect(isPromptSnippetsScopeDeactivated()).toBe(true);
+    expect(getUserPreferencesScopeKey()).toBe("__deactivated__");
+    expect(readPromptSnippetPreferences().snippets).toEqual([]);
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { prompt_snippets: { version: 1, snippets: [] } } },
+      vi.fn(),
+      "bob",
+      "server-b",
+    );
+    expect(isPromptSnippetsScopeDeactivated()).toBe(false);
+    expect(readPromptSnippetPreferences().snippets).toEqual([]);
+  });
+
+  it("skips stale refresh hydration when another tab wrote prompt_snippets while GET was in flight", async () => {
+    const initial = { id: "srv-1", content: "Original", updatedAt: 100 };
+    const fromTabB = { id: "tab-b-1", content: "Added in Tab B", updatedAt: 200 };
+    let resolveGet!: (response: Response) => void;
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveGet = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          user_id: "alice",
+          preferences: {
+            version: 1,
+            settings: { prompt_snippets: { version: 1, snippets: [fromTabB, initial] } },
+          },
+        }),
+      );
+
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { prompt_snippets: { version: 1, snippets: [initial] } } },
+      fetcher,
+      "alice",
+    );
+    const refreshPromise = refreshUserPreferencesFromServer();
+
+    const scopeKey = getPromptSnippetsStorageKey();
+    localStorage.setItem(scopeKey, JSON.stringify({ version: 1, snippets: [fromTabB, initial] }));
+    localStorage.setItem("omnigent:prompt-snippets-write-gen:__default__:alice", "tab-b-gen-2");
+
+    resolveGet(
+      Response.json({
+        user_id: "alice",
+        preferences: {
+          version: 1,
+          settings: { prompt_snippets: { version: 1, snippets: [initial] } },
+        },
+      }),
+    );
+    await refreshPromise;
+
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.id)).toEqual([
+      "tab-b-1",
+      "srv-1",
+    ]);
+  });
+
+  it("retains draft B recovery across an overlapping ACK for draft A before draft B receives 422", async () => {
+    vi.useFakeTimers();
+    let releasePatchA!: (response: Response) => void;
+    let callNum = 0;
+    let snippetA!: unknown;
+    const fetcher = vi.fn((_input: RequestInfo | URL) => {
+      callNum += 1;
+      if (callNum === 1) {
+        return new Promise<Response>((resolve) => {
+          releasePatchA = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ detail: "Draft B rejected." }, { status: 422 }));
+    });
+    const rejections: PromptSnippetSyncRejection[] = [];
+    const unsubscribe = subscribePromptSnippetSyncRejection((item) => rejections.push(item));
+    try {
+      await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+      const a = createPromptSnippet({ abbreviation: "aa", content: "Content A" });
+      expect(a.ok).toBe(true);
+      if (!a.ok) return;
+      snippetA = a.snippet;
+
+      await vi.advanceTimersByTimeAsync(251);
+
+      const b = createPromptSnippet({ abbreviation: "bb", content: "Content B" });
+      expect(b.ok).toBe(true);
+
+      releasePatchA(
+        Response.json({
+          version: 1,
+          settings: { prompt_snippets: { version: 1, snippets: [snippetA] } },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(400);
+
+      expect(callNum).toBe(2);
+      expect(rejections).toHaveLength(1);
+      expect(rejections[0]?.message).toBe("Draft B rejected.");
+      expect(rejections[0]?.rejectedDraft?.content).toBe("Content B");
+      expect(readPromptSnippetPreferences().snippets.map((s) => s.abbreviation)).toEqual(["aa"]);
+    } finally {
+      unsubscribe();
+    }
   });
 });

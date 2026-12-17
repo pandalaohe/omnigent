@@ -314,6 +314,267 @@ def test_store_patch_namespace_round_trips_mobile_menu_pins(db_uri: str) -> None
     assert terminal["settings"]["mobile_menu_pins"] == value
 
 
+def test_store_patch_namespace_round_trips_prompt_snippets(db_uri: str) -> None:
+    """Saved prompt snippets persist in their own user preference namespace."""
+    from omnigent.server.user_preferences_store import (
+        SqlAlchemyUserPreferencesStore,
+        UserPreferencesValidationError,
+    )
+
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    value = {
+        "version": 1,
+        "snippets": [
+            {
+                "id": "snip-1",
+                "abbreviation": "zhd",
+                "title": "Check item",
+                "content": "你这个东西帮我看一下",
+                "shortcut": {"code": "Digit1", "modifiers": ["alt", "shift"]},
+                "updatedAt": 1765900000000,
+            }
+        ],
+    }
+
+    merged = store.patch_namespace("alice@example.com", "prompt_snippets", value)
+
+    assert merged["settings"]["prompt_snippets"] == value
+    assert store.get("alice@example.com") == merged
+    assert "keyboard_shortcuts" not in merged["settings"]
+    shortcuts = store.patch_namespace(
+        "alice@example.com",
+        "keyboard_shortcuts",
+        {"version": 1, "actions": {}},
+    )
+    assert shortcuts["settings"]["prompt_snippets"] == value
+
+    # Unsupported keys such as legacy "items" or invalid shortcuts fail closed.
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {"version": 1, "items": value["snippets"]},
+        )
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {
+                "version": 1,
+                "snippets": [
+                    {
+                        "id": "bad",
+                        "content": "test",
+                        "shortcut": {"code": "KeyA", "modifiers": ["shift"]},
+                        "updatedAt": 1,
+                    }
+                ],
+            },
+        )
+    # Reject IDs exceeding 64 chars (both full snapshot and delta), case-insensitive duplicate
+    # abbreviations, and payloads above the 128 KiB serialized limit.
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {
+                "version": 1,
+                "snippets": [
+                    {
+                        "id": "x" * 65,
+                        "content": "Too long ID",
+                        "updatedAt": 1,
+                    }
+                ],
+            },
+        )
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {
+                "version": 1,
+                "upserts": [
+                    {
+                        "id": "x" * 65,
+                        "content": "Too long ID in delta",
+                        "updatedAt": 1,
+                    }
+                ],
+                "deletes": [],
+            },
+        )
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {
+                "version": 1,
+                "snippets": [
+                    {"id": "dup-1", "abbreviation": "Test", "content": "One", "updatedAt": 1},
+                    {"id": "dup-2", "abbreviation": "test", "content": "Two", "updatedAt": 2},
+                ],
+            },
+        )
+    oversized = {
+        "version": 1,
+        "snippets": [{"id": f"big-{i}", "content": "x" * 7800, "updatedAt": i} for i in range(18)],
+    }
+    assert len(json.dumps(oversized, separators=(",", ":")).encode("utf-8")) > 128 * 1024
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace("alice@example.com", "prompt_snippets", oversized)
+
+
+def test_store_patch_namespace_merges_concurrent_prompt_snippet_deltas(db_uri: str) -> None:
+    """Per-ID delta patches from concurrent devices preserve both devices' snippets."""
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace(
+        "alice@example.com",
+        "prompt_snippets",
+        {
+            "version": 1,
+            "snippets": [
+                {
+                    "id": "snip-initial",
+                    "abbreviation": "init",
+                    "content": "Initial prompt",
+                    "updatedAt": 100,
+                }
+            ],
+        },
+    )
+
+    # Device A creates snip-a; Device B concurrently creates snip-b.
+    store.patch_namespace(
+        "alice@example.com",
+        "prompt_snippets",
+        {
+            "version": 1,
+            "upserts": [
+                {
+                    "id": "snip-a",
+                    "abbreviation": "a",
+                    "content": "Prompt from device A",
+                    "updatedAt": 200,
+                }
+            ],
+            "deletes": [],
+        },
+    )
+    after_b = store.patch_namespace(
+        "alice@example.com",
+        "prompt_snippets",
+        {
+            "version": 1,
+            "upserts": [
+                {
+                    "id": "snip-b",
+                    "abbreviation": "b",
+                    "content": "Prompt from device B",
+                    "updatedAt": 201,
+                }
+            ],
+            "deletes": [],
+        },
+    )
+    ids = [item["id"] for item in after_b["settings"]["prompt_snippets"]["snippets"]]
+    assert ids == ["snip-b", "snip-a", "snip-initial"]
+
+    # Updating an existing ID preserves order while deleting another leaves siblings intact.
+    after_edit = store.patch_namespace(
+        "alice@example.com",
+        "prompt_snippets",
+        {
+            "version": 1,
+            "upserts": [
+                {
+                    "id": "snip-a",
+                    "abbreviation": "a2",
+                    "content": "Updated A",
+                    "updatedAt": 202,
+                }
+            ],
+            "deletes": ["snip-initial"],
+        },
+    )
+    snippets = after_edit["settings"]["prompt_snippets"]["snippets"]
+    assert [item["id"] for item in snippets] == ["snip-b", "snip-a"]
+    assert snippets[1]["content"] == "Updated A"
+
+    # Case-insensitive duplicate abbreviation against merged state fails closed.
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {
+                "version": 1,
+                "upserts": [
+                    {
+                        "id": "snip-dup-abbr",
+                        "abbreviation": "A2",
+                        "content": "Conflicting abbr case",
+                        "updatedAt": 203,
+                    }
+                ],
+                "deletes": [],
+            },
+        )
+
+
+def test_store_patch_namespace_true_concurrent_prompt_snippet_deltas(db_uri: str) -> None:
+    """Two simultaneous worker threads patching distinct IDs preserve both deltas."""
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    seed_store = SqlAlchemyUserPreferencesStore(db_uri)
+    seed_store.patch_namespace(
+        "alice@example.com",
+        "prompt_snippets",
+        {
+            "version": 1,
+            "snippets": [
+                {"id": "snip-seed", "abbreviation": "seed", "content": "Seed", "updatedAt": 1}
+            ],
+        },
+    )
+
+    store_a = SqlAlchemyUserPreferencesStore(db_uri)
+    store_b = SqlAlchemyUserPreferencesStore(db_uri)
+    barrier = threading.Barrier(2)
+
+    def patch_worker(
+        worker_store: SqlAlchemyUserPreferencesStore, snippet_id: str, abbr: str
+    ) -> dict[str, Any]:
+        barrier.wait(timeout=10)
+        return worker_store.patch_namespace(
+            "alice@example.com",
+            "prompt_snippets",
+            {
+                "version": 1,
+                "upserts": [
+                    {
+                        "id": snippet_id,
+                        "abbreviation": abbr,
+                        "content": f"Prompt {abbr}",
+                        "updatedAt": 2,
+                    }
+                ],
+                "deletes": [],
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(patch_worker, store_a, "snip-thread-a", "ta")
+        fut_b = pool.submit(patch_worker, store_b, "snip-thread-b", "tb")
+        fut_a.result(timeout=10)
+        fut_b.result(timeout=10)
+
+    final = seed_store.get("alice@example.com")["settings"]["prompt_snippets"]["snippets"]
+    final_ids = {item["id"] for item in final}
+    assert final_ids == {"snip-seed", "snip-thread-a", "snip-thread-b"}
+
+
 def test_usage_board_rebases_stale_arrangement_without_overwriting_other_edits(
     db_uri: str,
 ) -> None:
@@ -997,6 +1258,26 @@ async def test_preferences_api_initializes_merges_and_returns_from_me(
         )
         assert patched.status_code == 200
         assert patched.json()["settings"]["agent_pins"] == {"ids": ["ag_polly", "ag_debby"]}
+
+        snippet_payload = {
+            "version": 1,
+            "snippets": [
+                {
+                    "id": "snip-route-1",
+                    "abbreviation": "zhd",
+                    "title": "Quick review",
+                    "content": "Please inspect this diff.",
+                    "updatedAt": 1765900000000,
+                }
+            ],
+        }
+        patched = await client.patch(
+            "/v1/me/preferences/prompt_snippets",
+            headers=headers,
+            json={"value": snippet_payload},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["settings"]["prompt_snippets"] == snippet_payload
 
         synced_me = await client.get("/v1/me", headers=headers)
         assert synced_me.json()["preferences"] == patched.json()

@@ -38,6 +38,7 @@ const configurableActions: Partial<Record<string, ShortcutActionId>> = {
   "Recall next prompt": "recallNextPrompt",
   "Accept approval prompt": "approvePrompt",
   "Open model picker": "openModelPicker",
+  "Open saved prompts": "openPromptSnippets",
   "Focus chat input": "focusComposer",
   "Toggle voice dictation": "voiceDictation",
   "Stop response": "stopResponse",
@@ -152,6 +153,14 @@ export function shortcutGroupsFor(context: ShortcutCatalogContext): ShortcutGrou
       const paletteIndex = items.findIndex((row) => row.label === "Open command palette");
       const insertAt = paletteIndex === -1 ? items.length : paletteIndex + 1;
       items.splice(insertAt, 0, { label: "Go to file", keys: shortcutKeys("findFile") });
+    }
+    if (group.title === "In chats") {
+      const modelPickerIndex = items.findIndex((row) => row.label === "Open model picker");
+      const insertAt = modelPickerIndex === -1 ? items.length : modelPickerIndex + 1;
+      items.splice(insertAt, 0, {
+        label: "Open saved prompts",
+        keys: shortcutKeys("openPromptSnippets"),
+      });
     }
     if (group.title === "Navigation" && !items.some((row) => row.label === "Next session")) {
       items.splice(
