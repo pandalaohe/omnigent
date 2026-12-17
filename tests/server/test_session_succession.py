@@ -3326,20 +3326,36 @@ async def test_successor_preserves_effort_source_refuses_missing_and_allows_ag_o
     assert succ_ok.reasoning_effort == "xhigh"
     assert succ_ok.labels.get(EFFORT_SOURCE_LABEL_KEY) == "inherited"
 
-    # 2. Missing reasoning_effort on effort-capable harness refuses successor creation.
-    src_missing = store.create_conversation(
+    # 2. Legacy effortless source (no EFFORT_SOURCE_LABEL_KEY) rotates cleanly without refusal.
+    src_legacy = store.create_conversation(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override="codex-native",
         model_override="gpt-5.4",
         reasoning_effort=None,
     )
+    legacy_resp = await client.post(f"/v1/sessions/{src_legacy.id}/successor")
+    assert legacy_resp.status_code == 200, legacy_resp.text
+    succ_legacy = store.get_conversation(legacy_resp.json()["id"])
+    assert succ_legacy is not None
+    assert succ_legacy.reasoning_effort is None
+    assert EFFORT_SOURCE_LABEL_KEY not in succ_legacy.labels
+
+    # 3. Post-upgrade source carrying EFFORT_SOURCE_LABEL_KEY with missing effort refuses rotation.
+    src_missing = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="codex-native",
+        model_override="gpt-5.4",
+        reasoning_effort=None,
+        labels={EFFORT_SOURCE_LABEL_KEY: "explicit"},
+    )
     refused = await client.post(f"/v1/sessions/{src_missing.id}/successor")
     assert refused.status_code == 409, refused.text
     assert refused.json()["error"]["reason"] == "missing_reasoning_effort"
     assert "gpt-5.4" in refused.json()["error"]["message"]
 
-    # 3. AG O mode passes without reasoning_effort and records allowlist source.
+    # 4. AG O mode passes without reasoning_effort and records allowlist source.
     src_ag_o = store.create_conversation(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,

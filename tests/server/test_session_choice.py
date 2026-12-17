@@ -4935,3 +4935,93 @@ async def test_put_session_choice_rejects_missing_effort_and_allows_no_effort_mo
             },
         )
         assert allowed.status_code == 200, allowed.text
+
+        # Stale expected_revision with an effortless link must return 409 (not 422).
+        stale = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": {
+                    "schemaVersion": 2,
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [],
+                    "presets": [
+                        {
+                            "id": "p-codex-stale",
+                            "name": "Codex",
+                            "links": [{"agent": "codex", "model": "gpt-5.4"}],
+                        }
+                    ],
+                },
+                "expected_revision": rev,
+            },
+        )
+        assert stale.status_code == 409, stale.text
+
+
+@pytest.mark.asyncio
+async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_cleared(
+    db_uri, tmp_path
+):
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    legacy_doc = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "limitRules": [],
+        "presets": [
+            {
+                "id": "p-legacy",
+                "name": "Legacy",
+                "links": [{"agent": "codex", "model": "gpt-5.4"}],
+            },
+            {
+                "id": "p-effortful",
+                "name": "Effortful",
+                "links": [{"agent": "codex", "model": "gpt-5.4", "effort": "high"}],
+            },
+        ],
+    }
+    rev0 = store.session_choice(OWNER)["revision"]
+    stored = store.replace_session_choice(OWNER, legacy_doc, rev0)
+    rev1 = stored["revision"]
+
+    app = _preferences_app(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        # Unrelated rename keeps the stored effortless link grandfathered.
+        renamed = deepcopy(legacy_doc)
+        renamed["presets"][0]["name"] = "Legacy Renamed"
+        ok = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": renamed, "expected_revision": rev1},
+        )
+        assert ok.status_code == 200, ok.text
+        rev2 = ok.json()["revision"]
+
+        # Adding a new effortless link fails 422.
+        added = deepcopy(renamed)
+        added["presets"].append(
+            {
+                "id": "p-new",
+                "name": "New",
+                "links": [{"agent": "codex", "model": "gpt-5.4"}],
+            }
+        )
+        add_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": added, "expected_revision": rev2},
+        )
+        assert add_fail.status_code == 422, add_fail.text
+
+        # Clearing effort on an existing effortful link fails 422.
+        cleared = deepcopy(renamed)
+        cleared["presets"][1]["links"][0].pop("effort", None)
+        clear_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": cleared, "expected_revision": rev2},
+        )
+        assert clear_fail.status_code == 422, clear_fail.text

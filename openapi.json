@@ -21123,7 +21123,8 @@
                   "agent_spec",
                   "inherited",
                   "allowlist",
-                  "none_supported"
+                  "none_supported",
+                  "unknown"
                 ],
                 "type": "string"
               },
@@ -23599,7 +23600,8 @@
                   "agent_spec",
                   "inherited",
                   "allowlist",
-                  "none_supported"
+                  "none_supported",
+                  "unknown"
                 ],
                 "type": "string"
               },

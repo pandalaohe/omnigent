@@ -5000,10 +5000,8 @@ def register_core_routes(
             host_id=parsed_metadata.host_id,
             harness=bundle_effort_harness,
         )
-        is_agent_bundle_start = (
-            agent_originated_create(request.headers)
-            or request_from_agent(request)
-            or parsed_metadata.parent_session_id is not None
+        is_agent_bundle_start = agent_originated_create(request.headers) or request_from_agent(
+            request
         )
         effort, bundle_effort_source = require_session_effort(
             agent_label=spec.name,

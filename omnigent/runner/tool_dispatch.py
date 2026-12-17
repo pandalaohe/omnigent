@@ -5399,7 +5399,6 @@ async def _execute_subagent_tool_impl(
                 resp = await server_client.post(
                     "/v1/sessions",
                     json=create_body,
-                    headers=dict(_AGENT_CREATE_HEADERS),
                     timeout=30.0,
                 )
                 if (
@@ -16663,10 +16662,18 @@ async def _execute_rest_tool(
             return "Error: sys_call_async requires agent_id from the session context"
 
         input_items = args.get("input") or [{"role": "user", "content": args.get("prompt", "")}]
+        raw_explicit_effort = args.get("reasoning_effort")
+        explicit_async_effort: str | None = None
+        if "reasoning_effort" in args and raw_explicit_effort is not None:
+            if not isinstance(raw_explicit_effort, str) or not raw_explicit_effort.strip():
+                return "Error: sys_call_async 'reasoning_effort' must be a non-empty string"
+            explicit_async_effort = raw_explicit_effort.strip()
         try:
             # Inherit runner binding and effort from the parent session when available.
             parent_runner: str | None = None
             parent_effort: str | None = None
+            parent_agent_id: str | None = None
+            parent_harness_override: str | None = None
             if conversation_id is not None:
                 try:
                     parent_resp = await _get_session_metadata(
@@ -16678,8 +16685,14 @@ async def _execute_rest_tool(
                         if isinstance(raw_runner, str) and raw_runner:
                             parent_runner = raw_runner
                         raw_effort = parent_meta.get("reasoning_effort")
-                        if isinstance(raw_effort, str) and raw_effort:
-                            parent_effort = raw_effort
+                        if isinstance(raw_effort, str) and raw_effort.strip():
+                            parent_effort = raw_effort.strip()
+                        raw_agent = parent_meta.get("agent_id")
+                        if isinstance(raw_agent, str) and raw_agent.strip():
+                            parent_agent_id = raw_agent.strip()
+                        raw_override = parent_meta.get("harness_override")
+                        if isinstance(raw_override, str) and raw_override.strip():
+                            parent_harness_override = raw_override.strip()
                 except (httpx.HTTPError, ValueError):
                     _logger.debug(
                         "sys_call_async: failed to read parent metadata for %s",
@@ -16688,8 +16701,52 @@ async def _execute_rest_tool(
                     )
 
             create_body: _JsonObject = {"agent_id": resolved_agent_id}
-            effective_async_effort = args.get("reasoning_effort") or parent_effort
-            if isinstance(effective_async_effort, str) and effective_async_effort:
+            effective_async_effort: str | None = explicit_async_effort
+            if effective_async_effort is None and parent_effort is not None:
+                child_harness: str | None = None
+                try:
+                    agent_resp = await server_client.get(
+                        f"/v1/agents/{resolved_agent_id}",
+                        timeout=10.0,
+                    )
+                    if agent_resp.status_code == 200:
+                        agent_data = agent_resp.json()
+                        if isinstance(agent_data, dict):
+                            raw_harness = agent_data.get("harness")
+                            if isinstance(raw_harness, str) and raw_harness.strip():
+                                child_harness = raw_harness.strip()
+                except (httpx.HTTPError, ValueError):
+                    _logger.debug(
+                        "sys_call_async: failed to read child agent %s metadata",
+                        resolved_agent_id,
+                        exc_info=True,
+                    )
+                if child_harness is not None:
+                    from omnigent.util.reasoning_effort import (
+                        CODEX_PERSISTENT_EFFORT,
+                        efforts_for_harness,
+                    )
+
+                    supported = efforts_for_harness(child_harness)
+                    if supported is not None:
+                        canonical_child = canonicalize_harness(child_harness) or child_harness
+                        if parent_effort in supported or (
+                            parent_effort == CODEX_PERSISTENT_EFFORT
+                            and canonical_child == "codex-native"
+                        ):
+                            effective_async_effort = parent_effort
+                    elif (
+                        parent_agent_id in (None, resolved_agent_id)
+                        and parent_harness_override is None
+                    ):
+                        effective_async_effort = parent_effort
+                elif (
+                    parent_agent_id in (None, resolved_agent_id)
+                    and parent_harness_override is None
+                ):
+                    effective_async_effort = parent_effort
+
+            if effective_async_effort is not None:
                 create_body["reasoning_effort"] = effective_async_effort
 
             # Create a child session bound to the same agent.

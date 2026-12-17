@@ -560,6 +560,7 @@ EffortSource = Literal[
     "inherited",
     "allowlist",
     "none_supported",
+    "unknown",
 ]
 
 EFFORT_SOURCE_VALUES: frozenset[str] = frozenset(get_args(EffortSource))
@@ -611,6 +612,19 @@ NO_EFFORT_MODELS: tuple[NoEffortModelEntry, ...] = (
     ),
 )
 
+# Harnesses whose effort ladder applies uniformly across all of their models
+# even before a host catalog is cached (prevents host ~/.codex or Claude defaults
+# from silently supplying effort). Multi-vendor / dynamic harnesses treat missing
+# catalog rows as unknown instead of fail-closing.
+UNIFORM_EFFORT_HARNESSES: frozenset[str] = frozenset(
+    {
+        "claude-native",
+        "claude-sdk",
+        "codex",
+        "codex-native",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ModelEffortSupport:
@@ -618,7 +632,7 @@ class ModelEffortSupport:
 
     requires_effort: bool
     supported_efforts: frozenset[str]
-    source_when_omitted: Literal["allowlist", "none_supported"] | None
+    source_when_omitted: Literal["allowlist", "none_supported", "unknown"] | None
     reason: str | None = None
 
 
@@ -790,11 +804,18 @@ def resolve_model_effort_support(
             source_when_omitted="none_supported",
         )
     caps = harness_capabilities().get(canonical or harness)
-    if caps is None or caps.effort in (EffortFamily.NONE, EffortFamily.DYNAMIC):
+    if caps is None or caps.effort is EffortFamily.NONE:
         return ModelEffortSupport(
             requires_effort=False,
             supported_efforts=frozenset(),
             source_when_omitted="none_supported",
+        )
+    if (canonical or harness) not in UNIFORM_EFFORT_HARNESSES:
+        return ModelEffortSupport(
+            requires_effort=False,
+            supported_efforts=frozenset(),
+            source_when_omitted="unknown",
+            reason="No cached catalog row advertises reasoning effort support for this model.",
         )
     harness_levels = efforts_for_harness(harness)
     if not harness_levels:

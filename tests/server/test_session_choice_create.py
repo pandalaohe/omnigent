@@ -9224,4 +9224,54 @@ async def test_agent_create_refuses_missing_effort_and_allows_ag_o_mode(
     w_json = by_work_type.json()
     assert w_json["reasoning_effort"] == "high"
     assert w_json["reasoning_effort_source"] == "link"
+
+    # 5. No-catalog model on a multi-vendor harness is allowed and records unknown source.
+    pi_uncataloged = await create_test_agent(
+        env.client,
+        name="choice-pi-uncataloged",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "custom-open-model", "config": {"harness": "pi"}},
+    )
+    allowed_unknown = await create(
+        env, agent_id=pi_uncataloged["id"], model_override="custom-open-model", user_named=True
+    )
+    assert allowed_unknown.status_code == 201, allowed_unknown.text
+    u_json = allowed_unknown.json()
+    assert u_json["reasoning_effort"] is None
+    assert u_json["reasoning_effort_source"] == "unknown"
+
+    # 6. Named sub_agent_name create without X-Omnigent-Create-Origin header still enforces effort.
+    claude_sub_parent = await create_test_agent(
+        env.client,
+        name="choice-claude-sub-parent",
+        include_llm=False,
+        executor={
+            "type": "omnigent",
+            "model": "claude-opus-4-6",
+            "config": {"harness": "claude-native"},
+        },
+        sub_agents=[
+            {
+                "name": "helper-without-header",
+                "executor": {
+                    "type": "omnigent",
+                    "model": "claude-opus-4-6",
+                    "config": {"harness": "claude-native"},
+                },
+            }
+        ],
+    )
+    sub_refused = await env.client.post(
+        "/v1/sessions",
+        json={
+            "parent_session_id": env.parent.id,
+            "agent_id": claude_sub_parent["id"],
+            "model_override": "claude-opus-4-6",
+            "sub_agent_name": "helper-without-header",
+        },
+    )
+    assert sub_refused.status_code == 400, sub_refused.text
+    assert "choice-claude-sub-parent" in sub_refused.text
+    assert "claude-opus-4-6" in sub_refused.text
+    assert "high" in sub_refused.text
     assert w_json["session_choice"]["effortSource"] == "link"

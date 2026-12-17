@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from typing import Annotated, Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -609,11 +610,9 @@ def create_session_choice_router(
         payload = await read_preference_payload(request, _SESSION_CHOICE_HTTP_MAX_BYTES)
         try:
             body = SessionChoiceUpdate.model_validate_json(payload)
+            parsed: SessionChoice | None = None
             if body.settings is not None:
-                from omnigent.server.session_choice_preview import (
-                    validate_known_windows,
-                    validate_link_efforts,
-                )
+                from omnigent.server.session_choice_preview import validate_known_windows
 
                 try:
                     validate_session_choice_size(
@@ -624,8 +623,33 @@ def create_session_choice_router(
                 except ValueError as exc:
                     raise UserPreferencesValidationError(str(exc)) from exc
                 await validate_known_windows(request.app, owner, parsed)
-                await validate_link_efforts(request.app, owner, parsed)
             async with request.app.state.child_cap_locks.hold(f"owner:{owner}"):
+                if parsed is not None:
+                    from omnigent.server.session_choice_preview import validate_link_efforts
+
+                    current = await asyncio.to_thread(preferences().session_choice, owner)
+                    if current["revision"] != body.expected_revision:
+                        raise ChoiceRevisionConflict(
+                            "Session routing changed. Read it again before saving."
+                        )
+                    raw_previous = current.get("settings")
+                    previous_version = (
+                        raw_previous.get("schemaVersion", 1)
+                        if isinstance(raw_previous, dict)
+                        else 1
+                    )
+                    if (type(previous_version) is int and previous_version not in (1, 2)) or (
+                        previous_version != 1 and parsed.schema_version == 1
+                    ):
+                        raise ChoiceRevisionConflict(
+                            "Session routing version conflict. "
+                            "Reload a compatible settings editor."
+                        )
+                    stored_doc: SessionChoice | None = None
+                    if raw_previous is not None:
+                        with suppress(ValidationError):
+                            stored_doc = parse_session_choice(raw_previous)
+                    await validate_link_efforts(request.app, owner, parsed, stored=stored_doc)
                 result = await asyncio.to_thread(
                     preferences().replace_session_choice,
                     owner,

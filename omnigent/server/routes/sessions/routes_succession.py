@@ -505,7 +505,7 @@ def register_succession_routes(
                 reasoning_effort=source.reasoning_effort,
                 effort_source="inherited" if source.reasoning_effort is not None else None,
                 catalog_models=effort_catalog,
-                enforce=True,
+                enforce=EFFORT_SOURCE_LABEL_KEY in source.labels,
                 allow_codex_persistent=True,
             )
         except OmnigentError as exc:

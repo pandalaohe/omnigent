@@ -543,9 +543,42 @@ def test_resolve_model_effort_support_allowlist_catalog_and_harness() -> None:
     assert acp_start_only.requires_effort is True
     assert acp_start_only.supported_efforts == frozenset({"low", "high"})
 
-    # Harness-level fallback for EffortFamily.NONE vs effort-capable harnesses.
+    # Unknown or multi-vendor / dynamic harnesses without a catalog row stay unknown instead
+    # of failing closed; uniform harnesses still apply their ladder across all models.
     no_effort_harness = resolve_model_effort_support("generic-unknown-none", None)
     assert no_effort_harness.requires_effort is False
+    assert no_effort_harness.source_when_omitted == "none_supported"
+
+    for harness_name, sample_model in (
+        ("pi", "custom-model"),
+        ("pi-native", "custom-model"),
+        ("openai-agents", "custom-model"),
+        ("copilot", "custom-model"),
+        ("antigravity-native", "custom-model"),
+        ("ag-acp", "some-other-model"),
+        ("acp:cursor", "some-other-model"),
+    ):
+        unknown_support = resolve_model_effort_support(harness_name, sample_model)
+        assert unknown_support.requires_effort is False, harness_name
+        assert unknown_support.source_when_omitted == "unknown", harness_name
+
+    pi_catalog_req = resolve_model_effort_support(
+        "pi",
+        "thinking-model",
+        catalog_models=[{"id": "thinking-model", "efforts": ["low", "high"]}],
+    )
+    assert pi_catalog_req.requires_effort is True
+    assert pi_catalog_req.supported_efforts == frozenset({"low", "high"})
+
+    for uniform in ("claude-native", "claude-sdk", "codex", "codex-native"):
+        uniform_support = resolve_model_effort_support(
+            uniform, "default-model", allow_codex_persistent=(uniform == "codex-native")
+        )
+        assert uniform_support.requires_effort is True, uniform
+        assert "high" in uniform_support.supported_efforts
+        if uniform == "codex-native":
+            assert "persistent" in uniform_support.supported_efforts
+
     codex_support = resolve_model_effort_support(
         "codex-native", "gpt-5.4", allow_codex_persistent=True
     )

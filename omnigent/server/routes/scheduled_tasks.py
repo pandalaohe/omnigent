@@ -2145,7 +2145,12 @@ def create_scheduled_tasks_router(
                         AttributeError,
                         ImportError,
                     ):
-                        pass
+                        _logger.warning(
+                            "scheduled task create: failed to load agent bundle %s "
+                            "for effort validation",
+                            agent.id,
+                            exc_info=True,
+                        )
                 if sched_model is None:
                     sched_model = await asyncio.to_thread(
                         agent_default_model,

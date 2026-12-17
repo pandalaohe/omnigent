@@ -2830,6 +2830,9 @@ async def _create_session_resources(
         if fire_harness is not None
         else None
     )
+    enforce_effort = task.kind == "reminder" or (
+        task.kind == "timer" and timer_origin(task.name) != "loop"
+    )
     try:
         resolved_effort, resolved_effort_source = require_session_effort(
             agent_label=fire_agent_label,
@@ -2838,13 +2841,22 @@ async def _create_session_resources(
             reasoning_effort=resolved_effort,
             effort_source=resolved_effort_source,
             catalog_models=fire_catalog,
-            enforce=True,
+            enforce=enforce_effort,
             allow_codex_persistent=True,
         )
     except OmnigentError as exc:
         raise _CannotLaunchScheduledFire(
             exc.message, error_code="missing_reasoning_effort"
         ) from exc
+    if not enforce_effort and resolved_effort is None and resolved_effort_source is None:
+        _logger.warning(
+            "scheduled fire: task %s (%s) launching without explicit reasoning_effort "
+            "for harness=%s model=%s",
+            task.id,
+            task.kind,
+            fire_harness,
+            fire_model,
+        )
     if resolved_effort_source is not None:
         labels[EFFORT_SOURCE_LABEL_KEY] = resolved_effort_source
     registry = getattr(deps.app_state, "mcp_registry", None)

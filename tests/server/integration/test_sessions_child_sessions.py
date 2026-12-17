@@ -2769,6 +2769,38 @@ async def test_multipart_create_with_unknown_parent_404s(
     assert resp.status_code == 404, resp.text
 
 
+async def test_multipart_create_gate_matches_json_origin_and_keeps_unknown_parent_404(
+    client: httpx.AsyncClient,
+) -> None:
+    """User multipart with parent_session_id skips effort gate; agent multipart enforces."""
+    parent = await _create_parent_session(client, agent_name="bundle-gate-parent")
+    bundle = build_agent_bundle(name="bundle-gate-child")
+
+    user_resp = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert user_resp.status_code == 201, user_resp.text
+
+    agent_refused = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent"},
+        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert agent_refused.status_code == 400, agent_refused.text
+    assert agent_refused.json()["error"]["code"] == "invalid_input"
+
+    agent_missing_parent = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent"},
+        data={"metadata": json.dumps({"parent_session_id": "5eca720dc2bc6cdc3a99028d7bd0f917"})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert agent_missing_parent.status_code == 404, agent_missing_parent.text
+
+
 async def _create_native_child(client: httpx.AsyncClient, name: str) -> dict[str, Any]:
     """
     Create a claude-native sub-agent child under a fresh parent.

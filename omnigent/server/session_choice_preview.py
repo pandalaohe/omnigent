@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict
 from typing import Any
@@ -311,26 +312,54 @@ def _resolve_link_harness_and_default_model(
     return harness, default_model, display_agent
 
 
-async def validate_link_efforts(app: Any, owner: str, settings: SessionChoice) -> None:
-    """Reject saved Session Choice links omitting effort on effort-capable models."""
+async def validate_link_efforts(
+    app: Any,
+    owner: str,
+    settings: SessionChoice,
+    *,
+    stored: SessionChoice | None = None,
+) -> None:
+    """Reject newly added or changed Session Choice links omitting effort when required."""
     from omnigent.server.routes._session_create_validation import load_effort_catalog
     from omnigent.util.reasoning_effort import (
         missing_effort_error_message,
         resolve_model_effort_support,
     )
 
+    stored_effortless: Counter[tuple[str | None, str, str | None]] = Counter()
+    if stored is not None:
+        for preset in stored.presets:
+            for link in preset.links:
+                if not (link.effort or "").strip():
+                    stored_effortless[(None, link.agent_id, link.model)] += 1
+        for host_id, tiers_by_wt in stored.hosts.items():
+            for tiers in tiers_by_wt.values():
+                for tier in tiers:
+                    for row in tier:
+                        for link in row.links:
+                            if not (link.effort or "").strip():
+                                stored_effortless[(host_id, link.agent_id, link.model)] += 1
+
     scoped_links: list[tuple[str | None, Link]] = []
     for preset in settings.presets:
         for link in preset.links:
             if not (link.effort or "").strip():
-                scoped_links.append((None, link))
+                key = (None, link.agent_id, link.model)
+                if stored_effortless[key] > 0:
+                    stored_effortless[key] -= 1
+                else:
+                    scoped_links.append((None, link))
     for host_id in sorted(settings.hosts):
         for tiers in settings.hosts[host_id].values():
             for tier in tiers:
                 for row in tier:
                     for link in row.links:
                         if not (link.effort or "").strip():
-                            scoped_links.append((host_id, link))
+                            key = (host_id, link.agent_id, link.model)
+                            if stored_effortless[key] > 0:
+                                stored_effortless[key] -= 1
+                            else:
+                                scoped_links.append((host_id, link))
     if not scoped_links:
         return
 
@@ -341,6 +370,25 @@ async def validate_link_efforts(app: Any, owner: str, settings: SessionChoice) -
         owner_hosts = [
             host.host_id for host in await asyncio.to_thread(hosts_store.list_hosts, owner)
         ]
+
+    def _raise_if_required(
+        *,
+        display_agent: str,
+        harness: str,
+        model: str | None,
+        catalog_models: list[dict[str, Any]] | None,
+    ) -> None:
+        support = resolve_model_effort_support(harness, model, catalog_models=catalog_models)
+        if support.requires_effort:
+            raise HTTPException(
+                422,
+                missing_effort_error_message(
+                    agent=display_agent,
+                    harness=harness,
+                    model=model,
+                    supported_efforts=support.supported_efforts,
+                ),
+            )
 
     resolved_identities: dict[str, tuple[str | None, str | None, str]] = {}
     catalog_cache: dict[tuple[str, str], list[dict[str, Any]] | None] = {}
@@ -369,29 +417,19 @@ async def validate_link_efforts(app: Any, owner: str, settings: SessionChoice) -
             if catalog_models is None:
                 continue
             checked_any_catalog = True
-            support = resolve_model_effort_support(harness, model, catalog_models=catalog_models)
-            if support.requires_effort:
-                raise HTTPException(
-                    422,
-                    missing_effort_error_message(
-                        agent=display_agent,
-                        harness=harness,
-                        model=model,
-                        supported_efforts=support.supported_efforts,
-                    ),
-                )
+            _raise_if_required(
+                display_agent=display_agent,
+                harness=harness,
+                model=model,
+                catalog_models=catalog_models,
+            )
         if not checked_any_catalog:
-            support = resolve_model_effort_support(harness, model, catalog_models=None)
-            if support.requires_effort:
-                raise HTTPException(
-                    422,
-                    missing_effort_error_message(
-                        agent=display_agent,
-                        harness=harness,
-                        model=model,
-                        supported_efforts=support.supported_efforts,
-                    ),
-                )
+            _raise_if_required(
+                display_agent=display_agent,
+                harness=harness,
+                model=model,
+                catalog_models=None,
+            )
 
 
 async def candidate_preview(

@@ -1670,7 +1670,7 @@ async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
 
 @pytest.mark.asyncio
 async def test_no_reasoning_effort_when_spec_has_none() -> None:
-    """An effort-capable harness with no task, default, or spec effort fails launch."""
+    """A task and spec both without effort seed nothing (human automation) or allowlist AG O."""
     from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
 
     conv_store = FakeConversationStore()
@@ -1686,9 +1686,9 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
     await on_fire(0, "task_1")
     await _drain()
 
-    assert conv_store.created == []
-    assert store.runs[-1]["status"] == "failed"
-    assert store.runs[-1]["error_code"] == "missing_reasoning_effort"
+    assert len(conv_store.created) == 1
+    assert not any("reasoning_effort" in u for u in conv_store.updated)
+    assert EFFORT_SOURCE_LABEL_KEY not in conv_store.created[0]["labels"]
 
     # AG O mode passes cleanly without effort and records allowlist source.
     conv_store_ok = FakeConversationStore()
@@ -7031,3 +7031,40 @@ async def test_fire_records_effort_source_label_for_spec_and_explicit() -> None:
     )(0, "task_1")
     await _drain()
     assert conv_exp.created[0]["labels"].get(EFFORT_SOURCE_LABEL_KEY) == "explicit"
+
+
+@pytest.mark.asyncio
+async def test_fire_allows_human_saved_effortless_automation_and_refuses_agent_reminder(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    conv_human = FakeConversationStore()
+    store_human = FakeScheduledTaskStore(rows={"task_h": _task(kind="automation")})
+    with caplog.at_level("WARNING"):
+        await build_on_fire(
+            _effort_agent_deps(store_human, conv_human, reasoning_effort=None),
+            launch_dispatch=_launch,
+        )(0, "task_h")
+        await _drain()
+    assert len(conv_human.created) == 1
+    assert any("without explicit reasoning_effort" in rec.message for rec in caplog.records)
+
+    conv_agent = FakeConversationStore()
+    store_agent = FakeScheduledTaskStore(
+        rows={
+            "task_a": _task(
+                kind="reminder",
+                name="Reminder: check",
+                prompt="[System: timer task_a fired]\nnote: 'check'",
+            )
+        }
+    )
+    await build_on_fire(
+        _effort_agent_deps(store_agent, conv_agent, reasoning_effort=None),
+        launch_dispatch=_launch,
+    )(0, "task_a")
+    await _drain()
+    assert conv_agent.created == []
+    assert store_agent.runs and store_agent.runs[0]["error_code"] == "missing_reasoning_effort"
