@@ -158,7 +158,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
-CLAUDE_STARTUP_CONTEXT_EDGE_GLOB = "startup_context.edge_*.ready"
+CLAUDE_STARTUP_CONTEXT_EDGE_GLOB = "startup_context.edge_*"
 # Claude Code's ``persistHookOutput`` persists any single ``additionalContext``
 # string over 10,000 UTF-16 code units to a file with a ~2 KB preview.
 CLAUDE_STARTUP_CONTEXT_CHUNK_MAX_CHARS = 9_000
@@ -3141,7 +3141,7 @@ def _context_hook_entry(
 
 
 def _clear_startup_context_edges(bridge_dir: Path) -> None:
-    for pattern in (CLAUDE_STARTUP_CONTEXT_EDGE_GLOB, "startup_context.edge_*.claimed*"):
+    for pattern in (CLAUDE_STARTUP_CONTEXT_EDGE_GLOB, "startup_context.*.lock"):
         for marker in bridge_dir.glob(pattern):
             with contextlib.suppress(OSError):
                 marker.unlink(missing_ok=True)

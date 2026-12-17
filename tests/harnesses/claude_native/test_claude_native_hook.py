@@ -333,6 +333,172 @@ def test_startup_context_chunk_selector_handles_bounds(
     assert fallback_out["hookSpecificOutput"]["additionalContext"] == chunks[1]
 
 
+def test_startup_context_timeout_recovery_keeps_subsequent_events_ordered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Timeout + late predecessor must not leave stale .ready markers for the next event."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_STARTUP_CONTEXT_FILE,
+        split_startup_context,
+    )
+
+    text = "\n\n".join(f"ChunkBody{i}-" + ("X" * 6_000) for i in range(4))
+    chunks = split_startup_context(text)
+    assert len(chunks) == 4
+    (tmp_path / CLAUDE_STARTUP_CONTEXT_FILE).write_text(text, encoding="utf-8")
+
+    # Event 1: chunk 1 runs alone (times out), then late chunk 0 runs.
+    monkeypatch.setattr(claude_native_hook, "_STARTUP_CHUNK_WAIT_TIMEOUT_S", 0.02)
+    for chunk_idx in (1, 0):
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+        assert (
+            claude_native_hook.main(
+                ["startup-context", "--bridge-dir", str(tmp_path), "--chunk", str(chunk_idx)]
+            )
+            == 0
+        )
+        capsys.readouterr()
+    assert not list(tmp_path.glob("startup_context.edge_*.ready"))
+
+    # Event 2: chunks 1..3 start before chunk 0; chunk 0 still leads completion order.
+    completion_order: list[int] = []
+    order_lock = threading.Lock()
+    payload = json.dumps({"hook_event_name": "SessionStart", "source": "compact"})
+
+    def _run_subprocess_chunk(chunk_idx: int) -> tuple[int, subprocess.CompletedProcess[str]]:
+        if chunk_idx == 0:
+            time.sleep(0.25)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "startup-context",
+                "--bridge-dir",
+                str(tmp_path),
+                "--chunk",
+                str(chunk_idx),
+            ],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        with order_lock:
+            completion_order.append(chunk_idx)
+        return chunk_idx, proc
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures: list[tuple[int, Future[tuple[int, subprocess.CompletedProcess[str]]]]] = [
+            (idx, pool.submit(_run_subprocess_chunk, idx)) for idx in (1, 2, 3, 0)
+        ]
+        results = [fut.result() for _, fut in sorted(futures, key=lambda item: item[0])]
+
+    assert completion_order == [0, 1, 2, 3]
+    delivered = ""
+    for _idx, proc in results:
+        assert proc.returncode == 0, proc.stderr
+        delivered += json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert delivered == text
+    assert not list(tmp_path.glob("startup_context.edge_*"))
+
+    # Dead-predecessor recovery must clear in one cycle instead of timing out forever.
+    dead_dir = tmp_path / "dead_predecessor"
+    dead_dir.mkdir()
+    two_chunk_text = ("Alpha." + ("A" * 8_990)) + "\n\n" + ("Beta." + ("B" * 500))
+    assert len(split_startup_context(two_chunk_text)) == 2
+    (dead_dir / CLAUDE_STARTUP_CONTEXT_FILE).write_text(two_chunk_text, encoding="utf-8")
+    monkeypatch.setattr(claude_native_hook, "_STARTUP_CHUNK_WAIT_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert (
+        claude_native_hook.main(["startup-context", "--bridge-dir", str(dead_dir), "--chunk", "1"])
+        == 0
+    )
+    capsys.readouterr()
+
+    # Recovery clears .timed_out cleanly; the following event sees no timeout or stale state.
+    for _cycle in range(2):
+        for chunk_idx in (0, 1):
+            monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+            assert (
+                claude_native_hook.main(
+                    ["startup-context", "--bridge-dir", str(dead_dir), "--chunk", str(chunk_idx)]
+                )
+                == 0
+            )
+            capsys.readouterr()
+    assert not list(dead_dir.glob("startup_context.edge_*"))
+
+
+def test_startup_context_chunk_waits_for_predecessor_process_exit_lock(
+    tmp_path: Path,
+) -> None:
+    """Chunk 1 does not exit before chunk 0 releases its OS exit lock."""
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_STARTUP_CONTEXT_FILE,
+        split_startup_context,
+    )
+
+    text = ("Alpha." + ("A" * 8_990)) + "\n\n" + ("Beta." + ("B" * 500))
+    assert len(split_startup_context(text)) == 2
+    (tmp_path / CLAUDE_STARTUP_CONTEXT_FILE).write_text(text, encoding="utf-8")
+
+    holder_script = (
+        "import os, sys, time; from pathlib import Path; "
+        "from omnigent.harnesses.claude_native import hook; "
+        "d = Path(sys.argv[1]); "
+        "fd = os.open(d / 'startup_context.chunk_0.lock', os.O_CREAT | os.O_RDWR, 0o600); "
+        "hook._try_startup_lock_fd(fd); "
+        "(d / 'startup_context.edge_0_1.ready').write_text('1', encoding='utf-8'); "
+        "print('held', flush=True); "
+        "time.sleep(0.2); "
+        "os._exit(0)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(tmp_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "held"
+        t_start = time.monotonic()
+        chunk1 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "startup-context",
+                "--bridge-dir",
+                str(tmp_path),
+                "--chunk",
+                "1",
+            ],
+            input=json.dumps({"hook_event_name": "SessionStart"}),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        elapsed = time.monotonic() - t_start
+        holder_rc = holder.wait(timeout=10)
+        assert holder_rc == 0
+        # Chunk 1 must wait through the 0.2s lock hold and finish promptly on lock release.
+        assert 0.15 <= elapsed < 1.0
+        assert chunk1.returncode == 0, chunk1.stderr
+        assert "Beta." in json.loads(chunk1.stdout)["hookSpecificOutput"]["additionalContext"]
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
+
+
 @pytest.mark.asyncio
 async def test_clear_session_start_stops_when_the_successor_is_rejected(
     tmp_path: Path,

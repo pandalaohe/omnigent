@@ -1298,36 +1298,158 @@ def _parse_framework_context_args(argv: list[str]) -> argparse.Namespace:
 
 _STARTUP_CHUNK_WAIT_TIMEOUT_S = 1.5
 _STARTUP_CHUNK_POLL_INTERVAL_S = 0.005
-_STARTUP_CHUNK_EXIT_SETTLE_S = 0.02
+_STARTUP_CHUNK_STALE_READY_AGE_NS = 10_000_000_000
+_RETAIN_STARTUP_LOCKS_UNTIL_EXIT = False
+_STARTUP_EXIT_LOCK_FDS: list[int] = []
 
 
-def _wait_for_previous_startup_chunk(bridge_dir: Path, chunk_index: int) -> None:
-    """Consume the previous chunk's one-shot edge marker so parallel hooks emit in order."""
-    if chunk_index <= 0:
+def _try_startup_lock_fd(fd: int, *, release: bool = False) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        mode = msvcrt.LK_UNLCK if release else msvcrt.LK_NBLCK  # type: ignore[attr-defined]
+        msvcrt.locking(fd, mode, 1)  # type: ignore[attr-defined]
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN if release else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_startup_lock_fd(fd: int | None) -> None:
+    if fd is None:
         return
+    try:
+        _try_startup_lock_fd(fd, release=True)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _acquire_startup_lock(lock_path: Path, *, deadline: float | None = None) -> int | None:
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return None
+        try:
+            _try_startup_lock_fd(fd)
+            return fd
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if deadline is None or time.monotonic() >= deadline:
+            return None
+        time.sleep(_STARTUP_CHUNK_POLL_INTERVAL_S)
+
+
+def _is_startup_lock_held(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        _try_startup_lock_fd(fd)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return True
+    _release_startup_lock_fd(fd)
+    return False
+
+
+def _wait_for_lock_release(lock_path: Path, *, deadline: float) -> bool:
+    if not lock_path.exists():
+        return True
+    fd = _acquire_startup_lock(lock_path, deadline=deadline)
+    if fd is None:
+        return False
+    _release_startup_lock_fd(fd)
+    return True
+
+
+def _write_edge_marker(path: Path) -> None:
+    tmp_path = path.with_name(f"{path.name}.tmp.{secrets.token_hex(6)}")
+    try:
+        tmp_path.write_text("1", encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
+def _consume_edge_marker(path: Path, *, max_age_ns: int | None = None) -> bool:
+    claimed = path.with_name(f"{path.name}.claimed.{secrets.token_hex(6)}")
+    try:
+        os.replace(path, claimed)
+    except OSError:
+        return False
+    fresh = True
+    if max_age_ns is not None:
+        try:
+            fresh = (time.time_ns() - claimed.stat().st_mtime_ns) <= max_age_ns
+        except OSError:
+            fresh = True
+    with contextlib.suppress(OSError):
+        claimed.unlink(missing_ok=True)
+    return fresh
+
+
+def _wait_for_previous_startup_chunk(bridge_dir: Path, chunk_index: int) -> bool:
+    """Wait until the previous chunk has emitted output and exited, or return False on timeout."""
+    if chunk_index <= 0:
+        return True
     edge = f"startup_context.edge_{chunk_index - 1}_{chunk_index}"
     ready = bridge_dir / f"{edge}.ready"
-    claimed = bridge_dir / f"{edge}.claimed.{secrets.token_hex(8)}"
+    timed_out_path = bridge_dir / f"{edge}.timed_out"
+    suppressed_path = bridge_dir / f"{edge}.suppressed"
+    prev_lock_path = bridge_dir / f"startup_context.chunk_{chunk_index - 1}.lock"
+    waiter_lock_path = bridge_dir / f"startup_context.waiter_{chunk_index}.lock"
     deadline = time.monotonic() + _STARTUP_CHUNK_WAIT_TIMEOUT_S
-    while time.monotonic() < deadline:
-        try:
-            os.replace(ready, claimed)
-            with contextlib.suppress(OSError):
-                claimed.unlink(missing_ok=True)
-            time.sleep(_STARTUP_CHUNK_EXIT_SETTLE_S)
-            return
-        except FileNotFoundError:
+    waiter_fd = _acquire_startup_lock(waiter_lock_path)
+    try:
+        while time.monotonic() < deadline:
+            if _consume_edge_marker(ready, max_age_ns=_STARTUP_CHUNK_STALE_READY_AGE_NS):
+                _release_startup_lock_fd(waiter_fd)
+                waiter_fd = None
+                return _wait_for_lock_release(prev_lock_path, deadline=deadline)
             time.sleep(_STARTUP_CHUNK_POLL_INTERVAL_S)
-        except OSError:
-            return
+        # Consume a prior recovery's suppressed marker once; otherwise disarm a late predecessor.
+        if not _consume_edge_marker(suppressed_path):
+            _write_edge_marker(timed_out_path)
+        return False
+    finally:
+        _release_startup_lock_fd(waiter_fd)
 
 
-def _signal_next_startup_chunk(bridge_dir: Path, chunk_index: int, total_chunks: int) -> None:
+def _signal_next_startup_chunk(
+    bridge_dir: Path,
+    chunk_index: int,
+    total_chunks: int,
+    *,
+    predecessor_timed_out: bool,
+) -> None:
     if chunk_index + 1 >= total_chunks:
         return
-    ready = bridge_dir / f"startup_context.edge_{chunk_index}_{chunk_index + 1}.ready"
+    edge = f"startup_context.edge_{chunk_index}_{chunk_index + 1}"
+    timed_out_path = bridge_dir / f"{edge}.timed_out"
+    suppressed_path = bridge_dir / f"{edge}.suppressed"
+    ready_path = bridge_dir / f"{edge}.ready"
+    if _consume_edge_marker(timed_out_path):
+        _write_edge_marker(suppressed_path)
+        return
     with contextlib.suppress(OSError):
-        ready.write_text("1", encoding="utf-8")
+        suppressed_path.unlink(missing_ok=True)
+    # After timing out, avoid leaving an orphaned .ready if no next waiter is active.
+    if predecessor_timed_out and not _is_startup_lock_held(
+        bridge_dir / f"startup_context.waiter_{chunk_index + 1}.lock"
+    ):
+        return
+    _write_edge_marker(ready_path)
 
 
 def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
@@ -1345,7 +1467,9 @@ def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
         return 0
     if not text:
         return 0
-    next_chunk_total = 0
+    total_chunks = 0
+    predecessor_timed_out = False
+    exit_lock_fd: int | None = None
     if startup and args.chunk is not None:
         if args.chunk < 0:
             return 0
@@ -1353,21 +1477,38 @@ def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
         if args.chunk >= len(chunks):
             return 0
         text = chunks[args.chunk]
-        next_chunk_total = len(chunks)
-        _wait_for_previous_startup_chunk(bridge_dir, args.chunk)
-    sys.stdout.write(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionStart" if startup else "UserPromptSubmit",
-                    "additionalContext": text,
+        total_chunks = len(chunks)
+        predecessor_timed_out = not _wait_for_previous_startup_chunk(bridge_dir, args.chunk)
+        if total_chunks > 1 and args.chunk + 1 < total_chunks:
+            exit_lock_fd = _acquire_startup_lock(
+                bridge_dir / f"startup_context.chunk_{args.chunk}.lock",
+                deadline=time.monotonic() + 0.1,
+            )
+    try:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart" if startup else "UserPromptSubmit",
+                        "additionalContext": text,
+                    }
                 }
-            }
+            )
         )
-    )
-    sys.stdout.flush()
-    if startup and args.chunk is not None and next_chunk_total > 1:
-        _signal_next_startup_chunk(bridge_dir, args.chunk, next_chunk_total)
+        sys.stdout.flush()
+        if startup and args.chunk is not None and total_chunks > 1:
+            _signal_next_startup_chunk(
+                bridge_dir,
+                args.chunk,
+                total_chunks,
+                predecessor_timed_out=predecessor_timed_out,
+            )
+    finally:
+        if exit_lock_fd is not None:
+            if _RETAIN_STARTUP_LOCKS_UNTIL_EXIT:
+                _STARTUP_EXIT_LOCK_FDS.append(exit_lock_fd)
+            else:
+                _release_startup_lock_fd(exit_lock_fd)
     return 0
 
 
@@ -1605,8 +1746,8 @@ def _route_turn_post(
     return decoded if isinstance(decoded, dict) else None
 
 
-# Claude Code waits on these on every tool call and prompt.
-_FAST_EXIT_SUBCOMMANDS = frozenset({"evaluate-policy", "pre-tool-use"})
+# Claude Code waits on these on every tool call and prompt, or chains chunk exit order.
+_FAST_EXIT_SUBCOMMANDS = frozenset({"evaluate-policy", "pre-tool-use", "startup-context"})
 
 
 def _exit_without_teardown(code: int) -> NoReturn:
@@ -1633,6 +1774,7 @@ def _exit_without_teardown(code: int) -> NoReturn:
 
 
 if __name__ == "__main__":
+    _RETAIN_STARTUP_LOCKS_UNTIL_EXIT = True
     exit_code = main()
     if sys.argv[1:2] and sys.argv[1] in _FAST_EXIT_SUBCOMMANDS:
         _exit_without_teardown(exit_code)
