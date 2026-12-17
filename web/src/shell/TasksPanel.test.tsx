@@ -2487,7 +2487,7 @@ describe("TasksPanel", () => {
   });
 
   it("preserves row history expansion and focus when an expanded queued step starts running", () => {
-    setSession({ status: "streaming" });
+    setSession({ sessionStatus: "running" });
     showJournal([journalPlan(0, ["hold"]), status(1, "hold", "queued", "Queued note")]);
     const { rerender } = renderPanel();
 
