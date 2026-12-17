@@ -6907,8 +6907,29 @@ def test_usage_board_vertical_spacing_layout(
     now_ts = int(time.time())
     browser_contract.json("/v1/info", {"usage_board_enabled": True, "features": {}})
     browser_contract.json("/v1/me/usage/activity", {"accounts": []})
-    browser_contract.json("/v1/me/usage/analysis", {"complete": True})
-    browser_contract.json("/v1/me/usage/pricing-baseline", {"defaults": {}, "cards": []})
+    browser_contract.json("/v1/me/usage/analysis", {"complete": True, "pool_catalog": []})
+    browser_contract.json(
+        "/v1/me/usage/pricing-baseline",
+        {
+            "revision": 0,
+            "defaults": {
+                "schema_version": 1,
+                "default_discount": "1",
+                "display_currency": "USD",
+                "fx_to_display": {"USD": "1"},
+            },
+            "cards": [],
+            "price_overrides": [],
+            "current_prices": {},
+        },
+    )
+    browser_contract.json("/v1/me/usage/lines", {"schema": 1, "tiles": {}})
+    browser_contract.json("/v1/me/usage/events", {"events": [], "next_before": None})
+    browser_contract.json("/v1/me/usage/sources", {"sources": []})
+    browser_contract.json("/v1/me/session-choice", {"settings": None, "revision": "sample"})
+    browser_contract.json(
+        "/v1/me/session-choice/meters", {"meters": [], "running": {}, "floors": {}}
+    )
     browser_contract.json(
         "/v1/me/usage/activity/spend",
         {
