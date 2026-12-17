@@ -17,6 +17,7 @@ import type {
 import type { ChoiceDrainTag } from "./choiceDrainLocks";
 import { guessMeter, type ChoiceAgent } from "./sessionChoiceEdits";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
+import { startEffortLevelsFor } from "@/lib/modelEffortOptions";
 import { splitModelId } from "@/lib/modelReference";
 import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
@@ -78,8 +79,7 @@ export function ChoiceLinkEditor({
   const model =
     options.find((m) => m.id === link.model) ?? (variants.length === 1 ? variants[0] : undefined);
   const offered = options.some((item) => item.id === link.model);
-  const efforts =
-    model?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? model?.efforts ?? [];
+  const efforts = startEffortLevelsFor(agent?.harness ?? null, options, model?.id ?? link.model);
   function changeIdentity(patch: Partial<ChoiceLink>) {
     const next = { ...link, ...patch };
     if (!meterPicked) next.meter = guessMeter(next, agents, meters, host?.host_id);
@@ -166,7 +166,7 @@ export function ChoiceLinkEditor({
           <Input
             aria-label="Link effort"
             className="h-8"
-            placeholder="Default"
+            placeholder={efforts.length > 0 ? "Required" : agent?.harness ? "Not used" : "Default"}
             value={link.effort ?? ""}
             list={`${listId}-efforts`}
             onChange={(e) => onChange({ ...link, effort: e.target.value || null })}

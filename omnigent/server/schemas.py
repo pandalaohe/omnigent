@@ -49,6 +49,7 @@ from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.server.session_reply_state import ReplyState
 from omnigent.session_liveness import SessionLiveness, StoredState
+from omnigent.util.reasoning_effort import EffortSource
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -3107,6 +3108,7 @@ class SessionResponse(BaseModel):
     effective_cwd: str | None = None
     effective_git_branch: str | None = None
     reasoning_effort: str | None = None
+    reasoning_effort_source: EffortSource | None = None
     acp_settings: AcpSessionSettingsReadback | None = None
     pi_settings: PiSessionSettingsReadback | None = None
     items: list[ConversationItem] = Field(default_factory=list)
@@ -4722,6 +4724,7 @@ class SessionListItem(BaseModel):
     runner_online: bool | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
+    reasoning_effort_source: EffortSource | None = None
     permission_level: int | None = None
     owner: str | None = None
     external_session_id: str | None = None

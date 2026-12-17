@@ -610,7 +610,10 @@ def create_session_choice_router(
         try:
             body = SessionChoiceUpdate.model_validate_json(payload)
             if body.settings is not None:
-                from omnigent.server.session_choice_preview import validate_known_windows
+                from omnigent.server.session_choice_preview import (
+                    validate_known_windows,
+                    validate_link_efforts,
+                )
 
                 try:
                     validate_session_choice_size(
@@ -621,6 +624,7 @@ def create_session_choice_router(
                 except ValueError as exc:
                     raise UserPreferencesValidationError(str(exc)) from exc
                 await validate_known_windows(request.app, owner, parsed)
+                await validate_link_efforts(request.app, owner, parsed)
             async with request.app.state.child_cap_locks.hold(f"owner:{owner}"):
                 result = await asyncio.to_thread(
                     preferences().replace_session_choice,

@@ -387,6 +387,7 @@ async def test_successor_preserves_explicit_child_cap(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override=harness,
+        reasoning_effort="high",
         project_id=project.id,
         labels={
             **(
@@ -427,6 +428,7 @@ async def test_agy_handover_reparents_children_and_wakes_successor_once(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override="antigravity-native",
+        reasoning_effort="high",
         labels={
             **ConfirmedPermissionState("plan", 3, "ready").labels("antigravity-native"),
             PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
@@ -484,7 +486,10 @@ async def test_claude_transfer_commits_before_forwarder_can_be_cancelled(
     stale_field: str,
 ) -> None:
     old = store.create_conversation(
-        agent_id="a" * 32, runner_id=RUNNER_ID, harness_override="claude-native"
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     child = _create(store, parent=old, title="worker") if has_children else None
     note = await client.post(
@@ -604,7 +609,10 @@ async def _prepare_claude_transfer(
     agent_id: str = "a" * 32,
 ) -> tuple[str, str, str]:
     old = store.create_conversation(
-        agent_id=agent_id, runner_id=runner_id, harness_override="claude-native"
+        agent_id=agent_id,
+        runner_id=runner_id,
+        harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     handover = await client.post(
         f"/v1/sessions/{old}/handover", json={"handover": "Continue.", "rotate": True}
@@ -1202,7 +1210,10 @@ async def test_committed_claude_handover_releases_child_and_delivers_saved_answe
     token = "example-runner-token"
     runner_id = token_bound_runner_id(token)
     old = store.create_conversation(
-        agent_id="a" * 32, runner_id=runner_id, harness_override="claude-native"
+        agent_id="a" * 32,
+        runner_id=runner_id,
+        harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     child = _create(store, parent=old, title="worker", runner_id=runner_id)
     response = await client.post(
@@ -2358,6 +2369,7 @@ async def test_succession_retargets_owned_continuing_automations(
         runner_id=RUNNER_ID,
         agent_id=agent_id,
         harness_override="codex-native",
+        reasoning_effort="high",
         labels=automation_labels,
     ).id
     _create(store, parent=old, title="child")
@@ -2899,6 +2911,7 @@ async def test_successor_allowed_after_agent_blocked_on_project(
         project_id=project.id,
         runner_id=RUNNER_ID,
         harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     note = await client.post(
         f"/v1/sessions/{old}/handover",
@@ -2931,6 +2944,7 @@ async def test_successor_host_admission(
         host_id=host_id,
         workspace="/opt/work/omnigent/fork/tree",
         harness_override="claude-native",
+        reasoning_effort="high",
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(member, source.id, LEVEL_EDIT)
@@ -3003,7 +3017,10 @@ async def test_successor_refusal_exposes_store_reason(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     source = store.create_conversation(
-        agent_id="a" * 32, runner_id=RUNNER_ID, harness_override="claude-native"
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+        reasoning_effort="high",
     )
     store.update_conversation(source.id, archived=True)
     response = await client.post(f"/v1/sessions/{source.id}/successor")
@@ -3283,3 +3300,59 @@ async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_not
         for item in opening_items
     )
     assert wake.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_successor_preserves_effort_source_refuses_missing_and_allows_ag_o(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+) -> None:
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
+
+    # 1. Successor preserves effort and records inherited source across native label reset.
+    src_ok = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="codex-native",
+        model_override="gpt-5.4",
+        reasoning_effort="xhigh",
+    )
+    ok_resp = await client.post(f"/v1/sessions/{src_ok.id}/successor")
+    assert ok_resp.status_code == 200, ok_resp.text
+    succ_ok = store.get_conversation(ok_resp.json()["id"])
+    assert succ_ok is not None
+    assert succ_ok.reasoning_effort == "xhigh"
+    assert succ_ok.labels.get(EFFORT_SOURCE_LABEL_KEY) == "inherited"
+
+    # 2. Missing reasoning_effort on effort-capable harness refuses successor creation.
+    src_missing = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="codex-native",
+        model_override="gpt-5.4",
+        reasoning_effort=None,
+    )
+    refused = await client.post(f"/v1/sessions/{src_missing.id}/successor")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["reason"] == "missing_reasoning_effort"
+    assert "gpt-5.4" in refused.json()["error"]["message"]
+
+    # 3. AG O mode passes without reasoning_effort and records allowlist source.
+    src_ag_o = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="antigravity-native",
+        model_override="gemini-pro-orchestrator-neon",
+        reasoning_effort=None,
+        labels={
+            **ConfirmedPermissionState("plan", 3, "ready").labels("antigravity-native"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    ag_o_resp = await client.post(f"/v1/sessions/{src_ag_o.id}/successor")
+    assert ag_o_resp.status_code == 200, ag_o_resp.text
+    succ_ag_o = store.get_conversation(ag_o_resp.json()["id"])
+    assert succ_ag_o is not None
+    assert succ_ag_o.reasoning_effort is None
+    assert succ_ag_o.labels.get(EFFORT_SOURCE_LABEL_KEY) == "allowlist"

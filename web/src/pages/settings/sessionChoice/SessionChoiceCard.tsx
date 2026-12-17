@@ -5,6 +5,7 @@ interface ChoiceRecord {
   agent: string;
   model?: string;
   effort?: string;
+  effortSource?: string;
   permissionTier?: string;
   permissionTierSource?: string;
   tier?: number | null;
@@ -53,7 +54,7 @@ export function sessionChoiceRecord(
     const strings = (value: unknown) =>
       Array.isArray(value) && value.every((item) => typeof item === "string");
     if (
-      ["model", "effort", "meter", "pool", "poolLabel"].some(
+      ["model", "effort", "effortSource", "meter", "pool", "poolLabel"].some(
         (field) => record[field] != null && typeof record[field] !== "string",
       ) ||
       ["flags", "warnings"].some((field) => record[field] != null && !strings(record[field])) ||
@@ -126,10 +127,13 @@ export function SessionChoiceCard({
           <dd className="break-words">{agentName ?? record.agent}</dd>
           <dt className="text-muted-foreground">Model</dt>
           <dd className="break-words">{record.model ?? "Agent default"}</dd>
-          {record.effort && (
+          {(record.effort || record.effortSource) && (
             <>
               <dt className="text-muted-foreground">Effort</dt>
-              <dd>{record.effort}</dd>
+              <dd>
+                {record.effort ?? "Not used"}
+                {record.effortSource ? ` (${record.effortSource.replaceAll("_", " ")})` : ""}
+              </dd>
             </>
           )}
           {(record.permissionTier || record.permissionTierSource) && (

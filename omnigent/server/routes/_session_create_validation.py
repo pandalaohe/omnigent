@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -51,7 +51,10 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import (
     CODEX_PERSISTENT_EFFORT,
     EFFORT_VALUES,
+    EffortSource,
     codex_model_supports_effort,
+    missing_effort_error_message,
+    resolve_model_effort_support,
     validate_effort,
 )
 
@@ -1161,6 +1164,100 @@ async def load_codex_native_catalog_rows(
         if fallback:
             return [row for row in fallback if isinstance(row, dict)]
     return []
+
+
+def preserve_acp_harness(
+    selected_harness: str | None,
+    *,
+    harness_override: str | None = None,
+    spec: Any | None = None,
+) -> str | None:
+    """Return *selected_harness*, preserving any ``acp:<slug>`` namespace."""
+    if isinstance(harness_override, str) and harness_override.startswith("acp:"):
+        return harness_override
+    executor = getattr(spec, "executor", None)
+    if executor is not None:
+        cfg = getattr(executor, "config", None)
+        raw = cfg.get("harness") if isinstance(cfg, Mapping) else None
+        if isinstance(raw, str) and raw.startswith("acp:"):
+            return raw
+        exec_type = getattr(executor, "type", None)
+        if isinstance(exec_type, str) and exec_type.startswith("acp:"):
+            return exec_type
+    return selected_harness
+
+
+async def load_effort_catalog(
+    *,
+    catalog_store: HostModelCatalogCacheStore | None,
+    host_id: str | None,
+    harness: str | None,
+) -> list[dict[str, Any]] | None:
+    """Return cached host catalog model entries matching *harness*, if available."""
+    if catalog_store is None or not host_id or not harness:
+        return None
+    from omnigent.harness_aliases import canonicalize_harness
+
+    target = harness.strip()
+    target_lower = target.lower()
+    target_stripped = target_lower[4:] if target_lower.startswith("acp:") else target_lower
+    canonical = canonicalize_harness(target)
+    records = await asyncio.to_thread(catalog_store.list, [host_id])
+    for row in records:
+        row_harness = row.get("harness")
+        if not isinstance(row_harness, str) or not row_harness.strip():
+            continue
+        row_lower = row_harness.strip().lower()
+        row_stripped = row_lower[4:] if row_lower.startswith("acp:") else row_lower
+        if (
+            row_lower == target_lower
+            or row_stripped == target_stripped
+            or (
+                not target_lower.startswith("acp:")
+                and not row_lower.startswith("acp:")
+                and canonical is not None
+                and canonicalize_harness(row_harness) == canonical
+            )
+        ):
+            models = row.get("models")
+            if isinstance(models, list):
+                return [item for item in models if isinstance(item, dict)]
+    return None
+
+
+def require_session_effort(
+    *,
+    agent_label: str | None,
+    harness: str | None,
+    model: str | None,
+    reasoning_effort: str | None,
+    effort_source: EffortSource | None,
+    catalog_models: object = None,
+    enforce: bool,
+    allow_codex_persistent: bool = False,
+) -> tuple[str | None, EffortSource | None]:
+    """Validate or record session reasoning effort & source for a launch target."""
+    if reasoning_effort is not None:
+        return reasoning_effort, effort_source or "explicit"
+    support = resolve_model_effort_support(
+        harness,
+        model,
+        catalog_models=catalog_models,
+        allow_codex_persistent=allow_codex_persistent,
+    )
+    if not support.requires_effort:
+        return None, support.source_when_omitted
+    if enforce:
+        raise OmnigentError(
+            missing_effort_error_message(
+                agent=agent_label,
+                harness=harness,
+                model=model,
+                supported_efforts=support.supported_efforts,
+            ),
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return None, None
 
 
 async def validate_codex_persistent_effort(

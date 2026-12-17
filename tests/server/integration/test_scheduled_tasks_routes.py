@@ -426,7 +426,11 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
     peer = "127.0.0.1" if mode.startswith("loopback") else "192.0.2.10"
     transport = httpx.ASGITransport(app=auth_app, client=(peer, 12345))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        created = await client.post("/v1/scheduled-tasks", json=_create_body(), headers=headers)
+        created = await client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(reasoning_effort="high"),
+            headers=headers,
+        )
         assert created.status_code == expected_status, created.text
         if expected_status == 403:
             listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
@@ -10693,3 +10697,26 @@ async def test_clone_preserves_eligible_under_lead_and_resets_when_project_delet
     assert reset.status_code == 200, reset.text
     assert reset.json()["project_id"] is None
     assert reset.json()["run_placement"] == "separate"
+
+
+async def test_agent_scheduled_task_create_refuses_missing_reasoning_effort(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    token = "scheduled-effort-token"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = conversations.create_conversation()
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", source.id, 4)
+    conversations.set_runner_id(source.id, token_bound_runner_id(token))
+    headers = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    refused = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(),
+        headers=headers,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "supported reasoning_effort values" in refused.text

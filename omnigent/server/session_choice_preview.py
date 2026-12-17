@@ -252,6 +252,145 @@ async def validate_known_windows(app, owner, settings):
                     )
 
 
+def _resolve_link_harness_and_default_model(
+    app: Any,
+    agent_id: str,
+) -> tuple[str | None, str | None, str]:
+    """Resolve *(harness, default_model, display_agent)* for a Session Choice link."""
+    from omnigent.entities import Conversation
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.harness_plugins import harness_capabilities
+    from omnigent.native.native_coding_agents import (
+        native_coding_agent_for_agent_name,
+        public_agent_name,
+    )
+    from omnigent.server.routes._session_create_validation import agent_default_model
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+    agent_store = getattr(app.state, "agent_store", None)
+    agent_cache = getattr(app.state, "agent_cache", None)
+    agent_row = agent_store.get(agent_id) if agent_store is not None else None
+    display_agent = agent_id
+    harness: str | None = None
+    default_model: str | None = None
+    if agent_row is not None:
+        display_agent = public_agent_name(agent_row.name) or agent_row.name or agent_id
+        harness = _resolve_harness_impl(
+            Conversation(
+                id="",
+                created_at=0,
+                updated_at=0,
+                root_conversation_id="",
+                agent_id=agent_row.id,
+            ),
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            agent=agent_row,
+            preserve_acp_namespace=True,
+        )
+        if harness is None:
+            native_meta = native_coding_agent_for_agent_name(agent_row.name)
+            if native_meta is not None:
+                harness = native_meta.harness
+        with suppress(Exception):
+            default_model = agent_default_model(
+                agent_row.id, agent_store=agent_store, agent_cache=agent_cache
+            )
+    if harness is None:
+        caps = harness_capabilities()
+        canonical = canonicalize_harness(agent_id)
+        if agent_id in caps or (canonical is not None and canonical in caps):
+            harness = agent_id
+        else:
+            native_meta = native_coding_agent_for_agent_name(agent_id)
+            if native_meta is not None:
+                harness = native_meta.harness
+    return harness, default_model, display_agent
+
+
+async def validate_link_efforts(app: Any, owner: str, settings: SessionChoice) -> None:
+    """Reject saved Session Choice links omitting effort on effort-capable models."""
+    from omnigent.server.routes._session_create_validation import load_effort_catalog
+    from omnigent.util.reasoning_effort import (
+        missing_effort_error_message,
+        resolve_model_effort_support,
+    )
+
+    scoped_links: list[tuple[str | None, Link]] = []
+    for preset in settings.presets:
+        for link in preset.links:
+            if not (link.effort or "").strip():
+                scoped_links.append((None, link))
+    for host_id in sorted(settings.hosts):
+        for tiers in settings.hosts[host_id].values():
+            for tier in tiers:
+                for row in tier:
+                    for link in row.links:
+                        if not (link.effort or "").strip():
+                            scoped_links.append((host_id, link))
+    if not scoped_links:
+        return
+
+    hosts_store = getattr(app.state, "host_store", None)
+    catalog_store = getattr(app.state, "host_model_catalog_cache_store", None)
+    owner_hosts: list[str] = []
+    if hosts_store is not None and catalog_store is not None:
+        owner_hosts = [
+            host.host_id for host in await asyncio.to_thread(hosts_store.list_hosts, owner)
+        ]
+
+    resolved_identities: dict[str, tuple[str | None, str | None, str]] = {}
+    catalog_cache: dict[tuple[str, str], list[dict[str, Any]] | None] = {}
+    for host_hint, link in scoped_links:
+        if link.agent_id not in resolved_identities:
+            resolved_identities[link.agent_id] = await asyncio.to_thread(
+                _resolve_link_harness_and_default_model, app, link.agent_id
+            )
+        harness, default_model, display_agent = resolved_identities[link.agent_id]
+        if harness is None:
+            continue
+        model = link.model or default_model
+        candidate_hosts = [host_hint] if host_hint is not None else owner_hosts
+        checked_any_catalog = False
+        for cid in candidate_hosts:
+            if not cid or catalog_store is None:
+                continue
+            cache_key = (cid, harness)
+            if cache_key not in catalog_cache:
+                catalog_cache[cache_key] = await load_effort_catalog(
+                    catalog_store=catalog_store,
+                    host_id=cid,
+                    harness=harness,
+                )
+            catalog_models = catalog_cache[cache_key]
+            if catalog_models is None:
+                continue
+            checked_any_catalog = True
+            support = resolve_model_effort_support(harness, model, catalog_models=catalog_models)
+            if support.requires_effort:
+                raise HTTPException(
+                    422,
+                    missing_effort_error_message(
+                        agent=display_agent,
+                        harness=harness,
+                        model=model,
+                        supported_efforts=support.supported_efforts,
+                    ),
+                )
+        if not checked_any_catalog:
+            support = resolve_model_effort_support(harness, model, catalog_models=None)
+            if support.requires_effort:
+                raise HTTPException(
+                    422,
+                    missing_effort_error_message(
+                        agent=display_agent,
+                        harness=harness,
+                        model=model,
+                        supported_efforts=support.supported_efforts,
+                    ),
+                )
+
+
 async def candidate_preview(
     app: Any,
     owner: str,

@@ -5396,7 +5396,12 @@ async def _execute_subagent_tool_impl(
         resp: httpx.Response | None = None
         try:
             for _ordinal_attempt in range(_max_ordinal_retries + 1):
-                resp = await server_client.post("/v1/sessions", json=create_body, timeout=30.0)
+                resp = await server_client.post(
+                    "/v1/sessions",
+                    json=create_body,
+                    headers=dict(_AGENT_CREATE_HEADERS),
+                    timeout=30.0,
+                )
                 if (
                     resp.status_code == 409
                     and _auto_ordinal
@@ -5450,7 +5455,8 @@ async def _execute_subagent_tool_impl(
             )
         if resp is None or resp.status_code >= 400:
             status = resp.status_code if resp is not None else 0
-            text = resp.text[:200] if resp is not None else "(no response)"
+            detail = _omnigent_error_message(resp) if resp is not None else None
+            text = detail or (resp.text[:200] if resp is not None else "(no response)")
             return f"Error: failed to create child session: {status} {text}"
         child_data = _string_object_dict(resp.json())
         if child_data is None:
@@ -12326,6 +12332,7 @@ async def _session_info_item(
         ),
         "sub_agent_name": snap.get("sub_agent_name"),
         "reasoning_effort": snap.get("reasoning_effort"),
+        "reasoning_effort_source": snap.get("reasoning_effort_source"),
         # Native agy's snapshot carries readback; the override is only a request.
         "model": (
             snap.get("llm_model") or snap.get("model_override")
@@ -16657,33 +16664,56 @@ async def _execute_rest_tool(
 
         input_items = args.get("input") or [{"role": "user", "content": args.get("prompt", "")}]
         try:
-            # Create a child session bound to the same agent.
-            create_resp = await server_client.post(
-                "/v1/sessions",
-                json={"agent_id": resolved_agent_id},
-                timeout=30.0,
-            )
-            if create_resp.status_code not in (200, 201):
-                return (
-                    f"Error: sys_call_async session create returned "
-                    f"{create_resp.status_code}: {create_resp.text[:200]}"
-                )
-            session_id = create_resp.json()["id"]
-
-            # Bind to the parent's runner so event forwarding works.
+            # Inherit runner binding and effort from the parent session when available.
+            parent_runner: str | None = None
+            parent_effort: str | None = None
             if conversation_id is not None:
                 try:
                     parent_resp = await _get_session_metadata(
                         server_client, conversation_id, timeout=10.0
                     )
                     if parent_resp.status_code == 200:
-                        parent_runner = parent_resp.json().get("runner_id")
-                        if parent_runner:
-                            await server_client.patch(
-                                f"{_session_url(session_id)}",
-                                json={"runner_id": parent_runner},
-                                timeout=10.0,
-                            )
+                        parent_meta = parent_resp.json()
+                        raw_runner = parent_meta.get("runner_id")
+                        if isinstance(raw_runner, str) and raw_runner:
+                            parent_runner = raw_runner
+                        raw_effort = parent_meta.get("reasoning_effort")
+                        if isinstance(raw_effort, str) and raw_effort:
+                            parent_effort = raw_effort
+                except (httpx.HTTPError, ValueError):
+                    _logger.debug(
+                        "sys_call_async: failed to read parent metadata for %s",
+                        conversation_id,
+                        exc_info=True,
+                    )
+
+            create_body: _JsonObject = {"agent_id": resolved_agent_id}
+            effective_async_effort = args.get("reasoning_effort") or parent_effort
+            if isinstance(effective_async_effort, str) and effective_async_effort:
+                create_body["reasoning_effort"] = effective_async_effort
+
+            # Create a child session bound to the same agent.
+            create_resp = await server_client.post(
+                "/v1/sessions",
+                json=create_body,
+                headers=dict(_AGENT_CREATE_HEADERS),
+                timeout=30.0,
+            )
+            if create_resp.status_code not in (200, 201):
+                detail = _omnigent_error_message(create_resp) or create_resp.text[:200]
+                return (
+                    f"Error: sys_call_async session create returned "
+                    f"{create_resp.status_code}: {detail}"
+                )
+            session_id = create_resp.json()["id"]
+
+            if parent_runner:
+                try:
+                    await server_client.patch(
+                        f"{_session_url(session_id)}",
+                        json={"runner_id": parent_runner},
+                        timeout=10.0,
+                    )
                 except (httpx.HTTPError, ValueError):
                     _logger.debug(
                         "sys_call_async: failed to bind runner for child session %s",

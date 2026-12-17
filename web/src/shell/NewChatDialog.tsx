@@ -8315,6 +8315,14 @@ function NewChatLandingContent({
         submittedModel
           ? submittedModel
           : null;
+      const concretePickerEffort =
+        pickerEffortOptions.length > 0
+          ? pickedEffort ||
+            (pickerInheritedEffort &&
+            pickerEffortOptions.some((option) => option.value === pickerInheritedEffort)
+              ? pickerInheritedEffort
+              : "")
+          : "";
       const normalizedReasoningEffort =
         !smartRoutingHarnessSelected &&
         !routingOwnsModel &&
@@ -8326,8 +8334,8 @@ function NewChatLandingContent({
           nativeAgent?.harness === "antigravity-native" ||
           sdkHarness !== null ||
           genericModelHarness !== null) &&
-        pickedEffort
-          ? pickedEffort
+        concretePickerEffort
+          ? concretePickerEffort
           : null;
       // Resolved default (shown when nothing is pinned): the catalog's default
       // row's provider-facing model id, else its row id.
@@ -8694,10 +8702,11 @@ function NewChatLandingContent({
             ? undefined
             : (normalizedModelOverride ??
               (createProjectId !== null && modelTouchedRef.current ? null : undefined)),
-          reasoning_effort: blocklistRejectedTheRememberedPick
-            ? undefined
-            : (normalizedReasoningEffort ??
-              (createProjectId !== null && effortTouchedRef.current ? null : undefined)),
+          reasoning_effort:
+            blocklistRejectedTheRememberedPick || pickerEffortOptions.length === 0
+              ? undefined
+              : (normalizedReasoningEffort ??
+                (createProjectId !== null && effortTouchedRef.current ? null : undefined)),
           ...(hasGenericPermissionMode &&
           acpHarness !== null &&
           permissionMode.startsWith("host-tier:")

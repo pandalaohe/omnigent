@@ -497,6 +497,8 @@ export interface Session {
   queuedItems?: SessionEventInput[];
   /** Per-session reasoning-effort override, e.g. ``"high"``. */
   reasoningEffort?: string | null;
+  /** Where the session's resolved reasoning effort came from. */
+  reasoningEffortSource?: string | null;
   /** LLM model identifier from the bound agent's spec. */
   llmModel?: string | null;
   /**

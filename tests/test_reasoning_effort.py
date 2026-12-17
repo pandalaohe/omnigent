@@ -478,3 +478,90 @@ def test_codex_persistent_effort_vocab_and_catalog_helpers() -> None:
     assert "persistent" in create_props["reasoning_effort"]["enum"]
     assert "persistent" in send_args["anyOf"][1]["properties"]["reasoning_effort"]["enum"]
     assert "persistent" in open_props["reasoning_effort"]["enum"]
+
+
+def test_resolve_model_effort_support_allowlist_catalog_and_harness() -> None:
+    from omnigent.util.reasoning_effort import (
+        EFFORT_SOURCE_LABEL_KEY,
+        NO_EFFORT_MODELS,
+        missing_effort_error_message,
+        no_effort_model_entry,
+        parse_effort_source,
+        resolve_model_effort_support,
+    )
+
+    assert len(NO_EFFORT_MODELS) >= 3
+    for entry in NO_EFFORT_MODELS:
+        assert entry.reason.strip()
+
+    # AG O mode is allow-listed across all AG/ACP harness spellings.
+    for harness in ("ag-acp", "acp:ag-acp", "antigravity-native"):
+        entry = no_effort_model_entry(harness, "gemini-pro-orchestrator-neon")
+        assert entry is not None
+        support = resolve_model_effort_support(harness, "gemini-pro-orchestrator-neon")
+        assert support.requires_effort is False
+        assert support.source_when_omitted == "allowlist"
+        assert support.supported_efforts == frozenset()
+
+    # ACP non-matching model is not matched by AG O allow-list.
+    assert no_effort_model_entry("acp:cursor", "gpt-5.4") is None
+
+    # Catalog empty efforts / reasoning=False / only none+off mean no effort needed.
+    assert (
+        resolve_model_effort_support(
+            "acp:cursor",
+            "model-no-efforts",
+            catalog_models=[{"id": "model-no-efforts", "efforts": []}],
+        ).source_when_omitted
+        == "none_supported"
+    )
+    assert (
+        resolve_model_effort_support(
+            "codex",
+            "model-no-reasoning",
+            catalog_models=[{"id": "model-no-reasoning", "reasoning": False}],
+        ).requires_effort
+        is False
+    )
+    assert (
+        resolve_model_effort_support(
+            "pi",
+            "model-off-only",
+            catalog_models=[{"id": "model-off-only", "efforts": ["off", "none"]}],
+        ).requires_effort
+        is False
+    )
+
+    # Start-only ACP catalog requires effort when start_efforts is non-empty.
+    acp_start_only = resolve_model_effort_support(
+        "ag-acp",
+        "model-start-only",
+        catalog_models=[
+            {"id": "model-start-only", "efforts": [], "start_efforts": ["low", "high"]}
+        ],
+    )
+    assert acp_start_only.requires_effort is True
+    assert acp_start_only.supported_efforts == frozenset({"low", "high"})
+
+    # Harness-level fallback for EffortFamily.NONE vs effort-capable harnesses.
+    no_effort_harness = resolve_model_effort_support("generic-unknown-none", None)
+    assert no_effort_harness.requires_effort is False
+    codex_support = resolve_model_effort_support(
+        "codex-native", "gpt-5.4", allow_codex_persistent=True
+    )
+    assert codex_support.requires_effort is True
+    assert {"low", "high", "persistent"} <= codex_support.supported_efforts
+
+    err = missing_effort_error_message(
+        agent="codex",
+        harness="codex-native",
+        model="gpt-5.4",
+        supported_efforts=codex_support.supported_efforts,
+    )
+    assert "codex" in err
+    assert "gpt-5.4" in err
+    assert "high" in err
+
+    assert parse_effort_source({EFFORT_SOURCE_LABEL_KEY: "link"}) == "link"
+    assert parse_effort_source({EFFORT_SOURCE_LABEL_KEY: "invalid-value"}) is None
+    assert parse_effort_source(None) is None

@@ -104,6 +104,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
+    public_agent_name,
 )
 from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.policies.types import (
@@ -231,6 +232,9 @@ from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._session_create_validation import (
     _authorize_host_for_workspace,
+    load_effort_catalog,
+    preserve_acp_harness,
+    require_session_effort,
     validate_codex_persistent_effort,
     validate_session_agent,
     validate_session_model_metadata,
@@ -601,6 +605,12 @@ from omnigent.telemetry.events import SessionCreatedEvent as _TelSessionCreatedE
 from omnigent.telemetry.events import TurnEndEvent as _TelTurnEndEvent
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_LABEL_KEY,
+    EffortSource,
+    parse_effort_source,
+    resolve_model_effort_support,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -3261,6 +3271,7 @@ def _build_session_list_item(
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=parse_effort_source(conv.labels),
         permission_level=level,
         owner=owner,
         external_session_id=conv.external_session_id,
@@ -3781,6 +3792,7 @@ def _build_session_response(
         effective_cwd=effective_placement.cwd,
         effective_git_branch=effective_placement.git_branch,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=parse_effort_source(conv.labels),
         items=[annotate_handover_note(item, conv) for item in items],
         permission_level=permission_level,
         sub_agent_name=conv.sub_agent_name,
@@ -19357,6 +19369,7 @@ async def _create_session_from_existing_agent_impl(
         permission_store=permission_store,
     )
     continuation_source_project: Any = None
+    continuation_inherited_effort = False
     if continuation is not None:
         continuation_harness = await asyncio.to_thread(
             _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
@@ -19370,19 +19383,25 @@ async def _create_session_from_existing_agent_impl(
             if project_store is not None and continuation.project_id is not None
             else None
         )
-        body = body.model_copy(
-            update={
-                "sub_agent_name": continuation.sub_agent_name,
-                "harness_override": continuation.harness_override,
-                "project_id": (
-                    continuation_source_project.id
-                    if continuation_source_project is not None
-                    else None
-                ),
-            }
-        )
+        continuation_update: dict[str, Any] = {
+            "sub_agent_name": continuation.sub_agent_name,
+            "harness_override": continuation.harness_override,
+            "project_id": (
+                continuation_source_project.id if continuation_source_project is not None else None
+            ),
+        }
+        if (
+            body.reasoning_effort is None
+            and "reasoning_effort" not in body.model_fields_set
+            and continuation.reasoning_effort is not None
+        ):
+            continuation_update["reasoning_effort"] = continuation.reasoning_effort
+            continuation_inherited_effort = True
+        body = body.model_copy(update=continuation_update)
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
+        if continuation_inherited_effort:
+            body.model_fields_set.discard("reasoning_effort")
     if pre_resolved_context is not None:
         project_ctx = pre_resolved_context
     else:
@@ -19713,6 +19732,16 @@ async def _create_session_from_existing_agent_impl(
         reasoning_effort=body.reasoning_effort,
         allow_codex_persistent=True,
     )
+    effort_source: EffortSource | None = None
+    if reasoning_effort is not None:
+        if "reasoning_effort" in request_fields_set:
+            effort_source = "explicit"
+        elif choice_admission is not None and choice_admission.choice.effort_source is not None:
+            effort_source = choice_admission.choice.effort_source
+        elif project_resolution.effort_source is not None:
+            effort_source = project_resolution.effort_source
+        elif continuation_inherited_effort:
+            effort_source = "inherited"
 
     # Validated before any row exists so a bad value never creates an
     # orphan session; None (unset) defers to the spec default.
@@ -20192,7 +20221,6 @@ async def _create_session_from_existing_agent_impl(
                     project_store.get, effective_project_id, user_id=user_id
                 )
             if block_project is not None:
-                from omnigent.native.native_coding_agents import public_agent_name
                 from omnigent.project_agent_blocks import assert_agent_allowed
                 from omnigent.runner.routing import routing_host_id
 
@@ -20231,6 +20259,54 @@ async def _create_session_from_existing_agent_impl(
                 selected_harness,
                 launch_model,
             )
+            if reasoning_effort is not None and choice_admission.choice.effort_source is not None:
+                effort_source = choice_admission.choice.effort_source
+    effort_target_spec = sub_spec if sub_spec is not None else selection_spec
+    if (
+        reasoning_effort is None
+        and not effort_cleared
+        and effort_target_spec is not None
+        and effort_target_spec.executor.reasoning_effort is not None
+    ):
+        _, reasoning_effort = validate_session_model_metadata(
+            model_override=None,
+            reasoning_effort=effort_target_spec.executor.reasoning_effort,
+            harness=_spec_harness(effort_target_spec),
+        )
+        if reasoning_effort is not None:
+            effort_source = "agent_spec"
+    effort_harness = preserve_acp_harness(
+        selected_harness, harness_override=body.harness_override, spec=effort_target_spec
+    )
+    effort_model = model_override or (
+        effort_target_spec.executor.model if effort_target_spec is not None else None
+    )
+    effort_host_id = (
+        None
+        if body.host_type == "managed"
+        else (runtime_host_id or parent_host_id or body.requested_host_id)
+    )
+    is_agent_start = (
+        agent_create
+        or created_by_session_id is not None
+        or (body.sub_agent_name is not None and bool(body.sub_agent_name.strip()))
+    )
+    if selected_harness != "auto" and not _spec_auto_brain and not _native_smart_routing:
+        effort_catalog = await load_effort_catalog(
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            host_id=effort_host_id,
+            harness=effort_harness,
+        )
+        reasoning_effort, effort_source = require_session_effort(
+            agent_label=public_agent_name(agent.name) or agent.name or agent.id,
+            harness=effort_harness,
+            model=effort_model,
+            reasoning_effort=reasoning_effort,
+            effort_source=effort_source,
+            catalog_models=effort_catalog,
+            enforce=is_agent_start,
+            allow_codex_persistent=True,
+        )
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 
@@ -20839,6 +20915,8 @@ async def _create_session_from_existing_agent_impl(
                 reasoning_effort=spec_effort,
                 harness=_spec_harness(effort_spec) if effort_spec is not None else None,
             )
+            if reasoning_effort is not None and effort_source is None:
+                effort_source = "agent_spec"
 
     selected_spec = sub_spec if sub_spec is not None else own_spec
     spec_speed = selected_spec.executor.config.get("service_tier") if selected_spec else None
@@ -21104,13 +21182,18 @@ async def _create_session_from_existing_agent_impl(
         if (
             choice_link is not None
             and choice_link.effort is None
-            and project_resolution.effort_source is not None
+            and effort_source is not None
             and reasoning_effort is not None
         ):
             choice_admission.choice = replace(
                 choice_admission.choice,
                 link=choice_link.model_copy(update={"effort": reasoning_effort}),
-                effort_source=project_resolution.effort_source,
+                effort_source=effort_source,
+            )
+        elif effort_source is not None and choice_admission.choice.effort_source is None:
+            choice_admission.choice = replace(
+                choice_admission.choice,
+                effort_source=effort_source,
             )
         if (
             choice_admission.permission_tier_source == "explicit"
@@ -21138,6 +21221,8 @@ async def _create_session_from_existing_agent_impl(
             if body.permission_tier is not None or explicit_permission_application is not None
             else "host_default"
         )
+    if effort_source is not None:
+        initial_labels[EFFORT_SOURCE_LABEL_KEY] = effort_source
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
@@ -21685,6 +21770,26 @@ def _create_session_from_bundle(
     )
     if seeded_effort != metadata.reasoning_effort:
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
+    if EFFORT_SOURCE_LABEL_KEY not in (metadata.labels or {}):
+        bundle_effort_source: EffortSource | None = None
+        if seeded_effort is not None:
+            bundle_effort_source = (
+                "explicit" if "reasoning_effort" in metadata.model_fields_set else "agent_spec"
+            )
+        else:
+            raw_bundle_harness = preserve_acp_harness(harness, spec=spec)
+            bundle_effort_source = resolve_model_effort_support(
+                raw_bundle_harness, metadata.model_override or spec.executor.model
+            ).source_when_omitted
+        if bundle_effort_source is not None:
+            metadata = metadata.model_copy(
+                update={
+                    "labels": {
+                        **(metadata.labels or {}),
+                        EFFORT_SOURCE_LABEL_KEY: bundle_effort_source,
+                    }
+                }
+            )
 
     from omnigent.factory.role_launch import role_requires_approval
 

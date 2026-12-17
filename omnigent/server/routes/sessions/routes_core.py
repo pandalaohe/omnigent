@@ -485,7 +485,9 @@ from omnigent.util.cost_plan import (
 from omnigent.util.reasoning_effort import (
     CODEX_PERSISTENT_EFFORT,
     EFFORT_CLEAR_VALUES,
+    EFFORT_SOURCE_LABEL_KEY,
     EFFORT_VALUES,
+    EffortSource,
     codex_model_supports_effort,
     validate_effort,
     validate_effort_for_harness,
@@ -4919,6 +4921,37 @@ def register_core_routes(
         )
         if effort != parsed_metadata.reasoning_effort:
             parsed_metadata = parsed_metadata.model_copy(update={"reasoning_effort": effort})
+        from omnigent.server.routes._session_create_validation import (
+            load_effort_catalog,
+            preserve_acp_harness,
+            require_session_effort,
+        )
+
+        bundle_effort_harness = preserve_acp_harness(spec.executor.harness_kind, spec=spec)
+        bundle_effort_source: EffortSource | None = (
+            "explicit"
+            if "reasoning_effort" in request_fields_set and effort is not None
+            else ("agent_spec" if effort is not None else None)
+        )
+        bundle_catalog = await load_effort_catalog(
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            host_id=parsed_metadata.host_id,
+            harness=bundle_effort_harness,
+        )
+        is_agent_bundle_start = (
+            agent_originated_create(request.headers)
+            or parsed_metadata.parent_session_id is not None
+        )
+        effort, bundle_effort_source = require_session_effort(
+            agent_label=spec.name,
+            harness=bundle_effort_harness,
+            model=parsed_metadata.model_override or spec.executor.model,
+            reasoning_effort=effort,
+            effort_source=bundle_effort_source,
+            catalog_models=bundle_catalog,
+            enforce=is_agent_bundle_start,
+            allow_codex_persistent="reasoning_effort" in request_fields_set,
+        )
         spec_speed = spec.executor.config.get("service_tier")
         if SPEED_TIER_LABEL_KEY not in parsed_metadata.labels and valid_speed_tier(
             spec_speed, spec.executor.harness_kind
@@ -4993,6 +5026,12 @@ def register_core_routes(
             update={
                 "labels": {
                     **parsed_metadata.labels,
+                    **(
+                        {EFFORT_SOURCE_LABEL_KEY: bundle_effort_source}
+                        if bundle_effort_source is not None
+                        and EFFORT_SOURCE_LABEL_KEY not in parsed_metadata.labels
+                        else {}
+                    ),
                     CLIENT_SURFACE_LABEL_KEY: resolve_session_surface(
                         request.headers,
                         parent_labels=parent_conv.labels if parent_conv is not None else None,
@@ -10024,6 +10063,8 @@ def register_core_routes(
                             )
                     with contextlib.suppress(ValueError):
                         acp_options = _model_options_from_wire(_runner_reply_field(data, "models"))
+            if effort is not None and not clear_effort:
+                settings_labels[EFFORT_SOURCE_LABEL_KEY] = "explicit"
             update_result = await apply_session_archive_transition(
                 request,
                 conv,
@@ -12116,13 +12157,19 @@ def register_core_routes(
         fork_extra_labels = (
             {**(extra_labels or {}), FORK_SAME_AGENT_LABEL_KEY: "1"}
             if not switching_agent
-            else extra_labels
+            else dict(extra_labels or {})
         )
+        if effort_set and not clear_override_effort and override_effort is not None:
+            fork_extra_labels = {**fork_extra_labels, EFFORT_SOURCE_LABEL_KEY: "explicit"}
+        elif not effort_set and copy_model_settings and source.reasoning_effort is not None:
+            fork_extra_labels = {**fork_extra_labels, EFFORT_SOURCE_LABEL_KEY: "inherited"}
         fork_dropped_label_keys = (
             {*(dropped_label_keys or ()), FORK_SAME_AGENT_LABEL_KEY}
             if switching_agent
-            else dropped_label_keys
+            else set(dropped_label_keys or ())
         )
+        if clear_override_effort:
+            fork_dropped_label_keys = {*fork_dropped_label_keys, EFFORT_SOURCE_LABEL_KEY}
 
         fork_conversation = conversation_store.fork_conversation
         if fork_inference_snapshot is not None:
@@ -12536,6 +12583,11 @@ def register_core_routes(
                 agent_cache=agent_cache,
                 request=request,
             )
+
+        if source.reasoning_effort is not None:
+            continued_labels[EFFORT_SOURCE_LABEL_KEY] = "inherited"
+        elif EFFORT_SOURCE_LABEL_KEY in source.labels:
+            continued_labels[EFFORT_SOURCE_LABEL_KEY] = source.labels[EFFORT_SOURCE_LABEL_KEY]
 
         if source_agent.session_id is None:
             # Template/shared agent: safe to bind the same row directly.

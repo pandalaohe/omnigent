@@ -21111,6 +21111,28 @@
             "description": "Per-session reasoning-effort hint.",
             "title": "Reasoning Effort"
           },
+          "reasoning_effort_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "explicit",
+                  "link",
+                  "project_host",
+                  "master",
+                  "master_native",
+                  "agent_spec",
+                  "inherited",
+                  "allowlist",
+                  "none_supported"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort Source"
+          },
           "reply_state": {
             "anyOf": [
               {
@@ -23564,6 +23586,28 @@
             ],
             "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, and `\"max\"`. Provider-specific support is validated when a turn executes. `None` means use the agent default.",
             "title": "Reasoning Effort"
+          },
+          "reasoning_effort_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "explicit",
+                  "link",
+                  "project_host",
+                  "master",
+                  "master_native",
+                  "agent_spec",
+                  "inherited",
+                  "allowlist",
+                  "none_supported"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort Source"
           },
           "requested": {
             "anyOf": [

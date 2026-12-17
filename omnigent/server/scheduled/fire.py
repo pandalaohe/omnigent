@@ -73,7 +73,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -88,6 +88,10 @@ from omnigent.entities import Conversation, Project, ScheduledTask, ScheduledTas
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, SessionSupersededError
 from omnigent.mcp_selection import mcp_selection_revision
+from omnigent.native.native_coding_agents import (
+    native_coding_agent_for_agent_name,
+    public_agent_name,
+)
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
@@ -117,6 +121,10 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
 from omnigent.server.routes._session_create_validation import (
+    agent_default_model,
+    load_effort_catalog,
+    preserve_acp_harness,
+    require_session_effort,
     resolve_create_calling_stores,
     validate_existing_host_workspace,
     validate_session_agent,
@@ -218,6 +226,11 @@ from omnigent.stores.conversation_store import (
     muted_labels,
 )
 from omnigent.stores.scheduled_task_store import ARCHIVED_TARGET_CODE, ArchivedTarget
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_LABEL_KEY,
+    EFFORT_SOURCE_VALUES,
+    EffortSource,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -1042,8 +1055,11 @@ async def _run_fire_for_task(
             return
 
     resolution_notes: list[dict[str, str]] = []
+    fire_effort_source: EffortSource | None = None
     try:
-        effective = await _resolve_fire_calling(deps, effective, notes=resolution_notes)
+        effective, fire_effort_source = await _resolve_fire_calling_with_source(
+            deps, effective, notes=resolution_notes
+        )
     except OmnigentError as exc:
         await recorder.finish("failed", error=exc.message, error_code=exc.code)
         return
@@ -1096,6 +1112,7 @@ async def _run_fire_for_task(
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
             },
             workflow=workflow,
+            effort_source=fire_effort_source,
         )
         log_session_created(conv.id)
     except _CannotLaunchScheduledFire as exc:
@@ -2453,28 +2470,12 @@ async def _assert_fire_agent_allowed(deps: FireDeps, task: ScheduledTask) -> Non
     )
 
 
-async def _resolve_fire_calling(
+async def _resolve_fire_calling_with_source(
     deps: FireDeps, task: ScheduledTask, *, notes: list[dict[str, str]] | None = None
-) -> ScheduledTask:
-    """Fill an unset model / effort from the task's calling-defaults chain.
-
-    The task's stored values win; an explicit ``None`` recorded in
-    ``explicit_null_fields`` counts as explicitly unset and stays out of the
-    chain. Every unset field resolves for the task's host and agent through
-    :func:`resolve_create_calling_stores`; the spec-effort fallback then applies
-    in :func:`_create_session`. The agent is always explicit — a scheduled task
-    requires one and never resolves it from defaults.
-
-    The task's project applies only while it still exists and belongs to the
-    task owner (see :func:`_task_project`); a gone / foreign project falls back
-    to the master layers and never fails the fire. A saved library Agent task
-    keeps its existing library launch untouched.
-
-    :raises OmnigentError: A K5 refusal — a default-sourced model / effort the
-        fresh catalog does not offer; the caller records the failed run.
-    """
+) -> tuple[ScheduledTask, EffortSource | None]:
+    """Apply K5 creation-time calling defaults and return *(task, effort_source)*."""
     if _is_library_agent_task(deps, task):
-        return task
+        return task, ("explicit" if task.reasoning_effort is not None else None)
     await _assert_fire_agent_allowed(deps, task)
     project = await _task_project(deps, task)
     explicit, explicit_fields = scheduled_calling_inputs(task)
@@ -2495,12 +2496,46 @@ async def _resolve_fire_calling(
     )
     if notes is not None:
         notes.extend(resolution.notes)
-    return replace(
-        task,
-        model_override=resolution.model,
-        reasoning_effort=resolution.effort,
-        speed=resolution.speed,
+    raw_effort_source = resolution.sources.get("effort")
+    effort_source: EffortSource | None = None
+    if resolution.effort is not None:
+        if raw_effort_source in EFFORT_SOURCE_VALUES:
+            effort_source = cast(EffortSource, raw_effort_source)
+        else:
+            effort_source = "explicit"
+    return (
+        replace(
+            task,
+            model_override=resolution.model,
+            reasoning_effort=resolution.effort,
+            speed=resolution.speed,
+        ),
+        effort_source,
     )
+
+
+async def _resolve_fire_calling(
+    deps: FireDeps, task: ScheduledTask, *, notes: list[dict[str, str]] | None = None
+) -> ScheduledTask:
+    """Fill an unset model / effort from the task's calling-defaults chain.
+
+    The task's stored values win; an explicit ``None`` recorded in
+    ``explicit_null_fields`` counts as explicitly unset and stays out of the
+    chain. Every unset field resolves for the task's host and agent through
+    :func:`resolve_create_calling_stores`; the spec-effort fallback then applies
+    in :func:`_create_session`. The agent is always explicit — a scheduled task
+    requires one and never resolves it from defaults.
+
+    The task's project applies only while it still exists and belongs to the
+    task owner (see :func:`_task_project`); a gone / foreign project falls back
+    to the master layers and never fails the fire. A saved library Agent task
+    keeps its existing library launch untouched.
+
+    :raises OmnigentError: A K5 refusal — a default-sourced model / effort the
+        fresh catalog does not offer; the caller records the failed run.
+    """
+    resolved, _ = await _resolve_fire_calling_with_source(deps, task, notes=notes)
+    return resolved
 
 
 async def _own_task_agent(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
@@ -2622,10 +2657,13 @@ async def _create_session(
     *,
     labels: dict[str, str],
     workflow: Workflow | None,
+    effort_source: EffortSource | None = None,
 ) -> Conversation:
     # Host operations and database threads can commit after caller cancellation.
     creation = asyncio.create_task(
-        _create_session_resources(deps, task, labels=labels, workflow=workflow)
+        _create_session_resources(
+            deps, task, labels=labels, workflow=workflow, effort_source=effort_source
+        )
     )
     try:
         return await asyncio.shield(creation)
@@ -2653,6 +2691,7 @@ async def _create_session_resources(
     *,
     labels: dict[str, str],
     workflow: Workflow | None = None,
+    effort_source: EffortSource | None = None,
 ) -> Conversation:
     """Create a conversation bound to the task's agent, carrying the stored spec.
 
@@ -2693,6 +2732,125 @@ async def _create_session_resources(
             launch_args = _validate_terminal_launch_args(launch_args)
     workspace = task.workspace
     labels = {**labels, **permission_labels}
+    resolved_effort = task.reasoning_effort
+    resolved_effort_source: EffortSource | None = (
+        effort_source or "explicit" if resolved_effort is not None else None
+    )
+    fire_harness: str | None = None
+    fire_model: str | None = task.model_override
+    spec_effort: str | None = None
+    fire_agent_label: str = task.agent_id
+    if library_agent:
+        if deps.custom_agents_store is not None and deps.artifact_store is not None:
+            try:
+                _, lib_bundle = await load_library_agent_bundle(
+                    custom_agents_store=deps.custom_agents_store,
+                    artifact_store=deps.artifact_store,
+                    owner=task.user_id,
+                    agent_id=task.agent_id,
+                )
+                from omnigent.server.bundles import validate_agent_bundle
+
+                lib_spec = await asyncio.to_thread(validate_agent_bundle, lib_bundle)
+                fire_agent_label = getattr(lib_spec, "name", None) or task.agent_id
+                lib_exec = getattr(lib_spec, "executor", None)
+                raw_h = getattr(lib_exec, "harness_kind", None) if lib_exec else None
+                fire_harness = preserve_acp_harness(raw_h, spec=lib_spec)
+                if fire_model is None and lib_exec is not None:
+                    fire_model = getattr(lib_exec, "model", None)
+                if resolved_effort is None and lib_exec is not None:
+                    raw_spec_effort = getattr(lib_exec, "reasoning_effort", None)
+                    if isinstance(raw_spec_effort, str) and raw_spec_effort:
+                        spec_effort = raw_spec_effort
+            except Exception:
+                _logger.debug(
+                    "scheduled fire: could not inspect library agent bundle %s",
+                    task.agent_id,
+                    exc_info=True,
+                )
+    else:
+        agent_row = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+        if agent_row is not None:
+            raw_name = getattr(agent_row, "name", None)
+            fire_agent_label = public_agent_name(raw_name) or raw_name or task.agent_id
+        fire_harness = await scheduled_agent_harness(agent_row, deps.agent_cache)
+        if fire_harness is None and agent_row is not None:
+            native_meta = native_coding_agent_for_agent_name(getattr(agent_row, "name", None))
+            if native_meta is not None:
+                fire_harness = native_meta.harness
+        if (
+            agent_row is not None
+            and deps.agent_cache is not None
+            and getattr(agent_row, "bundle_location", None) is not None
+        ):
+            try:
+                loaded_agent = await asyncio.to_thread(
+                    deps.agent_cache.load,
+                    agent_row.id,
+                    agent_row.bundle_location,
+                    expand_env=getattr(agent_row, "operator_authored", False),
+                )
+                loaded_spec = getattr(loaded_agent, "spec", None)
+                fire_harness = preserve_acp_harness(fire_harness, spec=loaded_spec)
+                loaded_exec = getattr(loaded_spec, "executor", None)
+                if fire_model is None and loaded_exec is not None:
+                    fire_model = getattr(loaded_exec, "model", None)
+                if resolved_effort is None and loaded_exec is not None:
+                    raw_spec_effort = getattr(loaded_exec, "reasoning_effort", None)
+                    if isinstance(raw_spec_effort, str) and raw_spec_effort:
+                        spec_effort = raw_spec_effort
+            except (OSError, ValueError, RuntimeError, KeyError, AttributeError, ImportError):
+                if resolved_effort is None:
+                    spec_effort = await _spec_reasoning_effort(deps, task)
+        if fire_model is None and agent_row is not None:
+            with contextlib.suppress(Exception):
+                fire_model = await asyncio.to_thread(
+                    agent_default_model,
+                    task.agent_id,
+                    agent_store=deps.agent_store,
+                    agent_cache=deps.agent_cache,
+                )
+    if (
+        resolved_effort is None
+        and spec_effort is not None
+        and "reasoning_effort" not in (task.explicit_null_fields or ())
+    ):
+        try:
+            _, resolved_effort = validate_session_model_metadata(
+                model_override=None,
+                reasoning_effort=spec_effort,
+                harness=fire_harness,
+            )
+            if resolved_effort is not None:
+                resolved_effort_source = "agent_spec"
+        except OmnigentError:
+            resolved_effort = None
+    fire_catalog = (
+        await load_effort_catalog(
+            catalog_store=deps.catalog_store,
+            host_id=task.host_id,
+            harness=fire_harness,
+        )
+        if fire_harness is not None
+        else None
+    )
+    try:
+        resolved_effort, resolved_effort_source = require_session_effort(
+            agent_label=fire_agent_label,
+            harness=fire_harness,
+            model=fire_model,
+            reasoning_effort=resolved_effort,
+            effort_source=resolved_effort_source,
+            catalog_models=fire_catalog,
+            enforce=True,
+            allow_codex_persistent=True,
+        )
+    except OmnigentError as exc:
+        raise _CannotLaunchScheduledFire(
+            exc.message, error_code="missing_reasoning_effort"
+        ) from exc
+    if resolved_effort_source is not None:
+        labels[EFFORT_SOURCE_LABEL_KEY] = resolved_effort_source
     registry = getattr(deps.app_state, "mcp_registry", None)
     if (
         registry is not None
@@ -2749,7 +2907,9 @@ async def _create_session_resources(
                 git_branch=worktree.branch if worktree else None,
             )
         elif library_agent:
-            conv = await _create_library_agent_session(deps, replace(task, workspace=workspace))
+            conv = await _create_library_agent_session(
+                deps, replace(task, workspace=workspace, reasoning_effort=resolved_effort)
+            )
             await asyncio.to_thread(deps.conversation_store.set_labels, conv.id, labels)
             conv.labels.update(labels)
             if worktree:
@@ -2772,9 +2932,7 @@ async def _create_session_resources(
                 git_branch=worktree.branch if worktree else None,
                 launch_args=launch_args,
             )
-        reasoning_effort = task.reasoning_effort
-        if reasoning_effort is None:
-            reasoning_effort = await _spec_reasoning_effort(deps, task)
+        reasoning_effort = resolved_effort
         model_override = conv.model_override if library_agent else task.model_override
         if model_override is not None or reasoning_effort is not None:
             updated: Conversation | None = await asyncio.to_thread(

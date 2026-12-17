@@ -43,7 +43,7 @@ async def choice_env(client, app, db_uri, monkeypatch):
 
     monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=None))
     links = [
-        {"agent": agent["id"], "model": "test-model", "meter": f"pool-{index}"}
+        {"agent": agent["id"], "model": "test-model", "effort": "high", "meter": f"pool-{index}"}
         for index, agent in enumerate(agents)
     ]
     settings = {
@@ -4383,7 +4383,12 @@ async def project_choice_env(runtime_init, db_uri, tmp_path, mock_llm, monkeypat
             agent_id=agents[0]["id"], host_id=HOST, workspace="/opt/work/project"
         )
         links = [
-            {"agent": agent["id"], "model": "test-model", "meter": f"pool-{index}"}
+            {
+                "agent": agent["id"],
+                "model": "test-model",
+                "effort": "high",
+                "meter": f"pool-{index}",
+            }
             for index, agent in enumerate(agents)
         ]
         settings = {
@@ -4602,18 +4607,36 @@ async def test_named_create_clears_saved_link_model_and_effort(claude_choice_env
     env = claude_choice_env
     save_claude_link(env, 1, "opus", "xhigh")
 
-    response = await create(
+    # An agent-initiated named create clearing effort on an effort-capable model is refused.
+    refused = await create(
         env,
         agent_id=env.claude_agent_id,
         user_named=True,
         model_override=None,
         reasoning_effort=None,
     )
+    assert refused.status_code == 400, refused.text
+    assert "gpt" not in refused.text
+    assert "claude" in refused.text.lower()
+    assert "high" in refused.text
 
+    # Human UI create (without X-Omnigent-Create-Origin: agent) still clears link model/effort.
+    response = await env.client.post(
+        "/v1/sessions",
+        json={
+            "parent_session_id": env.parent.id,
+            "work_type": "work",
+            "agent_id": env.claude_agent_id,
+            "user_named": True,
+            "model_override": None,
+            "reasoning_effort": None,
+        },
+    )
     assert response.status_code == 201, response.text
     session = response.json()
     assert session["model_override"] is None
     assert session["reasoning_effort"] is None
+    assert session.get("reasoning_effort_source") is None
     assert session["session_choice"].get("model") is None
     assert session["session_choice"].get("effort") is None
 
@@ -4689,6 +4712,12 @@ async def test_child_choice_effort_uses_matching_project_default(
 
     response = await create(env)
 
+    if expected_effort is None:
+        assert response.status_code == 400, response.text
+        assert "claude" in response.text.lower()
+        assert "supported reasoning_effort values" in response.text
+        return
+
     assert response.status_code == 201, response.text
     body = response.json()
     assert body["agent_id"] == env.claude_agent_id
@@ -4697,15 +4726,11 @@ async def test_child_choice_effort_uses_matching_project_default(
     )
     assert body["reasoning_effort"] == expected_effort
     assert env.store.get_conversation(body["id"]).reasoning_effort == expected_effort
+    expected_source = "link" if link_effort is not None else "project_host"
+    assert body["reasoning_effort_source"] == expected_source
     choice = body["session_choice"]
     assert choice.get("effort") == expected_effort
-    assert choice.get("effortSource") == (
-        "link"
-        if link_effort is not None
-        else "project_host"
-        if expected_effort is not None
-        else None
-    )
+    assert choice.get("effortSource") == expected_source
 
 
 @pytest.mark.asyncio
@@ -4720,7 +4745,18 @@ async def test_child_choice_effort_respects_explicit_null(claude_choice_env):
     )
     env.store.set_conversation_project(env.parent.id, project.id)
 
-    response = await create(env, reasoning_effort=None)
+    refused = await create(env, reasoning_effort=None)
+    assert refused.status_code == 400, refused.text
+
+    response = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1"},
+        json={
+            "parent_session_id": env.parent.id,
+            "work_type": "work",
+            "reasoning_effort": None,
+        },
+    )
 
     assert response.status_code == 201, response.text
     assert response.json()["reasoning_effort"] is None
@@ -8923,3 +8959,90 @@ async def test_round2_fixes_refusal_visibility_holds_antigravity_and_readiness(
     )
     entries = build_pool_state_summary(unready_settings, unready_req, {}, {}, {}, {}, now=now)
     assert entries and entries[0].admission == "unavailable" and entries[0].clears_at == now + 300
+
+
+@pytest.mark.asyncio
+async def test_agent_create_refuses_missing_effort_and_allows_ag_o_mode(
+    project_choice_env, db_uri
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = project_choice_env
+    claude = await create_test_agent(
+        env.client,
+        name="choice-claude-req",
+        include_llm=False,
+        executor={
+            "type": "omnigent",
+            "model": "claude-opus-4-6",
+            "config": {"harness": "claude-native"},
+        },
+    )
+    ag_o = await create_test_agent(
+        env.client,
+        name="choice-ag-o",
+        include_llm=False,
+        executor={
+            "type": "omnigent",
+            "model": "gemini-pro-orchestrator-neon",
+            "config": {"harness": "ag-acp"},
+        },
+    )
+    acp_cursor = await create_test_agent(
+        env.client,
+        name="choice-cursor-no-effort",
+        include_llm=False,
+        executor={
+            "type": "omnigent",
+            "model": "cursor-no-effort",
+            "config": {"harness": "acp:cursor"},
+        },
+    )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        HOST,
+        "acp:cursor",
+        [{"id": "cursor-no-effort", "efforts": []}],
+        int(time.time()),
+    )
+    env.app.state.host_model_catalog_cache_store = catalogs
+
+    # 1. Refused named agent create when effort is missing on an effort-capable model.
+    refused = await create(env, agent_id=claude["id"], user_named=True)
+    assert refused.status_code == 400, refused.text
+    assert "choice-claude-req" in refused.text
+    assert "claude-opus-4-6" in refused.text
+    assert "high" in refused.text
+
+    # 2. Allowed create for AG O mode via allow-list, recording effort source.
+    allowed_o = await create(env, agent_id=ag_o["id"], user_named=True)
+    assert allowed_o.status_code == 201, allowed_o.text
+    o_json = allowed_o.json()
+    assert o_json["reasoning_effort"] is None
+    assert o_json["reasoning_effort_source"] == "allowlist"
+    assert o_json["session_choice"]["effortSource"] == "allowlist"
+
+    # 3. Allowed create for model advertising empty efforts list, recording none_supported.
+    allowed_cursor = await create(env, agent_id=acp_cursor["id"], user_named=True)
+    assert allowed_cursor.status_code == 201, allowed_cursor.text
+    c_json = allowed_cursor.json()
+    assert c_json["reasoning_effort"] is None
+    assert c_json["reasoning_effort_source"] == "none_supported"
+
+    # 4. work_type create fills effort from its saved link and exposes link source.
+    save_links = [
+        {"agent": claude["id"], "model": "claude-opus-4-6", "effort": "high"},
+    ]
+    env.settings["presets"][0]["links"] = save_links
+    env.settings["hosts"][HOST]["work"][0][0]["links"] = save_links
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    by_work_type = await create(env)
+    assert by_work_type.status_code == 201, by_work_type.text
+    w_json = by_work_type.json()
+    assert w_json["reasoning_effort"] == "high"
+    assert w_json["reasoning_effort_source"] == "link"
+    assert w_json["session_choice"]["effortSource"] == "link"

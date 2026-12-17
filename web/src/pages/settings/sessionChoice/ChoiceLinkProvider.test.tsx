@@ -7,7 +7,9 @@ import type * as UseHostsModule from "@/hooks/useHosts";
 import { ChoiceLinkEditor } from "./ChoiceLinkEditor";
 import type { ChoiceLink } from "./sessionChoiceData";
 
-const catalog = vi.hoisted(() => ({ data: [] as { id: string }[] }));
+const catalog = vi.hoisted(() => ({
+  data: [] as { id: string; start_efforts?: string[]; efforts?: string[] }[],
+}));
 vi.mock("@/hooks/useHosts", async (original) => ({
   ...(await original<typeof UseHostsModule>()),
   useHostModelOptions: () => catalog,
@@ -82,4 +84,54 @@ it("edits optional link permissionTier and omits it when reset to Host default",
   expect(screen.getByLabelText("Saved permission tier")).toHaveTextContent("accept-edits");
   fireEvent.change(select, { target: { value: "" } });
   expect(screen.getByLabelText("Saved permission tier")).toHaveTextContent("none");
+});
+
+it("uses start_efforts and shows Required vs Not used effort placeholders", () => {
+  catalog.data = [
+    { id: "model-with-start-efforts", start_efforts: ["low", "high"] },
+    { id: "gemini-pro-orchestrator-neon", efforts: [] },
+  ];
+  const { unmount } = render(<Editor initial="model-with-start-efforts" />);
+  const effortInput = screen.getByLabelText("Link effort");
+  expect(effortInput).toHaveAttribute("placeholder", "Required");
+  const datalist = document.querySelector("#" + effortInput.getAttribute("list")!);
+  expect(Array.from(datalist?.querySelectorAll("option") ?? []).map((o) => o.value)).toEqual([
+    "low",
+    "high",
+  ]);
+  expect(effortInput).toBeInTheDocument();
+  unmount();
+
+  const NoEffortEditor = () => {
+    const [link, setLink] = useState<ChoiceLink>({
+      agent: "agent-ag",
+      model: "gemini-pro-orchestrator-neon",
+    });
+    const [client] = useState(() => new QueryClient());
+    return (
+      <QueryClientProvider client={client}>
+        <ChoiceLinkEditor
+          link={link}
+          agents={[
+            {
+              id: "agent-ag",
+              name: "agent-ag",
+              display_name: "AG O",
+              harness: "ag-acp",
+              product: "ag",
+            },
+          ]}
+          host={{ host_id: "host-a", configured_harnesses: { "ag-acp": true } } as unknown as Host}
+          meters={[]}
+          onChange={setLink}
+          onRemove={() => {}}
+          removable={false}
+          meterPicked
+          onPickMeter={() => {}}
+        />
+      </QueryClientProvider>
+    );
+  };
+  render(<NoEffortEditor />);
+  expect(screen.getByLabelText("Link effort")).toHaveAttribute("placeholder", "Not used");
 });

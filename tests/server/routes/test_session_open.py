@@ -1911,3 +1911,42 @@ async def test_r2_7_open_receipt_does_not_mutate_stale_host_load_or_enqueue_tran
         assert hub.drain_level_changes() == []
     finally:
         hub.close()
+
+
+@pytest.mark.asyncio
+async def test_open_session_surfaces_reasoning_effort_and_source(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = open_env
+
+    async def fake_create(*args: Any, **kwargs: Any) -> Any:
+        body = args[3]
+        sid = kwargs["conversation_id"]
+        conv = env["conversations"].create_conversation(
+            conversation_id=sid,
+            agent_id=env["agent_id"],
+            title="opened",
+            host_id=body.host_id,
+            workspace=body.workspace,
+            project_id=body.project_id,
+            reasoning_effort="high",
+            labels={"omnigent.effort_source": "link"},
+        )
+        resp = SessionResponse(
+            id=sid,
+            agent_id=env["agent_id"],
+            agent_name="test-agent",
+            status="idle",
+            created_at=int(time.time()),
+            reasoning_effort="high",
+            reasoning_effort_source="link",
+        )
+        return resp, conv, body
+
+    monkeypatch.setattr(routes_open, "_create_session_from_existing_agent", fake_create)
+    async with await _client(env) as client:
+        out = await _post(client, env["sender"].id, env["sender_token"], agent=None)
+
+    assert out["state"] == "opened"
+    assert out["reasoning_effort"] == "high"
+    assert out["reasoning_effort_source"] == "link"

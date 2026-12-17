@@ -1664,7 +1664,9 @@ async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
 
 @pytest.mark.asyncio
 async def test_no_reasoning_effort_when_spec_has_none() -> None:
-    """A task and spec both without effort seed nothing (harness default)."""
+    """An effort-capable harness with no task, default, or spec effort fails launch."""
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
+
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task()})
 
@@ -1678,7 +1680,26 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
     await on_fire(0, "task_1")
     await _drain()
 
-    assert not any("reasoning_effort" in u for u in conv_store.updated)
+    assert conv_store.created == []
+    assert store.runs[-1]["status"] == "failed"
+    assert store.runs[-1]["error_code"] == "missing_reasoning_effort"
+
+    # AG O mode passes cleanly without effort and records allowlist source.
+    conv_store_ok = FakeConversationStore()
+    store_ok = FakeScheduledTaskStore(
+        rows={"task_1": _task(model_override="gemini-pro-orchestrator-neon")}
+    )
+    deps_ok = _deps(
+        store_ok,
+        permission_store=FakePermissionStore(),
+        conversation_store=conv_store_ok,
+        agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
+        agent_cache=FakeAgentCache(harness="ag-acp", reasoning_effort=None),
+    )
+    await build_on_fire(deps_ok, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+    assert len(conv_store_ok.created) == 1
+    assert conv_store_ok.created[0].labels.get(EFFORT_SOURCE_LABEL_KEY) == "allowlist"
 
 
 # ── calling-defaults chain at fire (K7f) ─────────────────────────────────────
@@ -6951,3 +6972,29 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "_runtime_notice": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+@pytest.mark.asyncio
+async def test_fire_records_effort_source_label_for_spec_and_explicit() -> None:
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
+
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    conv_spec = FakeConversationStore()
+    store_spec = FakeScheduledTaskStore(rows={"task_1": _task()})
+    await build_on_fire(
+        _effort_agent_deps(store_spec, conv_spec, reasoning_effort="high"),
+        launch_dispatch=_launch,
+    )(0, "task_1")
+    await _drain()
+    assert conv_spec.created[0].labels.get(EFFORT_SOURCE_LABEL_KEY) == "agent_spec"
+
+    conv_exp = FakeConversationStore()
+    store_exp = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="low")})
+    await build_on_fire(
+        _effort_agent_deps(store_exp, conv_exp, reasoning_effort="high"),
+        launch_dispatch=_launch,
+    )(0, "task_1")
+    await _drain()
+    assert conv_exp.created[0].labels.get(EFFORT_SOURCE_LABEL_KEY) == "explicit"

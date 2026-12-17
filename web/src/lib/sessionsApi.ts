@@ -263,6 +263,7 @@ interface SessionResponseWire {
   // optional so we read it forward-compatibly when added.
   queued_items?: SessionEventInput[];
   reasoning_effort?: string | null;
+  reasoning_effort_source?: string | null;
   llm_model?: string | null;
   /** Effective brain harness (override-aware), e.g. ``"claude-sdk"``. */
   harness?: string | null;
@@ -494,6 +495,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     items: wire.items ?? [],
     queuedItems: wire.queued_items,
     reasoningEffort: wire.reasoning_effort,
+    reasoningEffortSource: wire.reasoning_effort_source ?? null,
     ...(wire.acp_settings
       ? {
           acpSettings: {

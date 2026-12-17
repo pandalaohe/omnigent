@@ -435,3 +435,81 @@ async def test_existing_child_rejects_budget_and_effort_changes(
     assert "existing session" in output or "already exists" in output
     assert not any(method in {"POST", "PATCH"} for method, _path in requests)
     assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_and_async_include_agent_origin_and_effort_fields() -> None:
+    """Subagent create and sys_call_async send agent-origin headers and forward effort/source."""
+    seen_send_headers: list[dict[str, str]] = []
+    long_detail = (
+        "Reasoning effort is required for agent 'worker' (model 'gpt-5.4'); "
+        "supported reasoning_effort values: low, medium, high, xhigh. " + ("detail " * 30)
+    )
+
+    def send_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            seen_send_headers.append({k.lower(): v for k, v in request.headers.items()})
+            return httpx.Response(400, json={"detail": long_detail})
+        return httpx.Response(200, json={"children": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(send_handler),
+        base_url="http://server",
+    ) as client:
+        output = await execute_tool(
+            tool_name="sys_session_send",
+            arguments=json.dumps({"agent": "worker", "args": {"input": "run task"}}),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_spec=_parent_spec(),
+            session_inbox=asyncio.Queue(),
+        )
+    assert seen_send_headers and seen_send_headers[0].get("x-omnigent-create-origin") == "agent"
+    assert long_detail in output
+
+    seen_async_posts: list[tuple[dict[str, Any], dict[str, str]]] = []
+
+    def async_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_PARENT_SESSION}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": _PARENT_SESSION,
+                    "runner_id": "runner-1",
+                    "reasoning_effort": "high",
+                    "reasoning_effort_source": "link",
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            seen_async_posts.append(
+                (json.loads(request.content), {k.lower(): v for k, v in request.headers.items()})
+            )
+            return httpx.Response(201, json={"id": _CHILD_SESSION})
+        return httpx.Response(200, json={"id": _CHILD_SESSION})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(async_handler),
+        base_url="http://server",
+    ) as client:
+        async_out = await execute_tool(
+            tool_name="sys_call_async",
+            arguments=json.dumps({"prompt": "work"}),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_id="ag_parent",
+            session_inbox=asyncio.Queue(),
+        )
+        info_out = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": _PARENT_SESSION}),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_id="ag_parent",
+            session_inbox=asyncio.Queue(),
+        )
+    assert "Error:" not in async_out
+    assert len(seen_async_posts) == 1
+    body, hdrs = seen_async_posts[0]
+    assert hdrs.get("x-omnigent-create-origin") == "agent"
+    assert body["reasoning_effort"] == "high"
+    assert json.loads(info_out)["reasoning_effort_source"] == "link"

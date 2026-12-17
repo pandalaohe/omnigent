@@ -4840,3 +4840,94 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
         settings, link, legacy_req, readings, {}, NOW, pool_override="codex-pro"
     )
     assert any(line.state == "stop" for _, line in legacy_lines)
+
+
+@pytest.mark.asyncio
+async def test_put_session_choice_rejects_missing_effort_and_allows_no_effort_models(
+    db_uri, tmp_path
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+    from omnigent.stores.host_store import HostStore
+
+    host_id = "1" * 32
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "host-alpha", OWNER)
+    app = _preferences_app(db_uri, tmp_path, host_store=hosts)
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        host_id,
+        "acp:cursor",
+        [{"id": "cursor-no-effort", "efforts": []}],
+        9999999999,
+    )
+    app.state.host_model_catalog_cache_store = catalogs
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        rev = (await client.get("/v1/me/session-choice")).json()["revision"]
+        missing = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": {
+                    "schemaVersion": 2,
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "presets": [
+                        {
+                            "id": "p-codex",
+                            "name": "Codex",
+                            "links": [{"agent": "codex", "model": "gpt-5.4"}],
+                        }
+                    ],
+                },
+                "expected_revision": rev,
+            },
+        )
+        assert missing.status_code == 422, missing.text
+        assert "codex" in missing.text
+        assert "gpt-5.4" in missing.text
+        assert "high" in missing.text
+
+        allowed = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": {
+                    "schemaVersion": 2,
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "presets": [
+                        {
+                            "id": "p-ag-o",
+                            "name": "AG O",
+                            "links": [
+                                {
+                                    "agent": "ag-acp",
+                                    "model": "gemini-pro-orchestrator-neon",
+                                }
+                            ],
+                        },
+                        {
+                            "id": "p-cursor-no-effort",
+                            "name": "Cursor no effort",
+                            "links": [{"agent": "acp:cursor", "model": "cursor-no-effort"}],
+                        },
+                        {
+                            "id": "p-codex-ok",
+                            "name": "Codex",
+                            "links": [
+                                {
+                                    "agent": "codex",
+                                    "model": "gpt-5.4",
+                                    "effort": "high",
+                                }
+                            ],
+                        },
+                    ],
+                },
+                "expected_revision": rev,
+            },
+        )
+        assert allowed.status_code == 200, allowed.text

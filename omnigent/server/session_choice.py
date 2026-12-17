@@ -57,6 +57,7 @@ from omnigent.usage.account_groups import (
 )
 from omnigent.usage.contract import PoolScope
 from omnigent.usage.route_holds import RouteHolds
+from omnigent.util.reasoning_effort import EffortSource
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -2631,9 +2632,7 @@ class Choice:
     notes: tuple[dict[str, str], ...] = ()
     permission_tier: str | None = None
     permission_tier_source: PermissionTierSource | None = None
-    effort_source: (
-        Literal["explicit", "link", "project_host", "master", "master_native"] | None
-    ) = None
+    effort_source: EffortSource | None = None
     model_was_omitted: bool = field(default=False, compare=False)
     preset: str | None = field(default=None, compare=False)
     raw_pool: str | None = field(default=None, compare=False)
