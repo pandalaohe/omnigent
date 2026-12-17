@@ -234,6 +234,7 @@ import { ModelProvidersSection } from "@/pages/settings/ModelProvidersSection";
 import { VoiceInputSettings } from "@/components/VoiceInputSettings";
 import { PermissionReviewerSettings } from "@/components/PermissionReviewerSettings";
 import { McpRegistryConnections } from "@/components/McpRegistry";
+import { BlindSecretSourcesSection } from "./settings/BlindSecretSourcesSection";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
 import { IconSegmentedControl } from "@/components/theme/IconSegmentedControl";
@@ -708,19 +709,24 @@ export function SettingsPage() {
       {section === "git" && <GitSection />}
       {section === "integrations" && <IntegrationsSection />}
       {section === "mcp" && (
-        <SettingsItem entry={MCP_SERVICES_ENTRY}>
-          <Section title="MCP">
-            {info !== "loading" && info.enabled_connections?.includes("mcp") ? (
-              <McpRegistryConnections />
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                {info === "loading"
-                  ? "Loading MCP services…"
-                  : "MCP services are not configured on this server."}
-              </p>
-            )}
-          </Section>
-        </SettingsItem>
+        <>
+          <SettingsItem entry={MCP_SERVICES_ENTRY}>
+            <Section title="MCP">
+              {info !== "loading" && info.enabled_connections?.includes("mcp") ? (
+                <McpRegistryConnections />
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {info === "loading"
+                    ? "Loading MCP services…"
+                    : "MCP services are not configured on this server."}
+                </p>
+              )}
+            </Section>
+          </SettingsItem>
+          {info !== "loading" && info.features.blind_credentials === true && (
+            <BlindSecretSourcesSection />
+          )}
+        </>
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}

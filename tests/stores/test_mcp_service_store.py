@@ -2,18 +2,37 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.server.auth import LEVEL_OWNER
+from omnigent.stores.blind_secret_store import (
+    BlindRequest,
+    BlindRequestConflict,
+    BlindRequestStore,
+    CredentialTarget,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.credential_store.local_cipher import LocalSecretCipher
+from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 from omnigent.stores.mcp_service_store import (
     MAX_STORED_SERVICE_BYTES,
+    BlindCredentialCompletion,
+    CredentialWriteOp,
     McpServiceStore,
     StoredMcpService,
     StoredOAuthConfig,
+    mcp_service_revision,
 )
-from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.proactive_agent_settings_store import (
+    WORKSPACE_SETTINGS_USER,
+    ProactiveAgentSettingsStore,
+)
 
 
 def _record(service_id: str = "docs", **kwargs) -> StoredMcpService:
@@ -122,3 +141,74 @@ def test_admin_account_lock_enforced_on_write(db_uri: str) -> None:
     assert store.get("docs") is not None
 
     assert store.delete("docs", actor="admin", require_admin=True) is True
+
+
+def test_blind_status_and_credential_commit_or_roll_back_together(db_uri: str) -> None:
+    actor = "blind-admin"
+    session_id = "7" * 32
+    SqlAlchemyAccountStore(db_uri).create_user_with_password(
+        actor, "synthetic-hash-blind-admin", is_admin=True
+    )
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session_id, runner_id="fake-runner"
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(actor, session_id, LEVEL_OWNER)
+    cipher = LocalSecretCipher(b"f" * 32)
+    credentials = CredentialStore(db_uri, cipher)
+    services = McpServiceStore(db_uri)
+    requests = BlindRequestStore(db_uri)
+    original = _record(auth="api_key")
+    services.upsert(original)
+    changed = original.model_copy(update={"url": "https://other.example.test/mcp"})
+    provider = "fake-test-mcp-api-key"
+    value = "fake-blind-database-key"
+
+    def create(card_id: str, record: StoredMcpService) -> BlindCredentialCompletion:
+        now = int(time.time())
+        requests.create(
+            session_id,
+            BlindRequest(
+                id=card_id,
+                actor=actor,
+                runner_id="fake-runner",
+                invocation=card_id,
+                cancel_generation=0,
+                expires_at=now + 60,
+                lease_until=now + 60,
+                target=CredentialTarget(
+                    service_id=record.id,
+                    title=record.title,
+                    destination=record.url,
+                    revision=mcp_service_revision(record),
+                ),
+            ),
+        )
+        submission, _ = requests.begin_submission(session_id, card_id, actor, None)
+        return BlindCredentialCompletion(session_id, card_id, actor, submission)
+
+    def write(record: StoredMcpService, completion: BlindCredentialCompletion) -> None:
+        services.upsert_with_credentials(
+            record,
+            actor=actor,
+            require_admin=True,
+            cipher=cipher,
+            credential_ops=[CredentialWriteOp(provider, "upsert", {"secret": value})],
+            blind_completion=completion,
+        )
+
+    first = create("fake-card-1", original)
+    services.upsert(changed)
+    with pytest.raises(BlindRequestConflict):
+        write(original, first)
+    assert requests.get(session_id).status is None
+    assert credentials.get(WORKSPACE_SETTINGS_USER, provider) is None
+
+    requests.close(session_id, "fake-card-1", actor, "declined")
+    second = create("fake-card-2", changed)
+    write(changed, second)
+    with pytest.raises(BlindRequestConflict):
+        write(changed, second)
+    assert BlindRequestStore(db_uri).get(session_id).status == "saved"
+    assert credentials.get(WORKSPACE_SETTINGS_USER, provider, with_secret=True).secret == {
+        "secret": value
+    }

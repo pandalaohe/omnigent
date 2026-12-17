@@ -9,6 +9,7 @@ credentials cannot diverge.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections.abc import Collection
@@ -36,6 +37,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.stores.blind_secret_store import BlindRequestConflict, settle_saved
 from omnigent.stores.credential_store.secret_cipher import SecretCipher
 from omnigent.stores.credential_store.sqlalchemy_store import (
     _check_encrypted_size,
@@ -63,6 +65,15 @@ class ServiceCapacityError(Exception):
 
 class CredentialClearRequiredError(Exception):
     """Raised when a write would remove an existing credential without explicit clear."""
+
+
+@dataclass(frozen=True)
+class BlindCredentialCompletion:
+    session_id: str
+    request_id: str
+    actor: str
+    submission: str
+    selection_handle: str | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +123,26 @@ class StoredMcpService(BaseModel):
 
 def _service_key(service_id: str) -> str:
     return f"{_KEY_PREFIX}{service_id}"
+
+
+def mcp_service_revision(record: StoredMcpService | None) -> str | None:
+    """Bind a pending credential write to the exact stored service definition."""
+    if record is None:
+        return None
+    return hashlib.sha256(record.model_dump_json().encode()).hexdigest()
+
+
+def _credential_revision(db: Session, provider: str, *, locked: bool) -> str | None:
+    stmt = select(SqlConnection.secret_enc, SqlConnection.metadata_json).where(
+        SqlConnection.workspace_id == current_workspace_id(),
+        SqlConnection.user_id == WORKSPACE_SETTINGS_USER,
+        SqlConnection.provider == provider,
+        SqlConnection.account_id == "",
+    )
+    row = db.execute(stmt.with_for_update() if locked else stmt).one_or_none()
+    if row is None:
+        return None
+    return hashlib.sha256(json.dumps(list(row)).encode()).hexdigest()
 
 
 def _decode_row(raw: bytes | str | memoryview | None) -> StoredMcpService | None:
@@ -259,6 +290,10 @@ class McpServiceStore:
             raw = session.scalar(stmt)
         return _decode_row(raw)
 
+    def credential_revision(self, provider: str) -> str | None:
+        with self._session("mcp_credential_revision") as session:
+            return _credential_revision(session, provider, locked=False)
+
     def upsert(
         self,
         record: StoredMcpService,
@@ -293,6 +328,7 @@ class McpServiceStore:
         max_services: int | None = None,
         require_explicit_clear_for: Collection[str] = (),
         revoke_user_providers: Collection[str] = (),
+        blind_completion: BlindCredentialCompletion | None = None,
     ) -> StoredMcpService:
         """Atomically persist *record* and encrypted credentials in one transaction."""
         serialized = json.dumps(record.model_dump(mode="json"), separators=(",", ":"))
@@ -324,6 +360,36 @@ class McpServiceStore:
         def write(session: Session) -> None:
             self._check_actor(session, actor=actor, require_admin=require_admin)
             self._lock_workspace_mcp(session, workspace_id)
+
+            if blind_completion is not None:
+                if actor is None or actor != blind_completion.actor or record.auth != "api_key":
+                    raise BlindRequestConflict
+                target = settle_saved(
+                    session,
+                    blind_completion.session_id,
+                    blind_completion.request_id,
+                    actor,
+                    blind_completion.submission,
+                    blind_completion.selection_handle,
+                )
+                current = session.scalar(
+                    select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                        SqlPreference.workspace_id == workspace_id,
+                        SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                        SqlPreference.key == target_key,
+                    )
+                )
+                if (
+                    target.service_id != record.id
+                    or target.destination != record.url
+                    or target.revision != mcp_service_revision(_decode_row(current))
+                    or len(credential_ops) != 1
+                    or target.credential_revision
+                    != _credential_revision(
+                        session, next(iter(credential_ops)).provider, locked=True
+                    )
+                ):
+                    raise BlindRequestConflict
 
             if explicit_clear_guards:
                 present = (

@@ -257,6 +257,13 @@ def browser_contract(
         ("/v1/system/status", {"revision": 0, "level": "ok", "findings": []}),
         ("/v1/custom-agents", {"object": "list", "data": [], "has_more": False}),
         ("/v1/agent-controls", agent_controls_snapshot(None)),
+        ("/v1/me/blind-secret-sources", {"sources": []}),
+        (
+            re.compile(
+                rf"^{re.escape(browser_base_url)}/v1/sessions/[^/?]+/blind-secrets/pending$"
+            ),
+            {"request": None},
+        ),
         (
             re.compile(
                 rf"^{re.escape(browser_base_url)}/v1/sessions/[^/?]+/lineage\?direction=newer$"

@@ -12052,6 +12052,7 @@ async def _forward_native_terminal_message(
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
+    blind_native_turn: str | None = None,
 ) -> bool:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -12092,6 +12093,8 @@ async def _forward_native_terminal_message(
         agent_revision=agent_revision,
     )
     event["usage_admission"] = usage_admission
+    if blind_native_turn is not None:
+        event["_blind_native_turn"] = blind_native_turn
     if harness in ("claude-native", "antigravity-native") and isinstance(
         event.get("pending_id"), str
     ):
@@ -12957,6 +12960,7 @@ async def _forward_event_to_runner(
     strip_client_cancel_keys(forwarded_data)
     carried_cancel_gen = parse_cancel_generation_stamp(forwarded_data)
     forwarded_data.pop("_cancel_generation", None)
+    forwarded_data.pop("_blind_native_turn", None)
     cancel_stamp = carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
     if resolved_question_content is not None:
         forwarded_data["content"] = resolved_question_content
@@ -14227,6 +14231,7 @@ async def _dispatch_session_event_to_runner_impl(
     attention_hub: Any | None = None,
     input_timing: Callable[[str], None] | None = None,
     discussion_wake: Mapping[str, Any] | None = None,
+    blind_native_turn: str | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -14829,6 +14834,7 @@ async def _dispatch_session_event_to_runner_impl(
                 native_shell_authorized=native_shell_authorized,
                 before_forward=before_forward,
                 delivery_outcome_out=native_delivery_outcomes,
+                blind_native_turn=blind_native_turn,
                 **resolved_options,
             )
             forwarded = True

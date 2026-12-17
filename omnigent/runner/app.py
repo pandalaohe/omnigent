@@ -8486,6 +8486,7 @@ def create_runner_app(
     _post_sign_in_hold_notice = _sign_in_watch.post_sign_in_hold_notice
 
     _admission_history_entries: dict[str, list[_JsonObject]] = {}
+    _credential_turns: dict[str, tuple[str, int, str | None]] = {}
     _agy_running_during_input: set[str] = set()
     _agy_queued_pane_checks: dict[str, Path] = {}
 
@@ -8513,6 +8514,19 @@ def create_runner_app(
         ):
             _agy_running_during_input.add(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
+        _credential_turns.pop(conv_id, None)
+        if len(turn_inputs) == 1:
+            input_id = turn_inputs[0].get("persisted_item_id")
+            native_grant = turn_inputs[0].get("_blind_native_turn")
+            native_grant = native_grant if isinstance(native_grant, str) else None
+            if native_grant is not None:
+                input_id = hashlib.sha256(native_grant.encode()).hexdigest()[:32]
+            if isinstance(input_id, str) and re.fullmatch(r"[0-9a-f]{32}", input_id):
+                _credential_turns[conv_id] = (
+                    input_id,
+                    _body_cancel_stamp(turn_inputs[0]) or 0,
+                    native_grant,
+                )
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
         source = body or {}
@@ -8623,6 +8637,7 @@ def create_runner_app(
         _session_discussion_capabilities.pop(conv_id, None)
         _admission_history_entries.pop(conv_id, None)
         _agy_running_during_input.discard(conv_id)
+        _credential_turns.pop(conv_id, None)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
 
@@ -11228,6 +11243,7 @@ def create_runner_app(
 
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
+            filter_blind_credential_schemas,
             filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
@@ -11241,6 +11257,7 @@ def create_runner_app(
             terminal_access_requests_enabled=server_client is not None,
         )
         relay_schemas = filter_workflow_tool_schemas(relay_schemas, enabled=workflows_enabled)
+        relay_schemas = await filter_blind_credential_schemas(relay_schemas, server_client)
         relay_schemas = filter_terminal_tool_schemas(
             relay_schemas, enabled=allow_terminals_for_relay
         )
@@ -12335,9 +12352,11 @@ def create_runner_app(
             from omnigent.runner.tool_dispatch import strip_browser_tool_schemas
 
             _spec_tools = strip_browser_tool_schemas(_spec_tools)
+        from omnigent.runner.tool_dispatch import filter_blind_credential_schemas
         from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
 
         _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
+        _spec_tools = await filter_blind_credential_schemas(_spec_tools, server_client)
         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
         if not _turn_allow_terminals:
             _client_tools = filter_terminal_tool_schemas(_client_tools, enabled=False)
@@ -13946,6 +13965,7 @@ def create_runner_app(
                                                         _spec_for_dispatch_entry
                                                     ),
                                                     wake_on_async_result=_wake_on_async_result,
+                                                    credential_turn=_credential_turns.get(conv_id),
                                                     caller_user_id=(
                                                         _caller_user_id
                                                         if isinstance(_caller_user_id, str)
@@ -19105,6 +19125,7 @@ def create_runner_app(
         spec_resolver=spec_resolver,
         terminal_registry=terminal_registry,
         wake_on_async_result=_wake_on_async_result,
+        credential_turns=_credential_turns,
     )
 
     async def _catch_up_scan() -> None:

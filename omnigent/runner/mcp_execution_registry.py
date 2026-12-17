@@ -104,9 +104,12 @@ class McpExecutionRegistry:
         params: JsonObject,
         run: Callable[[], Awaitable[McpExecutionResult]],
         reattach: bool = False,
+        require_lease: bool = False,
     ) -> McpExecutionResult:
         """Run one logical step once, or attach to its retained task/result."""
         self._prune()
+        if require_lease and (session_id, operation_id) not in self._operation_leases:
+            raise McpExecutionConflict("Runner no longer owns the MCP operation")
         key = (session_id, operation_id, step)
         fingerprint = _fingerprint(params)
         entry = self._entries.get(key)
@@ -138,6 +141,19 @@ class McpExecutionRegistry:
         # The surrounding ASGI dispatch belongs to one tunnel generation.
         # Its cancellation must not propagate into the external operation.
         return await asyncio.shield(entry.task)
+
+    async def cancel_operation(self, session_id: str, operation_id: str) -> None:
+        """Stop one caller-owned operation and wait for its cleanup."""
+        key = (session_id, operation_id)
+        tasks = [
+            entry.task
+            for entry_key, entry in self._entries.items()
+            if entry_key[:2] == key and not entry.task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def cancel_session(self, session_id: str) -> None:
         """Cancel and forget retained operations for a deleted session."""

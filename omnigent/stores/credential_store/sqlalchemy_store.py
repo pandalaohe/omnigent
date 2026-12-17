@@ -36,6 +36,10 @@ from omnigent.stores.credential_store.secret_cipher import SecretCipher, SecretT
 _logger = logging.getLogger(__name__)
 
 
+class CredentialRevisionConflict(Exception):
+    """The connection changed after the caller opened its edit form."""
+
+
 def _check_encrypted_size(secret_enc: str, dialect_name: str) -> None:
     """Keep the full cipher envelope within MySQL TEXT's byte capacity."""
     if dialect_name in {"mysql", "mariadb"} and len(secret_enc.encode("utf-8")) > 65_535:
@@ -135,6 +139,7 @@ class CredentialStore:
         secret: dict[str, Any],
         metadata: dict[str, Any],
         account_id: str = "",
+        expect_metadata: tuple[str, str | None] | None = None,
     ) -> ProviderConnection:
         """Create or replace a user's connection for *provider*.
 
@@ -153,6 +158,13 @@ class CredentialStore:
         metadata_json = json.dumps(metadata)
 
         def _apply(session: Session, row: SqlConnection | None) -> SqlConnection:
+            if expect_metadata is not None:
+                key, expected = expect_metadata
+                actual = _safe_json_obj(row.metadata_json) if row is not None else None
+                if (expected is None and row is not None) or (
+                    expected is not None and (actual is None or actual.get(key) != expected)
+                ):
+                    raise CredentialRevisionConflict
             if row is None:
                 row = SqlConnection(
                     user_id=user_id,
@@ -172,7 +184,10 @@ class CredentialStore:
 
         def initial_write(session: Session) -> ProviderConnection:
             require_active_account(session, user_id)
-            row = _apply(session, session.get(SqlConnection, pk))
+            row = _apply(
+                session,
+                session.get(SqlConnection, pk, with_for_update=expect_metadata is not None),
+            )
             session.flush()
             return self._build_entity(row, secret)
 
@@ -185,7 +200,10 @@ class CredentialStore:
 
         def conflict_write(session: Session) -> ProviderConnection:
             require_active_account(session, user_id)
-            row = _apply(session, session.get(SqlConnection, pk))
+            row = _apply(
+                session,
+                session.get(SqlConnection, pk, with_for_update=expect_metadata is not None),
+            )
             session.flush()
             return self._build_entity(row, secret)
 

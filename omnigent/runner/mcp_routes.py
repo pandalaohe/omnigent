@@ -49,6 +49,7 @@ from omnigent.runner.permission_tiers import PermissionTierRuntime
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.spec.types import AgentSpec
+from omnigent.tools.builtins.request_secret import RequestSecretTool
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -108,6 +109,7 @@ def register_mcp_routes(
     spec_resolver: SpecResolver | None,
     terminal_registry: TerminalRegistry | None,
     wake_on_async_result: AsyncResultWake | None,
+    credential_turns: dict[str, tuple[str, int, str | None]],
 ) -> None:
     """Register ``/mcp/execute``, ``/v1/summarize``, and ``/v1/elicitations`` on *app*.
 
@@ -172,6 +174,10 @@ def register_mcp_routes(
                     params=cast("_JsonObject", {"method": method, "params": params}),
                     run=_run_retained_mcp_execution,
                     reattach=operation.get("reattach") is True,
+                    require_lease=(
+                        params.get("name") == RequestSecretTool.name()
+                        and operation_id.startswith("mcpop_")
+                    ),
                 )
             except McpExecutionConflict as exc:
                 return JSONResponse(
@@ -236,6 +242,11 @@ def register_mcp_routes(
             arguments = cast(_JsonObject, params.get("arguments") or {})
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
+            credential_turn = credential_turns.get(session_id)
+            retained_operation = body.get("_omnigent_retained_operation")
+            retained_id = (
+                retained_operation.get("id") if isinstance(retained_operation, dict) else None
+            )
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -368,6 +379,8 @@ def register_mcp_routes(
                         wake_on_async_result=wake_on_async_result,
                         session_workspace=await _session_explicit_workspace(session_id),
                         permission_tiers=permission_tiers,
+                        credential_turn=credential_turn,
+                        invocation_id=retained_id if isinstance(retained_id, str) else None,
                     )
                 except Exception as exc:
                     _logger.exception(

@@ -222,6 +222,10 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # unconditionally (it has no cross-session function). Schema-only;
         # runner-dispatched.
         "ask_user_async",
+        # The blind credential-entry card is framework-owned as well: registered
+        # unconditionally and filtered by the runner when the deployment lacks
+        # the capability. Schema-only; runner-dispatched.
+        "request_secret",
         # Long-term memory tools are always auto-registered unless the spec
         # sets ``tool_groups.memory: false``. Runner-dispatched to ``/v1/memory``.
         "memory_search",

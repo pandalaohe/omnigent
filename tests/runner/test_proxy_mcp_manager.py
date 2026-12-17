@@ -28,12 +28,66 @@ from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
+    McpExecutionConflict,
     McpExecutionRegistry,
     McpExecutionResult,
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.spec.types import DEFAULT_ASK_TIMEOUT, AgentSpec, MCPServerConfig
+
+
+@pytest.mark.asyncio
+async def test_cancelling_blind_credential_proxy_waits_for_card_cleanup() -> None:
+    registry = McpExecutionRegistry()
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    operation_id = ""
+    params = {"name": "request_secret"}
+
+    async def wait_for_card() -> McpExecutionResult:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+        raise AssertionError("Card wait must be cancelled")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal operation_id
+        operation_id = json.loads(request.content)["params"][MCP_OPERATION_ID_PARAM]
+        await registry.execute(
+            session_id="conv_test",
+            operation_id=operation_id,
+            step="initial",
+            params=params,
+            run=wait_for_card,
+            require_lease=True,
+        )
+        raise AssertionError("Proxy must be cancelled")
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(handle)
+    ) as client:
+        proxy = ProxyMcpManager("conv_test", client, execution_registry=registry)
+        task = asyncio.create_task(proxy.call_tool(None, "request_secret", {}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert closed.is_set()
+        with pytest.raises(McpExecutionConflict):
+            await registry.execute(
+                session_id="conv_test",
+                operation_id=operation_id,
+                step="initial",
+                params=params,
+                run=wait_for_card,
+                require_lease=True,
+            )
+
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 

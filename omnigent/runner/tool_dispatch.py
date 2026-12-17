@@ -139,6 +139,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsWriteTool,
 )
 from omnigent.tools.builtins.panel import OpenInPanelTool
+from omnigent.tools.builtins.request_secret import RequestSecretTool
 from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
@@ -807,6 +808,7 @@ _PANEL_TOOLS = frozenset({OpenInPanelTool.name()})
 # and returns at once; the answer arrives later as a system message. Same
 # schema-only / server_client posture as the panel tool.
 _ASK_USER_TOOLS = frozenset({AskUserAsyncTool.name()})
+_BLIND_CREDENTIAL_TOOLS = frozenset({RequestSecretTool.name()})
 
 # Runner-side outer HTTP read timeout for a browser action POST. The read
 # budget (60s) MUST exceed the server-side browser-action await (30s) so the
@@ -891,6 +893,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     # drops it for codex-native sessions, which have their own async question
     # tool (see the codex-native relay assembly in runner/app.py).
     | _ASK_USER_TOOLS
+    | _BLIND_CREDENTIAL_TOOLS
     # Memory builtins are relayed to native harnesses too — unlike web_search,
     # native harnesses have no built-in long-term memory of their own.
     | _HINDSIGHT_TOOLS
@@ -1111,6 +1114,7 @@ def build_native_relay_tool_schemas(
             SysPolicyRegistryTool,
             OpenInPanelTool,
             AskUserAsyncTool,
+            RequestSecretTool,
             SysTaskTool,
             SysAttentionTool,
             SysDigestTool,
@@ -1564,6 +1568,7 @@ _ALL_LOCAL_TOOLS = (
     # Same for the async question tool: the runner owns the POST that parks
     # the elicitation, so the call must never be relayed upstream.
     | _ASK_USER_TOOLS
+    | _BLIND_CREDENTIAL_TOOLS
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
@@ -9854,6 +9859,92 @@ async def _open_in_panel_via_rest(
     )
 
 
+async def _request_secret_via_rest(
+    args: _JsonObject,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+    call_id: str | None,
+    credential_turn: tuple[str, int, str | None] | None,
+) -> str:
+    """Wait for a browser-owned credential write and return only its status."""
+    import secrets
+    from contextlib import suppress
+
+    if not conversation_id or server_client is None or credential_turn is None:
+        return json.dumps({"error": "Blind credential entry is unavailable for this session."})
+    timeout = args.get("timeout_seconds", 600)
+    if type(timeout) is not int or not 60 <= timeout <= 3600:
+        return json.dumps({"error": "Credential request timeout must be 60–3600 seconds."})
+    input_id, generation, native_grant = credential_turn
+    invocation = (
+        hashlib.sha256(f"{input_id}:{call_id}".encode()).hexdigest()
+        if call_id
+        else secrets.token_hex(24)
+    )
+    path = f"{_session_url(conversation_id)}/blind-secrets"
+    wait_path = f"{path}/status/{invocation}"
+    body = {
+        key: args[key]
+        for key in ("service_id", "title", "url", "tools", "timeout_seconds")
+        if key in args
+    }
+    body["invocation"] = invocation
+    body["input_id"] = input_id
+    body["cancel_generation"] = generation
+    if native_grant is not None:
+        body["native_grant"] = native_grant
+    statuses = {"saved", "declined", "timed_out"}
+    final = None
+    try:
+        async with asyncio.timeout(timeout + 15):
+            submitted = False
+            while final is None:
+                try:
+                    if submitted:
+                        reply = await server_client.post(wait_path, timeout=10)
+                    else:
+                        reply = await server_client.post(path, json=body, timeout=10)
+                    if reply.status_code == 200:
+                        data = reply.json()
+                        status = data.get("status") if isinstance(data, dict) else None
+                        if isinstance(status, str) and status in statuses:
+                            final = status
+                            break
+                        if status == "pending":
+                            submitted = True
+                        else:
+                            break
+                    elif reply.status_code < 500:
+                        break
+                except (httpx.HTTPError, ValueError):
+                    pass
+                await asyncio.sleep(3)
+    except TimeoutError:
+        final = "timed_out"
+    finally:
+        if final in (None, "timed_out"):
+            with suppress(httpx.HTTPError, ValueError):
+                reply = await server_client.delete(wait_path, timeout=3)
+                if reply.status_code == 200:
+                    data = reply.json()
+                    status = data.get("status") if isinstance(data, dict) else None
+                    if isinstance(status, str) and status in statuses:
+                        final = status
+    return json.dumps(
+        {"status": final} if final else {"error": "The credential request is unavailable."}
+    )
+
+
+async def filter_blind_credential_schemas(
+    schemas: list[_JsonObject], server_client: httpx.AsyncClient | None
+) -> list[_JsonObject]:
+    from omnigent.runner.journal_tools import server_blind_credentials_enabled
+
+    if await server_blind_credentials_enabled(server_client):
+        return schemas
+    return _strip_tool_schemas(schemas, _BLIND_CREDENTIAL_TOOLS)
+
+
 async def _ask_user_async_via_rest(
     args: _JsonObject,
     conversation_id: str | None,
@@ -15402,6 +15493,7 @@ async def execute_tool(
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
     discussion_capability: _JsonObject | None = None,
+    credential_turn: tuple[str, int, str | None] | None = None,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -15953,6 +16045,10 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name in _BLIND_CREDENTIAL_TOOLS:
+            output = await _request_secret_via_rest(
+                args, conversation_id, server_client, invocation_id or call_id, credential_turn
+            )
         elif tool_name in _ASK_USER_TOOLS:
             output = await _ask_user_async_via_rest(
                 args,
@@ -16096,6 +16192,7 @@ async def dispatch_tool_locally(
     permission_tiers: PermissionTierRuntime | None = None,
     invocation_id: str | None = None,
     discussion_capability: _JsonObject | None = None,
+    credential_turn: tuple[str, int, str | None] | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -16162,6 +16259,7 @@ async def dispatch_tool_locally(
         caller_user_id=caller_user_id,
         permission_tiers=permission_tiers,
         discussion_capability=discussion_capability,
+        credential_turn=credential_turn,
     )
 
     # A file-mutating tool just ran — nudge the web to refetch the
