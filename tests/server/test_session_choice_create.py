@@ -8477,7 +8477,7 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
         state_for,
     )
     from omnigent.server.session_choice_runtime import with_resolved_quotas
-    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.contract import UsageAccountView, UsageReportV2
 
     env = choice_env
     owner = RESERVED_USER_LOCAL
@@ -8706,7 +8706,7 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
     assert cleared.hold_state == "cleared"
 
     # Proxied candidate with QuotaResolution(view=None) drops native reading from scoped pool.
-    from omnigent.usage.contract import QuotaResolution, UsageAccountView
+    from omnigent.usage.contract import QuotaResolution
 
     proxy_link = Link(agent=env.agents[0]["id"], model="cxrouter/gpt-5")
     proxy_req = ChoiceRequest(
@@ -9049,3 +9049,405 @@ async def test_round2_fixes_refusal_visibility_holds_antigravity_and_readiness(
     )
     entries = build_pool_state_summary(unready_settings, unready_req, {}, {}, {}, {}, now=now)
     assert entries and entries[0].admission == "unavailable" and entries[0].clears_at == now + 300
+
+
+@pytest.mark.asyncio
+async def test_ag_acp_context_request_and_two_host_route_claims_resolve_without_extra_meters(
+    choice_env, monkeypatch
+):
+    from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX, HostHelloFrame
+    from omnigent.server.session_choice import (
+        Link,
+        SessionChoice,
+        build_pool_state_summary,
+        pool_of,
+        pool_of_session,
+    )
+    from omnigent.server.session_choice_runtime import (
+        context_request,
+        inputs,
+        session_identity,
+        session_products,
+        stop_targets,
+        tile_of_session,
+        with_resolved_quotas,
+    )
+    from omnigent.usage.contract import UsageAccountView, UsageReportV2
+    from omnigent.usage.routes import HarnessRoutes
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    host_b = "2" * 32
+    env.app.state.host_store.upsert_on_connect(host_b, "secondary-host", owner)
+
+    ag_agent = await create_test_agent(
+        env.client,
+        name="ag-acp-choice",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "ag-acp"}},
+    )
+    harness_table = [
+        ("claude-sdk", "claude"),
+        ("claude-native", "claude"),
+        ("codex", "codex"),
+        ("codex-native", "codex"),
+        ("pi", "pi"),
+        ("pi-native", "pi"),
+        ("opencode", "opencode"),
+        ("opencode-native", "opencode"),
+        ("cursor-native", "cursor"),
+        ("kiro-native", "kiro"),
+        ("goose-native", "goose"),
+        ("devin-native", "devin"),
+        ("antigravity-native", "antigravity"),
+        ("qwen-native", "qwen"),
+        ("kimi-native", "kimi"),
+        ("hermes-native", "hermes"),
+        ("openai-agents", "openai-agents"),
+        ("acp:other", "acp"),
+        ("acp:remotex", "acp"),
+        ("acp:ag", "antigravity"),
+        ("acp:custom-ag", "antigravity"),
+    ]
+    monkeypatch.setattr(
+        "omnigent.onboarding.acp_auth.acp_agents",
+        lambda: [
+            SimpleNamespace(slug="ag", name="Antigravity ACP", command="agy acp --stdio"),
+            SimpleNamespace(slug="other", name="Other ACP", command="other-cli --acp"),
+            SimpleNamespace(slug="custom-ag", name="Custom AG", command="other-cli --acp"),
+        ],
+    )
+    harness_agents = {}
+    for harness, _ in harness_table:
+        created = await create_test_agent(
+            env.client,
+            name=f"tbl-{harness.replace(':', '-')}",
+            include_llm=False,
+            executor={"type": "omnigent", "config": {"harness": harness}},
+        )
+        harness_agents[harness] = created["id"]
+
+    now = time.time()
+    aq = env.app.state.agent_quota_service
+    for mid, host, used in (
+        ("gw-gem-a", HOST, 15.0),
+        ("gw-gem-b", host_b, 35.0),
+        ("gw-cl-a", HOST, 25.0),
+        ("gw-cl-b", host_b, 55.0),
+    ):
+        aq.report_account(
+            owner,
+            mid,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": now,
+                    "fresh_until": now + 3600,
+                    "product": "antigravity",
+                    "host_id": host,
+                    "source": "ag-router",
+                    "windows": [
+                        {
+                            "id": "5h",
+                            "kind": "session",
+                            "percent_used": used,
+                            "window_minutes": 300,
+                            "resets_at": now + 3600,
+                        }
+                    ],
+                }
+            ),
+            now=now,
+        )
+    aq.report_account(
+        owner,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "product": "antigravity",
+                "host_id": HOST,
+                "source": "ag-router",
+                "account_group": {
+                    "bucket": "gemini",
+                    "hosts": [HOST, host_b],
+                    "host_picks": {HOST: "gw-gem-a", host_b: "gw-gem-b"},
+                    "members": [{"account_id": "gw-gem-a"}, {"account_id": "gw-gem-b"}],
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_ids": [HOST, host_b],
+                    "launcher": True,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=now,
+    )
+    aq.report_account(
+        owner,
+        "claude-gpt",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 3600,
+                "product": "antigravity",
+                "host_id": HOST,
+                "source": "ag-router",
+                "account_group": {
+                    "bucket": "claude-gpt",
+                    "hosts": [HOST, host_b],
+                    "host_picks": {HOST: "gw-cl-a", host_b: "gw-cl-b"},
+                    "members": [{"account_id": "gw-cl-a"}, {"account_id": "gw-cl-b"}],
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_ids": [HOST, host_b],
+                    "launcher": True,
+                    "models": [],
+                },
+            }
+        ),
+        now=now,
+    )
+
+    tier_links = [
+        {"agent": ag_agent["id"], "model": "gemini-3-pro", "meter": "gemini"},
+        {"agent": ag_agent["id"], "model": "claude-sonnet-4-6", "meter": "claude-gpt"},
+    ]
+    ag_settings = SessionChoice.model_validate(
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                HOST: {"work": [[{"links": tier_links}]]},
+                host_b: {"work": [[{"links": tier_links}]]},
+            },
+            "limitRules": [],
+        }
+    )
+    for host_id, name in ((HOST, "sample-host"), (host_b, "secondary-host")):
+        conn = env.app.state.host_registry.register(
+            host_id,
+            AsyncMock(),
+            HostHelloFrame(
+                "test",
+                1,
+                name,
+                capabilities=[f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}acp:custom-ag"],
+                routes={"antigravity": HarnessRoutes(launcher=True)},
+            ),
+            owner,
+        )
+        conn.owner = owner
+
+    for host_id, expected_picks in (
+        (HOST, {"gemini": ("gw-gem-a", 85.0), "claude-gpt": ("gw-cl-a", 75.0)}),
+        (host_b, {"gemini": ("gw-gem-b", 65.0), "claude-gpt": ("gw-cl-b", 45.0)}),
+    ):
+        req = await context_request(
+            env.app,
+            owner,
+            host_id,
+            ag_settings,
+            None,
+            additional_agents=tuple(harness_agents.values()),
+        )
+        assert req.products[ag_agent["id"]] == "antigravity"
+        for harness, expected_product in harness_table:
+            assert req.products[harness_agents[harness]] == expected_product, harness
+
+        readings, running, floors = inputs(env.app, ag_settings, req, now)
+        resolved_req = with_resolved_quotas(
+            env.app, ag_settings, req, floors, now, work_type="work"
+        )
+        gem_claim = resolved_req.quota_resolutions[(ag_agent["id"], "gemini-3-pro")]
+        cl_claim = resolved_req.quota_resolutions[(ag_agent["id"], "claude-sonnet-4-6")]
+        assert gem_claim.matched_claim is True
+        assert gem_claim.view is not None and gem_claim.view.id == "gemini"
+        assert cl_claim.matched_claim is True
+        assert cl_claim.view is not None and cl_claim.view.id == "claude-gpt"
+
+        entries = build_pool_state_summary(
+            ag_settings, resolved_req, readings, running, floors, {}, now=now, work_type="work"
+        )
+        by_pool = {entry.pool: entry.payload() for entry in entries}
+        for pool_name, (pick_id, remaining_pct) in expected_picks.items():
+            assert pool_name in by_pool
+            assert by_pool[pool_name]["source"] == "router_group"
+            assert by_pool[pool_name]["remaining_pct"] == pytest.approx(remaining_pct)
+            assert by_pool[pool_name]["group"]["pick"] == pick_id
+
+    products_map = session_products(env.app, ag_settings, owner=owner)
+    assert products_map[ag_agent["id"]] == "antigravity"
+    ag_conv = env.store.create_conversation(
+        agent_id=ag_agent["id"],
+        host_id=host_b,
+        workspace="/opt/work/project",
+        model_override="gemini-3-pro",
+    )
+    assert session_identity(env.app, ag_conv, ag_settings).product == "antigravity"
+    assert pool_of_session(ag_conv, ag_settings, products=products_map, groups=None) == "gemini"
+    assert (
+        tile_of_session(
+            ag_conv,
+            ag_settings,
+            {},
+            products_map,
+            agent_store=env.app.state.agent_store,
+            agent_cache=env.app.state.agent_cache,
+            host=host_b,
+        )
+        == "gemini"
+    )
+    # Custom AG ACP and remote non-AG ACP stay consistent outside context_request.
+    custom_settings = SessionChoice.model_validate(
+        {
+            "schemaVersion": 1,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                host_b: {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": harness_agents["acp:custom-ag"],
+                                        "model": "gemini-3-pro",
+                                    },
+                                    {
+                                        "agent": harness_agents["acp:remotex"],
+                                        "model": "remote-model",
+                                    },
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    custom_products = session_products(env.app, custom_settings, host=host_b, owner=owner)
+    assert custom_products[harness_agents["acp:custom-ag"]] == "antigravity"
+    assert custom_products[harness_agents["acp:remotex"]] == "acp"
+    custom_conv = env.store.create_conversation(
+        agent_id=harness_agents["acp:custom-ag"],
+        host_id=host_b,
+        workspace="/opt/work/project",
+        model_override="gemini-3-pro",
+    )
+    host_b_caps = (f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}acp:custom-ag",)
+    assert session_identity(env.app, custom_conv, custom_settings).product == "antigravity"
+    assert (
+        pool_of_session(
+            custom_conv,
+            custom_settings,
+            products=custom_products,
+            host_capabilities=host_b_caps,
+        )
+        == "antigravity:gemini-3-pro"
+    )
+    assert (
+        tile_of_session(
+            custom_conv,
+            custom_settings,
+            {"antigravity:gemini-3-pro": gem_claim.view},
+            custom_products,
+            agent_store=env.app.state.agent_store,
+            agent_cache=env.app.state.agent_cache,
+            host=host_b,
+            host_capabilities=host_b_caps,
+        )
+        == "antigravity:gemini-3-pro"
+    )
+    # Heterogeneous host capabilities: host_b advertises custom-ag, host_no_cap does not.
+    host_no_cap = "3" * 32
+    env.app.state.host_store.upsert_on_connect(host_no_cap, "plain-host", owner)
+    plain_conn = env.app.state.host_registry.register(
+        host_no_cap,
+        AsyncMock(),
+        HostHelloFrame("test", 1, "plain-host", capabilities=[], routes={}),
+        owner,
+    )
+    plain_conn.owner = owner
+    hetero_settings = SessionChoice.model_validate(
+        {
+            "schemaVersion": 1,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                host_b: {
+                    "work": [
+                        [{"links": [{"agent": harness_agents["acp:custom-ag"], "model": "m1"}]}]
+                    ]
+                },
+                host_no_cap: {
+                    "work": [
+                        [{"links": [{"agent": harness_agents["acp:custom-ag"], "model": "m1"}]}]
+                    ]
+                },
+            },
+        }
+    )
+    running_custom_b = env.store.create_conversation(
+        agent_id=harness_agents["acp:custom-ag"],
+        host_id=host_b,
+        workspace="/opt/work/project",
+        model_override="m1",
+    )
+    running_custom_plain = env.store.create_conversation(
+        agent_id=harness_agents["acp:custom-ag"],
+        host_id=host_no_cap,
+        workspace="/opt/work/project",
+        model_override="m1",
+    )
+    env.store.set_runner_id(running_custom_b.id, "r" * 32)
+    env.store.set_runner_id(running_custom_plain.id, "r" * 32)
+    env.store.touch_runner_liveness(["r" * 32], int(now))
+    env.store.set_session_live_status(running_custom_b.id, "running")
+    env.store.set_session_live_status(running_custom_plain.id, "running")
+    hetero_readings = {
+        "antigravity:m1": gem_claim.view,
+        "acp:m1": UsageAccountView(
+            id="acp:m1",
+            kind="account",
+            display_name="ACP",
+            product="acp",
+            state="ok",
+            freshness="fresh",
+        ),
+    }
+    hetero_targets = stop_targets(
+        env.app,
+        owner,
+        hetero_settings,
+        hetero_readings,
+        {},
+        {"antigravity:m1", "acp:m1"},
+        now,
+    )
+    assert running_custom_b.id in hetero_targets["antigravity:m1"]
+    assert running_custom_plain.id in hetero_targets["acp:m1"]
+
+    # Unmetered link resolves via pool_of to antigravity:<model>.
+    unmetered = Link(agent=ag_agent["id"], model="gemini-3-pro")
+    assert pool_of(custom_settings, unmetered, products_map[unmetered.agent_id]) == (
+        "antigravity:gemini-3-pro"
+    )
+    assert (
+        pool_of_session(
+            env.store.create_conversation(
+                agent_id=ag_agent["id"],
+                host_id=host_b,
+                workspace="/opt/work/project",
+                model_override="gemini-3-pro",
+            ),
+            SessionChoice.model_validate({"schemaVersion": 1, "enabled": True}),
+        )
+        is None
+    )

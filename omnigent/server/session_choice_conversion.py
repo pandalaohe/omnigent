@@ -12,22 +12,31 @@ from omnigent.server.session_choice import (
     LimitScope,
     SessionChoice,
     choice_document,
+    choice_quota_product,
     choice_revision,
     is_mapped_codex_pool,
     ordered_links,
     parse_session_choice,
     pool_of,
 )
-from omnigent.server.session_choice_runtime import running_pools, session_products
+from omnigent.server.session_choice_runtime import (
+    _host_capabilities_for,
+    running_pools,
+    session_products,
+)
 from omnigent.server.user_preferences_store import (
     LegacyChoiceConversionPlan,
     _legacy_choice_values,
 )
 
 
-def _catalog(app: Any, owner: str) -> list[dict[str, Any]]:
+def _catalog(
+    app: Any,
+    owner: str,
+    *,
+    host_capabilities: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
     from omnigent.entities import Conversation
-    from omnigent.runtime.instruction_layers import agent_key_for_harness
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
     store = app.state.agent_store
@@ -51,13 +60,14 @@ def _catalog(app: Any, owner: str) -> list[dict[str, Any]]:
             ),
             agent_store=store,
             agent_cache=app.state.agent_cache,
+            preserve_acp_namespace=True,
         )
         result.append(
             {
                 "agent": agent.id,
                 "bundle": agent.bundle_location,
                 "harness": harness,
-                "product": agent_key_for_harness(harness),
+                "product": choice_quota_product(harness, host_capabilities=host_capabilities),
             }
         )
     return result
@@ -71,7 +81,9 @@ def conversion_preview(app: Any, owner: str, settings: SessionChoice) -> dict[st
     and both running identity sets; a singleton link never supplies that proof.
     """
     document: dict[str, Any] = choice_document(settings)
-    products = session_products(app, settings) if hasattr(app.state, "agent_store") else {}
+    products = (
+        session_products(app, settings, owner=owner) if hasattr(app.state, "agent_store") else {}
+    )
     links = list(ordered_links(settings))
     mapping = [
         {
@@ -89,7 +101,12 @@ def conversion_preview(app: Any, owner: str, settings: SessionChoice) -> dict[st
         if settings.codex_route_pools
         else {}
     )
-    catalog = _catalog(app, owner) if hasattr(app.state, "agent_store") else []
+    host_capabilities = _host_capabilities_for(app, owner=owner, hosts=settings.hosts)
+    catalog = (
+        _catalog(app, owner, host_capabilities=host_capabilities)
+        if hasattr(app.state, "agent_store")
+        else []
+    )
     running = running_pools(app, owner, settings, products, time.time()) if catalog else None
     target = deepcopy(document)
     target.update(schemaVersion=2, limitRules=deepcopy(document.get("limitRules", [])))

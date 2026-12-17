@@ -2249,3 +2249,252 @@ def test_m4_retained_reserve_respects_model_and_period_filter():
         candidate_model="gpt-5",
     )
     assert decision.held is False
+
+
+def test_ag_acp_target_matches_antigravity_route_claim_and_other_products_do_not(db_uri):
+    service = service_with_store(db_uri)
+    win_tmb = [
+        {
+            "id": "5h",
+            "kind": "session",
+            "percent_used": 25.0,
+            "window_minutes": 300,
+            "resets_at": NOW + 3600,
+        }
+    ]
+    win_hds = [
+        {
+            "id": "5h",
+            "kind": "session",
+            "percent_used": 40.0,
+            "window_minutes": 300,
+            "resets_at": NOW + 3600,
+        }
+    ]
+    for mid, host, windows in (
+        ("gw-gem-a", "host-a", win_tmb),
+        ("gw-gem-b", "host-b", win_hds),
+        ("gw-cl-a", "host-a", win_tmb),
+        ("gw-cl-b", "host-b", win_hds),
+    ):
+        service.report_account(
+            OWNER,
+            mid,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "fresh_until": NOW + 3600,
+                    "product": "antigravity",
+                    "host_id": host,
+                    "source": "ag-router",
+                    "windows": windows,
+                }
+            ),
+            now=NOW,
+        )
+    service.report_account(
+        OWNER,
+        "gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "antigravity",
+                "host_id": "host-a",
+                "source": "ag-router",
+                "account_group": {
+                    "bucket": "gemini",
+                    "hosts": ["host-a", "host-b"],
+                    "host_picks": {"host-a": "gw-gem-a", "host-b": "gw-gem-b"},
+                    "members": [{"account_id": "gw-gem-a"}, {"account_id": "gw-gem-b"}],
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_ids": ["host-a", "host-b"],
+                    "launcher": True,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "claude-gpt",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "antigravity",
+                "host_id": "host-a",
+                "source": "ag-router",
+                "account_group": {
+                    "bucket": "claude-gpt",
+                    "hosts": ["host-a", "host-b"],
+                    "host_picks": {"host-a": "gw-cl-a", "host-b": "gw-cl-b"},
+                    "members": [{"account_id": "gw-cl-a"}, {"account_id": "gw-cl-b"}],
+                },
+                "route": {
+                    "product": "antigravity",
+                    "host_ids": ["host-a", "host-b"],
+                    "launcher": True,
+                    "models": [],
+                },
+            }
+        ),
+        now=NOW,
+    )
+
+    for host, gem_pick, cl_pick, gem_rem in (
+        ("host-a", "gw-gem-a", "gw-cl-a", 75.0),
+        ("host-b", "gw-gem-b", "gw-cl-b", 60.0),
+    ):
+        gem_res = service.resolve_quota(
+            OWNER,
+            "gemini",
+            json.dumps([host, "ag-acp", "launcher"]),
+            NOW,
+            host_id=host,
+            product="ag-acp",
+            model="gemini-3-pro",
+            is_launcher=True,
+        )
+        assert gem_res.matched_claim is True
+        assert gem_res.view is not None and gem_res.view.id == "gemini"
+        assert gem_res.view.group is not None and gem_res.view.group.pick == gem_pick
+        assert gem_res.view.windows[0].remaining_pct == pytest.approx(gem_rem)
+
+        cl_res = service.resolve_quota(
+            OWNER,
+            "claude-gpt",
+            json.dumps({"product": "ag-acp", "host_id": host, "launcher": True}),
+            NOW,
+            host_id=host,
+            model="claude-sonnet-4-6",
+            is_launcher=True,
+        )
+        assert cl_res.matched_claim is True
+        assert cl_res.view is not None and cl_res.view.id == "claude-gpt"
+        assert cl_res.view.group is not None and cl_res.view.group.pick == cl_pick
+
+        array_only = service.resolve_quota(
+            OWNER,
+            "gemini",
+            json.dumps([host, "ag-acp", "launcher"]),
+            NOW,
+            host_id=host,
+            model="gemini-3-pro",
+            is_launcher=True,
+        )
+        assert array_only.matched_claim is True
+        assert array_only.view is not None and array_only.view.id == "gemini"
+
+    for other_product in ("codex", "claude", "opencode", "acp:other"):
+        miss = service.resolve_quota(
+            OWNER,
+            "unmatched-pool",
+            json.dumps(["host-a", other_product, "launcher"]),
+            NOW,
+            host_id="host-a",
+            product=other_product,
+            model="gemini-3-pro",
+            is_launcher=True,
+        )
+        assert miss.matched_claim is False, other_product
+        assert miss.view is None, other_product
+
+    # Dict route without inline host_id still uses effective_host capabilities,
+    # and explicit host_id overrides inline host_id for capability checks.
+    service.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(
+                owner=OWNER,
+                hello=SimpleNamespace(capabilities=("agy_acp_permissions:acp:custom-ag",)),
+            )
+            if hid == "host-a"
+            else (
+                SimpleNamespace(
+                    owner=OWNER,
+                    hello=SimpleNamespace(capabilities=()),
+                )
+                if hid == "host-b"
+                else None
+            )
+        )
+    )
+    cap_dict_res = service.resolve_quota(
+        OWNER,
+        "gemini",
+        json.dumps({"product": "acp:custom-ag", "launcher": True, "model": "gemini-3-pro"}),
+        NOW,
+        host_id="host-a",
+    )
+    assert cap_dict_res.matched_claim is True
+    assert cap_dict_res.view is not None and cap_dict_res.view.id == "gemini"
+
+    override_miss = service.resolve_quota(
+        OWNER,
+        "unmatched-pool",
+        json.dumps(
+            {
+                "product": "acp:custom-ag",
+                "host_id": "host-a",
+                "launcher": True,
+                "model": "gemini-3-pro",
+            }
+        ),
+        NOW,
+        host_id="host-b",
+    )
+    assert override_miss.matched_claim is False
+    assert override_miss.view is None
+
+    # Array route with remote non-AG ACP slug normalizes to stable "acp", matching claim.
+    service.report_account(
+        OWNER,
+        "acp-pool",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "acp",
+                "host_id": "host-a",
+                "route": {"product": "acp", "host_id": "host-a", "models": []},
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 10.0,
+                        "window_minutes": 300,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    remote_acp_agent = SimpleNamespace(
+        id="remote-acp-agent-id",
+        bundle_location="unused",
+        operator_authored=False,
+    )
+    service.agent_store = SimpleNamespace(
+        get=lambda aid: remote_acp_agent if aid == remote_acp_agent.id else None
+    )
+    service.agent_cache = SimpleNamespace(
+        load_spec=lambda aid, *_a, **_kw: SimpleNamespace(
+            executor=SimpleNamespace(type="omnigent", config={"harness": "acp:remotex"})
+        )
+    )
+    remote_acp_res = service.resolve_quota(
+        OWNER,
+        "fallback",
+        json.dumps(["host-a", remote_acp_agent.id, "default"]),
+        NOW,
+    )
+    assert remote_acp_res.matched_claim is True
+    assert remote_acp_res.view is not None and remote_acp_res.view.id == "acp-pool"
