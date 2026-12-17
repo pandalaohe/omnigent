@@ -20,6 +20,7 @@ from sqlalchemy import ColumnElement, Table, and_, delete, func, or_, select, up
 from sqlalchemy.orm import Session
 
 # Ensure every model module registers its tables on the declarative bases.
+from omnigent.db import check_handback_models as _check_handback_models  # noqa: F401
 from omnigent.db import discussion_models as _discussion_models  # noqa: F401
 from omnigent.db import subagent_retry as _subagent_retry  # noqa: F401
 from omnigent.db.db_models import (
@@ -400,6 +401,10 @@ NOT_SESSION_SCOPED: frozenset[str] = frozenset(
         "task_board_organizer_queue",
         "attention_reminders",
         "attention_deliveries",
+        "check_handback_cases",
+        "check_handback_defaults",
+        "check_handback_watches",
+        "check_handback_deliveries",
     }
 )
 

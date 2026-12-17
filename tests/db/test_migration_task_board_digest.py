@@ -66,7 +66,8 @@ def test_task_board_digest_is_single_head() -> None:
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     heads = script.get_heads()
     assert len(heads) == 1, f"expected a single head, got {heads!r}"
-    assert heads[0] == _REVISION
+    chain = {r.revision for r in script.walk_revisions(_PREVIOUS, heads[0])}
+    assert {_REVISION, _S1_REVISION} <= chain
     rev = script.get_revision(_REVISION)
     assert rev is not None
     assert rev.down_revision == _S1_REVISION

@@ -14,9 +14,6 @@ from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_colu
     flush_cockroachdb_schema_change,
     sqlite_ddl_savepoint,
 )
-from omnigent.db.migrations.versions.a97c20261213_add_scheduled_run_lead_notices import (
-    preflight_deeper_downgrade,
-)
 
 revision: str = "a9bc20261215"
 down_revision: str | Sequence[str] | None = "a9ac20261215"
@@ -66,9 +63,13 @@ def upgrade() -> None:
             flush_cockroachdb_schema_change()
 
 
-def downgrade() -> None:
-    """Drop ``ask_closed_by_offer`` and ``item_cursor`` columns."""
-    preflight_deeper_downgrade()
+def preflight_deeper_downgrade() -> None:
+    """Check inherited downgrade refusals before any later revision drops schema."""
+    from omnigent.db.migrations.versions.a97c20261213_add_scheduled_run_lead_notices import (
+        preflight_deeper_downgrade as _preflight_base,
+    )
+
+    _preflight_base()
     context = op.get_context()
     if (
         not context.as_sql
@@ -85,6 +86,11 @@ def downgrade() -> None:
         }
         if "a99c20261214" in steps:
             _preflight_discussion_downgrade(op.get_bind())
+
+
+def downgrade() -> None:
+    """Drop ``ask_closed_by_offer`` and ``item_cursor`` columns."""
+    preflight_deeper_downgrade()
 
     with sqlite_ddl_savepoint("a9bc_downgrade"):
         flush_cockroachdb_schema_change()

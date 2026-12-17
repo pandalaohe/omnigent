@@ -325,6 +325,7 @@ function loadNavigationHarness({
     },
     getURL: () => currentUrl,
     setWindowOpenHandler: () => {},
+    setIgnoreMenuShortcuts: () => {},
   };
   const winListeners = new Map();
   const win = {
