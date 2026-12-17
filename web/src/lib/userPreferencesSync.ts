@@ -1658,8 +1658,7 @@ function schedulePatch(
             lastServerValues.set(namespace, serverValue);
           }
           let snippetAckDetail:
-            | { scope: string; acknowledgedIds: string[]; hasRemaining: boolean }
-            | undefined;
+            { scope: string; acknowledgedIds: string[]; hasRemaining: boolean } | undefined;
           if (promptSnippets) {
             bumpPromptSnippetsWriteGeneration();
             const remaining =

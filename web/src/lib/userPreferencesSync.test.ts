@@ -3011,10 +3011,7 @@ describe("phone session menu pins", () => {
     await refreshPromise;
 
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(readPromptSnippetPreferences().snippets.map((s) => s.id)).toEqual([
-      "tab-b-1",
-      "srv-1",
-    ]);
+    expect(readPromptSnippetPreferences().snippets.map((s) => s.id)).toEqual(["tab-b-1", "srv-1"]);
   });
 
   it("retains draft B recovery across an overlapping ACK for draft A before draft B receives 422", async () => {
