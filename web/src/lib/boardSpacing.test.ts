@@ -25,6 +25,20 @@ function extractCssRuleBody(css: string, selectorPattern: RegExp): string {
   throw new Error(`Unclosed CSS block for ${selectorPattern}`);
 }
 
+function expectClassTokensAfter(source: string, anchor: RegExp, tokens: string[]): void {
+  const match = anchor.exec(source);
+  expect(match, `Expected anchor matching ${anchor}`).toBeTruthy();
+  const window = source.slice(match!.index, match!.index + 320);
+  const classMatch = /className\s*=\s*(?:"([^"]*)"|\{cn\(([\s\S]*?)\)\})/.exec(window);
+  expect(classMatch, `Missing className near ${anchor}`).toBeTruthy();
+  const classExpr = classMatch![1] ?? classMatch![2] ?? "";
+  for (const token of tokens) {
+    expect(classExpr, `Expected Tailwind token "${token}" near ${anchor}`).toMatch(
+      new RegExp(`(?:^|\\s|["'\`])${token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|\\s|["'\`])`),
+    );
+  }
+}
+
 describe("taskBoard and usageBoard vertical spacing invariants", () => {
   it("keeps a non-zero spacing-token margin below the Task Board header across all tabs", () => {
     const taskBoardCss = readSource("pages/taskBoard/taskBoard.css");
@@ -58,7 +72,7 @@ describe("taskBoard and usageBoard vertical spacing invariants", () => {
     expect(watchedBody).toContain("margin: 0 0 var(--tb-space-sm);");
 
     const railHeadBody = extractCssRuleBody(overviewCss, /\.tb-ov-rail-head\s*\{/);
-    expect(railHeadBody).toContain("padding-block:");
+    expect(railHeadBody).toMatch(/padding-block:\s*calc\(var\(--spacing/);
     const hostLinesBody = extractCssRuleBody(overviewCss, /\.tb-ov-host-lines\s*\{/);
     expect(hostLinesBody).toContain("margin-top: var(--tb-space-xs);");
   });
@@ -70,6 +84,7 @@ describe("taskBoard and usageBoard vertical spacing invariants", () => {
     const usageIssuesTsx = readSource("pages/usageBoard/UsageIssuesPage.tsx");
     const usageModelsTsx = readSource("pages/usageBoard/UsageModelsPage.tsx");
     const usageTileTsx = readSource("pages/usageBoard/UsageTile.tsx");
+    const usageAccountMoneyTsx = readSource("pages/usageBoard/UsageAccountMoney.tsx");
     const usagePageTsx = readSource("pages/UsagePage.tsx");
 
     expect(usageBoardCss).toContain("--usage-space-xs: calc(var(--spacing, 0.25rem) * 1);");
@@ -82,7 +97,12 @@ describe("taskBoard and usageBoard vertical spacing invariants", () => {
     expect(usageSummaryBody).toContain("margin-bottom: var(--usage-space-md);");
 
     const tileHeadBody = extractCssRuleBody(usageBoardCss, /\.usage-tile-head\s*\{/);
-    expect(tileHeadBody).not.toMatch(/column-gap:\s*6px;\s*$/m);
+    expect(tileHeadBody).toMatch(/row-gap:\s*calc\(var\(--spacing/);
+    expect(tileHeadBody).toMatch(/column-gap:\s*[1-9]\d*px/);
+
+    const satellitesBody = extractCssRuleBody(usageBoardCss, /\.usage-satellites\s*\{/);
+    expect(satellitesBody).toMatch(/gap:\s*var\(--usage-space-xs\)/);
+    expect(satellitesBody).toContain("padding-top: var(--usage-space-xs);");
 
     const compactBalancesBody = extractCssRuleBody(usageBoardCss, /\.usage-balance-compact\s*\{/);
     expect(compactBalancesBody).not.toMatch(/gap:\s*0\s+/);
@@ -95,11 +115,25 @@ describe("taskBoard and usageBoard vertical spacing invariants", () => {
     const v2ResultsBody = extractCssRuleBody(usageAnalysisCss, /\.ua-v2-results\s*\{/);
     expect(v2ResultsBody).toContain("gap: var(--usage-space-md);");
 
-    expect(usageFrameTsx).toContain('className="mb-3 max-w-full"');
-    expect(usageIssuesTsx.match(/className="mb-2 text-xs text-muted-foreground"/g)?.length).toBe(3);
-    expect(usageIssuesTsx).toContain('<section className="space-y-3" aria-label={title}>');
-    expect(usageModelsTsx).toContain('<section className="space-y-2" aria-label={title}>');
-    expect(usageTileTsx).toContain("flex min-w-0 flex-1 flex-col gap-0.5 leading-tight");
-    expect(usagePageTsx).toContain('className="mt-1 text-xs text-muted-foreground"');
+    expectClassTokensAfter(usageFrameTsx, /\{back\s*\?\s*\(\s*<Button\b/, ["mb-3"]);
+    const issueCountParagraphs = [
+      ...usageIssuesTsx.matchAll(/<p\b([^>]*)>[\s\S]{0,80}?t\("showingCountOf"/g),
+    ];
+    expect(issueCountParagraphs).toHaveLength(3);
+    for (const match of issueCountParagraphs) {
+      expect(match[1]).toMatch(/\bmb-2\b/);
+    }
+    expectClassTokensAfter(usageIssuesTsx, /<section\b[^>]*aria-label=\{title\}/, ["space-y-3"]);
+    expectClassTokensAfter(usageModelsTsx, /<section\b[^>]*aria-label=\{title\}/, ["space-y-2"]);
+    expectClassTokensAfter(usageTileTsx, /<div\b[^>]*>\s*<UsageName className="usage-mini-name">/, [
+      "flex-col",
+      "gap-0.5",
+    ]);
+    expectClassTokensAfter(usageAccountMoneyTsx, /<Link\b[\s\S]{0,160}#usage-pricing/, [
+      "whitespace-nowrap",
+    ]);
+    expectClassTokensAfter(usagePageTsx, /formatSessionCostUsd\(totalCost\)[\s\S]{0,80}<p\b/, [
+      "mt-1",
+    ]);
   });
 });

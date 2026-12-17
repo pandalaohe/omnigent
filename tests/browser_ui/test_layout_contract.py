@@ -6589,6 +6589,39 @@ def test_task_board_side_panel_opaque_across_themes(
         {"sources": [{"id": "example", "name": "Example"}]},
     )
     overview = empty_task_board_overview(now_iso)
+    overview["timeline"]["future12h"] = {  # type: ignore[index]
+        "count": 2,
+        "items": [
+            {
+                "source": "example",
+                "uid": "panel-wait-1",
+                "projectKey": "src:example",
+                "groupId": "group-0",
+                "key": "APP-101",
+                "title": "Opaque panel waiting approval details",
+                "progress": "in-process",
+                "state": "todo",
+                "scheduled": True,
+                "plannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + 7200)),
+                "liveSessions": ["wait-session-1"],
+                "workedSessions": ["wait-session-1"],
+            },
+            {
+                "source": "example",
+                "uid": "panel-work-2",
+                "projectKey": "src:example",
+                "groupId": "group-0",
+                "key": "APP-102",
+                "title": "Secondary task behind the floating drawer",
+                "progress": "in-process",
+                "state": "todo",
+                "scheduled": True,
+                "plannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + 14400)),
+                "liveSessions": [],
+                "workedSessions": [],
+            },
+        ],
+    }
     overview["projects"] = [
         {
             "key": "src:example",
@@ -6836,6 +6869,29 @@ def test_task_board_side_panel_opaque_across_themes(
         assert _computed_bg_alpha(side.locator(".tb-attention").first) == pytest.approx(1.0)
     assert_layout(side, f"tb-routes-side-{theme}-{width}", shots)
     page.screenshot(path=str(shots / f"tb_routes_panel_{theme}_{width}.png"), full_page=True)
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # 4) Timeline (#tab=tl): open side panel over timeline rows and verify opacity
+    page.goto(appearance_url + "/frame/task-board#tab=tl")
+    tl_region = page.get_by_role("region", name=re.compile("Timeline", re.I))
+    expect(tl_region).to_be_visible()
+    header_box_t = page.locator(".tb-page-header").bounding_box()
+    tl_box = tl_region.bounding_box()
+    assert header_box_t and tl_box
+    assert tl_box["y"] - (header_box_t["y"] + header_box_t["height"]) >= 8
+
+    tl_trigger = tl_region.get_by_role(
+        "button", name=re.compile("APP-101|Opaque panel waiting approval details")
+    ).first
+    expect(tl_trigger).to_be_visible()
+    tl_trigger.click()
+    expect(side).to_be_visible()
+    expect(side.get_by_text("APP-101")).to_be_visible()
+    assert _computed_bg_alpha(side) == pytest.approx(1.0)
+    if side.locator(".tb-attention").count() > 0:
+        assert _computed_bg_alpha(side.locator(".tb-attention").first) == pytest.approx(1.0)
+    assert_layout(side, f"tb-tl-side-{theme}-{width}", shots)
+    page.screenshot(path=str(shots / f"tb_tl_panel_{theme}_{width}.png"), full_page=True)
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
@@ -6882,7 +6938,33 @@ def test_usage_board_vertical_spacing_layout(
                             "read_at": now_ts - 60,
                         }
                     ],
-                }
+                },
+                {
+                    "id": "pool-b",
+                    "display_name": "Secondary Balance Pool",
+                    "kind": "account",
+                    "windows": [],
+                    "balances": [
+                        {
+                            "id": "bal-1",
+                            "label": "Prepaid credit allocation",
+                            "group": "Credits",
+                            "remaining": 42.5,
+                            "unit": "USD",
+                        }
+                    ],
+                    "balance_freshness": "fresh",
+                    "balance_read_at": now_ts - 60,
+                    "freshness": "fresh",
+                    "state": "ok",
+                    "hosts": [
+                        {
+                            "host_id": "h-mac",
+                            "name": "mac-station.example.test",
+                            "read_at": now_ts - 60,
+                        }
+                    ],
+                },
             ],
             "attention": [],
         },
@@ -6914,6 +6996,10 @@ def test_usage_board_vertical_spacing_layout(
     pools_box = page.locator(".usage-pools").bounding_box()
     assert top_box and pools_box
     assert pools_box["y"] - (top_box["y"] + top_box["height"]) >= 10
+    set_pricing = page.get_by_role("link", name="Set pricing").first
+    expect(set_pricing).to_be_visible()
+    assert set_pricing.is_enabled()
+    assert set_pricing.evaluate("el => el.getClientRects().length") == 1
     assert_layout(page.locator(".usage-surface"), f"usage-board-spacing-{width}", shots)
     page.screenshot(path=str(shots / f"usage_board_dark_{width}.png"), full_page=True)
 

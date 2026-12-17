@@ -80,7 +80,7 @@ export function GoToLineBar({
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onDismiss();
       }}
       className={cn(
-        "pointer-events-auto w-80 max-w-full rounded-lg border border-border bg-popover text-popover-foreground shadow-md",
+        "pointer-events-auto w-80 max-w-full rounded-lg border border-border bg-card-solid text-popover-foreground shadow-md",
         className,
       )}
     >
