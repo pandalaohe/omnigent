@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
@@ -19,6 +20,7 @@ export function CatalogModelField({
   disabled,
   modelValue = "id",
   settingsRowField,
+  secondRow,
 }: {
   hostId: string | null;
   harness: string;
@@ -29,6 +31,8 @@ export function CatalogModelField({
   disabled?: boolean;
   modelValue?: "id" | "model";
   settingsRowField?: string;
+  /** Gives the picker a full-width row; the refresh button and this content sit below it. */
+  secondRow?: ReactNode;
 }) {
   const settings = useSettingsOwnership();
   const catalog = useHostModelOptions(hostId, harness, Boolean(harness));
@@ -36,6 +40,7 @@ export function CatalogModelField({
   const refresh = useMutation({
     mutationFn: () => refreshHostModelOptions(client, hostId!, harness),
   });
+  const stacked = secondRow !== undefined;
   const modelRows = catalog.data ?? [];
   const choices = new Map<string, ComboboxOption>();
   if (defaultLabel) {
@@ -43,7 +48,14 @@ export function CatalogModelField({
   }
   for (const model of modelRows) {
     const id = (modelValue === "model" ? model.model : undefined) ?? model.id;
-    choices.set(id, { key: id, label: nativeModelLabel(model), description: id });
+    const modelLabel = nativeModelLabel(model);
+    // One line when the label only repeats the id or its unprefixed tail.
+    choices.set(
+      id,
+      stacked && (id === modelLabel || id.endsWith(`/${modelLabel}`))
+        ? { key: id, label: id }
+        : { key: id, label: modelLabel, description: id },
+    );
   }
   if (value !== null && !choices.has(value)) {
     choices.set(value, {
@@ -52,37 +64,51 @@ export function CatalogModelField({
       disabled: true,
     });
   }
+  const picker = disabled ? (
+    <span className="min-w-0 break-all text-sm text-muted-foreground">{value ?? defaultLabel}</span>
+  ) : (
+    <Combobox
+      mode="select"
+      aria-label={label}
+      settingsRowField={settingsRowField}
+      value={value ?? DEFAULT_MODEL_OPTION}
+      options={[...choices.values()]}
+      wrapOptions={stacked}
+      className={
+        stacked ? "h-auto min-w-0 flex-1 rounded-none! bg-transparent p-0" : "min-w-0 flex-1 p-0"
+      }
+      onValueChange={(next) => onChange(next === DEFAULT_MODEL_OPTION ? null : next)}
+    />
+  );
+  const refreshButton = hostId && harness && !disabled && (
+    <Button
+      {...settings.control()}
+      type="button"
+      size="sm"
+      variant={secondRow === undefined ? "ghost" : "outline"}
+      className={secondRow === undefined ? undefined : "h-8 shrink-0 px-2"}
+      loading={refresh.isPending}
+      onClick={() => refresh.mutate()}
+    >
+      {interfaceText("modelCatalogRefresh")}
+    </Button>
+  );
   return (
     <div className="min-w-0 space-y-1">
-      <div className="flex min-w-0 items-center gap-1">
-        {disabled ? (
-          <span className="min-w-0 break-all text-sm text-muted-foreground">
-            {value ?? defaultLabel}
-          </span>
-        ) : (
-          <Combobox
-            mode="select"
-            aria-label={label}
-            settingsRowField={settingsRowField}
-            value={value ?? DEFAULT_MODEL_OPTION}
-            options={[...choices.values()]}
-            className="min-w-0 flex-1 p-0"
-            onValueChange={(next) => onChange(next === DEFAULT_MODEL_OPTION ? null : next)}
-          />
-        )}
-        {hostId && harness && !disabled && (
-          <Button
-            {...settings.control()}
-            type="button"
-            size="sm"
-            variant="ghost"
-            loading={refresh.isPending}
-            onClick={() => refresh.mutate()}
-          >
-            {interfaceText("modelCatalogRefresh")}
-          </Button>
-        )}
-      </div>
+      {secondRow === undefined ? (
+        <div className="flex min-w-0 items-center gap-1">
+          {picker}
+          {refreshButton}
+        </div>
+      ) : (
+        <>
+          <div className="flex min-w-0">{picker}</div>
+          <div className="flex min-w-0 items-end gap-2">
+            {refreshButton}
+            {secondRow}
+          </div>
+        </>
+      )}
       {(!catalog.isFetching && modelRows.length === 0) || refresh.isError ? (
         <span role="status" className="text-xs text-muted-foreground">
           {interfaceText("modelCatalogUnavailable")}

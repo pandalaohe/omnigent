@@ -1112,6 +1112,75 @@ async def test_session_choice_meters_maps_host_agy_acp_harnesses_to_antigravity(
 
 
 @pytest.mark.asyncio
+async def test_session_choice_meters_reports_cxrouter_live_route_pool(
+    db_uri, tmp_path, monkeypatch
+):
+    import time
+    from types import SimpleNamespace
+
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.stores.host_store import HostStore
+
+    hosts = HostStore(db_uri)
+    host_id = "3" * 32
+    hosts.upsert_on_connect(host_id, "Relay Host", OWNER)
+    app = _preferences_app(db_uri, tmp_path, host_store=hosts)
+    connection = SimpleNamespace(
+        owner=OWNER,
+        hello=SimpleNamespace(codex_rate_limits=None, capabilities=(), configured_harnesses={}),
+    )
+    app.state.host_registry = SimpleNamespace(
+        get=lambda hid, workspace_id=0: connection if hid == host_id else None,
+        online_host_ids=lambda workspace_id=0: [host_id],
+    )
+    live: dict[str, LiveRoute | None] = {"route": None}
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.codex_relay_route",
+        lambda app, owner, host: live["route"] if host == host_id else None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        url = "/v1/me/session-choice"
+        initial = (await client.get(url)).json()
+        route_pools = {
+            "cxrouter": "pool-krill",
+            "official": "pool-official",
+            "krill": "pool-krill",
+        }
+        settings = {
+            "enabled": True,
+            "strategy": "drain",
+            "workTypes": [],
+            "presets": [],
+            "hosts": {},
+            "abilityOrder": [],
+            "limits": {},
+            "codexRoutePools": route_pools,
+        }
+        saved = await client.put(
+            url, json={"settings": settings, "expected_revision": initial["revision"]}
+        )
+        assert saved.status_code == 200, saved.text
+        meters = f"{url}/meters?host_id={host_id}"
+        first = await client.get(meters)
+        assert first.status_code == 200, first.text
+        unknown = first.json()["codex_route"]
+        assert unknown == {"route": None, "at": None, "pool": None, "fallback_pool": "pool-krill"}
+        at = time.time()
+        live["route"] = LiveRoute("official", ("official", "krill"), at)
+        current = (await client.get(meters)).json()["codex_route"]
+        assert current == {
+            "route": "official",
+            "at": at,
+            "pool": "pool-official",
+            "fallback_pool": "pool-krill",
+        }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tile", ["claude", "claude-pro"])
 async def test_floor_until_reset_with_board_disabled_reads_host_scoped_report(
     db_uri, tmp_path, tile

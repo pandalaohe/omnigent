@@ -182,3 +182,59 @@ it("ignores Enter during IME composition", async () => {
   fireEvent.keyDown(input, { key: "Enter", isComposing: true });
   expect(change).not.toHaveBeenCalled();
 });
+
+it("shows all options when reopened with a value until the user types", async () => {
+  for (const [mode, initial] of [
+    ["select", "a"],
+    ["editable", "Alpha"],
+  ] as const) {
+    const { input, user } = setup(mode, initial);
+    await user.click(input);
+    expect(screen.getByRole("option", { name: /Alpha/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Beta/ })).toBeInTheDocument();
+    await user.clear(input);
+    await user.type(input, "Be");
+    expect(screen.queryByRole("option", { name: /Alpha/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Beta/ })).toBeInTheDocument();
+    cleanup();
+  }
+});
+
+it("wraps options and shows a clipped input tooltip on focus until the list opens", async () => {
+  const longChoices: ComboboxOption[] = [
+    {
+      key: "long",
+      label: "cxrouter/an-uncommonly-long-model-name",
+      description: "relay-pool",
+    },
+  ];
+  render(
+    <Combobox
+      mode="select"
+      options={longChoices}
+      value="long"
+      aria-label="Model"
+      wrapOptions
+      onValueChange={vi.fn()}
+    />,
+  );
+  const input = screen.getByRole("combobox", { name: "Model" });
+  Object.defineProperty(input, "scrollWidth", { configurable: true, value: 320 });
+  Object.defineProperty(input, "clientWidth", { configurable: true, value: 140 });
+  fireEvent.focus(input);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "cxrouter/an-uncommonly-long-model-name",
+  );
+  fireEvent.click(input);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("option", { name: /cxrouter\/an-uncommonly-long-model-name/ }),
+  ).toBeVisible();
+});
+
+it("does not commit on blur in editable mode when the text is unchanged", async () => {
+  const { input, user, change } = setup("editable", "original");
+  await user.click(input);
+  await user.tab();
+  expect(change).not.toHaveBeenCalled();
+});

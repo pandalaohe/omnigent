@@ -4,6 +4,7 @@ import { useSettingsOwnership } from "@/pages/settings/search/settingsOwnership"
 
 import { Command, CommandItem, CommandList } from "./command";
 import { Input } from "./input";
+import { OverflowTooltip } from "./overflow-tooltip";
 import { Popover, PopoverAnchor, PopoverContent } from "./popover";
 
 export const COMBOBOX_OPTION_THRESHOLD = 5;
@@ -30,6 +31,8 @@ interface ComboboxProps {
   emptyText?: (typed: string) => string;
   maxRendered?: number;
   autoOpen?: boolean;
+  /** Wrap long option rows (description under the label) instead of cutting them off. */
+  wrapOptions?: boolean;
   className?: string;
 }
 
@@ -65,12 +68,14 @@ export function Combobox({
   emptyText,
   maxRendered = 50,
   autoOpen = false,
+  wrapOptions = false,
   className,
 }: ComboboxProps) {
   const settings = useSettingsOwnership();
   const selectedLabel =
     mode === "editable" ? value : (options.find((o) => o.key === value)?.label ?? "");
   const [typed, setTyped] = useState(selectedLabel);
+  const [filtering, setFiltering] = useState(false);
   const [open, setOpen] = useState(autoOpen);
   const reportedOpen = useRef(false);
   useEffect(() => {
@@ -97,7 +102,7 @@ export function Combobox({
     if (autoOpen) input.current?.focus();
   }, [autoOpen]);
 
-  const query = typed.toLocaleLowerCase();
+  const query = filtering ? typed.toLocaleLowerCase() : "";
   const matches = options
     .filter((o) => `${o.label} ${o.description ?? ""}`.toLocaleLowerCase().includes(query))
     .sort(
@@ -109,10 +114,11 @@ export function Combobox({
   const custom =
     mode === "editable" &&
     typed.trim() !== "" &&
-    !options.some((o) => o.label.toLocaleLowerCase() === query);
+    !options.some((o) => o.label.toLocaleLowerCase() === typed.toLocaleLowerCase());
 
   function finish(next: string, option?: ComboboxOption) {
     editing.current = false;
+    setFiltering(false);
     setTyped(option?.label ?? next);
     onValueChange(next);
     if (option) onPick?.(option);
@@ -120,86 +126,114 @@ export function Combobox({
   }
 
   function dismiss() {
+    setFiltering(false);
     if (!editing.current) return;
-    if (mode === "editable") finish(typed);
-    else {
+    if (mode === "editable") {
+      if (typed !== value) finish(typed);
+      else {
+        editing.current = false;
+        setOpen(false);
+      }
+    } else {
       editing.current = false;
       setTyped(selectedLabel);
       setOpen(false);
     }
   }
 
+  const inputField = (
+    <Input
+      ref={input}
+      role="combobox"
+      {...(settingsRuntimeName === undefined
+        ? { "aria-label": label }
+        : settings.control({
+            name: { runtime: settingsRuntimeName },
+            title: "",
+            outside: { "aria-label": label },
+          }))}
+      aria-autocomplete="list"
+      data-settings-row-field={settingsRowField}
+      aria-expanded={open}
+      aria-controls={open ? listId : undefined}
+      aria-activedescendant={open ? activeId : undefined}
+      placeholder={placeholder}
+      value={typed}
+      onFocus={() => {
+        original.current = value;
+        editing.current = true;
+      }}
+      onClick={() => setOpen(true)}
+      onChange={(event) => {
+        editing.current = true;
+        setFiltering(true);
+        setTyped(event.target.value);
+        setActive("");
+        setOpen(true);
+      }}
+      onBlur={dismiss}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) {
+          event.stopPropagation();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (open) {
+            setOpen(false);
+            setFiltering(false);
+            if (mode === "select") {
+              setTyped(selectedLabel);
+              editing.current = false;
+            }
+          } else if (mode === "editable") finish(original.current);
+        } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !open) {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpen(true);
+        } else if (event.key === "Enter" && (!open || !active)) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (mode === "editable") finish(typed);
+        }
+      }}
+    />
+  );
+
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
-        if (!next) dismiss();
+        if (!next) {
+          setFiltering(false);
+          dismiss();
+        }
         setOpen(next);
       }}
     >
       <Command shouldFilter={false} value={active} onValueChange={setActive} className={className}>
         <ActiveOption listId={open ? listId : undefined} onChange={setActiveId} />
         <PopoverAnchor asChild>
-          <Input
-            ref={input}
-            role="combobox"
-            {...(settingsRuntimeName === undefined
-              ? { "aria-label": label }
-              : settings.control({
-                  name: { runtime: settingsRuntimeName },
-                  title: "",
-                  outside: { "aria-label": label },
-                }))}
-            aria-autocomplete="list"
-            data-settings-row-field={settingsRowField}
-            aria-expanded={open}
-            aria-controls={open ? listId : undefined}
-            aria-activedescendant={open ? activeId : undefined}
-            placeholder={placeholder}
-            value={typed}
-            onFocus={() => {
-              original.current = value;
-              editing.current = true;
-            }}
-            onClick={() => setOpen(true)}
-            onChange={(event) => {
-              editing.current = true;
-              setTyped(event.target.value);
-              setActive("");
-              setOpen(true);
-            }}
-            onBlur={dismiss}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) {
-                event.stopPropagation();
-                return;
-              }
-              if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                if (open) {
-                  setOpen(false);
-                  if (mode === "select") {
-                    setTyped(selectedLabel);
-                    editing.current = false;
-                  }
-                } else if (mode === "editable") finish(original.current);
-              } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !open) {
-                event.preventDefault();
-                event.stopPropagation();
-                setOpen(true);
-              } else if (event.key === "Enter" && (!open || !active)) {
-                event.preventDefault();
-                event.stopPropagation();
-                if (mode === "editable") finish(typed);
-              }
-            }}
-          />
+          {wrapOptions ? (
+            <div className="flex w-full min-w-0">
+              <OverflowTooltip text={typed} suppressed={open}>
+                {inputField}
+              </OverflowTooltip>
+            </div>
+          ) : (
+            inputField
+          )}
         </PopoverAnchor>
         <PopoverContent
           {...(settingsRuntimeName !== undefined ? settings.overlay() : {})}
           align="start"
-          className="w-[var(--radix-popover-trigger-width)] min-w-48 gap-0 p-0"
+          collisionPadding={wrapOptions ? 8 : undefined}
+          className={
+            wrapOptions
+              ? "w-[max(var(--radix-popover-trigger-width),16rem)] max-w-[calc(100vw-1rem)] gap-0 p-0"
+              : "w-[var(--radix-popover-trigger-width)] min-w-48 gap-0 p-0"
+          }
           onOpenAutoFocus={(event) => event.preventDefault()}
           onCloseAutoFocus={(event) => event.preventDefault()}
           onInteractOutside={(event) => {
@@ -216,12 +250,24 @@ export function Combobox({
                   key={option.key}
                   value={option.key}
                   disabled={option.disabled}
+                  className={wrapOptions ? "[&>svg:last-child]:hidden" : undefined}
                   onSelect={() => finish(mode === "editable" ? option.label : option.key, option)}
                 >
                   {option.icon}
-                  <span className="truncate">{option.label}</span>
-                  {option.description && (
-                    <span className="truncate text-muted-foreground">{option.description}</span>
+                  {wrapOptions ? (
+                    <span className="flex min-w-0 flex-col break-words [overflow-wrap:anywhere]">
+                      <span>{option.label}</span>
+                      {option.description && (
+                        <span className="text-muted-foreground">{option.description}</span>
+                      )}
+                    </span>
+                  ) : (
+                    <>
+                      <span className="truncate">{option.label}</span>
+                      {option.description && (
+                        <span className="truncate text-muted-foreground">{option.description}</span>
+                      )}
+                    </>
                   )}
                 </CommandItem>
               ))}
