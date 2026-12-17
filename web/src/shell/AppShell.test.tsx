@@ -83,7 +83,9 @@ import {
 import { setEmbedRoot } from "@/lib/host";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { RoutingProvider, reactRouterRouting, type RoutingApi } from "@/lib/routing";
+import { contentSearchResultKey } from "./contentSearchCache";
 import { emitArtifactOpenRequest } from "@/lib/artifactOpenBus";
+import { emitUiOpenFile } from "@/lib/uiFileRequests";
 import { emitBrowserActionClaimed, emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { FileViewerContext, useFileViewer } from "./FileViewerContext";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
@@ -359,12 +361,33 @@ vi.mock("@/components/blocks/TerminalView", () => ({
   ),
 }));
 vi.mock("./FilesPanelDrawer", () => ({
-  FilesPanelDrawer: ({ open, flatView }: { open: boolean; flatView: boolean }) => (
+  FilesPanelDrawer: ({
+    open,
+    flatView,
+    onFileSelect,
+    onClose,
+  }: {
+    open: boolean;
+    flatView: boolean;
+    onFileSelect: (path: string) => void;
+    onClose: () => void;
+  }) => (
     <div
       data-testid="files-panel-drawer"
       data-state={open ? "open" : "closed"}
       data-flat-view={String(flatView)}
-    />
+    >
+      {open && (
+        <>
+          <button type="button" onClick={() => onFileSelect("README.md")}>
+            files-drawer: select README.md
+          </button>
+          <button type="button" onClick={onClose}>
+            files-drawer: close
+          </button>
+        </>
+      )}
+    </div>
   ),
 }));
 // What the runner says about a shell being closed; none answers 404, as an older server does.
@@ -582,6 +605,15 @@ function DirtyFileViewerProbe() {
   ) : null;
 }
 
+function ChatFileOpenerProbe() {
+  const openFile = useFileViewer();
+  return (
+    <button type="button" onClick={() => openFile?.("README.md")}>
+      chat: open README.md
+    </button>
+  );
+}
+
 function NavProbe() {
   const navigate = useNavigate();
   return (
@@ -723,6 +755,7 @@ function renderShell(
     rerenderable?: boolean;
     sessionNavTo?: string;
     dirtyFileViewer?: boolean;
+    chatFileOpener?: boolean;
     seedQueryClient?: (client: QueryClient) => void;
   } = {},
 ) {
@@ -752,6 +785,7 @@ function renderShell(
             <NavProbe />
             {options.sessionNavTo && <SessionNavButton to={options.sessionNavTo} />}
             {options.dirtyFileViewer && <DirtyFileViewerProbe />}
+            {options.chatFileOpener && <ChatFileOpenerProbe />}
             <LocationDisplay />
           </>
         }
@@ -9104,7 +9138,7 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
     expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("applies the same neighbour, prior-view and file-tree fallback rules on phone width", () => {
+  it("restores prior mobile drawer or returns straight to chat when closing files on phone width", () => {
     const realMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({
       matches: query.includes("max-width"),
@@ -9168,7 +9202,7 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
       expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
       expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "open");
 
-      // Close Shells drawer so no drawer is open; open a file straight from chat/agent → falls back to Files tree.
+      // Close Shells drawer so no drawer is open; open a file straight from chat/agent → returns straight to chat.
       fireEvent.click(
         within(screen.getByTestId("shells-panel-drawer")).getByRole("button", {
           name: "Close",
@@ -9183,11 +9217,354 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
         }),
       );
       expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
-      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "open");
-      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-flat-view", "false");
+      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "closed");
+      expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "closed");
+      expect(screen.getByTestId("subagents-panel-drawer")).toHaveAttribute("data-state", "closed");
     } finally {
       window.matchMedia = realMatchMedia;
     }
+  });
+
+  it("returns to Files/Changes when opened from those drawers and straight to chat from chat links/tool cards", () => {
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as typeof window.matchMedia;
+    try {
+      // Seed a background desktop openFiles entry that must NOT pop up on mobile chat-file close.
+      writeSessionWorkspaceState("conv_mobile_sources", {
+        openFiles: ["notes.md"],
+        selectedFilePath: null,
+      });
+      setupDesktopFilesSession("conv_mobile_sources");
+      renderShell("/c/conv_mobile_sources", undefined, { chatFileOpener: true });
+
+      // 1) Chat link / tool card via useFileViewer -> close returns straight to chat in 1 step,
+      //    ignoring stale background openFiles ("notes.md").
+      fireEvent.click(screen.getByRole("button", { name: "chat: open README.md" }));
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "closed");
+      expect(readSessionWorkspaceState("conv_mobile_sources").openFiles).toEqual(["notes.md"]);
+
+      // 2) Files tree drawer -> open README.md -> close returns to Files tree drawer.
+      fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+      const filesDrawer = screen.getByTestId("files-panel-drawer");
+      expect(filesDrawer).toHaveAttribute("data-state", "open");
+      expect(filesDrawer).toHaveAttribute("data-flat-view", "false");
+      fireEvent.click(
+        within(filesDrawer).getByRole("button", { name: "files-drawer: select README.md" }),
+      );
+      expect(filesDrawer).toHaveAttribute("data-state", "closed");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(filesDrawer).toHaveAttribute("data-state", "open");
+      expect(filesDrawer).toHaveAttribute("data-flat-view", "false");
+
+      // 3) Close Files drawer -> open from useUiOpenFile -> close returns straight to chat.
+      fireEvent.click(within(filesDrawer).getByRole("button", { name: "files-drawer: close" }));
+      expect(filesDrawer).toHaveAttribute("data-state", "closed");
+      act(() => emitUiOpenFile({ type: "ui_open_file", path: "AGENTS.md" }, "conv_mobile_sources"));
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+      // 4) Changes drawer -> open README.md -> close returns to Changes drawer.
+      fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Changes$/i }));
+      expect(filesDrawer).toHaveAttribute("data-state", "open");
+      expect(filesDrawer).toHaveAttribute("data-flat-view", "true");
+      fireEvent.click(
+        within(filesDrawer).getByRole("button", { name: "files-drawer: select README.md" }),
+      );
+      expect(filesDrawer).toHaveAttribute("data-state", "closed");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(filesDrawer).toHaveAttribute("data-state", "open");
+      expect(filesDrawer).toHaveAttribute("data-flat-view", "true");
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
+  });
+
+  it("closes a ?file= URL link opened on phone width straight back to chat", () => {
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as typeof window.matchMedia;
+    try {
+      writeSessionWorkspaceState("conv_mobile_url_link", {
+        openFiles: ["notes.md"],
+        selectedFilePath: null,
+      });
+      setupDesktopFilesSession("conv_mobile_url_link");
+      renderShell("/c/conv_mobile_url_link?file=README.md");
+
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "closed");
+      expect(screen.getByTestId("url-params").textContent).toBe("");
+      expect(readSessionWorkspaceState("conv_mobile_url_link").openFiles).toEqual(["notes.md"]);
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
+  });
+
+  function mockPhoneResizableViewport(initialWidth: number) {
+    let width = initialWidth;
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const matches = (query: string) => {
+      if (query === DESKTOP_VIEWPORT_QUERY) return width >= MOBILE_BREAKPOINT_PX;
+      if (query.includes("max-width")) return width < MOBILE_BREAKPOINT_PX;
+      return false;
+    };
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: matches(query),
+      addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (!listeners.has(query)) listeners.set(query, new Set());
+        listeners.get(query)?.add(listener);
+      },
+      removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        listeners.get(query)?.delete(listener);
+      },
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    return (nextWidth: number) =>
+      act(() => {
+        const before = new Map([...listeners.keys()].map((query) => [query, matches(query)]));
+        width = nextWidth;
+        for (const [query, queryListeners] of listeners) {
+          const event = { matches: matches(query), media: query } as MediaQueryListEvent;
+          if (before.get(query) === event.matches) continue;
+          for (const listener of queryListeners) {
+            if (typeof listener === "function") listener(event);
+            else listener.handleEvent(event);
+          }
+        }
+      });
+  }
+
+  it("does not surface desktop tabs after a live resize to phone width", () => {
+    const resize = mockPhoneResizableViewport(1280);
+    setupDesktopFilesSession("conv_mobile_resize");
+    renderShell("/c/conv_mobile_resize", undefined, { chatFileOpener: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "chat: open README.md" }));
+    openInPanel("conv_mobile_resize", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+
+    resize(390);
+
+    fireEvent.click(
+      within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+        name: /file-viewer: close/i,
+      }),
+    );
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "closed");
+    expect(readSessionWorkspaceState("conv_mobile_resize").openFiles).toEqual(["README.md"]);
+  });
+
+  it("closes ui_open_file, ?file= nav, and post-search URLs straight to chat even after drawer or search activity", () => {
+    const resize = mockPhoneResizableViewport(390);
+    setupDesktopFilesSession("conv_mobile_edge");
+    renderShell(
+      "/c/conv_mobile_edge",
+      serverInfo({ features: { workspace_content_search: true } }),
+      {
+        sessionNavTo: "/c/conv_mobile_edge?file=README.md",
+        seedQueryClient: (client) => {
+          client.setQueryData(contentSearchResultKey("conv_mobile_edge"), {
+            query: "needle",
+            matches: [
+              {
+                path: "README.md",
+                line: 1,
+                column: 1,
+                text: "needle in readme",
+                match_start: 0,
+                match_end: 6,
+              },
+            ],
+            truncated: false,
+            warning: null,
+          });
+        },
+      },
+    );
+
+    const filesDrawer = screen.getByTestId("files-panel-drawer");
+    const closeActiveFile = () =>
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+
+    // 1) ui_open_file while Files drawer is open must still close straight to chat.
+    fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+    expect(filesDrawer).toHaveAttribute("data-state", "open");
+    act(() => emitUiOpenFile({ type: "ui_open_file", path: "AGENTS.md" }, "conv_mobile_edge"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 2) Same-session ?file= navigation while Files drawer is open must also close straight to chat.
+    fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+    expect(filesDrawer).toHaveAttribute("data-state", "open");
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 3) Content search result closed on desktop must not leave a stale marker for a later phone ?file= URL.
+    fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Content search$/i }));
+    const searchDrawer = screen.getByTestId("content-search-panel-drawer");
+    expect(searchDrawer).toHaveAttribute("data-state", "open");
+    fireEvent.click(within(searchDrawer).getByRole("button", { name: "Open README.md at line 1" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(searchDrawer).toHaveAttribute("data-state", "open");
+    fireEvent.click(within(searchDrawer).getByRole("button", { name: "Open README.md at line 1" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    resize(1280);
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+
+    resize(390);
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("content-search-panel-drawer")).toHaveAttribute(
+      "data-state",
+      "closed",
+    );
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("resets mobile origin for external opens and skips restored desktop history", () => {
+    mockPhoneResizableViewport(390);
+    writeSessionWorkspaceState("conv_mobile_restore_r2", {
+      openFiles: ["README.md"],
+      selectedFilePath: "README.md",
+    });
+    setupDesktopFilesSession("conv_mobile_restore_r2");
+    renderShell("/c/conv_mobile_restore_r2", undefined, {
+      sessionNavTo: "/c/conv_mobile_restore_r2?file=AGENTS.md",
+    });
+
+    const filesDrawer = screen.getByTestId("files-panel-drawer");
+    const closeActiveFile = () =>
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+    const openReadmeFromFiles = () => {
+      fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+      expect(filesDrawer).toHaveAttribute("data-state", "open");
+      fireEvent.click(
+        within(filesDrawer).getByRole("button", { name: "files-drawer: select README.md" }),
+      );
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    };
+
+    // 1) Restored desktop selection must not seed mobile history when another file opens.
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    openInPanel("conv_mobile_restore_r2", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 2) ui_open_file opening B over Files-opened A starts a chat-origin chain.
+    openReadmeFromFiles();
+    act(() =>
+      emitUiOpenFile({ type: "ui_open_file", path: "AGENTS.md" }, "conv_mobile_restore_r2"),
+    );
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 3) ui_open_file reopening A itself over Files-opened A also resets origin to chat.
+    openReadmeFromFiles();
+    act(() =>
+      emitUiOpenFile({ type: "ui_open_file", path: "README.md" }, "conv_mobile_restore_r2"),
+    );
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 4) Same-session ?file= over Files-opened A resets origin to chat.
+    openReadmeFromFiles();
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 5) Control: non-override open over Files-opened A preserves B -> A -> Files chain.
+    openReadmeFromFiles();
+    openInPanel("conv_mobile_restore_r2", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "open");
   });
 });
 

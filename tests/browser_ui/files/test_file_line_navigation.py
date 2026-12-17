@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1098,3 +1099,152 @@ def test_large_markdown_citation_and_unsaved_resize(
             expect(dialog).to_be_visible()
             dialog.get_by_role("button", name="Keep editing", exact=True).click()
     expect(viewer.locator(".tiptap")).to_have_count(0)
+
+
+def test_mobile_file_close_returns_to_entry_source(
+    page: Page,
+    seeded_session: BrowserSession,
+    output_path: str,
+) -> None:
+    """At 390 px, files opened from chat close straight to chat; tree files return to tree."""
+    readme_text = "# Project Readme\n\nOpened from the file tree.\n"
+    _seed_citation_file(page, seeded_session)
+    base_url, session_id = seeded_session
+    environment_url = f"/v1/sessions/{session_id}/resources/environments/default"
+    seeded_session.contract.json(
+        environment_url,
+        {
+            "id": "default",
+            "available": True,
+            "root": "/opt/work/omnigent/fork/demo",
+            "metadata": {
+                "root": "/opt/work/omnigent/fork/demo",
+                "home": "/opt/work/home-dir",
+            },
+        },
+    )
+    seeded_session.contract.json(
+        f"{environment_url}/filesystem",
+        {
+            "object": "list",
+            "has_more": False,
+            "data": [
+                {
+                    "path": "README.md",
+                    "name": "README.md",
+                    "type": "file",
+                    "bytes": len(readme_text),
+                }
+            ],
+        },
+    )
+    seeded_session.contract.json(
+        f"{environment_url}/filesystem/README.md",
+        {
+            "object": "session.environment.filesystem.file_content",
+            "path": "README.md",
+            "content": readme_text,
+            "encoding": "utf-8",
+            "content_type": "text/markdown",
+            "bytes": len(readme_text),
+        },
+    )
+    _post_message(seeded_session, "Check [Open README](README.md) for overview.")
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    def wait_files_drawer_settled() -> None:
+        page.wait_for_function(
+            """() => {
+              const el = document.querySelector('[data-testid="files-panel-drawer"]');
+              return !!el && Math.abs(el.getBoundingClientRect().left) < 1;
+            }"""
+        )
+
+    # Path 1 (390x844): chat link -> FileViewer -> Close -> straight back to chat.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{base_url}/c/{session_id}")
+    chat_link = page.get_by_role("button", name="Open README", exact=True)
+    expect(chat_link).to_be_visible(timeout=15_000)
+    chat_link.click()
+
+    mobile_viewer = page.get_by_test_id("file-viewer")
+    expect(mobile_viewer).to_be_visible(timeout=15_000)
+    expect(mobile_viewer).to_contain_text("Opened from the file tree.", timeout=15_000)
+    expect(page).to_have_url(re.compile(r"[?&]file=README\.md(?:&|$)"))
+    page.screenshot(
+        path=str(shot_dir / "mobile-chat-file-open-390.png"),
+        animations="disabled",
+    )
+
+    mobile_viewer.get_by_role("button", name="Close file viewer", exact=True).click()
+    expect(mobile_viewer).to_have_count(0)
+    files_drawer = page.get_by_test_id("files-panel-drawer")
+    expect(files_drawer).to_have_attribute("data-state", "closed")
+    expect(page).not_to_have_url(re.compile(r"[?&]file="))
+    expect(chat_link).to_be_visible()
+    page.screenshot(
+        path=str(shot_dir / "mobile-chat-file-closed-390.png"),
+        animations="disabled",
+    )
+
+    # Path 2 (390x844): Files tree drawer -> FileViewer -> Close -> back to Files tree drawer.
+    page.get_by_role("button", name="Conversation actions", exact=True).click()
+    page.get_by_role("menuitem", name=re.compile(r"^Files")).click()
+    expect(page.get_by_role("menu")).to_have_count(0)
+    expect(files_drawer).to_have_attribute("data-state", "open")
+    tree_file = files_drawer.get_by_role("button", name="README.md", exact=True)
+    expect(tree_file).to_be_visible(timeout=10_000)
+    wait_files_drawer_settled()
+    page.screenshot(
+        path=str(shot_dir / "mobile-tree-drawer-390.png"),
+        animations="disabled",
+    )
+
+    tree_file.click()
+    expect(files_drawer).to_have_attribute("data-state", "closed")
+    expect(mobile_viewer).to_be_visible(timeout=15_000)
+    expect(mobile_viewer).to_contain_text("Opened from the file tree.", timeout=15_000)
+    page.screenshot(
+        path=str(shot_dir / "mobile-tree-file-open-390.png"),
+        animations="disabled",
+    )
+
+    mobile_viewer.get_by_role("button", name="Close file viewer", exact=True).click()
+    expect(mobile_viewer).to_have_count(0)
+    expect(files_drawer).to_have_attribute("data-state", "open")
+    expect(tree_file).to_be_visible()
+    wait_files_drawer_settled()
+    page.screenshot(
+        path=str(shot_dir / "mobile-tree-file-closed-390.png"),
+        animations="disabled",
+    )
+
+    files_drawer.get_by_role("button", name="Close files", exact=True).click()
+    expect(files_drawer).to_have_attribute("data-state", "closed")
+
+    # Path 3 (1440x900): desktop behavior unchanged — closing tab keeps rail open on Files tree.
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(chat_link).to_be_visible(timeout=10_000)
+    chat_link.click()
+
+    rail = page.get_by_role("complementary", name="Workspace")
+    expect(rail).to_be_visible(timeout=10_000)
+    desktop_viewer = rail.get_by_test_id("file-viewer")
+    expect(desktop_viewer).to_be_visible(timeout=15_000)
+    expect(desktop_viewer).to_contain_text("Opened from the file tree.", timeout=15_000)
+    page.screenshot(
+        path=str(shot_dir / "desktop-chat-file-open-1440.png"),
+        animations="disabled",
+    )
+
+    rail.get_by_role("button", name="Close README.md", exact=True).click()
+    expect(desktop_viewer).to_have_count(0)
+    expect(rail).to_be_visible()
+    expect(rail.get_by_role("button", name="README.md", exact=True)).to_be_visible()
+    page.screenshot(
+        path=str(shot_dir / "desktop-chat-file-closed-1440.png"),
+        animations="disabled",
+    )
