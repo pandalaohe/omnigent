@@ -7,6 +7,8 @@ itself unless the extra and a model are installed (developer machines).
 
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import sys
 import threading
 from pathlib import Path
@@ -478,6 +480,12 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
     engine._native_punctuation = False
     engine._punct = None
     engine._final_punctuation = None
+    real_sig: inspect.Signature | None = None
+    if importlib.util.find_spec("sherpa_onnx") is not None:
+        import sherpa_onnx  # type: ignore[import-not-found]
+
+        real_sig = inspect.signature(sherpa_onnx.OnlineRecognizer.from_transducer)
+
     monkeypatch.setitem(
         sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=FakeRecognizer)
     )
@@ -487,6 +495,10 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
 
     assert len(observed) == 1
     kwargs = observed[0]
+    if real_sig is not None:
+        real_sig.bind(**kwargs)
+        with pytest.raises(TypeError):
+            real_sig.bind(**{**kwargs, "unknown_kwarg": True})
     assert kwargs["decoding_method"] == "modified_beam_search"
     assert kwargs["hotwords_score"] == dictation._HOTWORDS_SCORE
     assert kwargs["modeling_unit"] == "cjkchar"
@@ -503,50 +515,6 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
     engine.create_stream(hotwords="ExampleApp")
     assert observed[-1]["modeling_unit"] == "cjkchar+bpe"
     assert observed[-1]["bpe_vocab"] == str(bpe_vocab)
-
-
-def test_sherpa_hotwords_kwargs_bind_installed_sherpa_signature(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """When sherpa-onnx is installed, bind exact _hotwords_recognizer kwargs to its signature."""
-    import inspect
-
-    sherpa_onnx = pytest.importorskip("sherpa_onnx")
-    sig = inspect.signature(sherpa_onnx.OnlineRecognizer.from_transducer)
-    tokens = tmp_path / "tokens.txt"
-    tokens.touch()
-    captured: list[dict[str, object]] = []
-
-    class RecordingRecognizer:
-        @classmethod
-        def from_transducer(cls, **kwargs: object) -> RecordingRecognizer:
-            sig.bind(**kwargs)
-            captured.append(kwargs)
-            return cls()
-
-    engine = object.__new__(dictation.SherpaDictationEngine)
-    engine._lock = threading.Lock()
-    engine._recognizer = RecordingRecognizer()
-    engine._asr_dir = tmp_path
-    engine._asr_files = {
-        "tokens": tokens,
-        "encoder": tokens,
-        "decoder": tokens,
-        "joiner": tokens,
-    }
-    engine._bpe_vocab = None
-    engine._modeling_unit = "cjkchar"
-    engine._hotword_recognizers = {}
-    engine._hotword_order = []
-    engine._hotword_files = {}
-    engine._hotwords_dir = None
-    monkeypatch.setattr(sherpa_onnx, "OnlineRecognizer", RecordingRecognizer)
-
-    engine._hotwords_recognizer("ExampleApp")
-    assert len(captured) == 1
-    assert captured[0]["modeling_unit"] == "cjkchar"
-    with pytest.raises(TypeError):
-        sig.bind(**{**captured[0], "unknown_kwarg": True})
 
 
 def test_sherpa_engine_transcribes_test_wav() -> None:
