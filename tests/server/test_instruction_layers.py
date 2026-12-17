@@ -146,6 +146,80 @@ def test_generated_choice_hint_covers_nine_live_ids_within_budget():
         assert fragment in line
 
 
+def test_generated_choice_hint_glosses_multimodal_within_budget():
+    from omnigent.server.session_choice import generated_line, parse_session_choice
+
+    live_ids = [
+        "design",
+        "frontend",
+        "modeling",
+        "multimodal",
+        "explore",
+        "implementation",
+        "mechanical",
+        "debug",
+        "research",
+        "review",
+        "security",
+        "small-design",
+        "writing",
+    ]
+    live_settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": work_id, "label": work_id} for work_id in live_ids],
+        }
+    )
+    live_line = generated_line(live_settings)
+    assert len(live_line) <= 600
+    for expected in (
+        "Design: design=new direction, small-design=one slice.",
+        "Build: implementation=approved work, mechanical=specified fix.",
+        "Investigate: debug=unknown defect, research=open investigation/audit.",
+        "Media: multimodal=video/audio/image analysis.",
+    ):
+        assert expected in live_line
+
+    ten_ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+        "multimodal",
+    ]
+    ten_line = generated_line(
+        parse_session_choice(
+            {"enabled": True, "workTypes": [{"id": w, "label": w} for w in ten_ids]}
+        )
+    )
+    assert len(ten_line) <= 600
+    for expected in (
+        "Media: multimodal=video/audio/image analysis.",
+        "Review: review=code.",
+        "Read sys_session_choice_read for remaining types/diagnostics.",
+    ):
+        assert expected in ten_line
+
+    focused_settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [
+                {"id": "research", "label": "Research"},
+                {"id": "multimodal", "label": "Multimodal"},
+            ],
+        }
+    )
+    focused_line = generated_line(focused_settings)
+    assert len(focused_line) <= 600
+    assert "Investigate: research=open investigation/audit." in focused_line
+    assert "Media: multimodal=video/audio/image analysis." in focused_line
+
+
 def test_generated_choice_hint_bounds_24_long_ids_at_600_chars():
     import random
 

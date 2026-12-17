@@ -158,6 +158,49 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+CLAUDE_STARTUP_CONTEXT_EDGE_GLOB = "startup_context.edge_*.ready"
+# Claude Code's ``persistHookOutput`` persists any single ``additionalContext``
+# string over 10,000 UTF-16 code units to a file with a ~2 KB preview.
+CLAUDE_STARTUP_CONTEXT_CHUNK_MAX_CHARS = 9_000
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def split_startup_context(
+    text: str, *, max_chars: int = CLAUDE_STARTUP_CONTEXT_CHUNK_MAX_CHARS
+) -> tuple[str, ...]:
+    """Split *text* losslessly into chunks within *max_chars* UTF-16 code units."""
+    if not text:
+        return ()
+    if max_chars < 2:
+        raise ValueError("max_chars must be at least 2")
+    if _utf16_len(text) <= max_chars:
+        return (text,)
+    chunks: list[str] = []
+    start = 0
+    total = len(text)
+    while start < total:
+        remaining = text[start:]
+        if _utf16_len(remaining) <= max_chars:
+            chunks.append(remaining)
+            break
+        hi = min(total, start + max_chars)
+        while _utf16_len(text[start:hi]) > max_chars:
+            over = _utf16_len(text[start:hi]) - max_chars
+            hi -= max(1, (over + 1) // 2)
+        for delim in ("\n\n", "\n"):
+            pos = text.rfind(delim, start, hi)
+            if pos > start and pos + len(delim) <= hi and text[start:pos].strip():
+                split_at = pos + len(delim)
+                break
+        else:
+            split_at = hi
+        chunks.append(text[start:split_at])
+        start = split_at
+    return tuple(chunks)
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -3066,6 +3109,53 @@ def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str
     )
 
 
+def _context_hook_entry(
+    *,
+    bridge_dir: Path,
+    python: str,
+    observer_stderr: str,
+    subcommand: str,
+    filename: str,
+    chunk_index: int | None = None,
+) -> _JsonObject:
+    context_parts = [
+        python,
+        "-I",
+        "-m",
+        "omnigent.harnesses.claude_native.hook",
+        subcommand,
+        "--bridge-dir",
+        str(bridge_dir),
+    ]
+    if chunk_index is not None:
+        context_parts.extend(["--chunk", str(chunk_index)])
+    # Read context inside the terminal sandbox; absent files need no Python.
+    context_file = shlex.quote(str(bridge_dir / filename))
+    return {
+        "type": "command",
+        "command": (
+            f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
+            f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
+        ),
+    }
+
+
+def _clear_startup_context_edges(bridge_dir: Path) -> None:
+    for pattern in (CLAUDE_STARTUP_CONTEXT_EDGE_GLOB, "startup_context.edge_*.claimed*"):
+        for marker in bridge_dir.glob(pattern):
+            with contextlib.suppress(OSError):
+                marker.unlink(missing_ok=True)
+
+
+def _startup_context_chunk_count(bridge_dir: Path) -> int:
+    path = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return 1
+    return max(1, len(split_startup_context(text)))
+
+
 def build_hook_settings(
     bridge_dir: Path,
     *,
@@ -3165,29 +3255,28 @@ def build_hook_settings(
     # far. Python's start-up keeps that message ahead of the Stop record; a
     # curl hook can beat it, and a native sub-agent's parent gets no output.
     turn_end_hook = {"type": "command", "command": python_command}
-    context_hooks = {}
-    for subcommand, filename in (
-        ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
-        ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
-    ):
-        context_parts = [
-            python,
-            "-I",
-            "-m",
-            "omnigent.harnesses.claude_native.hook",
-            subcommand,
-            "--bridge-dir",
-            str(bridge_dir),
-        ]
-        # Read context inside the terminal sandbox; absent files need no Python.
-        context_file = shlex.quote(str(bridge_dir / filename))
-        context_hooks[subcommand] = {
-            "type": "command",
-            "command": (
-                f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
-                f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
-            ),
-        }
+    chunk_count = _startup_context_chunk_count(bridge_dir)
+    framework_context_hook = _context_hook_entry(
+        bridge_dir=bridge_dir,
+        python=python,
+        observer_stderr=observer_stderr,
+        subcommand="framework-context",
+        filename=CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    )
+    chunk_indices: tuple[int | None, ...] = (
+        (None,) if chunk_count == 1 else tuple(range(chunk_count))
+    )
+    startup_context_hooks = [
+        _context_hook_entry(
+            bridge_dir=bridge_dir,
+            python=python,
+            observer_stderr=observer_stderr,
+            subcommand="startup-context",
+            filename=CLAUDE_STARTUP_CONTEXT_FILE,
+            chunk_index=index,
+        )
+        for index in chunk_indices
+    ]
     session_start_hook = {
         "type": "command",
         "command": command,
@@ -3207,7 +3296,7 @@ def build_hook_settings(
         ),
     }
     hooks: dict[str, list[_JsonObject]] = {
-        "SessionStart": [{"hooks": [session_start_hook, context_hooks["startup-context"]]}],
+        "SessionStart": [{"hooks": [session_start_hook, *startup_context_hooks]}],
         "SessionEnd": [{"hooks": [hook]}],
         "Stop": [{"hooks": [turn_end_hook]}],
         "StopFailure": [{"hooks": [turn_end_hook]}],
@@ -3216,7 +3305,7 @@ def build_hook_settings(
         # (web-UI message via tmux send-keys, or direct keystrokes
         # into the embedded terminal). The transcript forwarder
         # translates it into ``session.status: running``.
-        "UserPromptSubmit": [{"hooks": [hook, context_hooks["framework-context"]]}],
+        "UserPromptSubmit": [{"hooks": [hook, framework_context_hook]}],
         # ``TaskCreated`` fires when Claude creates a new native task
         # (shown with ``□`` in the TUI). The payload carries ``task_id``
         # and ``task_subject``; the forwarder converts all current tasks
@@ -3666,6 +3755,37 @@ def augment_claude_args(
         invocation settings; ``None`` leaves Claude's own configuration alone.
     :returns: Augmented argument list for the terminal resource.
     """
+    prompt_path = bridge_dir / "startup-instructions.txt"
+    startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
+    _clear_startup_context_edges(bridge_dir)
+    has_caller_prompt = _has_prompt_flag(claude_args)
+    has_configured_prompt = _has_prompt_flag(configured_args)
+    # The launcher prepends configured args, so a resume chosen there counts too.
+    configured_resume = _resumes_conversation(configured_args)
+    resumes_caller = _resumes_conversation(claude_args)
+    args = _merge_disallowed_tools(
+        list(claude_args), (*_OMNIGENT_DISALLOWED_TOOLS, *disallowed_tools)
+    )
+    args = _merge_allowed_tools(args, allowed_tools)
+    # Large startup text exceeds the tmux command limit when passed inline. A
+    # resumed conversation can replay its recorded system prompt and ignore the
+    # file, so it gets SessionStart context instead (_merge_append_system_prompt).
+    # Stage startup_context.txt before build_hook_settings so hook count matches it.
+    prompt_suffix: list[str] = []
+    if append_system_prompt and not (
+        has_caller_prompt or has_configured_prompt or configured_resume or resumes_caller
+    ):
+        startup_context.unlink(missing_ok=True)
+        _write_text_file(prompt_path, append_system_prompt)
+        prompt_suffix = ["--append-system-prompt-file", str(prompt_path)]
+    else:
+        prompt_path.unlink(missing_ok=True)
+        if append_system_prompt and (
+            configured_resume or (has_configured_prompt and not has_caller_prompt)
+        ):
+            _write_private_file(startup_context, append_system_prompt)
+        else:
+            args = _merge_append_system_prompt(args, append_system_prompt, bridge_dir=bridge_dir)
     hook_settings = build_hook_settings(
         bridge_dir,
         python_executable=python_executable,
@@ -3693,10 +3813,6 @@ def augment_claude_args(
     from omnigent.official_permission_rules import merge_claude_auto_mode
 
     merge_claude_auto_mode(hook_settings, auto_mode)
-    args = _merge_disallowed_tools(
-        list(claude_args), (*_OMNIGENT_DISALLOWED_TOOLS, *disallowed_tools)
-    )
-    args = _merge_allowed_tools(args, allowed_tools)
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     _write_json_file(settings_path, hook_settings)
     from omnigent.onboarding.ambient import claude_code_managed_mcp_present
@@ -3709,33 +3825,7 @@ def augment_claude_args(
     else:
         mcp_config = build_mcp_config(bridge_dir, python_executable=python_executable)
         args.extend(["--mcp-config", json.dumps(mcp_config, separators=(",", ":"))])
-    args.extend(["--settings", str(settings_path)])
-    prompt_path = bridge_dir / "startup-instructions.txt"
-    startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
-    has_caller_prompt = _has_prompt_flag(claude_args)
-    has_configured_prompt = _has_prompt_flag(configured_args)
-    # The launcher prepends configured args, so a resume chosen there counts too.
-    configured_resume = _resumes_conversation(configured_args)
-    # Large startup text exceeds the tmux command limit when passed inline. A
-    # resumed conversation can replay its recorded system prompt and ignore the
-    # file, so it gets SessionStart context instead (_merge_append_system_prompt).
-    if append_system_prompt and not (
-        has_caller_prompt
-        or has_configured_prompt
-        or configured_resume
-        or _resumes_conversation(claude_args)
-    ):
-        startup_context.unlink(missing_ok=True)
-        _write_text_file(prompt_path, append_system_prompt)
-        args.extend(["--append-system-prompt-file", str(prompt_path)])
-    else:
-        prompt_path.unlink(missing_ok=True)
-        if append_system_prompt and (
-            configured_resume or (has_configured_prompt and not has_caller_prompt)
-        ):
-            _write_private_file(startup_context, append_system_prompt)
-        else:
-            args = _merge_append_system_prompt(args, append_system_prompt, bridge_dir=bridge_dir)
+    args.extend(["--settings", str(settings_path), *prompt_suffix])
     # Imported here: bundle-skills parsing rides the spec graph; launch-only.
     from omnigent.inner.bundle_skills import claude_agents_skill_args, claude_native_skill_args
 
@@ -3877,24 +3967,26 @@ def _args_request_bypass_permissions(args: tuple[str, ...]) -> bool:
     )
 
 
-def _has_prompt_flag(args: tuple[str, ...]) -> bool:
-    """Whether ``args`` carry a Claude prompt flag before a ``--``, in spaced or ``=`` form."""
+def _has_flag_before_separator(args: tuple[str, ...], flags: Collection[str]) -> bool:
+    """Whether ``args`` carry any option in *flags* before ``--``, in spaced or ``=`` form."""
     for arg in args:
         if arg == "--":
             return False
-        if arg.partition("=")[0] in ("--append-system-prompt", "--append-system-prompt-file"):
+        if arg.partition("=")[0] in flags:
             return True
     return False
+
+
+def _has_prompt_flag(args: tuple[str, ...]) -> bool:
+    """Whether ``args`` carry a Claude prompt flag before a ``--``, in spaced or ``=`` form."""
+    return _has_flag_before_separator(
+        args, ("--append-system-prompt", "--append-system-prompt-file")
+    )
 
 
 def _resumes_conversation(args: tuple[str, ...]) -> bool:
     """Whether ``args`` carry a :data:`_CLAUDE_RESUME_FLAGS` option before a ``--``."""
-    for arg in args:
-        if arg == "--":
-            return False
-        if arg.partition("=")[0] in _CLAUDE_RESUME_FLAGS:
-            return True
-    return False
+    return _has_flag_before_separator(args, _CLAUDE_RESUME_FLAGS)
 
 
 _CLAUDE_LAUNCH_PERMISSION_MODES = frozenset(

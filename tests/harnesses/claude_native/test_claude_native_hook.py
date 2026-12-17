@@ -283,6 +283,56 @@ def test_clear_session_start_hook_only_records_rotation(
     assert captured.err == ""
 
 
+def test_startup_context_chunk_selector_handles_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``startup-context --chunk`` delivers each chunk losslessly and skips bad indices."""
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_STARTUP_CONTEXT_FILE,
+        split_startup_context,
+    )
+
+    text = ("Alpha section.\n\n" + ("A" * 5_500)) + "\n\n" + ("Beta section.\n\n" + ("B" * 5_500))
+    chunks = split_startup_context(text)
+    assert len(chunks) == 2
+    (tmp_path / CLAUDE_STARTUP_CONTEXT_FILE).write_text(text, encoding="utf-8")
+
+    collected: list[str] = []
+    for idx in range(len(chunks)):
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+        assert (
+            claude_native_hook.main(
+                ["startup-context", "--bridge-dir", str(tmp_path), "--chunk", str(idx)]
+            )
+            == 0
+        )
+        out = json.loads(capsys.readouterr().out)
+        collected.append(out["hookSpecificOutput"]["additionalContext"])
+    assert "".join(collected) == text
+
+    for bad_idx in (-1, len(chunks)):
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+        assert (
+            claude_native_hook.main(
+                ["startup-context", "--bridge-dir", str(tmp_path), "--chunk", str(bad_idx)]
+            )
+            == 0
+        )
+        assert capsys.readouterr().out == ""
+
+    # A missing predecessor marker times out boundedly instead of hanging or dropping chunk 1.
+    monkeypatch.setattr(claude_native_hook, "_STARTUP_CHUNK_WAIT_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+    assert (
+        claude_native_hook.main(["startup-context", "--bridge-dir", str(tmp_path), "--chunk", "1"])
+        == 0
+    )
+    fallback_out = json.loads(capsys.readouterr().out)
+    assert fallback_out["hookSpecificOutput"]["additionalContext"] == chunks[1]
+
+
 @pytest.mark.asyncio
 async def test_clear_session_start_stops_when_the_successor_is_rejected(
     tmp_path: Path,

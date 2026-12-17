@@ -5374,6 +5374,139 @@ def test_session_start_hook_preserves_generated_startup_context(
 
 
 @pytest.mark.parametrize(
+    ("launch_args", "configured_args"),
+    [
+        (("--resume", "conv-1"), ()),
+        ((), ("--resume", "conv-1")),
+        (("--append-system-prompt-file", "profile.md"), ()),
+    ],
+    ids=["resume-flag", "configured-resume", "caller-prompt-file"],
+)
+def test_session_start_hooks_split_large_startup_context_under_cap(
+    tmp_path: Path,
+    launch_args: tuple[str, ...],
+    configured_args: tuple[str, ...],
+) -> None:
+    """Startup context above Claude Code's 10k cap splits across SessionStart hooks intact."""
+    startup_context = (
+        ("Intro framework paragraph.\n\n" + ("R" * 4200))
+        + "\n\n# Omnigent\n"
+        + ("Rule line.\n" * 450)
+        + "\n\n## Top-level & Mother Sessions\n"
+        + ("🙂" * 1800)
+        + "\n\nSession choice: use sys_session_create(work_type=<research|multimodal>)."
+    )
+    assert len(startup_context.encode("utf-16-le")) // 2 > 10_000
+
+    args = augment_claude_args(
+        launch_args,
+        bridge_dir=tmp_path,
+        python_executable=sys.executable,
+        append_system_prompt=startup_context,
+        configured_args=configured_args,
+    )
+    settings = _load_invocation_settings(args)
+    startup_hooks = [
+        hook
+        for entry in settings["hooks"]["SessionStart"]
+        for hook in entry["hooks"]
+        if "omnigent.harnesses.claude_native.hook startup-context" in hook["command"]
+    ]
+    assert len(startup_hooks) > 1
+
+    for source in ("startup", "resume", "compact"):
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": source})
+        delivered_chunks: list[str] = []
+        # Launch hooks concurrently (reverse start order) to mimic Claude Code's parallel
+        # SessionStart dispatch and verify edge-marker ordering keeps chunk sequence intact.
+        with ThreadPoolExecutor(max_workers=len(startup_hooks)) as pool:
+            completion_order: list[int] = []
+            order_lock = threading.Lock()
+
+            def _run_hook(
+                hook_index: int,
+                command: str,
+                stdin_payload: str = payload,
+                lock: threading.Lock = order_lock,
+                order: list[int] = completion_order,
+            ) -> tuple[int, subprocess.CompletedProcess[str]]:
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", command],
+                    input=stdin_payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                with lock:
+                    order.append(hook_index)
+                return hook_index, proc
+
+            futures: list[tuple[int, Future[tuple[int, subprocess.CompletedProcess[str]]]]] = []
+            for idx, hook in reversed(list(enumerate(startup_hooks))):
+                if idx == 0:
+                    time.sleep(0.05)
+                futures.append((idx, pool.submit(_run_hook, idx, hook["command"])))
+            results = [fut.result() for _, fut in sorted(futures, key=lambda item: item[0])]
+        assert completion_order == list(range(len(startup_hooks)))
+        for _idx, result in results:
+            assert result.returncode == 0, result.stderr
+            output = json.loads(result.stdout)
+            chunk = output["hookSpecificOutput"]["additionalContext"]
+            assert output["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+            assert 0 < len(chunk.encode("utf-16-le")) // 2 <= 10_000
+            delivered_chunks.append(chunk)
+        assert "".join(delivered_chunks) == startup_context
+        assert "# Omnigent" in "".join(delivered_chunks)
+        assert "Session choice:" in "".join(delivered_chunks)
+        assert not list(tmp_path.glob(claude_native_bridge.CLAUDE_STARTUP_CONTEXT_EDGE_GLOB))
+
+    # Fresh relaunch without resume/caller-file retires startup_context.txt and extra hooks.
+    fresh_args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable=sys.executable,
+        append_system_prompt=startup_context,
+    )
+    fresh_settings = _load_invocation_settings(fresh_args)
+    fresh_startup_hooks = [
+        hook
+        for entry in fresh_settings["hooks"]["SessionStart"]
+        for hook in entry["hooks"]
+        if "omnigent.harnesses.claude_native.hook startup-context" in hook["command"]
+    ]
+    assert len(fresh_startup_hooks) == 1
+    assert not (tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE).exists()
+
+
+def test_split_startup_context_preserves_all_text_and_respects_utf16_bound() -> None:
+    """Chunking preserves text verbatim across paragraph, line, and UTF-16 boundaries."""
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_STARTUP_CONTEXT_CHUNK_MAX_CHARS,
+        split_startup_context,
+    )
+
+    assert split_startup_context("") == ()
+    assert split_startup_context("short") == ("short",)
+
+    samples = [
+        ("A" * 5_000) + "\n\n" + ("B" * 5_000) + "\n\n" + ("C" * 5_000),
+        ("L\n" * 6_000),
+        "X" * 21_000,
+        "\n\n" + ("Y" * 10_500),
+        "🙂" * 5_001,  # 5,001 code points = 10,002 UTF-16 code units.
+    ]
+    for sample in samples:
+        chunks = split_startup_context(sample)
+        assert len(chunks) > 1
+        assert "".join(chunks) == sample
+        assert all(
+            0 < len(chunk.encode("utf-16-le")) // 2 <= CLAUDE_STARTUP_CONTEXT_CHUNK_MAX_CHARS
+            for chunk in chunks
+        )
+
+
+@pytest.mark.parametrize(
     "api_key_helper",
     (
         "printf %s sk-sentinel-do-not-use",
@@ -21444,9 +21577,12 @@ def test_framework_context_hook_starts_python_only_for_pending_context(
     fake_settings = claude_native_bridge.build_hook_settings(
         tmp_path, python_executable=str(fake_python)
     )
-    fake_hook = _unmatched_hook_command(fake_settings, event_name, subcommand)
+    hook_marker = f"claude_native.hook {subcommand}"
+    fake_hook = _unmatched_hook_command(fake_settings, event_name, hook_marker)
     real_hook = _unmatched_hook_command(
-        claude_native_bridge.build_hook_settings(tmp_path), event_name, subcommand
+        claude_native_bridge.build_hook_settings(tmp_path),
+        event_name,
+        hook_marker,
     )
     payload = json.dumps({"hook_event_name": event_name})
 

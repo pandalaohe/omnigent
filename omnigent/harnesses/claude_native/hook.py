@@ -31,6 +31,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_seen_claude_session_ids,
     record_hook_event,
     record_policy_eval_fallback,
+    split_startup_context,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -1280,29 +1281,93 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _parse_framework_context_args(argv: list[str]) -> argparse.Namespace:
+    """
+    Parse startup/framework context hook arguments.
+
+    :param argv: CLI argv excluding program name and subcommand.
+    :returns: Parsed argparse namespace.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m omnigent.harnesses.claude_native.hook startup-context"
+    )
+    parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--chunk", type=int, default=None)
+    return parser.parse_args(argv)
+
+
+_STARTUP_CHUNK_WAIT_TIMEOUT_S = 1.5
+_STARTUP_CHUNK_POLL_INTERVAL_S = 0.005
+_STARTUP_CHUNK_EXIT_SETTLE_S = 0.02
+
+
+def _wait_for_previous_startup_chunk(bridge_dir: Path, chunk_index: int) -> None:
+    """Consume the previous chunk's one-shot edge marker so parallel hooks emit in order."""
+    if chunk_index <= 0:
+        return
+    edge = f"startup_context.edge_{chunk_index - 1}_{chunk_index}"
+    ready = bridge_dir / f"{edge}.ready"
+    claimed = bridge_dir / f"{edge}.claimed.{secrets.token_hex(8)}"
+    deadline = time.monotonic() + _STARTUP_CHUNK_WAIT_TIMEOUT_S
+    while time.monotonic() < deadline:
+        try:
+            os.replace(ready, claimed)
+            with contextlib.suppress(OSError):
+                claimed.unlink(missing_ok=True)
+            time.sleep(_STARTUP_CHUNK_EXIT_SETTLE_S)
+            return
+        except FileNotFoundError:
+            time.sleep(_STARTUP_CHUNK_POLL_INTERVAL_S)
+        except OSError:
+            return
+
+
+def _signal_next_startup_chunk(bridge_dir: Path, chunk_index: int, total_chunks: int) -> None:
+    if chunk_index + 1 >= total_chunks:
+        return
+    ready = bridge_dir / f"startup_context.edge_{chunk_index}_{chunk_index + 1}.ready"
+    with contextlib.suppress(OSError):
+        ready.write_text("1", encoding="utf-8")
+
+
 def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
     """Return persistent startup context or consume one pending prompt notice."""
-    args = _parse_evaluate_policy_args(argv)
+    args = _parse_framework_context_args(argv)
     sys.stdin.read()
+    bridge_dir = Path(args.bridge_dir)
     filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
-    path = Path(args.bridge_dir) / filename
+    path = bridge_dir / filename
     try:
         text = path.read_text(encoding="utf-8")
         if not startup:
             path.unlink(missing_ok=True)
     except OSError:
         return 0
-    if text:
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "SessionStart" if startup else "UserPromptSubmit",
-                        "additionalContext": text,
-                    }
+    if not text:
+        return 0
+    next_chunk_total = 0
+    if startup and args.chunk is not None:
+        if args.chunk < 0:
+            return 0
+        chunks = split_startup_context(text)
+        if args.chunk >= len(chunks):
+            return 0
+        text = chunks[args.chunk]
+        next_chunk_total = len(chunks)
+        _wait_for_previous_startup_chunk(bridge_dir, args.chunk)
+    sys.stdout.write(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart" if startup else "UserPromptSubmit",
+                    "additionalContext": text,
                 }
-            )
+            }
         )
+    )
+    sys.stdout.flush()
+    if startup and args.chunk is not None and next_chunk_total > 1:
+        _signal_next_startup_chunk(bridge_dir, args.chunk, next_chunk_total)
     return 0
 
 
