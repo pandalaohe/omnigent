@@ -5257,6 +5257,7 @@ async def _persist_external_session_usage(
             if getattr(auto_rotation_app_state, "attention_hub", None) is not None
             else None
         )
+        _child_signals: list[Any] = []
         context_payload, rotation_status = await asyncio.to_thread(
             record_auto_rotation_usage,
             session_id,
@@ -5267,10 +5268,14 @@ async def _persist_external_session_usage(
             conv,
             label_updates=label_updates,
             on_compaction=on_compaction,
+            child_signals=_child_signals,
         )
         notices = getattr(auto_rotation_app_state, "auto_rotation_notices", None)
         if rotation_status is not None and rotation_status.due and notices is not None:
             notices.mark_due(session_id, rotation_status.round_marker)
+        child_notices = getattr(auto_rotation_app_state, "child_context_notices", None)
+        if _child_signals and child_notices is not None:
+            child_notices.mark_due(session_id, _child_signals)
     else:
         context_payload = await asyncio.to_thread(
             persist_context_reading, conversation_store, session_id, body.data
@@ -9169,11 +9174,11 @@ async def _mark_runner_sessions_offline_once(
             failure_origin="runner_offline_sweep",
             disconnect_evidence=disconnect_evidence,
         )
-        await record_subagent_activity(
-            conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
-        )
         await _persist_session_status_error_labels(
             conv.id, error, conversation_store, owner_runner_id=conv.runner_id, turn_id=turn_id
+        )
+        await record_subagent_activity(
+            conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
         )
     return retry
 
@@ -15896,9 +15901,6 @@ async def _relay_runner_stream(
                     disconnect_error,
                     failure_origin="runner_disconnected_mid_turn",
                 )
-                await record_subagent_activity(
-                    session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
-                )
                 # Persist the disconnect cause as durable labels so the
                 # distinction survives into snapshots and child-session
                 # summaries. Without this the relay-fed cache only carries a
@@ -15913,6 +15915,9 @@ async def _relay_runner_stream(
                     disconnect_error,
                     conversation_store,
                     owner_runner_id=runner_id,
+                )
+                await record_subagent_activity(
+                    session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
                 )
             return
 
@@ -17202,6 +17207,7 @@ async def _relay_runner_stream_once(
                                     is not None
                                     else None
                                 )
+                                _child_signals: list[Any] = []
                                 _context_payload, _rotation_status = await asyncio.to_thread(
                                     record_auto_rotation_usage,
                                     session_id,
@@ -17210,6 +17216,7 @@ async def _relay_runner_stream_once(
                                     getattr(_rotation_app_state, "permission_store", None),
                                     getattr(_rotation_app_state, "user_preferences_store", None),
                                     on_compaction=_on_compaction,
+                                    child_signals=_child_signals,
                                 )
                                 _notices = getattr(
                                     _rotation_app_state, "auto_rotation_notices", None
@@ -17220,6 +17227,11 @@ async def _relay_runner_stream_once(
                                     and _notices is not None
                                 ):
                                     _notices.mark_due(session_id, _rotation_status.round_marker)
+                                _child_notices = getattr(
+                                    _rotation_app_state, "child_context_notices", None
+                                )
+                                if _child_signals and _child_notices is not None:
+                                    _child_notices.mark_due(session_id, _child_signals)
                             else:
                                 _context_payload = await asyncio.to_thread(
                                     persist_context_reading,

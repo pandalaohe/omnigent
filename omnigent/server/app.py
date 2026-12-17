@@ -3501,6 +3501,7 @@ def create_app(
         app_inst.state.quota_resumes = quota_resumes
         await quota_resumes.start(app_inst)
 
+        from omnigent.server.child_context_pressure import register_child_context_notices
         from omnigent.server.routes._sessions.orchestration import (
             configure_relay_auto_rotation,
         )
@@ -3508,6 +3509,9 @@ def create_app(
         auto_rotation_notices = getattr(app_inst.state, "auto_rotation_notices", None)
         if auto_rotation_notices is not None:
             await auto_rotation_notices.start(app_inst)
+        child_context_notices = getattr(app_inst.state, "child_context_notices", None)
+        if child_context_notices is not None:
+            await child_context_notices.start(app_inst)
         configure_relay_auto_rotation(conversation_store, app_inst.state)
 
         attention_dispatcher = None
@@ -3692,6 +3696,9 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             configure_relay_auto_rotation(conversation_store, None)
+            if child_context_notices is not None:
+                await child_context_notices.shutdown()
+                register_child_context_notices(conversation_store, None)
             quota_line_task.cancel()
             with suppress(asyncio.CancelledError):
                 await quota_line_task

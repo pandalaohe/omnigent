@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.errors import StaleCursorError
+from omnigent.server.child_context_pressure import (
+    ChildContextSignal,
+    is_manageable_child,
+    observe_child_context,
+)
 from omnigent.server.schemas import AutoRotationStatus, RotationRequestState
 from omnigent.server.session_collab import collab_owner_for
 from omnigent.server.user_preferences_store import SESSION_COLLAB_NAMESPACE, _parse_collab_settings
@@ -252,6 +257,7 @@ def record_auto_rotation_usage(
     *,
     label_updates: dict[str, str] | None = None,
     on_compaction: Callable[[Conversation], Any] | None = None,
+    child_signals: list[ChildContextSignal] | None = None,
 ) -> tuple[dict[str, object], AutoRotationStatus | None]:
     """Persist context and infer the round from the prior reading in one transaction."""
     from omnigent.server.routes._sessions.helpers import _resolve_harness
@@ -264,14 +270,37 @@ def record_auto_rotation_usage(
     eligibility_read_failed = False
     rotation_observed = False
     compaction_detected = False
+    observed_child_signals: list[ChildContextSignal] = []
+    child_compaction_stats: Any = None
+    child_tokens = context_patch.get("context_tokens")
+    if is_manageable_child(conv) and type(child_tokens) is int and child_tokens >= 0:
+        try:
+            child_compaction_stats = conversation_store.get_compaction_stats(session_id)
+        except Exception:
+            logger.warning(
+                "Could not read child compaction stats for %s", session_id, exc_info=True
+            )
 
     def observe(current: dict[str, str], context_change: LabelGroupChange) -> LabelGroupChange:
         nonlocal eligibility_read_failed, rotation_observed, compaction_detected
+        nonlocal observed_child_signals
         compaction_detected = False
         updates = dict(label_updates or {}) | context_change.upserts
         deletes = set(context_change.deletes)
         labels = {key: value for key, value in current.items() if key not in deletes} | updates
-        if conv.parent_conversation_id is not None or conv.archived:
+        if conv.archived:
+            return LabelGroupChange(updates, deletes)
+        if conv.parent_conversation_id is not None:
+            child_updates, child_deletes, signals = observe_child_context(
+                conv,
+                current,
+                labels,
+                compaction_stats=child_compaction_stats,
+                tokens_observed="omnigent.last_context_tokens" in context_change.upserts,
+            )
+            updates.update(child_updates)
+            deletes.update(child_deletes)
+            observed_child_signals = signals
             return LabelGroupChange(updates, deletes)
         try:
             harness = _resolve_harness(conv)
@@ -351,6 +380,8 @@ def record_auto_rotation_usage(
     payload = persist_context_reading(
         conversation_store, session_id, context_patch, observer=observe
     )
+    if child_signals is not None:
+        child_signals.extend(observed_child_signals)
     reloaded: Conversation | None = None
     if compaction_detected and on_compaction is not None:
         try:
