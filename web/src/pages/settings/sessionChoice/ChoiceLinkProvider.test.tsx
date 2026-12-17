@@ -107,7 +107,7 @@ it("lists a model that repeats its id once, provider prefix included", async () 
   expect(option).toHaveTextContent(/^cxrouter\/gpt-6\.3-astra$/);
 });
 
-it("suggests the harness's efforts and keeps a typed one", async () => {
+it("suggests the harness's efforts even when reopening or using default model, and keeps a typed one", async () => {
   catalog.data = [
     {
       id: "provider-a/x",
@@ -117,15 +117,22 @@ it("suggests the harness's efforts and keeps a typed one", async () => {
       ],
     },
   ];
-  render(<Editor initial="provider-a/x" />);
+  const { rerender } = render(<Editor />);
   const effort = screen.getByLabelText("Link effort");
   fireEvent.click(effort);
   expect(await screen.findByRole("option", { name: "low" })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "high" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("option", { name: "high" }));
   expect(screen.getByLabelText("Saved effort")).toHaveTextContent("high");
+
+  // Reopening with an existing effort still offers every suggestion.
+  fireEvent.click(effort);
+  expect(await screen.findByRole("option", { name: "low" })).toBeInTheDocument();
+
   fireEvent.change(effort, { target: { value: "turbo" } });
   fireEvent.keyDown(effort, { key: "Enter" });
   expect(screen.getByLabelText("Saved effort")).toHaveTextContent("turbo");
+  rerender(<Editor initial="provider-a/x" />);
 });
 
 it("shows the pool cxrouter's live route judges now and labels the stored meter as fallback", () => {
@@ -140,14 +147,26 @@ it("shows the pool cxrouter's live route judges now and labels the stored meter 
   expect(screen.getByText("Fallback meter · quota counter")).toBeInTheDocument();
   const note = screen.getByRole("note", { name: "cxrouter live route" });
   expect(note).toHaveTextContent("Judged now: Official (route official)");
-  expect(note).toHaveTextContent("The fallback Krill applies when that pool is at a quota line.");
+  expect(note).toHaveTextContent(
+    "Stored fallback (Krill) applies when that pool is at a quota line.",
+  );
+
+  choiceMeters.data = {
+    ...choiceMeters.data,
+    codex_route: { route: "krill", at: 2, pool: "pool-krill", fallback_pool: "pool-krill" },
+  };
+  rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
+    "Judged now: Krill (route krill, matching the stored fallback).",
+  );
+
   choiceMeters.data = {
     ...choiceMeters.data,
     codex_route: { route: null, at: null, pool: null, fallback_pool: null },
   };
   rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
   expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
-    "No live route is reported right now, so admission uses the fallback Krill.",
+    "No live route is reported right now, so admission uses the stored fallback (Krill).",
   );
 });
 

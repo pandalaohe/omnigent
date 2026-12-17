@@ -6547,6 +6547,7 @@ def test_session_choice_link_editor_fits_narrow_panels(
     surface: str,
 ) -> None:
     model = "cxrouter/gpt-6.3-astra"
+    other_model = "cxrouter/gpt-5.4-codex"
     long_model = "cxrouter/gpt-6.3-astra-with-an-uncommonly-long-routing-variant-name"
     settings = {
         "enabled": True,
@@ -6615,7 +6616,7 @@ def test_session_choice_link_editor_fits_narrow_panels(
                                 {"reasoningEffort": effort} for effort in ("low", "medium", "high")
                             ],
                         }
-                        for name in (model, long_model)
+                        for name in (model, other_model, long_model)
                     ],
                 }
             ]
@@ -6658,7 +6659,7 @@ def test_session_choice_link_editor_fits_narrow_panels(
     expect(model_field).to_have_value(model)
     note = editor.get_by_role("note", name="cxrouter live route")
     expect(note).to_contain_text("Judged now: Official (route official)")
-    expect(note).to_contain_text("The fallback Krill applies")
+    expect(note).to_contain_text("Stored fallback (Krill) applies")
     expect(editor.get_by_text("Fallback meter · quota counter")).to_be_visible()
     # The model owns a full-width row; refresh and effort share the row below it.
     model_box = model_field.bounding_box()
@@ -6674,11 +6675,27 @@ def test_session_choice_link_editor_fits_narrow_panels(
     assert_layout(editor, f"session-choice-link-editor-{surface}", shots)
     editor.screenshot(path=str(shots / f"session-choice-link-editor-{surface}.png"))
     model_field.click()
+    expect(page.get_by_role("option", name=other_model, exact=True)).to_be_visible()
     rows = page.get_by_role("option", name=long_model, exact=True)
     expect(rows).to_have_count(1)
     expect(rows).to_have_text(long_model)
     page.screenshot(path=str(shots / f"session-choice-link-models-{surface}.png"))
-    page.keyboard.press("Escape")
+    rows.click()
+    expect(model_field).to_have_value(long_model)
+    model_field.hover()
+    tooltip = page.get_by_role("tooltip")
+    expect(tooltip).to_be_visible()
+    expect(tooltip).to_have_text(long_model)
+    page.screenshot(path=str(shots / f"session-choice-link-tooltip-{surface}.png"))
+    page.mouse.move(0, 0)
     effort_field.click()
+    expect(page.get_by_role("option", name="high", exact=True)).to_be_visible()
+    page.get_by_role("option", name="high", exact=True).click()
+    expect(effort_field).to_have_value("high")
+    effort_field.click()
+    expect(page.get_by_role("option", name="low", exact=True)).to_be_visible()
     expect(page.get_by_role("option", name="medium", exact=True)).to_be_visible()
     page.screenshot(path=str(shots / f"session-choice-link-effort-{surface}.png"))
+    effort_field.fill("turbo")
+    effort_field.press("Enter")
+    expect(effort_field).to_have_value("turbo")

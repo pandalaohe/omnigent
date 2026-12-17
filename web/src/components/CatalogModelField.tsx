@@ -3,7 +3,6 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
 import { Combobox, type ComboboxOption } from "@/components/ui/combobox";
-import { OverflowTooltip } from "@/components/ui/overflow-tooltip";
 import { refreshHostModelOptions, useHostModelOptions } from "@/hooks/useHosts";
 import { nativeModelLabel } from "@/lib/composerModelLabel";
 import { interfaceText } from "@/lib/interfaceText";
@@ -64,31 +63,27 @@ export function CatalogModelField({
       disabled: true,
     });
   }
-  const selected = choices.get(value ?? DEFAULT_MODEL_OPTION)?.label ?? value ?? "";
   const picker = disabled ? (
     <span className="min-w-0 break-all text-sm text-muted-foreground">{value ?? defaultLabel}</span>
   ) : (
-    <OverflowTooltip text={selected}>
-      <div className="flex min-w-0 flex-1">
-        <Combobox
-          mode="select"
-          aria-label={label}
-          settingsRowField={settingsRowField}
-          value={value ?? DEFAULT_MODEL_OPTION}
-          options={[...choices.values()]}
-          wrapOptions
-          className="min-w-0 flex-1 p-0"
-          onValueChange={(next) => onChange(next === DEFAULT_MODEL_OPTION ? null : next)}
-        />
-      </div>
-    </OverflowTooltip>
+    <Combobox
+      mode="select"
+      aria-label={label}
+      settingsRowField={settingsRowField}
+      value={value ?? DEFAULT_MODEL_OPTION}
+      options={[...choices.values()]}
+      wrapOptions
+      className="h-auto min-w-0 flex-1 rounded-none! bg-transparent p-0"
+      onValueChange={(next) => onChange(next === DEFAULT_MODEL_OPTION ? null : next)}
+    />
   );
   const refreshButton = hostId && harness && !disabled && (
     <Button
       {...settings.control()}
       type="button"
       size="sm"
-      variant="ghost"
+      variant={secondRow === undefined ? "ghost" : "outline"}
+      className={secondRow === undefined ? undefined : "h-8 shrink-0 px-2"}
       loading={refresh.isPending}
       onClick={() => refresh.mutate()}
     >

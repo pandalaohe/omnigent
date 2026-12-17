@@ -214,17 +214,19 @@ export function ChoicePolicyEditor({
                   label={`${w.label} work type`}
                   className={w.id === work?.id ? "bg-accent" : "hover:bg-accent/50"}
                 >
-                  <button
-                    type="button"
-                    aria-current={w.id === work?.id ? "true" : undefined}
-                    className="min-h-9 min-w-0 flex-1 truncate pr-2 text-left text-sm md:min-h-7"
-                    onClick={() => {
-                      setSelected(w.id);
-                      setEditRow(null);
-                    }}
-                  >
-                    {w.label}
-                  </button>
+                  <OverflowTooltip text={w.label}>
+                    <button
+                      type="button"
+                      aria-current={w.id === work?.id ? "true" : undefined}
+                      className="min-h-9 min-w-0 flex-1 truncate pr-2 text-left text-sm md:min-h-7"
+                      onClick={() => {
+                        setSelected(w.id);
+                        setEditRow(null);
+                      }}
+                    >
+                      {w.label}
+                    </button>
+                  </OverflowTooltip>
                 </ChoiceDraggable>
               ))}
             </SortableContext>
@@ -522,7 +524,7 @@ export function ChoicePolicyEditor({
                             // An open row shows its title in full; a closed one clips it.
                             const clip =
                               editRow?.tier === tierIndex && editRow.row === index
-                                ? "break-all"
+                                ? "break-words [overflow-wrap:anywhere]"
                                 : "truncate";
                             const allPaused =
                               row.links.length > 0 &&
@@ -779,13 +781,15 @@ export function ChoicePolicyEditor({
               <div className="flex items-end gap-2">
                 <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs">
                   Preset name
-                  <Input
-                    className="h-8"
-                    aria-label="Preset name"
-                    maxLength={128}
-                    value={preset.name}
-                    onChange={(e) => renamePreset(e.target.value)}
-                  />
+                  <OverflowTooltip text={preset.name}>
+                    <Input
+                      className="h-8"
+                      aria-label="Preset name"
+                      maxLength={128}
+                      value={preset.name}
+                      onChange={(e) => renamePreset(e.target.value)}
+                    />
+                  </OverflowTooltip>
                 </label>
                 <Button
                   variant="ghost"

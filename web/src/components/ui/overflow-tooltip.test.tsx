@@ -37,3 +37,43 @@ it("checks text clipped inside a wrapper", async () => {
   fireEvent.focus(screen.getByRole("button"));
   expect(await screen.findByRole("tooltip")).toHaveTextContent("agent-a · cxrouter/gpt-x");
 });
+
+it("reveals clipped text on touch tap and closes on outside tap or Escape", async () => {
+  const value = "cxrouter/an-uncommonly-long-model-name";
+  render(
+    <div>
+      <OverflowTooltip text={value}>
+        <input aria-label="Model" readOnly value={value} />
+      </OverflowTooltip>
+      <button type="button">Outside</button>
+    </div>,
+  );
+  const field = screen.getByLabelText("Model");
+  clip(field, 240, 120);
+  fireEvent.pointerDown(field, { pointerType: "touch" });
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(value);
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Outside" }), {
+    pointerType: "touch",
+  });
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+  fireEvent.pointerDown(field, { pointerType: "touch" });
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(value);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+});
+
+it("stays closed when suppressed even while clipped and focused or tapped", () => {
+  const value = "cxrouter/an-uncommonly-long-model-name";
+  render(
+    <OverflowTooltip text={value} suppressed>
+      <input aria-label="Model" readOnly value={value} />
+    </OverflowTooltip>,
+  );
+  const field = screen.getByLabelText("Model");
+  clip(field, 240, 120);
+  fireEvent.focus(field);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  fireEvent.pointerDown(field, { pointerType: "touch" });
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+});
