@@ -6908,3 +6908,178 @@ def test_sidebar_worktree_mark_layout(
     shots.mkdir(parents=True, exist_ok=True)
     assert_layout(sidebar, f"sidebar-worktree-mark-{width}", shots)
     page.screenshot(path=str(shots / f"sidebar-worktree-mark-{width}.png"), full_page=False)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_sidebar_history_indicators_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    pinned_rot_id = f"{0x11:032x}"
+    unpinned_rot_id = f"{0x12:032x}"
+    plain_id = f"{0x13:032x}"
+    old_pinned_id = f"{0x21:032x}"
+    old_unpinned_1 = f"{0x22:032x}"
+    old_unpinned_2 = f"{0x23:032x}"
+
+    read_state_seed = json.dumps(
+        {
+            "lastSeen": {
+                pinned_rot_id: 500,
+                unpinned_rot_id: 500,
+                plain_id: 500,
+                old_pinned_id: 10,
+                old_unpinned_1: 10,
+                old_unpinned_2: 10,
+            },
+            "unread": [old_pinned_id, old_unpinned_1, old_unpinned_2],
+        }
+    )
+    page.add_init_script(f"localStorage.setItem('omnigent.readState.v1', {read_state_seed!r});")
+
+    sessions = [
+        {
+            "id": pinned_rot_id,
+            "object": "conversation",
+            "title": "Rotated with pinned earlier",
+            "created_at": 100,
+            "updated_at": 500,
+            "status": "idle",
+            "labels": {"omnigent.succeeds": old_pinned_id},
+            "permission_level": None,
+        },
+        {
+            "id": unpinned_rot_id,
+            "object": "conversation",
+            "title": "Rotated with unread earlier",
+            "created_at": 90,
+            "updated_at": 500,
+            "status": "idle",
+            "labels": {"omnigent.succeeds": old_unpinned_1},
+            "permission_level": None,
+        },
+        {
+            "id": plain_id,
+            "object": "conversation",
+            "title": "Standalone session",
+            "created_at": 80,
+            "updated_at": 500,
+            "status": "idle",
+            "labels": {},
+            "permission_level": None,
+        },
+    ]
+
+    def list_sessions(request: Request) -> dict[str, Any]:
+        params = parse_qs(urlparse(request.url).query)
+        rows = [] if "pinned" in params else sessions
+        return {
+            "object": "list",
+            "data": rows,
+            "first_id": rows[0]["id"] if rows else None,
+            "last_id": rows[-1]["id"] if rows else None,
+            "has_more": False,
+        }
+
+    lineage_older_requests: list[str] = []
+
+    def lineage_reply(request: Request) -> dict[str, Any]:
+        match = re.search(r"/v1/sessions/([^/]+)/lineage", urlparse(request.url).path)
+        assert match is not None
+        sid = match.group(1)
+        lineage_older_requests.append(sid)
+        if sid == pinned_rot_id:
+            return {
+                "segments": [
+                    {
+                        "id": old_pinned_id,
+                        "created_at": 50,
+                        "updated_at": 500,
+                        "pinned": True,
+                        "edge_committed_at": 100,
+                        "tier": "archived_hot",
+                        "handover": None,
+                    }
+                ],
+                "older_cursor": None,
+                "newer_cursor": None,
+                "older_boundary": None,
+                "boundary": None,
+            }
+        return {
+            "segments": [
+                {
+                    "id": old_unpinned_1,
+                    "created_at": 40,
+                    "updated_at": 500,
+                    "pinned": False,
+                    "edge_committed_at": 90,
+                    "tier": "archived_hot",
+                    "handover": None,
+                },
+                {
+                    "id": old_unpinned_2,
+                    "created_at": 30,
+                    "updated_at": 500,
+                    "pinned": False,
+                    "edge_committed_at": 80,
+                    "tier": "archived_hot",
+                    "handover": None,
+                },
+            ],
+            "older_cursor": None,
+            "newer_cursor": None,
+            "older_boundary": None,
+            "boundary": None,
+        }
+
+    browser_contract.json("/v1/sessions", list_sessions)
+    browser_contract.json(
+        re.compile(r"/v1/sessions/[0-9a-f]{32}/items(?:\?.*)?$"),
+        list_payload([]),
+    )
+    browser_contract.json(
+        re.compile(r"/v1/sessions/[0-9a-f]{32}/lineage\?direction=older(?:&.*)?$"),
+        lineage_reply,
+    )
+
+    page.set_viewport_size({"width": width, "height": height})
+    with (
+        page.expect_response(
+            lambda r: (
+                f"/v1/sessions/{pinned_rot_id}/lineage" in r.url and "direction=older" in r.url
+            )
+        ),
+        page.expect_response(
+            lambda r: (
+                f"/v1/sessions/{unpinned_rot_id}/lineage" in r.url and "direction=older" in r.url
+            )
+        ),
+    ):
+        page.goto(appearance_url)
+        if width < 768:
+            page.get_by_role("button", name="Open sidebar", exact=True).click()
+
+    sidebar = page.get_by_role("complementary", name="Conversations")
+    pinned_row = sidebar.locator(f'li[data-sidebar-session-id="{pinned_rot_id}"]')
+    expect(pinned_row.locator('[aria-label="Pinned earlier session"]')).to_be_visible()
+    expect(pinned_row.locator('[title="Unread earlier sessions"]')).to_have_count(0)
+
+    unpinned_row = sidebar.locator(f'li[data-sidebar-session-id="{unpinned_rot_id}"]')
+    expect(unpinned_row).to_be_visible()
+    expect(unpinned_row.locator('[aria-label="Pinned earlier session"]')).to_have_count(0)
+    expect(unpinned_row.locator('[title="Unread earlier sessions"]')).to_have_count(0)
+
+    plain_row = sidebar.locator(f'li[data-sidebar-session-id="{plain_id}"]')
+    expect(plain_row).to_be_visible()
+    assert plain_id not in lineage_older_requests
+
+    sidebar.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    shots = Path(output_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    assert_layout(sidebar, f"sidebar-history-indicators-{width}", shots)
+    page.screenshot(path=str(shots / f"sidebar-history-indicators-{width}.png"), full_page=False)
