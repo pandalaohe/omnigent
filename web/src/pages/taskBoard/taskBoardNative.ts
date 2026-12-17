@@ -1,4 +1,5 @@
 import type { DisplayTool } from "./taskBoardDisplay";
+import type { OverviewRecoveryRowDto } from "./taskBoardDigestApi";
 import { useBoardCadence } from "./taskBoardPreferences";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
@@ -93,6 +94,8 @@ export function sessionHostId(
 }
 
 export interface BoardSession extends SessionPlacement {
+  recovery?: OverviewRecoveryRowDto;
+  warm_state?: "warm" | "cold" | null;
   agent_id?: string | null;
   reported_model?: string | null;
   last_message_preview?: string | null;

@@ -741,6 +741,7 @@ async def batch_worktree_states_for_sessions(
     bindings: Any | None = None,
     rebuildable_paths_by_session: Mapping[str, Sequence[str]] | None = None,
     ttl_s: float = WORKTREE_STATUS_CACHE_TTL_S,
+    wait_budget_s: float | None = None,
     now_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, str]:
     """Compute own worktree states with per-repo batching and short TTL cache."""
@@ -836,7 +837,15 @@ async def batch_worktree_states_for_sessions(
                     continue
                 trees_by_repo.setdefault((host_id, tfp), trees)
 
-    await asyncio.gather(*(fetch_group(targets) for targets in grouped_targets.values()))
+    # A digest may return partial results. Preserve completed groups while
+    # the shielded host requests warm the repo cache for a subsequent read.
+    budget = asyncio.timeout(wait_budget_s)
+    try:
+        async with budget:
+            await asyncio.gather(*(fetch_group(targets) for targets in grouped_targets.values()))
+    except TimeoutError:
+        if not budget.expired():
+            raise
 
     for conv, host_id, _, cleanup_root in to_query:
         sid = str(conv.id)

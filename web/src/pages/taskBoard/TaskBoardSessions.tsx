@@ -39,6 +39,7 @@ import {
 import {
   StoppedSessionActions,
   StoppedSessionTags,
+  type StoppedListProps,
   type useBoardSessionActions,
 } from "./TaskBoardStopped";
 import { useProjects } from "@/hooks/useConversations";
@@ -674,7 +675,9 @@ export function TaskBoardSessionDetail({
         {!archived &&
           native &&
           sessionActions &&
-          isStoppedState(sessionActivityState(native, activityNow)) && (
+          !native.parent_session_id &&
+          (isStoppedState(sessionActivityState(native, activityNow)) ||
+            native.recovery?.liveness === "background") && (
             <StoppedSessionActions row={native} actions={sessionActions} />
           )}
         {!archived && explicitTask && (
@@ -1035,6 +1038,9 @@ export function TaskBoardSessions({
   onSelectScope,
   activityNow = Date.now(),
   stoppedRows = EMPTY_SESSIONS,
+  stoppedList,
+  loadStopped,
+  loadingMoreStopped,
   replyTier = false,
   sourceCaches,
   sidePanel,
@@ -1046,6 +1052,9 @@ export function TaskBoardSessions({
   onSelectScope?: (scope: SessionScope) => void;
   activityNow?: number;
   stoppedRows?: BoardSession[];
+  stoppedList?: StoppedListProps;
+  loadStopped?: () => void;
+  loadingMoreStopped?: boolean;
   replyTier?: boolean;
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
@@ -1158,6 +1167,7 @@ export function TaskBoardSessions({
     hosts.filter((host) => host.state === "offline").map((host) => host.host_id),
   );
   const { families, counts } = sessionFamilyView(rows, asOf, {
+    stoppedIds: modern ? stoppedById : undefined,
     scope,
     query,
     hostFilter,
@@ -1257,7 +1267,10 @@ export function TaskBoardSessions({
             >
               <span>{t(`sessions.scope.${key}`)}</span>
               {key !== "archived" && scope !== "archived" && (
-                <span className="tb-s2-cnt">{formatNumber(counts[key])}</span>
+                <span className="tb-s2-cnt">
+                  {formatNumber(key === "stop" && stoppedList ? stoppedList.count : counts[key])}
+                  {key === "stop" && loadStopped ? "+" : ""}
+                </span>
               )}
             </button>
           ))}
@@ -1354,7 +1367,13 @@ export function TaskBoardSessions({
 
         {familiesOnPage.length === 0 ? (
           <div className="tb-s2-empty">
-            {scope === "archived" && archive.isPending ? (
+            {scope === "stop" && stoppedList?.failed ? (
+              <button type="button" onClick={stoppedList.retry}>
+                {t("board.retry")}
+              </button>
+            ) : scope === "stop" && stoppedList?.loading ? (
+              t("board.loading")
+            ) : scope === "archived" && archive.isPending ? (
               t("board.loading")
             ) : scope === "archived" && archive.isError ? (
               <button type="button" onClick={() => void archive.refetch()}>
@@ -1390,6 +1409,15 @@ export function TaskBoardSessions({
                 data-session-group={family.root.session.id}
               >
                 {renderRow(family.root, "root", 0, family.contextOnly)}
+                {scope === "stop" && family.root.native && stoppedList && (
+                  <div className="tb-stopped-actions">
+                    <StoppedSessionActions
+                      row={family.root.native}
+                      actions={stoppedList.actions}
+                      primary
+                    />
+                  </div>
+                )}
                 {family.children.length > 0 && (
                   <div className="tb-s2-kids tb-session-children">
                     {family.children
@@ -1419,6 +1447,16 @@ export function TaskBoardSessions({
         />
       </div>
 
+      {scope === "stop" && loadStopped && (
+        <button
+          type="button"
+          className="tb-ov-btn"
+          disabled={loadingMoreStopped}
+          onClick={loadStopped}
+        >
+          {t("stopped.loadMore")}
+        </button>
+      )}
       {scope === "archived" && archive.hasNextPage && (
         <button
           type="button"

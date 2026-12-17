@@ -858,6 +858,7 @@ describe("S18b TaskBoardDocuments", () => {
           actions: {
             pending: new Set(),
             continueSession: vi.fn(),
+            handOver: vi.fn(),
             setArchived: vi.fn(),
             archivePendingId: undefined,
           },

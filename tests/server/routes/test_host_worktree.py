@@ -654,6 +654,54 @@ async def test_folder_facts_deregister_fails_parked_future() -> None:
     assert conn.pending_folder_facts == {}
 
 
+async def test_board_budget_retains_fast_repo_and_reuses_slow_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_worktree_status_cache()
+    registry = HostRegistry()
+    registry.register(
+        host_id=_HOST_ID,
+        ws=_FakeWebSocket(),  # type: ignore[arg-type]
+        hello=_hello_frame([CAP_WORKTREE_SAFE_ARCHIVE, CAP_WORKTREE_ARCHIVE_CONTENT]),
+        owner=None,
+    )
+    release = asyncio.Event()
+    calls = []
+
+    async def listing(**kwargs: Any) -> list[dict[str, object]]:
+        path = str(kwargs["repo_path"])
+        calls.append(path)
+        if path.endswith("slow"):
+            await release.wait()
+        return [{"path": path, "branch": "feature", "files": [{"path": "app.py", "status": " M"}]}]
+
+    monkeypatch.setattr(host_worktree_mod, "list_worktrees_on_host", listing)
+    rows = [
+        Conversation(
+            id=sid,
+            root_conversation_id=sid,
+            created_at=0,
+            updated_at=0,
+            host_id=_HOST_ID,
+            worktree="/opt/work/" + sid,
+            git_branch="feature",
+            project_id=sid,
+        )
+        for sid in ("fast", "slow")
+    ]
+    try:
+        first = await batch_worktree_states_for_sessions(
+            rows, host_registry=registry, wait_budget_s=0.1
+        )
+    finally:
+        release.set()
+    assert first == {"fast": "dirty", "slow": "unknown"}
+    second = await batch_worktree_states_for_sessions(rows, host_registry=registry)
+    assert second == {"fast": "dirty", "slow": "dirty"}
+    assert len(calls) == 2
+    clear_worktree_status_cache()
+
+
 async def test_batch_worktree_states_batches_sibling_worktrees_and_caches_with_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

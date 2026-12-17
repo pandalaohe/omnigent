@@ -94,6 +94,7 @@ from omnigent.server.session_succession import (
     commit_succession_move,
     ensure_extractive_handover_item,
 )
+from omnigent.session_liveness import derive_liveness
 from omnigent.stores import AgentStore
 from omnigent.stores.conversation_store import (
     HANDOVER_ITEM_LABEL_KEY,
@@ -428,6 +429,14 @@ def register_succession_routes(
             )
 
         await require_edit()
+        if request.headers.get("X-Omnigent-If-Stopped") == "1" and (
+            source.archived
+            or source.live_status in ("running", "waiting")
+            or source.task_board_liveness is None
+            or derive_liveness(source.task_board_liveness, now=time.time(), online=True)
+            not in ("stopped", "failed")
+        ):
+            return _successor_refused(session_id, "source_active", "Session is no longer stopped")
         if source.parent_conversation_id is not None:
             return _successor_refused(session_id, "not_top_level", "Child sessions cannot rotate")
         if not source.agent_id:
@@ -769,6 +778,7 @@ def register_succession_routes(
                         or target_conversation.labels.get(SUCCEEDS_LABEL_KEY) == session_id
                     ),
                     extractive_handover=body.extractive_handover,
+                    require_stopped=request.headers.get("X-Omnigent-If-Stopped") == "1",
                 )
             except SuccessionRefusedError as exc:
                 if exc.code == "already_succeeded":

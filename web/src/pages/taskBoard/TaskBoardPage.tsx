@@ -23,7 +23,6 @@ import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { toast } from "sonner";
 import { useLocation } from "@/lib/routing";
-import { useUnseenTick } from "@/hooks/useUnseenConversations";
 import { getCurrentUserId } from "@/lib/identity";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
@@ -238,6 +237,7 @@ function TaskBoardContent({
   const routeHub = useRouteHubPanel(sidePanel);
   const panelOpen = sidePanel.item !== null;
   const stoppedPanel = sidePanel.item === "overview:stopped";
+  const panelSessionId = sessionIdForPanel(sidePanel.item);
   const { tabRoutes, tabScroll } = memory;
   useLayoutEffect(() => {
     const params = new URLSearchParams(boardFilters.search);
@@ -327,21 +327,24 @@ function TaskBoardContent({
   const sources = tasksQuery.data?.sources ?? EMPTY_SOURCES;
   const sessions = sessionsQuery.data ?? EMPTY_SESSIONS;
   const sessionCounts = overviewQuery.data?.sessions;
-  const stoppedQuery = useStoppedSessions(Boolean(sessionCounts));
+  const info = useServerInfo();
+  const digestAvailable = taskBoardDigestAvailable(info);
+  const stoppedQuery = useStoppedSessions(
+    Boolean(sessionCounts) && (!isOverviewSurface || !digestAvailable || Boolean(panelSessionId)),
+    digestAvailable,
+  );
   const activityNow = useSessionHoldClock(
     sessions,
     Boolean(sessionCounts) || view === "overview" || view === "sessions",
   );
-  const readVersion = useUnseenTick(Boolean(sessionCounts));
   const stopped = useMemo(() => {
-    void readVersion;
     return splitStoppedSessions(
-      stoppedQuery.data ?? EMPTY_SESSIONS,
+      stoppedQuery.data?.pages.flatMap((page) => page.items) ?? EMPTY_SESSIONS,
       activityNow,
       undefined,
       sessions,
     );
-  }, [sessions, stoppedQuery.data, activityNow, readVersion]);
+  }, [sessions, stoppedQuery.data, activityNow]);
   const allStopped = useMemo(() => [...stopped.attention, ...stopped.history], [stopped]);
   const actionRows = useMemo(
     () => new Map([...sessions, ...allStopped].map((row) => [row.id, row])),
@@ -349,6 +352,9 @@ function TaskBoardContent({
   );
   const sessionActions = useBoardSessionActions(actionRows);
   const stoppedRows = stopped.attention.filter((row) => !sessionActions.pending.has(row.id));
+  const stoppedCount = stoppedQuery.hasNextPage
+    ? Math.max(stoppedRows.length, stoppedQuery.data?.pages[0]?.total ?? 0)
+    : stoppedRows.length;
   const failureCount = stoppedRows.filter(
     (row) => row.liveness === "failed" || row.status === "failed",
   ).length;
@@ -382,7 +388,6 @@ function TaskBoardContent({
       ? -1
       : sidePanelTasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
   const linkedFromList = sidePanelTasks[linkedIndex];
-  const panelSessionId = sessionIdForPanel(sidePanel.item);
   const sidePanelTaskRef = useMemo(() => parseTaskIdentityRef(sidePanel.item), [sidePanel.item]);
   const singleItemQuery = useTaskBoardItem(
     sidePanelTaskRef?.source ?? null,
@@ -434,9 +439,7 @@ function TaskBoardContent({
   const silentKey = silentSessions.map((session) => session.id).join("\0");
   const silentIds = useMemo(() => new Set(silentKey ? silentKey.split("\0") : []), [silentKey]);
   const prompts = useBoardPromptSessions(sessions);
-  const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
-  const digestAvailable = taskBoardDigestAvailable(info);
   const askPanelBlocked = !digestAvailable && panelAskId !== null;
   const attentionList = useAttentionList(
     undefined,
@@ -633,7 +636,7 @@ function TaskBoardContent({
   const stoppedList: StoppedListProps = {
     rows: stoppedRows,
     history: stopped.history,
-    count: stoppedRows.length,
+    count: stoppedCount,
     now: activityNow,
     loading: stoppedQuery.isPending,
     failed: stoppedQuery.isError && !stoppedQuery.data,
@@ -810,7 +813,7 @@ function TaskBoardContent({
               onClick={() => {
                 void overviewQuery.refetch();
                 void sessionsQuery.refetch();
-                void stoppedQuery.refetch();
+                if (!digestAvailable) void stoppedQuery.refetch();
                 void queryClient.invalidateQueries({ queryKey: ["taskBoard", "progress"] });
                 if (isTimeline)
                   void queryClient.invalidateQueries({ queryKey: ["taskBoard", "routeTasks"] });
@@ -824,7 +827,7 @@ function TaskBoardContent({
               type="button"
               hidden={stoppedRows.length === 0}
               className="tb-ov-wait-chip tb-stopped-chip"
-              aria-label={t("stopped.count", { count: stoppedRows.length })}
+              aria-label={t("stopped.count", { count: stoppedCount })}
               aria-expanded={stoppedPanel}
               onClick={(event) => {
                 if (stoppedPanel) sidePanel.close();
@@ -832,7 +835,7 @@ function TaskBoardContent({
               }}
             >
               <SquareIcon className="size-3" fill="currentColor" aria-hidden />
-              {t("stopped.count", { count: stoppedRows.length })}
+              {t("stopped.count", { count: stoppedCount })}
               {failureCount > 0 && (
                 <span className="tb-stopped-chip-failed">
                   {t("stopped.failCount", { count: failureCount })}
@@ -1061,7 +1064,12 @@ function TaskBoardContent({
             <TaskBoardSessions
               sessions={sessions}
               activityNow={activityNow}
-              stoppedRows={allStopped}
+              stoppedRows={stopped.attention}
+              stoppedList={stoppedList}
+              loadStopped={
+                stoppedQuery.hasNextPage ? () => void stoppedQuery.fetchNextPage() : undefined
+              }
+              loadingMoreStopped={stoppedQuery.isFetchingNextPage}
               modern={Boolean(sessionCounts)}
               selectedScope={sessionScope}
               onSelectScope={setSessionScope}
@@ -1203,7 +1211,9 @@ function TaskBoardContent({
           ) : panelSessionId ? (
             <TaskBoardSessionDetail
               sessionId={panelSessionId}
-              sessions={prompts.sessions}
+              sessions={prompts.sessions.map((row) =>
+                row.id === panelSessionId ? { ...actionRows.get(row.id), ...row } : row,
+              )}
               seed={actionRows.get(panelSessionId)}
               activityNow={activityNow}
               sessionActions={sessionCounts ? sessionActions : undefined}

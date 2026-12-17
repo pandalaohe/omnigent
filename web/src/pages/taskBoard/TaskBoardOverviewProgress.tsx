@@ -10,7 +10,8 @@ import { formatAgeChip, patchAttentionItem, patchNativeTask, taskRef } from "./t
 import { boardSessionLink } from "./TaskBoardActions";
 import type { BoardTask } from "./taskBoardData";
 import { readBoardJson } from "./taskBoardRead";
-import type { StoppedListProps } from "./TaskBoardStopped";
+import { RecoveryContext, recoveryReason, type StoppedListProps } from "./TaskBoardStopped";
+import { recoverySession } from "./taskBoardLiveness";
 import type { TimelineTarget } from "./TaskBoardTimeline";
 import {
   DigestApiError,
@@ -150,6 +151,7 @@ function buildFallbackOverviewProgress({
   }));
 
   const recoveryRowsAll: OverviewRecoveryRowDto[] = stopped.rows.map((row) => {
+    if (row.recovery) return row.recovery;
     const pk = row.project_id ?? "";
     const failed = row.liveness === "failed" || row.status === "failed";
     return {
@@ -547,7 +549,14 @@ export function TaskBoardOverviewProgress({
             [
               ["all", t("digest.filter.all")],
               ["need", t("digest.filter.need", { count: formatNumber(counts.need) })],
-              ["stopped", t("digest.filter.stopped", { count: formatNumber(counts.stopped) })],
+              [
+                "stopped",
+                t("digest.filter.stopped", {
+                  count: data?.stopped_partial
+                    ? `${formatNumber(counts.stopped)}+`
+                    : formatNumber(counts.stopped),
+                }),
+              ],
               ["running", t("digest.filter.running", { count: formatNumber(counts.running) })],
             ] as const
           ).map(([id, label]) => (
@@ -770,13 +779,21 @@ export function TaskBoardOverviewProgress({
             )
           ) : data?.view_kind === "recovery_rows" ? (
             data.rows.length === 0 ? (
-              <p className="tb-dg-ov-empty">{t("digest.empty.stopped")}</p>
+              <p className="tb-dg-ov-empty">
+                {t(data.has_more ? "stopped.moreRoots" : "digest.empty.stopped")}
+              </p>
             ) : (
               <div className="tb-dg-ov-rows" role="list" aria-label={t("stopped.title")}>
                 {(data.rows as OverviewRecoveryRowDto[]).map((row) => {
+                  const session = recoverySession(row);
+                  const pending =
+                    stopped.actions.pending.has(row.session_id) ||
+                    stopped.actions.archivePendingId === row.session_id;
                   const sub = [
+                    row.category
+                      ? recoveryReason(row)
+                      : formatReasonLabel(row.reason_code, null, row.reason_text),
                     row.project_name,
-                    formatReasonLabel(row.reason_code, null, row.reason_text),
                     row.affected_count > 1
                       ? t("digest.recovery.affectedCount", { count: row.affected_count })
                       : null,
@@ -792,15 +809,16 @@ export function TaskBoardOverviewProgress({
                             className="tb-stopped-target"
                             onClick={() => onSelectSession(row.session_id)}
                           >
-                            {row.title}
+                            {row.session_title ?? row.title}
                           </button>
+                          <RecoveryContext row={session} />
                         </div>
                         <p className="tb-dg-ov-card-sub" title={sub}>
                           {sub}
                         </p>
                       </div>
                       <div className="tb-dg-ov-row-actions">
-                        {row.actions.includes("view_failed_session") && (
+                        {row.actions.includes("view_failed_session") && !row.category && (
                           <Link
                             {...boardExitProps()}
                             className="tb-ov-btn"
@@ -813,9 +831,20 @@ export function TaskBoardOverviewProgress({
                           <button
                             type="button"
                             className="tb-ov-btn tb-stopped-primary"
-                            onClick={() => void stopped.actions.continueSession(row.session_id)}
+                            disabled={pending}
+                            onClick={() => stopped.actions.continueSession(row.session_id, session)}
                           >
                             {t("digest.actions.continue")}
+                          </button>
+                        )}
+                        {row.actions.includes("handover") && (
+                          <button
+                            type="button"
+                            className="tb-ov-btn"
+                            disabled={pending}
+                            onClick={() => void stopped.actions.handOver(session)}
+                          >
+                            {t("stopped.handover")}
                           </button>
                         )}
                         {row.actions.includes("shelve") &&
@@ -833,6 +862,7 @@ export function TaskBoardOverviewProgress({
                           <button
                             type="button"
                             className="tb-ov-btn"
+                            disabled={pending}
                             onClick={() => void stopped.actions.setArchived(row.session_id, true)}
                           >
                             {t("digest.actions.closeSession")}
@@ -861,6 +891,12 @@ export function TaskBoardOverviewProgress({
           )}
         </div>
       </div>
+
+      {filter === "stopped" && !!data?.folded_count && (
+        <button type="button" className="tb-ov-link" onClick={() => onOpenSessions("all")}>
+          {t("stopped.folded", { count: data.folded_count })}
+        </button>
+      )}
 
       {merged.quietProjects.length > 0 && (
         <details

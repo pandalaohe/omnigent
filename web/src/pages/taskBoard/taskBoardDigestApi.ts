@@ -94,6 +94,20 @@ export interface OverviewActionRowDto {
 }
 
 export interface OverviewRecoveryRowDto {
+  category?:
+    "failed_unowned" | "interrupted_mid_turn" | "unfinished_work_idle" | "leftover_resources";
+  warm_state?: "warm" | "cold" | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  held_terminal_count?: number;
+  has_dirty_worktree?: boolean;
+  session_title?: string;
+  session_updated_at?: number;
+  idle_since?: number | null;
+  host_id?: string | null;
+  agent_id?: string | null;
+  liveness?: "failed" | "stopped" | "background";
+  task_key?: string | null;
   session_id: string;
   project_key: string;
   project_name: string;
@@ -115,6 +129,8 @@ export interface OverviewRecoveryRowDto {
 }
 
 export interface OverviewProgressResponse {
+  stopped_partial?: boolean;
+  folded_count?: number;
   as_of: string;
   filter: OverviewFilterMode;
   view_kind: "projects" | "action_rows" | "recovery_rows";
@@ -517,10 +533,42 @@ export function localTzOffsetMinutes(): number {
   return -new Date().getTimezoneOffset();
 }
 
-async function digestJsonMutation<T>(path: string, method: string, body?: unknown): Promise<T> {
+export async function handOverStoppedSession(id: string) {
+  const path = `/v1/sessions/${encodeURIComponent(id)}`;
+  const stopped = { "X-Omnigent-If-Stopped": "1" };
+  const target = await digestJsonMutation<{ id: string }>(
+    `${path}/successor`,
+    "POST",
+    undefined,
+    stopped,
+  );
+  if (!target.id) throw new Error("Missing successor");
+  const result = await digestJsonMutation<{ status: string; successor_id?: string }>(
+    `${path}/succession`,
+    "POST",
+    {
+      target_session_id: target.id,
+      allow_empty: true,
+      extractive_handover: true,
+    },
+    stopped,
+  );
+  if (result.status === "retired" && result.successor_id)
+    return { id: result.successor_id, pending: false };
+  if (result.status !== "done" && result.status !== "pending")
+    throw new Error("Incomplete succession");
+  return { id: target.id, pending: result.status === "pending" };
+}
+
+async function digestJsonMutation<T>(
+  path: string,
+  method: string,
+  body?: unknown,
+  headers?: Record<string, string>,
+): Promise<T> {
   const response = await authenticatedFetch(path, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let parsed: unknown;

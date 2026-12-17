@@ -250,6 +250,33 @@
   white-space: nowrap;
 }
 
+.tb-recovery-size,
+.tb-recovery-cold {
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tb-s2-family > .tb-stopped-actions {
+  padding: 0 12px 10px;
+  justify-content: flex-end;
+}
+
+.tb-dg-ov-row:has(.tb-recovery-size) .tb-dg-ov-row-actions {
+  max-width: 340px;
+  gap: 4px;
+}
+
+.tb-recovery-cold,
+.tb-stopped-tags > .tb-recovery-cold {
+  color: var(--keep-cold, #2563eb);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
 .tb-dg-ov-row-actions {
   display: flex;
   align-items: center;
