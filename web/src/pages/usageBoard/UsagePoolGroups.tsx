@@ -18,7 +18,9 @@ import {
 } from "@/lib/usageContextPreferences";
 import { UsageTile } from "./UsageTile";
 import type { UsageAmount } from "./usageActivityData";
+import type { AccountMoney } from "./usageAnalysisData";
 import type { UsageAccountView, UsageAttention } from "./usageBoardData";
+import type { CostClass } from "./usagePricingData";
 import {
   boardBands,
   moveTile,
@@ -131,6 +133,11 @@ export function UsagePoolGroups({
   attention,
   selected,
   onOpen,
+  boardAccountClasses,
+  boardAccountMoney,
+  boardSummaryPending = false,
+  boardSummaryReady = false,
+  boardMoneyReady = false,
 }: {
   accounts: UsageAccountView[];
   board: UsageBoardPreferences;
@@ -138,6 +145,11 @@ export function UsagePoolGroups({
   attention: Map<string, UsageAttention>;
   selected: string | null;
   onOpen: (account: string, group?: string) => void;
+  boardAccountClasses?: Record<string, CostClass | null>;
+  boardAccountMoney?: Record<string, AccountMoney>;
+  boardSummaryPending?: boolean;
+  boardSummaryReady?: boolean;
+  boardMoneyReady?: boolean;
 }) {
   const [arranging, setArranging] = useState(false);
   const [disabledOpen, setDisabledOpen] = useState(false);
@@ -354,6 +366,11 @@ export function UsagePoolGroups({
                     amount={amounts.get(account.id)}
                     attention={attention.get(account.id)}
                     selected={selected === account.id}
+                    boardAccountClasses={boardAccountClasses}
+                    boardAccountMoney={boardAccountMoney}
+                    boardSummaryPending={boardSummaryPending}
+                    boardSummaryReady={boardSummaryReady}
+                    boardMoneyReady={boardMoneyReady}
                     onOpen={() => onOpen(account.id)}
                     onOpenGroup={(group) => onOpen(account.id, group)}
                     arrangement={

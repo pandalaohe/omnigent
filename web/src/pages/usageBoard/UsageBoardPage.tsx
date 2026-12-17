@@ -14,7 +14,7 @@ import { useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
-import { UsagePoolSpend } from "./UsagePoolSpend";
+import { UsagePoolSpend, useUsageBoardSpend } from "./UsagePoolSpend";
 import { onBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
@@ -38,8 +38,21 @@ export function UsageBoardPage() {
   const view = search.get("poolView");
   const poolView = view === "settings" || view === "models" || view === "issues" ? view : null;
   const selectedAccount = rawAccounts.find((item) => item.id === pool);
-  const period = useUsageActivity(undefined, hasPools, { key: "period" });
-  const amounts = new Map(period.data?.accounts.map((amount) => [amount.account, amount]));
+  const boardRange = board.range ?? { key: "d7" as const };
+  const boardSpend = useUsageBoardSpend([...visibleIds], boardRange, hasPools);
+  const boardBundle = boardSpend.data?.board;
+  const boardSummaryPending = hasPools && boardSpend.isPending;
+  const boardSummaryReady = boardBundle !== undefined;
+  const boardMoneyReady =
+    boardSummaryReady && boardRange.key !== "custom" && boardBundle?.account_money !== undefined;
+  const needLegacyPeriod = hasPools && !boardSpend.isPending && !boardBundle?.period_accounts;
+  const period = useUsageActivity(undefined, needLegacyPeriod, { key: "period" });
+  const amounts = new Map(
+    (boardBundle?.period_accounts ?? period.data?.accounts ?? []).map((amount) => [
+      amount.account,
+      amount,
+    ]),
+  );
 
   function poolSearch(accountId?: string, group?: string) {
     const next = clearUsagePool(search);
@@ -89,7 +102,7 @@ export function UsageBoardPage() {
         <div className="usage-pools flex min-w-0 flex-col gap-3">
           <UsagePoolSignals
             accounts={visibleAccounts}
-            spend={<UsagePoolSpend accountIds={[...visibleIds]} />}
+            spend={<UsagePoolSpend accountIds={[...visibleIds]} summary={boardSpend} />}
             attention={attention}
             onAttention={(item) =>
               openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
@@ -102,6 +115,11 @@ export function UsageBoardPage() {
             amounts={amounts}
             attention={attention}
             selected={pool}
+            boardAccountClasses={boardBundle?.account_classes}
+            boardAccountMoney={boardBundle?.account_money}
+            boardSummaryPending={boardSummaryPending}
+            boardSummaryReady={boardSummaryReady}
+            boardMoneyReady={boardMoneyReady}
             onOpen={openPool}
           />
         </div>

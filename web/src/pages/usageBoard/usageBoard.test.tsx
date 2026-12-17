@@ -420,6 +420,116 @@ describe("board", () => {
   });
 });
 
+describe("board spend mount", () => {
+  it("loads spend cards, period cost, and tile money from include=board without heavy mounts", async () => {
+    const requestedUrls: string[] = [];
+    const boardData = usageBoardData();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      requestedUrls.push(url);
+      if (url.includes("/usage/activity/spend")) {
+        const makeSpend = (text: string) => ({
+          state: "exact",
+          currency: "USD",
+          formatted: { low: text, high: text },
+        });
+        return new Response(
+          JSON.stringify({
+            today: makeSpend("3.50"),
+            h24: makeSpend("8.00"),
+            d7: makeSpend("41.00"),
+            d30: makeSpend("120.00"),
+            board: {
+              account_classes: { codex: "subscription", litellm: "metered" },
+              account_money: {
+                litellm: {
+                  cost_class: "metered",
+                  show_money: true,
+                  estimated: false,
+                  spend: {
+                    state: "exact",
+                    low: "41.00",
+                    high: "41.00",
+                    currency: "USD",
+                    reason: null,
+                    formatted: { low: "41.00", high: "41.00" },
+                  },
+                },
+              },
+              period_accounts: [
+                {
+                  account: "codex",
+                  span: {
+                    requested_from: 1700000000,
+                    counted_from: 1700000000,
+                    until: 1700086400,
+                    approx: false,
+                  },
+                  mark: null,
+                  totals: {
+                    cost_usd: 2.4,
+                    counted_cost_usd: 2.4,
+                    tokens: 12000,
+                    unpriced: 0,
+                    per_million: 200,
+                    covered_cost_usd: 2.4,
+                    covered_tokens: 12000,
+                    cost_coverage_pct: 100,
+                    tokens_complete: true,
+                    requests: 3,
+                    failed: 0,
+                    failure_pct: 0,
+                    reasons: {},
+                  },
+                  series: [],
+                  previous: null,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      mocks.overview.current = { ...LOADED, data: boardData };
+      renderRoute("/usage/board");
+      await waitFor(() => {
+        expect(screen.getByText("$120.00")).toBeTruthy();
+      });
+      const board = within(screen.getByTestId("usage-overview"));
+      const codex = board.getByRole("button", { name: "Codex" }).closest("article")!;
+      expect(codex.querySelector(".usage-period")).toHaveTextContent("$2.40");
+      const litellm = board.getByRole("button", { name: "LiteLLM" }).closest("article")!;
+      expect(litellm).toHaveTextContent("$41.00");
+      expect(screen.getAllByText("$41.00").length).toBeGreaterThanOrEqual(2);
+      expect(
+        requestedUrls.some(
+          (url) =>
+            url.includes("/usage/activity/spend") &&
+            url.includes("include=board") &&
+            url.includes("money_range=d7"),
+        ),
+      ).toBe(true);
+      expect(requestedUrls.some((url) => url.includes("/usage/analysis"))).toBe(false);
+      expect(requestedUrls.some((url) => url.includes("/usage/pricing-baseline"))).toBe(false);
+      expect(
+        requestedUrls.some(
+          (url) => url.includes("/usage/activity?") && !url.includes("/usage/activity/spend"),
+        ),
+      ).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
 describe("tip card", () => {
   it("renders a title, a status chip, bars and rows, never one stacked sentence", () => {
     render(

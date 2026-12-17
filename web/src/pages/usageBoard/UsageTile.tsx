@@ -50,7 +50,8 @@ import { UsageBalances } from "./UsageBalances";
 import { t } from "./usageText";
 import { UsageName } from "./UsageName";
 import { UsageAccountMoney } from "./UsageAccountMoney";
-import { usePricingBaseline, accountCostClass } from "./usagePricingData";
+import type { AccountMoney } from "./usageAnalysisData";
+import { usePricingBaseline, accountCostClass, type CostClass } from "./usagePricingData";
 import { usePoolArrangementDrag } from "./usePoolArrangementDrag";
 
 /** Renewal urgency, as the footer colours it: late, or within three days. */
@@ -75,6 +76,11 @@ interface UsageTileProps {
   amount?: UsageAmount;
   attention?: UsageAttention;
   tokens?: boolean;
+  boardAccountClasses?: Record<string, CostClass | null>;
+  boardAccountMoney?: Record<string, AccountMoney>;
+  boardSummaryPending?: boolean;
+  boardSummaryReady?: boolean;
+  boardMoneyReady?: boolean;
 }
 
 export function UsageTile({
@@ -92,6 +98,11 @@ export function UsageTile({
   amount,
   attention,
   tokens = false,
+  boardAccountClasses,
+  boardAccountMoney,
+  boardSummaryPending = false,
+  boardSummaryReady = false,
+  boardMoneyReady = false,
 }: UsageTileProps) {
   const boardPath = useBoardPath();
   const arrange = arrangement !== undefined;
@@ -100,8 +111,12 @@ export function UsageTile({
     arrange,
   );
 
-  const pricing = usePricingBaseline();
-  const free = pricing.data ? accountCostClass(pricing.data, account.id) === "free" : false;
+  const pricing = usePricingBaseline(!boardSummaryPending && !boardSummaryReady);
+  const free = boardSummaryReady
+    ? boardAccountClasses?.[account.id] === "free"
+    : pricing.data
+      ? accountCostClass(pricing.data, account.id) === "free"
+      : false;
   const stale = isStale(account);
   const empty = neverRead(account);
   const stopped = Boolean(account.mark?.provider_refusal) && account.state === "stopped";
@@ -369,7 +384,15 @@ export function UsageTile({
       {(amount?.totals.partial_rows ?? 0) > 0 ? (
         <p className="usage-caption text-center">{t("incomplete")}</p>
       ) : null}
-      {!arrange ? <UsageAccountMoney accountId={account.id} compact /> : null}
+      {!arrange ? (
+        <UsageAccountMoney
+          accountId={account.id}
+          compact
+          providedMoney={boardAccountMoney?.[account.id] ?? null}
+          useProvided={boardMoneyReady}
+          skipFetch={boardSummaryPending}
+        />
+      ) : null}
       {arrange ? (
         <div className="usage-tile-footer">
           <button

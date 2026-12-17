@@ -389,6 +389,7 @@ def create_agent_quota_router(
             result = await asyncio.to_thread(otlp_receiver.receive, owner, message)
         except (SQLAlchemyError, RuntimeError):
             raise HTTPException(503, "Usage storage unavailable; retry later") from None
+        service.invalidate_read_cache(owner)
         return Response(
             export_response(signal, media, result.rejected, result.reasons), media_type=media
         )
@@ -685,7 +686,10 @@ def create_agent_quota_router(
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         overview = await asyncio.to_thread(
-            service.overview, owner, include_archived=include_archived
+            service.overview,
+            owner,
+            include_archived=include_archived,
+            record_evidence=False,
         )
         from omnigent.server.session_choice import state_for
 
@@ -761,20 +765,31 @@ def create_agent_quota_router(
             Query(min_length=1, max_length=256),
         ],
         tz: str = "UTC",
+        include: Literal["board"] | None = None,
+        money_range: Literal["today", "h24", "d7", "d30", "d90"] = "d7",
     ) -> Response:
         require_usage()
-        from omnigent.usage.analysis_v2 import read_pool_spend
+        from fastapi.responses import JSONResponse
+
+        from omnigent.usage.analysis_v2 import cached_pool_spend
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         try:
-            spend = await asyncio.to_thread(
-                read_pool_spend, service, owner, set(board_account), tz, evidence=evidence_service
+            payload = await asyncio.to_thread(
+                cached_pool_spend,
+                service,
+                owner,
+                set(board_account),
+                tz,
+                include_board=include == "board",
+                money_range=money_range,
+                evidence=evidence_service,
             )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage timezone") from None
         except UsageReadLimit:
             raise HTTPException(503, "Usage spend is unavailable for this selection") from None
-        return JSONResponse(spend.model_dump(), headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/me/usage/issues", operation_id="read_activity_v1_me_usage_issues_get")
     async def read_issues(
@@ -821,13 +836,46 @@ def create_agent_quota_router(
             if issues:
                 payload = await asyncio.to_thread(service.issues, owner, **options)
             else:
-                payload = await asyncio.to_thread(
-                    service.activity,
-                    owner,
-                    include_chart=chart,
-                    board_accounts=board_accounts,
-                    **options,
-                )
+                from omnigent.db.db_models import current_workspace_id
+                from omnigent.usage.analysis_v2 import record_owner_tz
+
+                def read_cached_activity() -> dict[str, Any]:
+                    record_owner_tz(service, owner, tz)
+                    now_ts = time.time()
+                    pricing_rev = (
+                        service.pricing_store.read(owner).revision if service.pricing_store else 0
+                    )
+                    cache_key = (
+                        "activity",
+                        current_workspace_id(),
+                        owner,
+                        range_key,
+                        from_date,
+                        to_date,
+                        tz,
+                        account,
+                        include_models,
+                        chart,
+                        tuple(sorted(board_accounts)) if board_accounts is not None else None,
+                    )
+                    return service.read_cache.get_or_compute(
+                        cache_key,
+                        version_token=(
+                            service.read_cache.version(owner),
+                            pricing_rev,
+                            int(now_ts // 1800),
+                        ),
+                        ttl_s=360.0,
+                        compute=lambda: service.activity(
+                            owner,
+                            include_chart=chart,
+                            board_accounts=board_accounts,
+                            record_evidence=False,
+                            **options,
+                        ),
+                    )
+
+                payload = await asyncio.to_thread(read_cached_activity)
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range or timezone") from None
         if issues and price_source is not None and price_source.failures:
@@ -845,41 +893,35 @@ def create_agent_quota_router(
 
     async def analysis_v2_response(request: Request, *, hours: bool = False) -> Response:
         require_usage()
-        from fastapi.encoders import jsonable_encoder
-        from fastapi.responses import JSONResponse
 
         from omnigent.usage.analysis_filters import AnalysisFilter
-        from omnigent.usage.analysis_presentation import display_values
-        from omnigent.usage.analysis_v2 import read_analysis_v2
+        from omnigent.usage.analysis_v2 import cached_analysis_v2
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         try:
             filters = AnalysisFilter.parse(request.query_params, time.time())
             if hours and filters.day is None:
                 raise ValueError("Use one selection format")
-            payload = await asyncio.to_thread(
-                read_analysis_v2,
-                service,
-                owner,
-                filters,
-                evidence=evidence_service,
-                hours_only=hours,
-            )
-            if hours:
-                payload = {
-                    name: payload[name]
-                    for name in ("filter", "span", "complete", "incomplete_reason", "approx")
-                } | {"hours": payload["hours"]}
             proxy_configured = (
                 request_source is not None
                 and owner in request_source.owners
                 and bool(request_source.account_ids.get(owner))
             )
-            payload["requests_configured"] = (
+            requests_configured = (
                 requests_store is not None and service.usage_enabled
             ) or proxy_configured
-            return JSONResponse(
-                jsonable_encoder(display_values(payload)),
+            raw_json = await asyncio.to_thread(
+                cached_analysis_v2,
+                service,
+                owner,
+                filters,
+                evidence=evidence_service,
+                hours_only=hours,
+                requests_configured=requests_configured,
+            )
+            return Response(
+                content=raw_json,
+                media_type="application/json",
                 headers={"Cache-Control": "private, no-store"},
             )
         except (ValueError, ZoneInfoNotFoundError) as exc:
@@ -970,6 +1012,7 @@ def create_agent_quota_router(
             raise HTTPException(exc.status_code, exc.detail) from None
         except (SQLAlchemyError, RuntimeError):
             raise HTTPException(503, "Usage storage unavailable; retry later") from None
+        service.invalidate_read_cache(owner)
         return JSONResponse(
             result.model_dump(mode="json"),
             headers={"Cache-Control": "private, no-store"},
@@ -1235,7 +1278,9 @@ def create_agent_quota_router(
         if price_source is None:
             raise HTTPException(503, "Price source is unavailable")
         try:
-            return {**await price_source.select(body), "can_edit": True}
+            saved_source = await price_source.select(body)
+            service.invalidate_read_cache(None)
+            return {**saved_source, "can_edit": True}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         except (OSError, SQLAlchemyError):

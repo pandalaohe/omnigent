@@ -179,6 +179,7 @@ export function useUsageAnalysis(
     shareModels?: readonly string[];
   },
   live = true,
+  enabled = true,
 ) {
   const params = usageRangeQuery(range);
   if (selection) {
@@ -190,7 +191,7 @@ export function useUsageAnalysis(
   return useQuery({
     queryKey: ["usageBoard", "analysis", params.toString()],
     queryFn: ({ signal }) => usageJson<UsageAnalysis>(`analysis?${params}`, { signal }),
-    enabled: selection?.enabled ?? true,
+    enabled: enabled && (selection?.enabled ?? true),
     retry: false,
     refetchInterval: live
       ? () => (document.visibilityState === "visible" ? USAGE_BOARD_POLL_MS : false)

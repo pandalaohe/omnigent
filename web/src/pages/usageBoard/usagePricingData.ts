@@ -71,9 +71,10 @@ export function accountCostClass(value: PricingBaseline, account: string): CostC
   return value.account_classes?.[account] ?? value.account_class_defaults?.[account] ?? null;
 }
 export const PRICING_QUERY_KEY = ["usageBoard", "pricingBaseline"];
-export function usePricingBaseline() {
+export function usePricingBaseline(enabled = true) {
   return useQuery({
     queryKey: PRICING_QUERY_KEY,
+    enabled,
     queryFn: async () => {
       const value = await usageJson<PricingBaseline>("pricing-baseline");
       if (!value.defaults || !Array.isArray(value.cards)) {

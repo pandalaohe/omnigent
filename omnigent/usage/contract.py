@@ -819,6 +819,7 @@ class UsagePoolSpendView(BaseModel):
     today: UsagePoolSpendAmount
     h24: UsagePoolSpendAmount
     d7: UsagePoolSpendAmount
+    board: dict[str, Any] | None = None
 
 
 class PoolCatalogEntry(BaseModel):

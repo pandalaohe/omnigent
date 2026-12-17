@@ -1,7 +1,12 @@
 import { Link, useLocation } from "@/lib/routing";
 import { clearUsagePool, useBoardPath } from "@/lib/boardFrame";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
-import { analysisValueText, useUsageAnalysis, type AnalysisValue } from "./usageAnalysisData";
+import {
+  analysisValueText,
+  useUsageAnalysis,
+  type AccountMoney,
+  type AnalysisValue,
+} from "./usageAnalysisData";
 import { decimalDisplay } from "./usagePricingData";
 import type { UsageRange } from "./UsageRangeControl";
 
@@ -21,16 +26,29 @@ export function UsageAccountMoney({
   accountId,
   range,
   compact = false,
+  providedMoney,
+  useProvided = false,
+  skipFetch = false,
 }: {
   accountId: string;
   range?: UsageRange;
   compact?: boolean;
+  providedMoney?: AccountMoney | null;
+  useProvided?: boolean;
+  skipFetch?: boolean;
 }) {
   const boardPath = useBoardPath();
   const location = useLocation();
   const board = useUsageContextPreferences().board;
-  const query = useUsageAnalysis(range ?? board.range ?? { key: "d7" });
-  const money = query.data?.pricing?.account_money?.[accountId];
+  const query = useUsageAnalysis(
+    range ?? board.range ?? { key: "d7" },
+    undefined,
+    true,
+    !useProvided && !skipFetch,
+  );
+  const money = useProvided
+    ? (providedMoney ?? undefined)
+    : query.data?.pricing?.account_money?.[accountId];
   if (money?.show_money === false) return null;
   const title = compact ? "usage-caption px-2 pb-2" : "usage-card usage-detail-money";
   const search = new URLSearchParams(location.search);

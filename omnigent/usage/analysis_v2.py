@@ -1,21 +1,44 @@
 """Complete-window analysis orchestration with an explicit shared scan budget."""
 
 import time
+from contextlib import suppress
 from dataclasses import replace
 from datetime import date, datetime
 from fractions import Fraction
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from sqlalchemy.exc import SQLAlchemyError
+
+from omnigent.db.db_models import current_workspace_id
 from omnigent.stores.usage_agent_parts import MEASURES, split_row
 from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.usage.analysis_filters import AnalysisFilter
 from omnigent.usage.analysis_fold import AnalysisFold
-from omnigent.usage.analysis_presentation import model_family
+from omnigent.usage.analysis_presentation import display_values, model_family
 from omnigent.usage.contract import AnalysisSpan, UsagePoolSpendAmount, UsagePoolSpendView
 from omnigent.usage.pricing import PricingBaseline
-from omnigent.usage.pricing_projection import _PricingFold, add_card_models
+from omnigent.usage.pricing_projection import (
+    ValueUsageFold,
+    _PricingFold,
+    add_card_models,
+    value_usage,
+)
+from omnigent.usage.ranges import RangeKey
 
+_PREWARM_TZ_KEY = "usage_meta.prewarm_tz"
+_PREWARM_TZ_PREFIX = "usage_meta."
+_DEFAULT_MAX_RECENT_TZS = 3
+_BEST_EFFORT_PREWARM_ERRORS = (
+    SQLAlchemyError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    ZoneInfoNotFoundError,
+)
 CARD_MODEL_LIMIT = 20000
 
 
@@ -230,9 +253,24 @@ def split_analysis(view, raw):
 
 
 def collect_window(
-    reader, filters, baseline, owner, evidence, budget, *, only_days=False
+    reader,
+    filters,
+    baseline,
+    owner,
+    evidence,
+    budget,
+    *,
+    only_days=False,
+    yield_interval_s: float = 0.0,
 ) -> tuple[dict[str, Any], str | None]:
     contexts = {None: {}, "host": {}}
+    price_index = (
+        evidence.load_price_index(
+            owner, int(reader.metadata.span.counted_from), reader.metadata.span.until
+        )
+        if evidence is not None
+        else None
+    )
     if baseline.cards:
         for view, raw in reader.chunks(include_agents=False):
             budget.add(getattr(raw, "scanned_count", len(raw)))
@@ -245,12 +283,14 @@ def collect_window(
                 add_card_models(
                     contexts[omit], rows, reader.metadata, baseline, limit=CARD_MODEL_LIMIT
                 )
+            if yield_interval_s > 0:
+                time.sleep(yield_interval_s)
     fold = AnalysisFold(reader.metadata, baseline, filters, contexts)
     try:
         for view, raw in reader.chunks():
             budget.add(getattr(raw, "scanned_count", len(raw)))
             if evidence is not None:
-                evidence.attach_prices(owner, view, bounded=True)
+                evidence.attach_prices(owner, view, bounded=True, price_index=price_index)
             rows = split_analysis(view, raw)
             if only_days:
                 fold.valuation_cache.clear()
@@ -266,9 +306,28 @@ def collect_window(
                 fold.valuation_cache.clear()
             else:
                 fold.add(rows, main_rows=view.rows, partial=view.partial)
+            if yield_interval_s > 0:
+                time.sleep(yield_interval_s)
     except UsageReadLimit as exc:
         return fold.result(), str(exc)
     return fold.result(), None
+
+
+def _spend_amounts_from_folds(
+    spans: dict[str, Any], folds: dict[str, _PricingFold]
+) -> dict[str, UsagePoolSpendAmount]:
+    amounts: dict[str, UsagePoolSpendAmount] = {}
+    for key, fold in folds.items():
+        value = fold.result()["api_value"]
+        if value.low is not None and spans[key].approx:
+            # A partially overlapping opening hour has no reliable proration.
+            value = value.model_copy(update={"state": "partial", "high": None})
+        amounts[key] = UsagePoolSpendAmount(
+            state=value.state,
+            currency=value.currency,
+            formatted=value.display(),
+        )
+    return amounts
 
 
 def read_pool_spend(service, owner: str, accounts: set[str], tz: str, *, evidence=None):
@@ -309,10 +368,102 @@ def read_pool_spend(service, owner: str, accounts: set[str], tz: str, *, evidenc
         )
 
     budget = ScanBudget()
+    price_index = (
+        evidence.load_price_index(owner, int(spans["d30"].counted_from), spans["d30"].until)
+        if evidence is not None and billable
+        else None
+    )
     for view, raw in reader.chunks(include_agents=False):
         budget.add(getattr(raw, "scanned_count", len(raw)))
-        if evidence is not None:
-            evidence.attach_prices(owner, view, bounded=True)
+        visible = [
+            row for row in view.rows if row.account_id in billable and row.basis != "subscription"
+        ]
+        if evidence is not None and visible:
+            evidence.attach_prices(owner, view, bounded=True, price_index=price_index)
+        for key, fold in folds.items():
+            selected = [row for row in visible if row.hour >= spans[key].counted_from]
+            if any(row.coverage == "partial" or row.reason for row in selected):
+                fold.view.partial = True
+            fold.add(selected)
+
+    return UsagePoolSpendView.model_validate(_spend_amounts_from_folds(spans, folds))
+
+
+def read_pool_spend_and_board(
+    service,
+    owner: str,
+    accounts: set[str],
+    tz: str,
+    *,
+    money_range: RangeKey = "d7",
+    evidence=None,
+    now: float | None = None,
+    yield_interval_s: float = 0.0,
+) -> UsagePoolSpendView:
+    """Serve spend KPIs, tile cost classes/money, and slim period costs from one stream."""
+    from fastapi.encoders import jsonable_encoder
+
+    now = time.time() if now is None else now
+    spans = {
+        key: AnalysisFilter("account", key, tz).spans(now)[0]
+        for key in ("d30", "today", "h24", "d7")
+    }
+    in_30d_money = money_range in {"today", "h24", "d7", "d30"}
+    money_span = (
+        spans[money_range]
+        if money_range in spans
+        else AnalysisFilter("account", money_range, tz).spans(now)[0]
+        if in_30d_money
+        else None
+    )
+    reader = service.analysis_reader(
+        owner, account_ids=accounts, range_key="d30", tz=tz, now=now, span_override=spans["d30"]
+    )
+    full_baseline = service.pricing_store.read(owner) if service.pricing_store else None
+    spend_baseline = (full_baseline or PricingBaseline()).model_copy(update={"cards": []})
+    classes = {
+        **reader.metadata.account_cost_classes,
+        **(full_baseline.account_classes if full_baseline else {}),
+    }
+    billable = {
+        account for account in accounts if classes.get(account) not in {"subscription", "prepaid"}
+    }
+    folds = {}
+    for key, span in spans.items():
+        view_span = AnalysisSpan(
+            requested_from=span.requested_from,
+            counted_from=span.counted_from,
+            until=span.until,
+            approx=span.approx,
+        )
+        view = reader.metadata.model_copy(
+            update={"span": view_span, "account_spans": dict.fromkeys(billable, view_span)}
+        )
+        folds[key] = _PricingFold(
+            view,
+            spend_baseline,
+            card_models={},
+            include_components=False,
+            include_payment=False,
+            allow_partial_api_value=True,
+        )
+
+    budget = ScanBudget()
+    price_index = (
+        evidence.load_price_index(owner, int(spans["d30"].counted_from), spans["d30"].until)
+        if evidence is not None and (billable or (in_30d_money and full_baseline is not None))
+        else None
+    )
+    money_rows = []
+    money_partial = False
+    for view, raw in reader.chunks(include_agents=False):
+        budget.add(getattr(raw, "scanned_count", len(raw)))
+        if (
+            evidence is not None
+            and view.rows
+            and (billable or (money_span is not None and full_baseline is not None))
+        ):
+            evidence.attach_prices(owner, view, bounded=True, price_index=price_index)
         visible = [
             row for row in view.rows if row.account_id in billable and row.basis != "subscription"
         ]
@@ -321,19 +472,418 @@ def read_pool_spend(service, owner: str, accounts: set[str], tz: str, *, evidenc
             if any(row.coverage == "partial" or row.reason for row in selected):
                 fold.view.partial = True
             fold.add(selected)
+        if money_span is not None and full_baseline is not None:
+            money_partial = money_partial or view.partial
+            money_rows.extend(
+                row for row in view.rows if money_span.counted_from <= row.hour < money_span.until
+            )
+        if yield_interval_s > 0:
+            time.sleep(yield_interval_s)
 
-    amounts = {}
-    for key, fold in folds.items():
-        value = fold.result()["api_value"]
-        if value.low is not None and spans[key].approx:
-            # A partially overlapping opening hour has no reliable proration.
-            value = value.model_copy(update={"state": "partial", "high": None})
-        amounts[key] = UsagePoolSpendAmount(
-            state=value.state,
-            currency=value.currency,
-            formatted=value.display(),
+    spend_amounts = _spend_amounts_from_folds(spans, folds)
+    account_classes = {aid: classes.get(aid) for aid in sorted(accounts)}
+    account_money: dict[str, Any] = {}
+    if full_baseline is not None:
+        if money_span is not None:
+            money_view_span = AnalysisSpan(
+                requested_from=money_span.requested_from,
+                counted_from=money_span.counted_from,
+                until=money_span.until,
+                approx=money_span.approx,
+            )
+            money_view = reader.metadata.model_copy(
+                update={
+                    "generated_at": now,
+                    "range": money_range,
+                    "tz": tz,
+                    "span": money_view_span,
+                    "account_spans": dict.fromkeys(sorted(accounts), money_view_span),
+                    "rows": money_rows,
+                    "partial": money_partial,
+                }
+            )
+            card_models: dict[tuple[str, int], set[str]] = {}
+            if full_baseline.cards:
+                add_card_models(
+                    card_models, money_rows, money_view, full_baseline, limit=CARD_MODEL_LIMIT
+                )
+            money_fold = ValueUsageFold(money_view, full_baseline, card_models=card_models)
+            money_fold.add(money_rows)
+            projection = money_fold.result()
+        else:
+            analysis_view = service.analysis(
+                owner,
+                range_key=money_range,
+                tz=tz,
+                account_ids=accounts,
+                now=now,
+            )
+            if evidence is not None:
+                evidence.attach_prices(owner, analysis_view)
+            projection = value_usage(analysis_view, full_baseline)
+        account_money = jsonable_encoder(projection.get("account_money") or {})
+
+    slim_period: list[dict[str, Any]] = []
+    if accounts:
+        period = service.activity(
+            owner,
+            range_key="period",
+            tz=tz,
+            board_accounts=accounts,
+            include_models=False,
+            board_details=False,
+            include_previous=False,
+            record_evidence=False,
+            now=now,
         )
-    return UsagePoolSpendView.model_validate(amounts)
+        slim_period = [
+            {
+                "account": item["account"],
+                "span": item["span"],
+                "mark": item["mark"],
+                "totals": item["totals"],
+            }
+            for item in period.get("accounts", [])
+            if item.get("account") in accounts
+        ]
+
+    return UsagePoolSpendView.model_validate(
+        {
+            **spend_amounts,
+            "board": {
+                "account_classes": account_classes,
+                "account_money": account_money,
+                "period_accounts": slim_period,
+            },
+        }
+    )
+
+
+def _usage_cache_version(service, owner: str, now: float) -> tuple[int, int, int]:
+    pricing_rev = service.pricing_store.read(owner).revision if service.pricing_store else 0
+    return (service.read_cache.version(owner), pricing_rev, int(now // 1800))
+
+
+def cached_pool_spend(
+    service,
+    owner: str,
+    accounts: set[str],
+    tz: str,
+    *,
+    include_board: bool = False,
+    money_range: RangeKey = "d7",
+    evidence=None,
+    now: float | None = None,
+    ttl_s: float = 360.0,
+    yield_interval_s: float = 0.0,
+    record_tz: bool = True,
+) -> dict[str, Any]:
+    """Read spend KPIs (and optional board bundle) through the service read cache."""
+    if record_tz:
+        record_owner_tz(service, owner, tz)
+    ts = time.time() if now is None else now
+    accounts_key = tuple(sorted(accounts))
+    cache_key = (
+        "pool_spend",
+        current_workspace_id(),
+        owner,
+        include_board,
+        money_range if include_board else None,
+        tz,
+        accounts_key,
+    )
+    if not hasattr(service, "read_cache"):
+        view = (
+            read_pool_spend_and_board(
+                service,
+                owner,
+                accounts,
+                tz,
+                money_range=money_range,
+                evidence=evidence,
+                now=ts,
+                yield_interval_s=yield_interval_s,
+            )
+            if include_board
+            else read_pool_spend(service, owner, accounts, tz, evidence=evidence)
+        )
+        return view.model_dump(exclude={"board"} if view.board is None else None)
+    service.read_cache.remember_board_context(owner, tz, accounts, money_range)
+
+    def compute() -> dict[str, Any]:
+        view = (
+            read_pool_spend_and_board(
+                service,
+                owner,
+                accounts,
+                tz,
+                money_range=money_range,
+                evidence=evidence,
+                now=ts,
+                yield_interval_s=yield_interval_s,
+            )
+            if include_board
+            else read_pool_spend(service, owner, accounts, tz, evidence=evidence)
+        )
+        return view.model_dump(exclude={"board"} if view.board is None else None)
+
+    return service.read_cache.get_or_compute(
+        cache_key,
+        version_token=_usage_cache_version(service, owner, ts),
+        ttl_s=ttl_s,
+        compute=compute,
+    )
+
+
+def cached_analysis_v2(
+    service,
+    owner: str,
+    filters: AnalysisFilter,
+    *,
+    evidence=None,
+    hours_only: bool = False,
+    requests_configured: bool = False,
+    now: float | None = None,
+    ttl_s: float = 360.0,
+    yield_interval_s: float = 0.0,
+    record_tz: bool = True,
+) -> bytes:
+    """Compute or return pre-encoded JSON bytes for an analysis_v2 query."""
+    import json
+
+    from fastapi.encoders import jsonable_encoder
+
+    if record_tz:
+        record_owner_tz(service, owner, filters.tz)
+    ts = time.time() if now is None else now
+    cache_key = (
+        "analysis_v2",
+        current_workspace_id(),
+        owner,
+        hours_only,
+        requests_configured,
+        filters,
+    )
+
+    def compute() -> bytes:
+        payload = read_analysis_v2(
+            service,
+            owner,
+            filters,
+            evidence=evidence,
+            now=ts,
+            hours_only=hours_only,
+            yield_interval_s=yield_interval_s,
+        )
+        if hours_only:
+            payload = {
+                name: payload[name]
+                for name in ("filter", "span", "complete", "incomplete_reason", "approx")
+            } | {"hours": payload["hours"]}
+        payload["requests_configured"] = requests_configured
+        encoded = jsonable_encoder(display_values(payload))
+        return json.dumps(encoded, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    return service.read_cache.get_or_compute(
+        cache_key,
+        version_token=_usage_cache_version(service, owner, ts),
+        ttl_s=ttl_s,
+        compute=compute,
+        copy_result=False,
+    )
+
+
+def _load_persisted_tzs(service, owner: str, ws: int) -> list[str]:
+    if not hasattr(service, "read_cache"):
+        return []
+    valid: list[str] = []
+    snapshot_store = getattr(service, "snapshot_store", None)
+    if snapshot_store is not None:
+        with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
+            rows = snapshot_store.read(owner, prefix=_PREWARM_TZ_PREFIX)
+            row = rows.get(_PREWARM_TZ_KEY) if isinstance(rows, dict) else None
+            raw_tzs = row.get("tzs") if isinstance(row, dict) else None
+            if isinstance(raw_tzs, list):
+                for item in raw_tzs:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    name = item.strip()
+                    try:
+                        ZoneInfo(name)
+                    except (ZoneInfoNotFoundError, ValueError):
+                        continue
+                    if name not in valid:
+                        valid.append(name)
+    return service.read_cache.seed_recent_tzs(
+        owner, valid, max_tzs=_DEFAULT_MAX_RECENT_TZS, workspace_id=ws
+    )
+
+
+def record_owner_tz(service, owner: str, tz: str, *, persist: bool = True) -> None:
+    """Validate and record a recently requested IANA timezone for prewarming."""
+    ZoneInfo(tz)
+    if not hasattr(service, "read_cache"):
+        return
+    ws = current_workspace_id()
+    if not service.read_cache.is_tz_seeded(owner, workspace_id=ws):
+        _load_persisted_tzs(service, owner, ws)
+    mru, changed = service.read_cache.record_recent_tz(
+        owner, tz, max_tzs=_DEFAULT_MAX_RECENT_TZS, workspace_id=ws
+    )
+    snapshot_store = getattr(service, "snapshot_store", None)
+    if changed and persist and snapshot_store is not None:
+        ts_now = int(time.time())
+        with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
+            snapshot_store.upsert(
+                owner,
+                _PREWARM_TZ_KEY,
+                lambda _cur: {"schema_version": 1, "tzs": mru, "updated_at": ts_now},
+            )
+
+
+def resolve_prewarm_tzs(
+    service,
+    owner: str,
+    *,
+    scheduled_task_store=None,
+    preferences_store=None,
+    workspace_id: int | None = None,
+) -> list[str]:
+    """Return user's observed recent TZs (or explicit default TZ), never server local TZ."""
+    ws = current_workspace_id() if workspace_id is None else workspace_id
+    if hasattr(service, "read_cache"):
+        if not service.read_cache.is_tz_seeded(owner, workspace_id=ws):
+            _load_persisted_tzs(service, owner, ws)
+        recent = service.read_cache.recent_tzs(owner, workspace_id=ws)
+        if recent:
+            return recent
+    if scheduled_task_store is not None:
+        with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
+            tz_name = scheduled_task_store.get_default_timezone(owner)
+            if isinstance(tz_name, str) and tz_name.strip():
+                ZoneInfo(tz_name.strip())
+                return [tz_name.strip()]
+    if preferences_store is not None:
+        with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
+            prefs = preferences_store.get(owner) or {}
+            settings = prefs.get("settings") if isinstance(prefs, dict) else None
+            if isinstance(settings, dict):
+                sched = settings.get("scheduled_tasks")
+                tz_name = sched.get("default_timezone") if isinstance(sched, dict) else None
+                if isinstance(tz_name, str) and tz_name.strip():
+                    ZoneInfo(tz_name.strip())
+                    return [tz_name.strip()]
+    return []
+
+
+def discover_prewarm_scopes(service, evidence=None, *, limit: int = 8) -> list[tuple[int, str]]:
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    scopes: list[tuple[int, str]] = []
+    if evidence is not None and getattr(evidence, "store", None) is not None:
+        with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
+            scopes.extend(evidence.store.report_log_scopes())
+    with service._lock:
+        for key in service._accounts:
+            scope = (key[0], key[1])
+            if scope not in scopes:
+                scopes.append(scope)
+    if not scopes:
+        scopes.append((current_workspace_id(), RESERVED_USER_LOCAL))
+    return scopes[:limit]
+
+
+def prewarm_owner_usage_caches(
+    service,
+    owner: str,
+    *,
+    evidence=None,
+    scheduled_task_store=None,
+    preferences_store=None,
+    workspace_id: int | None = None,
+    include_board: bool = True,
+    include_analysis: bool = True,
+    yield_interval_s: float = 0.01,
+) -> None:
+    """Warm overview marks and user-observed TZ pool spend+board and 30d analysis caches."""
+    from omnigent.db.db_models import workspace_scope
+
+    ws = current_workspace_id() if workspace_id is None else workspace_id
+    with workspace_scope(ws):
+        ctx = service.read_cache.board_context(owner, workspace_id=ws)
+        overview = service.overview(owner, include_marks=include_board, record_evidence=False)
+        if not overview.accounts:
+            return
+        tzs = resolve_prewarm_tzs(
+            service,
+            owner,
+            scheduled_task_store=scheduled_task_store,
+            preferences_store=preferences_store,
+            workspace_id=ws,
+        )
+        if not tzs:
+            return
+        if include_board:
+            money_range: RangeKey = "d7"
+            hidden: set[str] = set()
+            if preferences_store is not None:
+                with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
+                    prefs = preferences_store.get(owner) or {}
+                    settings = prefs.get("settings") if isinstance(prefs, dict) else {}
+                    usage_ctx = (
+                        settings.get("usage_context") if isinstance(settings, dict) else None
+                    )
+                    board = usage_ctx.get("board") if isinstance(usage_ctx, dict) else None
+                    if isinstance(board, dict):
+                        raw_hidden = board.get("hidden")
+                        if isinstance(raw_hidden, list):
+                            hidden = {item for item in raw_hidden if isinstance(item, str)}
+                        raw_range = board.get("range")
+                        if isinstance(raw_range, dict) and raw_range.get("key") in {
+                            "today",
+                            "h24",
+                            "d7",
+                            "d30",
+                            "d90",
+                        }:
+                            money_range = raw_range["key"]
+            visible = (
+                set(ctx[1])
+                if ctx is not None
+                else {a.id for a in overview.accounts if a.id not in hidden}
+            )
+            if ctx is not None and ctx[2] in {"today", "h24", "d7", "d30", "d90"}:
+                money_range = ctx[2]  # type: ignore[assignment]
+            if visible:
+                for tz in tzs:
+                    cached_pool_spend(
+                        service,
+                        owner,
+                        visible,
+                        tz,
+                        include_board=True,
+                        money_range=money_range,
+                        evidence=evidence,
+                        ttl_s=360.0,
+                        yield_interval_s=yield_interval_s,
+                        record_tz=False,
+                    )
+        if include_analysis:
+            requests_configured = bool(
+                service.requests_store is not None and service.usage_enabled
+            )
+            for tz in tzs:
+                cached_analysis_v2(
+                    service,
+                    owner,
+                    AnalysisFilter("account", "d30", tz=tz, include=("previous",)),
+                    evidence=evidence,
+                    hours_only=False,
+                    requests_configured=requests_configured,
+                    ttl_s=360.0,
+                    yield_interval_s=yield_interval_s,
+                    record_tz=False,
+                )
 
 
 def read_analysis_v2(
@@ -345,6 +895,7 @@ def read_analysis_v2(
     now=None,
     chunk_size=2000,
     hours_only=False,
+    yield_interval_s: float = 0.0,
 ):
     now = time.time() if now is None else now
     baseline = service.pricing_store.read(owner) if service.pricing_store else PricingBaseline()
@@ -367,7 +918,15 @@ def read_analysis_v2(
             break
         reader = root_reader if not prior else root_reader.for_span(span)
         try:
-            result, incomplete = collect_window(reader, filters, baseline, owner, evidence, budget)
+            result, incomplete = collect_window(
+                reader,
+                filters,
+                baseline,
+                owner,
+                evidence,
+                budget,
+                yield_interval_s=yield_interval_s,
+            )
         except UsageReadLimit as exc:
             result = AnalysisFold(
                 reader.metadata,
@@ -402,6 +961,7 @@ def read_analysis_v2(
                 evidence,
                 budget,
                 only_days=True,
+                yield_interval_s=yield_interval_s,
             )
             payload["days"] = daily["days"]
             reason = reason or incomplete

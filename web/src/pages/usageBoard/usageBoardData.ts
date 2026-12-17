@@ -3,7 +3,7 @@
 // (``omnigent/usage/contract.py``), read as-is so a field the server adds
 // arrives without a mapping to keep in step.
 
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "@/lib/identity";
 
@@ -144,7 +144,8 @@ export function useUsageOverview(enabled: boolean, live = true) {
       : false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: live,
-    staleTime: live ? 0 : 300_000,
+    placeholderData: keepPreviousData,
+    staleTime: live ? 15_000 : 300_000,
     retry: false,
   });
 }
