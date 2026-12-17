@@ -42,6 +42,7 @@ from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
     get_or_create_engine,
+    is_postgresql_family,
     make_named_managed_session_maker,
     run_write_transaction,
 )
@@ -111,6 +112,17 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
+
+
+def _lock_conversation_shared(session: Session, dialect: str, conversation_id: str) -> None:
+    """Take a share lock so handback admission fences grants without deadlocking grants."""
+    stmt = select(SqlConversation.id).where(
+        SqlConversation.workspace_id == current_workspace_id(),
+        SqlConversation.id == conversation_id,
+    )
+    if is_postgresql_family(dialect) or dialect == "mysql":
+        stmt = stmt.with_for_update(read=True)
+    session.scalar(stmt)
 
 
 def _sync_search_index_owner_after_revoke(session: Session, conversation_id: str) -> None:
@@ -762,10 +774,8 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
-            session.get(
-                SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
-            )
             dialect = self._engine.dialect.name
+            _lock_conversation_shared(session, dialect, conversation_id)
             session.execute(
                 _upsert_grant(
                     dialect,
@@ -836,9 +846,8 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
-            session.get(
-                SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
-            )
+            dialect = self._engine.dialect.name
+            _lock_conversation_shared(session, dialect, conversation_id)
             held = session.execute(
                 select(SqlSessionPermission.level)
                 .where(
@@ -850,7 +859,6 @@ class SqlAlchemyPermissionStore(PermissionStore):
             ).first()
             if held is not None:
                 return False
-            dialect = self._engine.dialect.name
             insert = _upsert_grant(
                 dialect,
                 SqlSessionPermission,
