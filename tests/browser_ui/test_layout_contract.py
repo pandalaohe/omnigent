@@ -769,6 +769,20 @@ def test_system_host_rows_layout(
                 "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
             )
             assert cols == 4
+        pool_dls = server.locator('[data-status-row="work-slots"] dl')
+        expect(pool_dls).to_have_count(2)
+        assert (
+            pool_dls.nth(0).evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            == 4
+        )
+        assert (
+            pool_dls.nth(1).evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            == 2
+        )
     elif vp_label == "medium-1024":
         for card in cards:
             cpu = card.locator('[data-status-row="cpu"]').bounding_box()
@@ -782,6 +796,18 @@ def test_system_host_rows_layout(
             assert ws["width"] > mon["width"] + 40
             assert abs(mon["y"] - svc["y"]) <= 1
             assert mon["x"] + mon["width"] <= svc["x"] + 1
+            cols = card.locator('[data-status-row="resources"]').evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            assert cols == 2
+        pool_dls = server.locator('[data-status-row="work-slots"] dl')
+        expect(pool_dls).to_have_count(2)
+        assert (
+            pool_dls.nth(1).evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            == 4
+        )
     else:
         for card in cards:
             ys = [

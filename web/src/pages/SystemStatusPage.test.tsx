@@ -1869,42 +1869,4 @@ describe("SystemStatusPage server machine view and status entries", () => {
     });
     expect(screen.queryByTestId("server-status-entries")).toBeNull();
   });
-
-  it("stacks host rows vertically with a shared column subgrid and container-scoped resources", () => {
-    mocks.status.current = {
-      data: makeView({ server: true }),
-      isLoading: false,
-      isError: false,
-      error: null,
-    };
-    renderPage(false);
-
-    const gridWrapper = screen.getByTestId("system-status-grid");
-    expect(gridWrapper).toHaveClass("@container/status-cards");
-    const grid = gridWrapper.firstElementChild as HTMLElement;
-    expect(grid).toHaveClass(
-      "grid",
-      "grid-cols-1",
-      "@min-[34rem]/status-cards:grid-cols-2",
-      "@min-[52rem]/status-cards:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.05fr)]",
-    );
-    expect(grid.className).not.toContain("grid-cols-3");
-
-    for (const testId of [
-      "system-status-server-card",
-      "host-card-host_1",
-      "host-card-host_2",
-      "host-card-host_3",
-    ]) {
-      const card = screen.getByTestId(testId);
-      expect(card).toHaveClass("col-span-full", "grid", "grid-cols-subgrid", "items-start");
-      for (const row of ["header", "cpu", "resources", "work-slots", "monitoring", "service"]) {
-        expect(card.querySelector(`[data-status-row="${row}"]`)).not.toBeNull();
-      }
-      const resources = card.querySelector<HTMLElement>('[data-status-row="resources"]')!;
-      expect(resources.parentElement).toHaveClass("@container/resources");
-      expect(resources).toHaveClass("grid-cols-2", "@min-[29rem]/resources:grid-cols-4");
-      expect(resources.className).not.toContain("sm:grid-cols-4");
-    }
-  });
 });
