@@ -270,6 +270,18 @@ def record_auto_rotation_usage(
     rotation_observed = False
     compaction_detected = False
     observed_child_signals: list[ChildContextSignal] = []
+    child_compaction_stats: Any = None
+    if (
+        conv.parent_conversation_id is not None
+        and not conv.archived
+        and type(context_patch.get("context_tokens")) is int
+    ):
+        try:
+            child_compaction_stats = conversation_store.get_compaction_stats(session_id)
+        except Exception:
+            logger.warning(
+                "Could not read child compaction stats for %s", session_id, exc_info=True
+            )
 
     def observe(current: dict[str, str], context_change: LabelGroupChange) -> LabelGroupChange:
         nonlocal eligibility_read_failed, rotation_observed, compaction_detected
@@ -285,7 +297,7 @@ def record_auto_rotation_usage(
                 conv,
                 current,
                 labels,
-                conversation_store,
+                compaction_stats=child_compaction_stats,
                 tokens_observed="omnigent.last_context_tokens" in context_change.upserts,
             )
             updates.update(child_updates)

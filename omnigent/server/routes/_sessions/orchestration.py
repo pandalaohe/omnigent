@@ -8684,11 +8684,11 @@ async def _mark_runner_sessions_offline_once(
             failure_origin="runner_offline_sweep",
             disconnect_evidence=disconnect_evidence,
         )
-        await record_subagent_activity(
-            conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
-        )
         await _persist_session_status_error_labels(
             conv.id, error, conversation_store, owner_runner_id=conv.runner_id, turn_id=turn_id
+        )
+        await record_subagent_activity(
+            conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
         )
     return retry
 
@@ -15405,9 +15405,6 @@ async def _relay_runner_stream(
                     disconnect_error,
                     failure_origin="runner_disconnected_mid_turn",
                 )
-                await record_subagent_activity(
-                    session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
-                )
                 # Persist the disconnect cause as durable labels so the
                 # distinction survives into snapshots and child-session
                 # summaries. Without this the relay-fed cache only carries a
@@ -15422,6 +15419,9 @@ async def _relay_runner_stream(
                     disconnect_error,
                     conversation_store,
                     owner_runner_id=runner_id,
+                )
+                await record_subagent_activity(
+                    session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
                 )
             return
 
