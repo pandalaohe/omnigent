@@ -128,8 +128,13 @@ export function Combobox({
   function dismiss() {
     setFiltering(false);
     if (!editing.current) return;
-    if (mode === "editable") finish(typed);
-    else {
+    if (mode === "editable") {
+      if (typed !== value) finish(typed);
+      else {
+        editing.current = false;
+        setOpen(false);
+      }
+    } else {
       editing.current = false;
       setTyped(selectedLabel);
       setOpen(false);
@@ -223,6 +228,7 @@ export function Combobox({
         <PopoverContent
           {...(settingsRuntimeName !== undefined ? settings.overlay() : {})}
           align="start"
+          collisionPadding={wrapOptions ? 8 : undefined}
           className={
             wrapOptions
               ? "w-[max(var(--radix-popover-trigger-width),16rem)] max-w-[calc(100vw-1rem)] gap-0 p-0"
@@ -244,13 +250,6 @@ export function Combobox({
                   key={option.key}
                   value={option.key}
                   disabled={option.disabled}
-                  title={
-                    wrapOptions
-                      ? option.description
-                        ? `${option.label} — ${option.description}`
-                        : option.label
-                      : undefined
-                  }
                   className={wrapOptions ? "[&>svg:last-child]:hidden" : undefined}
                   onSelect={() => finish(mode === "editable" ? option.label : option.key, option)}
                 >

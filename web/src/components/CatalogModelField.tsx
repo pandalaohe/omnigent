@@ -40,6 +40,7 @@ export function CatalogModelField({
   const refresh = useMutation({
     mutationFn: () => refreshHostModelOptions(client, hostId!, harness),
   });
+  const stacked = secondRow !== undefined;
   const modelRows = catalog.data ?? [];
   const choices = new Map<string, ComboboxOption>();
   if (defaultLabel) {
@@ -51,7 +52,7 @@ export function CatalogModelField({
     // One line when the label only repeats the id or its unprefixed tail.
     choices.set(
       id,
-      id === modelLabel || id.endsWith(`/${modelLabel}`)
+      stacked && (id === modelLabel || id.endsWith(`/${modelLabel}`))
         ? { key: id, label: id }
         : { key: id, label: modelLabel, description: id },
     );
@@ -72,8 +73,10 @@ export function CatalogModelField({
       settingsRowField={settingsRowField}
       value={value ?? DEFAULT_MODEL_OPTION}
       options={[...choices.values()]}
-      wrapOptions
-      className="h-auto min-w-0 flex-1 rounded-none! bg-transparent p-0"
+      wrapOptions={stacked}
+      className={
+        stacked ? "h-auto min-w-0 flex-1 rounded-none! bg-transparent p-0" : "min-w-0 flex-1 p-0"
+      }
       onValueChange={(next) => onChange(next === DEFAULT_MODEL_OPTION ? null : next)}
     />
   );

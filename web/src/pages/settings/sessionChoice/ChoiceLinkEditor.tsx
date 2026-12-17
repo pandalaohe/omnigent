@@ -33,25 +33,69 @@ function meterName(meter: string | null | undefined, meters: UsageAccountView[])
   return meter ? (meters.find((item) => item.id === meter)?.display_name ?? meter) : "No meter";
 }
 
+type CxrouterMeterState =
+  | {
+      status: "live";
+      route: string;
+      now: string | null;
+      fallback: string | null;
+      fallbackOverridden: boolean;
+    }
+  | {
+      status: "none-reported";
+      fallback: string | null;
+      fallbackOverridden: boolean;
+    }
+  | {
+      status: "unavailable";
+      reason: "loading" | "error" | "missing";
+      fallback: string | null;
+      fallbackOverridden: boolean;
+    };
+
 /** For a Codex `cxrouter/*` link: the pool judged from the relay's live route and the fallback. */
 function cxrouterMeter(
   link: ChoiceLink,
   harnessKey: string | null,
   agent: ChoiceAgent | undefined,
-  data: ChoiceMeters | undefined,
+  hostId: string | undefined,
+  choiceMeters: {
+    data: ChoiceMeters | undefined;
+    isPending?: boolean;
+    isError?: boolean;
+  },
   meters: UsageAccountView[],
-) {
+): CxrouterMeterState | null {
   const slash = (link.model ?? "").indexOf("/");
   if (slash < 0 || link.model?.slice(0, slash) !== "cxrouter" || !link.model.slice(slash + 1))
     return null;
+  const data = choiceMeters.data;
   if ((harnessKey ? data?.products?.[harnessKey] : null) !== "codex" && agent?.product !== "codex")
     return null;
   const route = data?.codex_route;
-  const fallback = route?.fallback_pool ?? link.meter;
+  const fallbackPool = route?.fallback_pool ?? link.meter ?? null;
+  const fallback = fallbackPool ? meterName(fallbackPool, meters) : null;
+  const fallbackOverridden = Boolean(
+    route?.fallback_pool && route.fallback_pool !== (link.meter ?? null),
+  );
+  if (choiceMeters.isError) {
+    return { status: "unavailable", reason: "error", fallback, fallbackOverridden };
+  }
+  if (!data && hostId && choiceMeters.isPending) {
+    return { status: "unavailable", reason: "loading", fallback, fallbackOverridden };
+  }
+  if (!route) {
+    return { status: "unavailable", reason: "missing", fallback, fallbackOverridden };
+  }
+  if (route.route === null) {
+    return { status: "none-reported", fallback, fallbackOverridden };
+  }
   return {
-    route: route?.route ?? null,
-    now: route?.pool ? meterName(route.pool, meters) : null,
-    fallback: fallback ? meterName(fallback, meters) : null,
+    status: "live",
+    route: route.route,
+    now: route.pool ? meterName(route.pool, meters) : null,
+    fallback,
+    fallbackOverridden,
   };
 }
 
@@ -131,7 +175,17 @@ export function ChoiceLinkEditor({
       ).filter((effort) => effort && effort !== "persistent"),
     ),
   ];
-  const cxrouter = cxrouterMeter(link, harnessKey, agent, choiceMeters.data, meters);
+  const cxrouter = cxrouterMeter(link, harnessKey, agent, host?.host_id, choiceMeters, meters);
+  const cxrouterFallbackLower = cxrouter
+    ? cxrouter.fallbackOverridden
+      ? `the configured fallback (${cxrouter.fallback})`
+      : `the stored fallback${cxrouter.fallback ? ` (${cxrouter.fallback})` : ""}`
+    : "";
+  const cxrouterFallbackTitle = cxrouter
+    ? cxrouter.fallbackOverridden
+      ? `Configured fallback (${cxrouter.fallback})`
+      : `Stored fallback${cxrouter.fallback ? ` (${cxrouter.fallback})` : ""}`
+    : "";
   const selectedAgentLabel = !link.agent
     ? ""
     : usableAgents.some((item) => item.id === link.agent)
@@ -240,7 +294,11 @@ export function ChoiceLinkEditor({
                   options={efforts.map((effort) => ({ key: effort, label: effort }))}
                   wrapOptions
                   className="h-auto w-full min-w-0 rounded-none! bg-transparent p-0"
-                  onValueChange={(effort) => onChange({ ...link, effort: effort.trim() || null })}
+                  onValueChange={(effort) => {
+                    const next = effort.trim() || null;
+                    if (next === (link.effort ?? null)) return;
+                    onChange({ ...link, effort: next });
+                  }}
                 />
               </div>
             }
@@ -311,36 +369,52 @@ export function ChoiceLinkEditor({
           aria-label="cxrouter live route"
         >
           Follows cxrouter&apos;s live route.{" "}
-          {cxrouter.now ? (
-            cxrouter.fallback && cxrouter.now === cxrouter.fallback ? (
-              <>
-                Judged now: <span className="font-medium">{cxrouter.now}</span> (route{" "}
-                {cxrouter.route}, matching the stored fallback).
-              </>
+          {cxrouter.status === "live" ? (
+            cxrouter.now ? (
+              cxrouter.fallback && cxrouter.now === cxrouter.fallback ? (
+                <>
+                  Judged now: <span className="font-medium">{cxrouter.now}</span> (route{" "}
+                  {cxrouter.route}, matching{" "}
+                  {cxrouter.fallbackOverridden ? "the configured fallback" : "the stored fallback"}
+                  ).
+                </>
+              ) : (
+                <>
+                  Judged now: <span className="font-medium">{cxrouter.now}</span> (route{" "}
+                  {cxrouter.route}). {cxrouterFallbackTitle} applies when that pool is at a quota
+                  line.
+                </>
+              )
             ) : (
               <>
-                Judged now: <span className="font-medium">{cxrouter.now}</span> (route{" "}
-                {cxrouter.route}). Stored fallback
-                {cxrouter.fallback ? ` (${cxrouter.fallback})` : ""} applies when that pool is at a
-                quota line.
+                Live route {cxrouter.route} maps to no pool, so admission uses{" "}
+                {cxrouterFallbackLower}.
               </>
             )
-          ) : cxrouter.route ? (
+          ) : cxrouter.status === "none-reported" ? (
+            <>No live route is reported right now, so admission uses {cxrouterFallbackLower}.</>
+          ) : cxrouter.reason === "loading" ? (
+            <>Checking live route right now; {cxrouterFallbackLower} applies if unavailable.</>
+          ) : cxrouter.reason === "error" ? (
             <>
-              Live route {cxrouter.route} maps to no pool, so admission uses the stored fallback
-              {cxrouter.fallback ? ` (${cxrouter.fallback})` : ""}.
+              Live route check failed; admission still uses the host&apos;s live route when present,
+              or {cxrouterFallbackLower}.
             </>
           ) : (
             <>
-              No live route is reported right now, so admission uses the stored fallback
-              {cxrouter.fallback ? ` (${cxrouter.fallback})` : ""}.
+              Live route status is unavailable here; admission uses the host&apos;s live route when
+              reported, or {cxrouterFallbackLower}.
             </>
           )}
         </p>
       )}
       <div className="flex items-end gap-2">
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs">
-          {cxrouter ? "Fallback meter · quota counter" : "Meter · quota counter"}
+          {cxrouter
+            ? cxrouter.fallbackOverridden
+              ? "Stored meter · quota counter"
+              : "Fallback meter · quota counter"
+            : "Meter · quota counter"}
           {meters.length > COMBOBOX_OPTION_THRESHOLD ? (
             <Combobox
               mode="select"

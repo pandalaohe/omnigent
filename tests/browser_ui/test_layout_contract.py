@@ -6673,20 +6673,29 @@ def test_session_choice_link_editor_fits_narrow_panels(
     shots.mkdir(parents=True, exist_ok=True)
     editor.scroll_into_view_if_needed()
     assert_layout(editor, f"session-choice-link-editor-{surface}", shots)
-    editor.screenshot(path=str(shots / f"session-choice-link-editor-{surface}.png"))
+    editor.screenshot(
+        path=str(shots / f"session-choice-link-editor-{surface}.png"),
+        animations="disabled",
+    )
     model_field.click()
     expect(page.get_by_role("option", name=other_model, exact=True)).to_be_visible()
     rows = page.get_by_role("option", name=long_model, exact=True)
     expect(rows).to_have_count(1)
     expect(rows).to_have_text(long_model)
-    page.screenshot(path=str(shots / f"session-choice-link-models-{surface}.png"))
+    page.screenshot(
+        path=str(shots / f"session-choice-link-models-{surface}.png"),
+        animations="disabled",
+    )
     rows.click()
     expect(model_field).to_have_value(long_model)
     model_field.hover()
     tooltip = page.get_by_role("tooltip")
     expect(tooltip).to_be_visible()
     expect(tooltip).to_have_text(long_model)
-    page.screenshot(path=str(shots / f"session-choice-link-tooltip-{surface}.png"))
+    page.screenshot(
+        path=str(shots / f"session-choice-link-tooltip-{surface}.png"),
+        animations="disabled",
+    )
     page.mouse.move(0, 0)
     effort_field.click()
     expect(page.get_by_role("option", name="high", exact=True)).to_be_visible()
@@ -6695,7 +6704,10 @@ def test_session_choice_link_editor_fits_narrow_panels(
     effort_field.click()
     expect(page.get_by_role("option", name="low", exact=True)).to_be_visible()
     expect(page.get_by_role("option", name="medium", exact=True)).to_be_visible()
-    page.screenshot(path=str(shots / f"session-choice-link-effort-{surface}.png"))
+    page.screenshot(
+        path=str(shots / f"session-choice-link-effort-{surface}.png"),
+        animations="disabled",
+    )
     effort_field.fill("turbo")
     effort_field.press("Enter")
     expect(effort_field).to_have_value("turbo")

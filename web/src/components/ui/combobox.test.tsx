@@ -231,3 +231,10 @@ it("wraps options and shows a clipped input tooltip on focus until the list open
     screen.getByRole("option", { name: /cxrouter\/an-uncommonly-long-model-name/ }),
   ).toBeVisible();
 });
+
+it("does not commit on blur in editable mode when the text is unchanged", async () => {
+  const { input, user, change } = setup("editable", "original");
+  await user.click(input);
+  await user.tab();
+  expect(change).not.toHaveBeenCalled();
+});

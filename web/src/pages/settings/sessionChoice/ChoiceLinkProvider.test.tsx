@@ -11,7 +11,11 @@ import type * as SessionChoiceDataModule from "./sessionChoiceData";
 import type { ChoiceLink, ChoiceMeters } from "./sessionChoiceData";
 
 const catalog = vi.hoisted(() => ({ data: [] as Partial<NativeModelOption>[] }));
-const choiceMeters = vi.hoisted(() => ({ data: undefined as ChoiceMeters | undefined }));
+const choiceMeters = vi.hoisted(() => ({
+  data: undefined as ChoiceMeters | undefined,
+  isPending: false,
+  isError: false,
+}));
 vi.mock("@/hooks/useHosts", async (original) => ({
   ...(await original<typeof UseHostsModule>()),
   useHostModelOptions: () => catalog,
@@ -25,6 +29,8 @@ afterEach(cleanup);
 beforeEach(() => {
   catalog.data = [{ id: "provider-a/x" }];
   choiceMeters.data = undefined;
+  choiceMeters.isPending = false;
+  choiceMeters.isError = false;
 });
 
 const METERS = [
@@ -32,8 +38,9 @@ const METERS = [
   { id: "pool-krill", display_name: "Krill" },
 ] as unknown as UsageAccountView[];
 
-function Editor({ initial, meter }: { initial?: string; meter?: string }) {
-  const [link, setLink] = useState<ChoiceLink>({ agent: "agent-a", model: initial, meter });
+function Editor({ initial, meter, effort }: { initial?: string; meter?: string; effort?: string }) {
+  const [link, setLink] = useState<ChoiceLink>({ agent: "agent-a", model: initial, meter, effort });
+  const [changes, setChanges] = useState(0);
   const [client] = useState(() => new QueryClient());
   return (
     <QueryClientProvider client={client}>
@@ -50,7 +57,10 @@ function Editor({ initial, meter }: { initial?: string; meter?: string }) {
         ]}
         host={{ host_id: "host-a", configured_harnesses: { codex: true } } as unknown as Host}
         meters={METERS}
-        onChange={setLink}
+        onChange={(next) => {
+          setChanges((n) => n + 1);
+          setLink(next);
+        }}
         onRemove={() => {}}
         removable={false}
         meterPicked
@@ -59,6 +69,7 @@ function Editor({ initial, meter }: { initial?: string; meter?: string }) {
       <output aria-label="Saved model">{link.model}</output>
       <output aria-label="Saved permission tier">{link.permissionTier ?? "none"}</output>
       <output aria-label="Saved effort">{link.effort ?? "none"}</output>
+      <output aria-label="Change count">{changes}</output>
     </QueryClientProvider>
   );
 }
@@ -168,6 +179,52 @@ it("shows the pool cxrouter's live route judges now and labels the stored meter 
   expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
     "No live route is reported right now, so admission uses the stored fallback (Krill).",
   );
+
+  // Configured fallback_pool overriding stored link.meter labels stored meter honestly.
+  choiceMeters.data = {
+    ...choiceMeters.data,
+    codex_route: {
+      route: "official",
+      at: 3,
+      pool: "pool-official",
+      fallback_pool: "pool-official",
+    },
+  };
+  rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByText("Stored meter · quota counter")).toBeInTheDocument();
+  expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
+    "Judged now: Official (route official, matching the configured fallback).",
+  );
+
+  // Missing codex_route, loading, and fetch errors must not assert "No live route is reported".
+  choiceMeters.data = { products: { codex: "codex" }, meters: [], running: {}, floors: {} };
+  rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
+    "Live route status is unavailable here",
+  );
+
+  choiceMeters.data = undefined;
+  choiceMeters.isPending = true;
+  rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
+    "Checking live route right now",
+  );
+
+  choiceMeters.isPending = false;
+  choiceMeters.isError = true;
+  rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
+    "Live route check failed",
+  );
+});
+
+it("does not fire onChange when focusing and leaving Effort unchanged", () => {
+  render(<Editor initial="provider-a/x" effort="high" />);
+  const effort = screen.getByLabelText("Link effort");
+  fireEvent.focus(effort);
+  fireEvent.click(effort);
+  fireEvent.blur(effort);
+  expect(screen.getByLabelText("Change count")).toHaveTextContent("0");
 });
 
 it("keeps the plain meter label for links outside cxrouter", () => {
