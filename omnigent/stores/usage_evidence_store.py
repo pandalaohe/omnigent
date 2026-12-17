@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import batched
@@ -28,7 +29,7 @@ from omnigent.db.utils import now_epoch, run_write_transaction
 from omnigent.quota_pace import QuotaTiers
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
 from omnigent.usage.contract import UsageAccountView, UsageWindowView
-from omnigent.usage.evidence import SourceEvent, SourceStatus
+from omnigent.usage.evidence import ACCOUNT_PATTERN, SourceEvent, SourceStatus
 from omnigent.usage.prices import PriceAliases, PriceEvidence
 from omnigent.usage.source_events import change_event_id
 from omnigent.usage.speed import SpeedPoint
@@ -374,23 +375,20 @@ class UsageEvidenceStore:
             events = []
             for identity, (state, account, window) in changed.items():
                 states[identity] = state
-                events.append(
-                    SourceEvent.model_validate(
-                        {
-                            "specversion": "1.0",
-                            "id": change_event_id(),
-                            "source": f"quota:{account.id}",
-                            "subject": account.id,
-                            "type": f"tier_{window.id}",
-                            "severity": state,
-                            "time": datetime.fromtimestamp(now, UTC).isoformat(),
-                            "data": {
-                                "window": window.label,
-                                "remaining_pct": window.remaining_pct,
-                            },
-                        }
-                    )
-                )
+                attributes: dict[str, Any] = {
+                    "specversion": "1.0",
+                    "id": change_event_id(),
+                    "source": f"quota:{account.id}",
+                    "type": f"tier_{window.id}",
+                    "severity": state,
+                    "time": datetime.fromtimestamp(now, UTC).isoformat(),
+                    "data": {"window": window.label, "remaining_pct": window.remaining_pct},
+                }
+                # Composite ids such as native:<agent>:<host>:<bucket> are no event subject;
+                # the source still carries the full id.
+                if re.fullmatch(ACCOUNT_PATTERN, account.id):
+                    attributes["subject"] = account.id
+                events.append(SourceEvent.model_validate(attributes))
             self.insert_events_in_session(session, owner, events)
             UsageSnapshotStore.write_in_session(session, owner, key, states)
 

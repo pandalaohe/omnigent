@@ -1069,6 +1069,42 @@ async def test_floor_controls_and_preview_use_owner_tiles_without_changing_docum
 
 
 @pytest.mark.asyncio
+async def test_save_reads_per_host_antigravity_pool_past_a_tier_line(db_uri, tmp_path):
+    import time
+
+    from omnigent.host.frames import AntigravityUsageBuckets
+    from omnigent.stores.host_store import HostStore
+
+    hosts = HostStore(db_uri)
+    host = "1" * 32
+    hosts.upsert_on_connect(host, "sample-host", OWNER)
+    app = _preferences_app(db_uri, tmp_path, host_store=hosts)
+    agent_id = "a" * 32
+    app.state.agent_store.create(agent_id, "code", "test:///bundle")
+    window = {"percent_used": 90, "resets_at": int(time.time()) + 3600}
+    app.state.agent_quota_service.note_antigravity_usage(
+        OWNER,
+        host,
+        AntigravityUsageBuckets.model_validate({"gemini": {}, "claude-gpt": {"7d": window}}),
+    )
+    settings = {
+        "schemaVersion": 2,
+        "limitRules": [{"id": "base", "agent": agent_id, "maxRunning": 3}],
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        url = "/v1/me/session-choice"
+        revision = (await client.get(url)).json()["revision"]
+        saved = await client.put(url, json={"settings": settings, "expected_revision": revision})
+        assert saved.status_code == 200, saved.text
+    rows = app.state.agent_quota_service.event_store.read_events(OWNER)[0]
+    assert {row["source"] for row in rows} == {f"quota:native:antigravity:{host}:claude-gpt"}
+
+
+@pytest.mark.asyncio
 async def test_session_choice_meters_maps_host_agy_acp_harnesses_to_antigravity(db_uri, tmp_path):
     from types import SimpleNamespace
 
