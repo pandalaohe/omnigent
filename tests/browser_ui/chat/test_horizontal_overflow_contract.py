@@ -28,7 +28,10 @@ _LONG_URL = (
     "https://docs.example.com/workspaces/team-alpha/services/api-gateway/"
     "revisions/1a2b3c4d5e6f708192a3b4c5d6e7f809/diff#file-section-unbroken"
 )
-_LONG_TOOL = "mcp__example_provider__long_unbroken_tool_operation_name_without_any_breaks_012345"
+_LONG_TOOL = (
+    "mcp__example_provider_long_unbroken_mcp_server_segment_without_breaks_0123456789abcdef__"
+    "long_unbroken_tool_operation_name_without_any_breaks_012345"
+)
 _LONG_INLINE = (
     "very_long_inline_code_identifier_with_nested/path/and/segments/"
     "example_config_value_0123456789_abcdef"
@@ -47,6 +50,7 @@ _AUDIT_OVERFLOW_JS = """() => {
   const conversationEl = document.querySelector('[role="log"]');
   const scroller = document.querySelector('[role="log"] > div');
   const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+  const scrollerLeft = scrollerRect ? scrollerRect.left : 0;
   const scrollerRight = scrollerRect ? scrollerRect.right : vw;
   const shellOverflowX = shellEl ? getComputedStyle(shellEl).overflowX : null;
   const transcriptOverflowX = transcriptEl ? getComputedStyle(transcriptEl).overflowX : null;
@@ -60,29 +64,43 @@ _AUDIT_OVERFLOW_JS = """() => {
     scroller.scrollLeft = before;
   }
 
+  const intentionalInnerSelector =
+    'pre, table, [data-streamdown="code-block-body"], ' +
+    '[data-streamdown="table-wrapper"] > div:has(> table[data-streamdown="table"]), ' +
+    '[data-testid="tool-prose-value"], [data-code-highlighted], ' +
+    '[data-slot="alert"] pre, [data-slot="alert"] table';
+
   const isScrollXContainer = (el) => {
     const ox = getComputedStyle(el).overflowX;
     return ox === 'auto' || ox === 'scroll';
   };
 
-  const hasScrollXAncestor = (el) => {
+  const hasIntentionalScrollXAncestor = (el, limitLeft, limitRight) => {
     let cur = el.parentElement;
     while (cur && cur !== document.body && cur !== document.documentElement) {
-      if (isScrollXContainer(cur)) return true;
+      if (cur === scroller || cur === conversationEl) break;
+      if (cur.matches(intentionalInnerSelector) && isScrollXContainer(cur)) {
+        const cr = cur.getBoundingClientRect();
+        if (cr.left >= limitLeft - 1.0 && cr.right <= limitRight + 1.0) {
+          return true;
+        }
+      }
       cur = cur.parentElement;
     }
     return false;
   };
 
-  const hasBoundedEllipsisAncestor = (el, limitRight) => {
+  const hasBoundedEllipsisAncestor = (el, limitLeft, limitRight) => {
     let cur = el.parentElement;
     while (cur && scroller && cur !== scroller && scroller.contains(cur)) {
       const cs = getComputedStyle(cur);
       const ox = cs.overflowX;
+      const cr = cur.getBoundingClientRect();
       if (
         (ox === 'hidden' || ox === 'clip') &&
         cs.textOverflow === 'ellipsis' &&
-        cur.getBoundingClientRect().right <= limitRight + 1.0
+        cr.left >= limitLeft - 1.0 &&
+        cr.right <= limitRight + 1.0
       ) {
         return true;
       }
@@ -96,6 +114,7 @@ _AUDIT_OVERFLOW_JS = """() => {
     if (el === document.documentElement || el === document.body) continue;
     const style = getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') continue;
+    if (!el.checkVisibility({visibilityProperty: true, opacityProperty: true})) continue;
     if (el.getAttribute('aria-hidden') === 'true') continue;
     const collapsedAside = 'aside[aria-label="Workspace"][data-state="closed"]';
     if (el.closest(`[inert], [data-collapsed="true"], ${collapsedAside}`)) {
@@ -106,21 +125,22 @@ _AUDIT_OVERFLOW_JS = """() => {
     if (r.width <= 1 && r.height <= 1) continue;
     if (r.width <= 0 || r.height <= 0) continue;
     if (r.bottom <= 0 || r.top >= window.innerHeight * 6) continue;
-    // Closed off-screen left sidebar drawer slides out to x < 0.
-    if (r.right <= 0) continue;
 
     const inScroller = Boolean(scroller && scroller.contains(el));
+    const limitLeft = inScroller ? Math.max(0, scrollerLeft) : 0;
     const limitRight = inScroller ? Math.min(vw, scrollerRight) : vw;
 
-    if (hasScrollXAncestor(el)) continue;
-    if (inScroller && hasBoundedEllipsisAncestor(el, limitRight)) continue;
+    if (hasIntentionalScrollXAncestor(el, limitLeft, limitRight)) continue;
+    if (inScroller && hasBoundedEllipsisAncestor(el, limitLeft, limitRight)) continue;
 
-    if (r.right > limitRight + 1.0) {
+    if (r.left < limitLeft - 1.0 || r.right > limitRight + 1.0) {
       offenders.push({
         tag: el.tagName,
         testId: el.getAttribute('data-testid'),
         slot: el.getAttribute('data-slot'),
         cls: typeof el.className === 'string' ? el.className.slice(0, 100) : '',
+        left: Math.round(r.left * 10) / 10,
+        limitLeft: Math.round(limitLeft * 10) / 10,
         right: Math.round(r.right * 10) / 10,
         limitRight: Math.round(limitRight * 10) / 10,
         scrollWidth: Math.round(el.scrollWidth),
@@ -142,6 +162,8 @@ _AUDIT_OVERFLOW_JS = """() => {
     transcriptOverflowX,
     conversationOverflowX,
     scrollerOverflowX,
+    scrollerLeft: Math.round(scrollerLeft * 10) / 10,
+    scrollerRight: Math.round(scrollerRight * 10) / 10,
     scrollerScrollWidth: scroller ? Math.round(scroller.scrollWidth) : null,
     scrollerClientWidth: scroller ? Math.round(scroller.clientWidth) : null,
     scrollerMoved,
@@ -503,6 +525,8 @@ def _assert_clean_horizontal_lock(page: Page, *, context_label: str) -> dict[str
     assert report["transcriptOverflowX"] == "clip", f"{context_label}: {details}"
     assert report["conversationOverflowX"] == "clip", f"{context_label}: {details}"
     assert report["scrollerOverflowX"] in ("clip", "hidden"), f"{context_label}: {details}"
+    assert report["scrollerLeft"] >= -1.0, f"{context_label}: {details}"
+    assert report["scrollerRight"] <= report["innerWidth"] + 1.0, f"{context_label}: {details}"
     assert report["scrollerScrollWidth"] is not None, f"{context_label}: {details}"
     assert report["scrollerClientWidth"] is not None, f"{context_label}: {details}"
     assert report["scrollerMoved"] == 0, f"{context_label}: {details}"
@@ -511,6 +535,21 @@ def _assert_clean_horizontal_lock(page: Page, *, context_label: str) -> dict[str
         f"{context_label}: {details}"
     )
     return report
+
+
+def _expand_all_visible(page: Page, selector: str, *, max_clicks: int = 24) -> None:
+    """Click each visible collapsed trigger without relying on stale .all() indices."""
+    locator = page.locator(selector)
+    for _ in range(max_clicks):
+        clicked = False
+        for idx in range(locator.count()):
+            candidate = locator.nth(idx)
+            if candidate.is_visible():
+                candidate.click()
+                clicked = True
+                break
+        if not clicked:
+            break
 
 
 @pytest.mark.parametrize(
@@ -604,12 +643,23 @@ def test_transcript_blocks_and_cards_never_overflow_horizontally(
 
     # On 390px touchscreens, dragging sideways across the card must not pan the column.
     if mobile:
-        card_box = responded_card.first.bounding_box()
+        target_card = responded_card.first
+        target_card.scroll_into_view_if_needed()
+        card_box = target_card.bounding_box()
         assert card_box is not None
+        cx = card_box["x"] + card_box["width"] * 0.65
+        cy = card_box["y"] + min(card_box["height"] / 2, 24)
+        assert 0 <= cx <= width and 0 <= cy <= height, (
+            f"responded card touch origin off-screen ({cx}, {cy}) for {card_box}"
+        )
+        hits_card = target_card.evaluate(
+            "(el, pt) => { const hit = document.elementFromPoint(pt.x, pt.y); "
+            "return Boolean(hit && (el === hit || el.contains(hit))); }",
+            {"x": cx, "y": cy},
+        )
+        assert hits_card, f"touch start ({cx}, {cy}) missed responded card: {card_box}"
         cdp = page.context.new_cdp_session(page)
         try:
-            cx = card_box["x"] + card_box["width"] * 0.65
-            cy = card_box["y"] + min(card_box["height"] / 2, 24)
             cdp.send(
                 "Input.dispatchTouchEvent",
                 {"type": "touchStart", "touchPoints": [{"x": cx, "y": cy}]},
@@ -637,6 +687,8 @@ def test_transcript_blocks_and_cards_never_overflow_horizontally(
     }
     seen_selectors: set[str] = set()
     nowrap_tested = False
+    table_scroll_verified = False
+    tool_row_verified = False
 
     scroller = page.locator('[role="log"] > div').first
     for frac in (0.0, 0.35, 0.7, 1.0):
@@ -644,47 +696,125 @@ def test_transcript_blocks_and_cards_never_overflow_horizontally(
         page.wait_for_timeout(80)
         # Audit the default collapsed state at this scroll offset before opening folds.
         _assert_clean_horizontal_lock(page, context_label=f"{width}-collapsed-{frac}")
-        for fold in page.locator('[data-testid="turn-fold-toggle"]').all():
-            if fold.is_visible() and fold.get_attribute("aria-expanded") == "false":
-                fold.click()
-        for trigger in page.locator(
+        _expand_all_visible(page, '[data-testid="turn-fold-toggle"][aria-expanded="false"]')
+        _expand_all_visible(
+            page,
             '[data-testid="expand-session-message"][aria-expanded="false"], '
-            'button:has-text("Worked for"), '
+            'button[aria-expanded="false"]:has-text("Worked"), '
             'button[aria-expanded="false"]:has-text("Thought for"), '
             '[data-testid="system-message"] button[aria-expanded="false"], '
             '[data-testid="smart-routing-raw-toggle"][aria-expanded="false"], '
             '[data-testid="routing-decision-raw-toggle"][aria-expanded="false"], '
             'button[aria-expanded="false"]:has([data-testid="slash-command-card"]), '
             'button[aria-expanded="false"]:has('
-            '[data-testid="terminal-command-card"][data-terminal-kind="output"])'
-        ).all():
-            if trigger.is_visible():
-                trigger.click()
+            '[data-testid="terminal-command-card"][data-terminal-kind="output"])',
+        )
         # Open folded tool groups ("Called 1 tool") before expanding the individual tool row.
-        for group_btn in page.locator('button[aria-expanded="false"]:has-text("Called ")').all():
-            if group_btn.is_visible():
-                group_btn.click()
+        _expand_all_visible(page, 'button[aria-expanded="false"]:has-text("Called ")')
         # Expand the long generic tool row if collapsed so ToolValueView renders.
         tool_trigger = page.locator(
             "button", has_text=re.compile(r"example_provider|Long unbroken")
         )
         for idx in range(tool_trigger.count()):
             btn = tool_trigger.nth(idx)
-            if btn.is_visible() and btn.get_attribute("aria-expanded") == "false":
-                btn.click()
+            if btn.is_visible():
+                row_check = btn.evaluate(
+                    """el => {
+                        const svg = el.querySelector('svg');
+                        return {
+                            scrollWidth: Math.round(el.scrollWidth),
+                            clientWidth: Math.round(el.clientWidth),
+                            iconWidth: svg ? Math.round(svg.getBoundingClientRect().width) : 0,
+                        };
+                    }"""
+                )
+                assert row_check["scrollWidth"] <= row_check["clientWidth"] + 1, row_check
+                assert row_check["iconWidth"] >= 12, row_check
+                tool_row_verified = True
+                if btn.get_attribute("aria-expanded") == "false":
+                    btn.click()
         _assert_clean_horizontal_lock(page, context_label=f"{width}-scroll-{frac}")
         for name, selector in expected_selectors.items():
             if page.locator(selector).count() >= 1:
                 seen_selectors.add(name)
+        if not table_scroll_verified:
+            tw = page.locator('[data-streamdown="table-wrapper"]').first
+            if tw.count() > 0 and tw.is_visible():
+                table_metrics = tw.evaluate(
+                    """el => {
+                        const scroller = document.querySelector('[role="log"] > div');
+                        const tableScroll = el.querySelector(
+                            ':scope > div:has(> table[data-streamdown="table"])'
+                        );
+                        const table = el.querySelector('table[data-streamdown="table"]');
+                        const bubble = el.closest('[data-testid="message-bubble"]');
+                        const prose = bubble ? bubble.querySelector('.chat-markdown > p') : null;
+                        let moved = 0;
+                        if (tableScroll) {
+                            const before = tableScroll.scrollLeft;
+                            tableScroll.scrollLeft = 40;
+                            moved = tableScroll.scrollLeft;
+                            tableScroll.scrollLeft = before;
+                        }
+                        const sr = scroller.getBoundingClientRect();
+                        const wr = el.getBoundingClientRect();
+                        return {
+                            hasTableScroll: Boolean(tableScroll),
+                            scrollWidth: tableScroll ? Math.round(tableScroll.scrollWidth) : 0,
+                            scrollClientWidth: tableScroll
+                                ? Math.round(tableScroll.clientWidth)
+                                : 0,
+                            wrapperClientWidth: Math.round(el.clientWidth),
+                            moved: Math.round(moved),
+                            tableDisplay: table ? getComputedStyle(table).display : null,
+                            fitsScroller: wr.left >= sr.left - 1 && wr.right <= sr.right + 1,
+                            proseWidth: prose
+                                ? Math.round(prose.getBoundingClientRect().width)
+                                : 0,
+                        };
+                    }"""
+                )
+                assert table_metrics["hasTableScroll"], table_metrics
+                assert table_metrics["fitsScroller"], table_metrics
+                assert table_metrics["tableDisplay"] == "table", table_metrics
+                assert table_metrics["scrollWidth"] > table_metrics["scrollClientWidth"], (
+                    table_metrics
+                )
+                assert table_metrics["moved"] > 0, table_metrics
+                if not mobile and table_metrics["proseWidth"] > 0:
+                    assert (
+                        table_metrics["wrapperClientWidth"] >= table_metrics["proseWidth"] - 2
+                    ), table_metrics
+                table_scroll_verified = True
         if not nowrap_tested:
-            wrap_btn = page.locator('button[aria-label="Toggle word wrap"]').first
-            if wrap_btn.count() > 0 and wrap_btn.is_visible():
-                wrap_btn.click()
-                _assert_clean_horizontal_lock(page, context_label=f"{width}-nowrap-pre")
-                nowrap_tested = True
+            for block in page.locator(".chat-code-block").all():
+                wrap_btn = block.locator('button[aria-label="Toggle word wrap"]').first
+                if wrap_btn.count() > 0 and wrap_btn.is_visible():
+                    wrap_btn.click()
+                    _assert_clean_horizontal_lock(page, context_label=f"{width}-nowrap-pre")
+                    code_body = block.locator('[data-streamdown="code-block-body"]').first
+                    code_metrics = code_body.evaluate(
+                        """el => {
+                            const before = el.scrollLeft;
+                            el.scrollLeft = 40;
+                            const moved = el.scrollLeft;
+                            el.scrollLeft = before;
+                            return {
+                                scrollWidth: Math.round(el.scrollWidth),
+                                clientWidth: Math.round(el.clientWidth),
+                                moved: Math.round(moved),
+                            };
+                        }"""
+                    )
+                    assert code_metrics["scrollWidth"] > code_metrics["clientWidth"], code_metrics
+                    assert code_metrics["moved"] > 0, code_metrics
+                    nowrap_tested = True
+                    break
 
     missing = sorted(set(expected_selectors) - seen_selectors)
     assert missing == [], f"unobserved card kinds during overflow sweep: {missing}"
+    assert tool_row_verified, "expected to verify long MCP server tool row fit"
+    assert table_scroll_verified, "expected to verify Streamdown table inner-scroll & breakout"
     assert nowrap_tested, "expected to test unwrapped code-block horizontal containment"
 
     assert page_errors == [], page_errors

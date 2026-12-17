@@ -1035,7 +1035,7 @@ export function ApprovalCard({
           size="sm"
           variant="outline"
           className={cn(
-            "h-auto min-h-8 max-w-full whitespace-normal wrap-anywhere text-left",
+            "max-w-full whitespace-normal wrap-anywhere text-left",
             MOBILE_CHOICE_CLASS,
           )}
           onClick={submitRemember}
@@ -1613,7 +1613,7 @@ export function ApprovalCard({
                     size="sm"
                     variant="outline"
                     className={cn(
-                      "h-auto min-h-8 max-w-full whitespace-normal wrap-anywhere text-left",
+                      "max-w-full whitespace-normal wrap-anywhere text-left",
                       MOBILE_CHOICE_CLASS,
                     )}
                     onClick={() => submitOption(optLabel)}

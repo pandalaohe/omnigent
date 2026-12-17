@@ -2528,10 +2528,6 @@ html[data-electron-mac] .breadcrumb-folder {
   body:has(.app-shell) {
     overflow: hidden;
   }
-  html:not(:has(.app-shell)),
-  body:not(:has(.app-shell)) {
-    overflow-x: clip;
-  }
   html {
     /* Font family for the whole inherited UI. Can't `@apply font-sans`: Tailwind
      * v4's `@theme inline` inlines the literal stack, so a runtime `--font-sans`

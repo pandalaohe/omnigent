@@ -729,7 +729,7 @@ function ToolTriggerRow({
             {lineCounts !== null && <ToolLineCounts counts={lineCounts} />}
           </span>
         </span>
-        <span className="flex min-w-0 max-w-full shrink-0 items-center gap-1.5 max-sm:ml-5 max-sm:max-w-[calc(100%-1.25rem)]">
+        <span className="flex min-w-0 max-w-full shrink items-center gap-1.5 max-sm:ml-5 max-sm:max-w-[calc(100%-1.25rem)] sm:max-w-[calc(100%-3rem)]">
           {permissionReview && <PermissionReviewMark review={permissionReview} />}
           {title.server !== undefined && (
             <Badge

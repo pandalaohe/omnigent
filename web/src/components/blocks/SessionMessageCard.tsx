@@ -181,8 +181,7 @@ function SentMessage({ message, currentSessionId, expanded, onToggle }: MessageR
       currentSessionId={currentSessionId}
       verb="To"
       icon={CornerUpRightIcon}
-      className={cn("min-w-0", expanded ? "shrink" : "max-w-64")}
-      pillClassName="min-w-0"
+      className={expanded ? undefined : "max-w-64"}
       testId="message-destination"
     />
   );
@@ -239,7 +238,7 @@ function ExpandedSentMessage({
     <div
       data-testid="outbound-session-message"
       data-status="sent"
-      className={cn(SENT_SURFACE, "min-w-0 flex-col gap-2 rounded-2xl py-2")}
+      className={cn(SENT_SURFACE, "flex-col gap-2 rounded-2xl py-2")}
     >
       <div className="mb-1 flex min-w-0 max-w-full items-center justify-between gap-2">
         {label}

@@ -2050,12 +2050,6 @@ describe("space Create session dimming", () => {
 });
 
 describe("index.css horizontal overflow containment rules", () => {
-  it("clips horizontal overflow outside app-shell while keeping bare app-shell overflow hidden", () => {
-    expect(indexCssSource).toMatch(
-      /html:not\(:has\(\.app-shell\)\),\s*\n?\s*body:not\(:has\(\.app-shell\)\)\s*\{\s*overflow-x:\s*clip;/,
-    );
-  });
-
   it("keeps non-Streamdown pre and table elements inside transcript and alert surfaces self-scrolling", () => {
     const preRule = cssBlocks.find(
       ([block]) =>

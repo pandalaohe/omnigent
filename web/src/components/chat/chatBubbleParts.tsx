@@ -238,8 +238,7 @@ function SessionMessageOriginLine({
       currentSessionId={currentSessionId}
       verb="From"
       icon={CornerDownRightIcon}
-      className={cn("min-w-0", className)}
-      pillClassName="min-w-0"
+      className={className}
       testId="message-origin"
     />
   );
