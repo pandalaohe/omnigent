@@ -97,8 +97,7 @@ describe("taskBoard and usageBoard vertical spacing invariants", () => {
     expect(usageSummaryBody).toContain("margin-bottom: var(--usage-space-md);");
 
     const tileHeadBody = extractCssRuleBody(usageBoardCss, /\.usage-tile-head\s*\{/);
-    expect(tileHeadBody).toMatch(/row-gap:\s*calc\(var\(--spacing/);
-    expect(tileHeadBody).toMatch(/column-gap:\s*[1-9]\d*px/);
+    expect(tileHeadBody).toMatch(/gap:\s*calc\(var\(--spacing[^;]+\)\s+[1-9]\d*px;/);
 
     const satellitesBody = extractCssRuleBody(usageBoardCss, /\.usage-satellites\s*\{/);
     expect(satellitesBody).toMatch(/gap:\s*var\(--usage-space-xs\)/);

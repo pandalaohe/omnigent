@@ -73,7 +73,8 @@ function extractCssProperty(body: string, prop: string): string | null {
 function isOpaqueTokenOnly(value: string): boolean {
   const normalized = value.trim().toLowerCase();
   if (
-    /color-mix\([^)]*(?:\btransparent\b|rgba?\([^)]+\)|rgb\([^)]*\/[^)]*\)|var\(--(?:card|popover|muted|tray|sidebar)(?!-foreground|-border|-ring)\b)/i.test(
+    /\bcolor-mix\(/i.test(normalized) &&
+    /(?:\btransparent\b|rgba?\(|rgb\([^)]*\/|var\(--(?:card|popover|muted|tray|sidebar)(?!-foreground|-border|-ring)\b)/i.test(
       normalized,
     )
   ) {
@@ -168,7 +169,7 @@ function scanTsxOverlayViolations(rel: string, src: string): TsxViolation[] {
   const posPattern = /\b(?:fixed|absolute|sticky)\b/;
   const stylePosPattern = /position\s*:\s*["'](?:fixed|absolute|sticky)["']/;
   const translucentBgPattern =
-    /(?:^|[\s"'`])(?:(?:max-md|md|sm|lg|dark):)*bg-(?:popover|card|muted|sidebar(?!-accent)|tray)(?:\/\d+)?(?![-\w])/;
+    /(?:^|[\s"'`])((?:(?:max-md|md|sm|lg|dark):)*bg-(?:popover|card|muted|sidebar(?!-accent)|tray)(?:\/\d+)?)(?![-\w])/;
   const interactiveBgPattern = /\b(?:hover|focus|focus-within|active|disabled):bg-\S+/g;
   const glassPattern = /(?:menu-surface|backdrop-blur|MobileMenuGlassSurface)/;
   const seenLines = new Set<number>();
@@ -185,7 +186,7 @@ function scanTsxOverlayViolations(rel: string, src: string): TsxViolation[] {
     if (!bgMatch) continue;
     if (glassPattern.test(expr) || glassPattern.test(tag.raw)) continue;
     seenLines.add(tag.line);
-    const token = bgMatch[0].trim();
+    const token = bgMatch[1];
     hits.push({ id: `${rel}|<${tag.tagName}>|${token}`, line: tag.line, token });
   }
 
@@ -201,7 +202,7 @@ function scanTsxOverlayViolations(rel: string, src: string): TsxViolation[] {
     if (glassPattern.test(expr)) continue;
     const line = src.slice(0, cm.index).split("\n").length;
     if (seenLines.has(line)) continue;
-    const token = bgMatch[0].trim();
+    const token = bgMatch[1];
     hits.push({ id: `${rel}|const ${cm[1]}|${token}`, line, token });
   }
 
