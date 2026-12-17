@@ -9,6 +9,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { UsageBoardPage } from "./UsageBoardPage";
 import { UsageCostPage } from "./UsageCostPage";
 import { UsageIssuesPage } from "./UsageIssuesPage";
+import { UsageProjectDays } from "./UsageProjectDays";
 import { t } from "./usageText";
 
 export const USAGE_BOARD_SETTINGS_PATH = "/usage/board?settings=1";
@@ -106,7 +107,11 @@ export function UsageBoardRoute({
       />
     );
   }
-  if (view === "cost") return <UsageCostPage />;
+  if (view === "cost") {
+    const analysisView = search.get("view");
+    if (analysisView === "projects") return <UsageProjectDays />;
+    return <UsageCostPage requestsOnly={analysisView === "requests"} />;
+  }
   if (view === "issues") return <UsageIssuesPage />;
   return <UsageBoardPage />;
 }

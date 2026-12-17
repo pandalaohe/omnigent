@@ -670,6 +670,7 @@ class UsageAccountView(BaseModel):
     balances: list[UsageBalance] = Field(default_factory=list)
     balance_read_at: float | None = None
     balance_freshness: Literal["fresh", "old", "none"] = "none"
+    last_activity_at: float | None = None
     source_type: str | None = None
     source: str | None = None
     source_at: float | None = None

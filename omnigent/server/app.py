@@ -4019,6 +4019,7 @@ def create_app(
             otlp_max_body_bytes=usage_otlp_body_limit(resolved_server_config),
             request_source=usage_request_source(resolved_server_config),
             requests_store=usage_requests_store,
+            project_usage_store=usage_project_rollup_store,
             requests_retention_days=usage_requests_retention,
             requests_max_rows=usage_requests_limit,
             requests_body_limit=usage_requests_bytes,

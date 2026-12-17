@@ -100,12 +100,15 @@ export function toQuery(filter: PageFilter, shell?: URLSearchParams, api = false
   const theme = shell && usageBoardTheme(shell);
   if (theme) query.set("theme", theme);
   if (!api && shell?.get("settings") === "1") query.set("settings", "1");
+  if (!api && shell?.get("view") === "requests") query.set("view", "requests");
   return query;
 }
 
 export function analysisLink(search: URLSearchParams, values: Partial<PageFilter> = {}) {
   const filter = { ...filterFromQuery(new URLSearchParams()), ...values };
-  const query = toQuery(filter, search).toString();
+  const shell = new URLSearchParams(search);
+  shell.delete("view");
+  const query = toQuery(filter, shell).toString();
   return `${analysisPath}${query ? `?${query}` : ""}`;
 }
 

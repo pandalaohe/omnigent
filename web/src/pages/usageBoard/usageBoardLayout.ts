@@ -3,6 +3,7 @@
 // one band in the server's order, so a fresh board needs no setup.
 
 import type { UsageAccountView } from "./usageBoardData";
+import type { UsageAmount } from "./usageActivityData";
 import type { UsageBoardBand, UsageBoardPreferences } from "@/lib/usageContextPreferences";
 import { arrayMove } from "@dnd-kit/sortable";
 import { t } from "./usageText";
@@ -24,6 +25,46 @@ export function onBoardAccounts(
 ): UsageAccountView[] {
   const hidden = new Set(board.hidden);
   return accounts.filter((account) => !hidden.has(account.id));
+}
+
+/** Sources with no recent usable reading or measured activity can be inspected together. */
+export function splitBoardAccounts(
+  board: UsageBoardPreferences,
+  accounts: UsageAccountView[],
+  amounts: ReadonlyMap<string, UsageAmount>,
+  generatedAt: number,
+  waitingForActivity: boolean,
+) {
+  const placed = new Set(board.bands.flatMap((band) => band.accounts));
+  const cutoff = generatedAt - 7 * 86_400;
+  const main: UsageAccountView[] = [];
+  const quiet: UsageAccountView[] = [];
+  for (const account of accounts) {
+    const totals = amounts.get(account.id)?.totals;
+    const active =
+      (account.last_activity_at ?? 0) >= cutoff ||
+      (totals?.tokens ?? 0) > 0 ||
+      (totals?.requests ?? 0) > 0 ||
+      (totals?.cost_usd ?? 0) > 0;
+    const currentReading =
+      ((account.read_at ?? 0) >= cutoff &&
+        account.windows.some(
+          (window) => window.remaining_pct !== null || window.used_value !== null,
+        )) ||
+      ((account.balance_read_at ?? 0) >= cutoff && (account.balances?.length ?? 0) > 0);
+    const explicitlyPlaced = placed.has(account.id) || !!board.windows[account.id];
+    const visible =
+      waitingForActivity ||
+      active ||
+      currentReading ||
+      explicitlyPlaced ||
+      account.kind === "native" ||
+      account.state === "disabled" ||
+      account.hosts.length > 0 ||
+      !!account.product;
+    (visible ? main : quiet).push(account);
+  }
+  return { main, quiet };
 }
 
 /** The stored bands, or the implicit one a fresh board renders. */
@@ -99,6 +140,20 @@ export function seedBands(
   return board.bands.map((band, index) =>
     index === board.bands.length - 1
       ? { ...band, accounts: [...band.accounts, ...unplaced.map((account) => account.id)] }
+      : band,
+  );
+}
+
+/** Persist a quiet source explicitly using the latest saved groups. */
+export function includeBoardSource(
+  board: UsageBoardPreferences,
+  accountId: string,
+): UsageBoardBand[] {
+  const bands = seedBands(board, []);
+  const target = bands.find((band) => band.accounts.includes(accountId)) ?? bands[0];
+  return bands.map((band) =>
+    band === target
+      ? { ...band, open: true, accounts: [...new Set([...band.accounts, accountId])] }
       : band,
   );
 }

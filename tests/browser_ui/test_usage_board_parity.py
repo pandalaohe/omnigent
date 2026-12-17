@@ -2,11 +2,12 @@
 
 import re
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
@@ -17,7 +18,7 @@ from tests.browser_ui.usage_geometry import assert_usage_geometry
 
 @pytest.fixture
 def browser_context_args(browser_context_args):
-    return {**browser_context_args, "has_touch": True}
+    return {**browser_context_args, "has_touch": True, "timezone_id": "UTC"}
 
 
 @pytest.mark.parametrize("width", [1280, 390])
@@ -88,6 +89,8 @@ def test_usage_overview_geometry_and_navigation(
     accounts[1]["windows"] = [
         {**window, "id": "short", "group": None, "state": "low", "percent_used": 96},
         {**window, "id": "month", "group": None, "state": "ok", "percent_used": 1.09},
+        {**window, "id": "card", "label": None, "group": None, "percent_used": 5},
+        {**window, "id": "whole-card", "label": None, "group": None, "percent_used": 3},
     ]
     browser_contract.json(
         "/v1/info",
@@ -99,7 +102,47 @@ def test_usage_overview_geometry_and_navigation(
         },
     )
     browser_contract.json("/v1/model-connections", [])
-    browser_contract.json("/v1/me/usage", {"generated_at": now, "accounts": accounts})
+    quiet_account = {
+        **account,
+        "id": "unused-source",
+        "display_name": "Unused source",
+        "windows": [],
+        "read_at": None,
+        "state": "unknown",
+        "freshness": "none",
+    }
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "generated_at": now,
+            "accounts": [
+                *accounts,
+                quiet_account,
+                {**quiet_account, "id": "another-source", "display_name": "Another source"},
+            ],
+            "attention": [
+                {"account_id": "unused-source", "severity": "critical", "reasons": ["rejected"]}
+            ],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage/projects",
+        {
+            "days": [
+                {
+                    "day": "2026-12-16",
+                    "project_id": "sample-project",
+                    "total_tokens": 2400,
+                    "sessions": 2,
+                    "cost_usd": 0.12,
+                }
+            ],
+            "truncated": False,
+        },
+    )
+    browser_contract.json(
+        "/v1/sessions/projects", [{"id": "sample-project", "name": "Sample project"}]
+    )
     ranges = []
     totals = {
         "cost_usd": 12.34,
@@ -185,10 +228,37 @@ def test_usage_overview_geometry_and_navigation(
         },
     )
 
+    hour_start = int(now // 3600) * 3600
+    day = datetime.fromtimestamp(hour_start, UTC).date().isoformat()
+
     def analysis_response(request):
         params = parse_qs(urlparse(request.url).query, keep_blank_values=True)
-        if params.get("include") == ["previous"]:
-            return analysis_payload(params, int(now))
+        is_hours = urlparse(request.url).path.endswith("/hours")
+        if "group" in params:
+            data = analysis_payload(params, int(now))
+            sample_hour = {
+                **data["totals"],
+                "start": hour_start,
+                "label": "14:00",
+                "totals": data["totals"],
+                "top_host": "example-host",
+                "top_agent": "codex",
+                "top_model": "Example model",
+            }
+            if is_hours:
+                return {**data, "hours": [sample_hour], "requests_configured": True}
+            return {
+                **data,
+                "days": [
+                    {
+                        **data["totals"],
+                        "day": day,
+                        "hours": [sample_hour],
+                        "classes": data["classes"],
+                    }
+                ],
+                "requests_configured": True,
+            }
         return {
             "generated_at": now,
             "complete": True,
@@ -206,6 +276,33 @@ def test_usage_overview_geometry_and_navigation(
         }
 
     browser_contract.json("/v1/me/usage/analysis", analysis_response)
+    browser_contract.json("/v1/me/usage/analysis/hours", analysis_response)
+    browser_contract.json(
+        "/v1/me/usage/requests",
+        {
+            "hour": hour_start,
+            "tz": "UTC",
+            "state": "ok",
+            "next_cursor": None,
+            "sections": None,
+            "retained_from": None,
+            "rows": [
+                {
+                    "id": "sample-request",
+                    "source": "example",
+                    "at": datetime.fromtimestamp(now, UTC).isoformat(),
+                    "host": "example-host",
+                    "agent": "codex",
+                    "model": "Example model",
+                    "tokens": {"input": 120, "output": 80},
+                    "total_tokens": 200,
+                    "status": "ok",
+                    "duration_ms": 480,
+                    "ttft_ms": 90,
+                }
+            ],
+        },
+    )
     browser_contract.json(
         "/v1/me/usage/pricing-baseline",
         {
@@ -235,26 +332,29 @@ def test_usage_overview_geometry_and_navigation(
             "error": None,
         },
     )
+    preferences = {"version": 1, "settings": {"usage_context": {"version": 6, "board": {}}}}
+    saved_bands = [{"id": "existing", "name": "Saved group", "open": False, "accounts": []}]
+    band_writes = []
+
+    def save_bands(route: Route) -> None:
+        change = route.request.post_data_json["usage_board_bands"]
+        band_writes.append(change)
+        if len(band_writes) == 1:
+            route.fulfill(status=409, json={"detail": {"bands": saved_bands}})
+            return
+        preferences["settings"]["usage_context"]["board"]["bands"] = change["next"]
+        route.fulfill(json=preferences)
+
+    browser_contract.route(f"{appearance_url}/v1/me/preferences/usage_context", save_bands)
     browser_contract.json(
         "/v1/me",
-        {
+        lambda _: {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {
-                "version": 1,
-                "settings": {"usage_context": {"version": 6, "board": {}}},
-            },
+            "preferences": preferences,
         },
     )
-    browser_contract.json(
-        "/v1/me/preferences",
-        {
-            "preferences": {
-                "version": 1,
-                "settings": {"usage_context": {"version": 6, "board": {}}},
-            }
-        },
-    )
+    browser_contract.json("/v1/me/preferences", lambda _: {"preferences": preferences})
     browser_contract.json("/v1/agents", {"data": [], "has_more": False})
     browser_contract.json(
         "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
@@ -274,6 +374,24 @@ def test_usage_overview_geometry_and_navigation(
         {".usage-tiles": 1, '[data-testid="usage-tile"]': 50},
     )
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    quiet_sources = page.get_by_text("Other sources · 2", exact=True)
+    expect(quiet_sources).to_be_visible()
+    source_details = page.get_by_role("button", name="Unused source", exact=True)
+    expect(source_details).to_be_hidden()
+    quiet_sources.click()
+    expect(source_details).to_be_visible()
+    quiet_sources.click()
+    source_attention = page.get_by_text("Needs attention · 1", exact=True)
+    source_attention.click()
+    page.get_by_role("button", name=re.compile("Unused source.*Report or quota rejected")).click()
+    source_drawer = page.get_by_role("dialog", name="Unused source")
+    expect(source_drawer).to_be_visible()
+    source_drawer.get_by_role("button", name="Close pool details").click()
+    overview.get_by_role("button", name="Arrange pools").click()
+    expect(quiet_sources).to_be_visible()
+    expect(overview.get_by_role("button", name="Move Example plan 49 forward")).to_be_disabled()
+    overview.get_by_role("button", name="Done arranging").click()
+    expect(quiet_sources).to_be_visible()
 
     codex = overview.get_by_role("button", name="Example plan 0", exact=True)
     codex.press("Enter")
@@ -352,10 +470,54 @@ def test_usage_overview_geometry_and_navigation(
     drawer.get_by_role("button", name="Close settings").click()
     expect(drawer).to_have_count(0)
     expect(page).to_have_url(overview_url + "/analysis?theme=dark")
+    page.goto(overview_url + "?theme=light")
+    expect(page.get_by_test_id("usage-overview")).to_be_visible()
     if not prefix:
-        page.goto(overview_url + "?theme=light")
-        expect(page.get_by_test_id("usage-overview")).to_be_visible()
         page.screenshot(path=str(output / f"s1a-overview-light-{width}.png"), full_page=False)
+    page.goto(overview_url + "?pool=plan-1&poolView=settings&theme=light")
+    window_help = page.get_by_role("button", name="About the window", exact=True)
+    expect(window_help).to_be_visible()
+    window_help.click()
+    expect(page.get_by_text("Allowance over the card's full term.", exact=False)).to_be_visible()
+    page.keyboard.press("Escape")
+    page.goto(overview_url + "/analysis?range=d7&group=model&theme=light")
+    page.get_by_role("link", name="Projects", exact=True).click()
+    expect(page.get_by_role("row", name=re.compile("Sample project"))).to_contain_text("2,400")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    if not prefix:
+        page.screenshot(path=str(output / f"usage-projects-{width}.png"), full_page=False)
+    with page.expect_request(
+        lambda req: urlparse(req.url).path == "/v1/me/usage/analysis"
+    ) as request_read:
+        page.get_by_role("link", name="Requests", exact=True).click()
+    assert "include" not in parse_qs(urlparse(request_read.value.url).query)
+    expect(page.get_by_role("link", name="Requests", exact=True)).to_have_attribute(
+        "aria-current", "page"
+    )
+    assert parse_qs(urlparse(page.url).query).get("group") == ["model"]
+    assert parse_qs(urlparse(page.url).query).get("range") == ["d7"]
+    expect(page.get_by_role("region", name="Usage records")).to_be_visible()
+    page.get_by_role("button", name=f"Expand {day}").click()
+    page.get_by_role("button", name="Per request", exact=True).click()
+    request_row = page.locator('[data-request-id="sample-request"]')
+    expect(request_row).to_contain_text("Example model")
+    if not prefix:
+        request_row.scroll_into_view_if_needed()
+        page.screenshot(path=str(output / f"usage-requests-{width}.png"), full_page=False)
+        page.goto(overview_url)
+        quiet_sources.click()
+        page.get_by_role("button", name="Add Unused source to the board").press("Enter")
+        selected_source = overview.locator('[data-account="unused-source"]')
+        expect(selected_source).to_be_visible()
+        assert len(band_writes) == 2
+        assert band_writes[1]["expected"] == saved_bands
+        assert band_writes[1]["next"] == [
+            {**saved_bands[0], "open": True, "accounts": ["unused-source"]}
+        ]
+        page.reload()
+        expect(selected_source).to_be_visible()
+        expect(page.get_by_text("Other sources · 1", exact=True)).to_be_visible()
+        expect(overview.locator('[data-account="another-source"]')).to_have_count(0)
 
 
 @pytest.mark.parametrize("width", [1440, 390])

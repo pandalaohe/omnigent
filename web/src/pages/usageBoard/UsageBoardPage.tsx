@@ -1,6 +1,9 @@
+import { useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
+import { toast } from "sonner";
 import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
+import { editUsageBoardArrangement } from "@/lib/usageContextPreferences";
 
 import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
@@ -10,12 +13,12 @@ import { UsageIssuesPage } from "./UsageIssuesPage";
 import { UsageModelsPage } from "./UsageModelsPage";
 import { UsageDrawer } from "./UsageDrawer";
 import { UsageBoardFrame } from "./UsageBoardFrame";
-import { useUsageOverview } from "./usageBoardData";
+import { type UsageAccountView, useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
 import { UsagePoolSpend } from "./UsagePoolSpend";
-import { onBoardAccounts } from "./usageBoardLayout";
+import { includeBoardSource, onBoardAccounts, splitBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
 export function UsageBoardPage() {
@@ -25,12 +28,7 @@ export function UsageBoardPage() {
   const rawAccounts = overview.data?.accounts ?? [];
   const visibleAccounts = onBoardAccounts(board, rawAccounts);
   const hasPools = visibleAccounts.length > 0;
-  const visibleIds = new Set(visibleAccounts.map(({ id }) => id));
-  const attention = new Map(
-    overview.data?.attention
-      ?.filter((item) => visibleIds.has(item.account_id))
-      .map((item) => [item.account_id, item]),
-  );
+  const [addingSource, setAddingSource] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
   const pool = search.get("settings") === "1" ? null : search.get("pool") || null;
@@ -40,6 +38,19 @@ export function UsageBoardPage() {
   const selectedAccount = rawAccounts.find((item) => item.id === pool);
   const period = useUsageActivity(undefined, hasPools, { key: "period" });
   const amounts = new Map(period.data?.accounts.map((amount) => [amount.account, amount]));
+  const { main, quiet } = splitBoardAccounts(
+    board,
+    visibleAccounts,
+    amounts,
+    overview.data?.generated_at ?? 0,
+    period.isPending || !!period.error,
+  );
+  const visibleIds = new Set(visibleAccounts.map(({ id }) => id));
+  const attention = new Map(
+    overview.data?.attention
+      ?.filter((item) => visibleIds.has(item.account_id))
+      .map((item) => [item.account_id, item]),
+  );
 
   function poolSearch(accountId?: string, group?: string) {
     const next = clearUsagePool(search);
@@ -78,6 +89,24 @@ export function UsageBoardPage() {
     setSearch(next);
   }
 
+  async function addSource(account: UsageAccountView) {
+    setAddingSource(true);
+    try {
+      const saved = await editUsageBoardArrangement((current) =>
+        includeBoardSource(current, account.id),
+      );
+      if (saved.some((band) => band.accounts.includes(account.id))) {
+        toast.success(t("sourceAddedToBoard", { name: account.display_name }));
+      } else {
+        toast.error(t("poolGroupSaveError"));
+      }
+    } catch {
+      toast.error(t("poolGroupSaveError"));
+    } finally {
+      setAddingSource(false);
+    }
+  }
+
   return (
     <UsageBoardFrame
       title={t("boardTitle")}
@@ -97,13 +126,45 @@ export function UsageBoardPage() {
             onHost={(accountId, hostId) => openPool(accountId, undefined, { hostId })}
           />
           <UsagePoolGroups
-            accounts={rawAccounts}
+            accounts={main}
             board={board}
             amounts={amounts}
             attention={attention}
             selected={pool}
             onOpen={openPool}
           />
+          {quiet.length > 0 ? (
+            <details className="usage-card">
+              <summary className="cursor-pointer text-sm font-medium">
+                {t("quietSources", { count: quiet.length })}
+              </summary>
+              <ul className="mt-2 grid gap-1">
+                {quiet.map((account) => (
+                  <li key={account.id} className="flex flex-wrap items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="max-w-full truncate"
+                      onClick={() => openPool(account.id)}
+                    >
+                      {account.display_name}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={addingSource}
+                      aria-label={t("addNamedSourceToBoard", { name: account.display_name })}
+                      onClick={() => void addSource(account)}
+                    >
+                      {t("addSourceToBoard")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
         </div>
       ) : rawAccounts.length === 0 && !overview.error ? (
         <section

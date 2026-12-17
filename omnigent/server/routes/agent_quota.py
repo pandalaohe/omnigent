@@ -54,6 +54,7 @@ from omnigent.server.usage_requests import (
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.usage_hours_store import UsageReadLimit
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import (
     MAX_USAGE_REQUEST_CURSOR_LENGTH,
@@ -248,6 +249,7 @@ def create_agent_quota_router(
     evidence_max_body_bytes: int = 1024 * 1024,
     request_source: UsageRequestSource | None = None,
     requests_store: UsageRequestsStore | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
     requests_retention_days: int = 90,
     requests_max_rows: int = 5000,
     requests_body_limit: int = 4 * 1024 * 1024,
@@ -1007,6 +1009,53 @@ def create_agent_quota_router(
         return JSONResponse(
             view.model_dump(mode="json"),
             headers={"Cache-Control": "private, no-store"},
+        )
+
+    @router.get("/me/usage/projects")
+    async def read_project_days(
+        request: Request,
+        from_day: Annotated[date, Query(alias="from")],
+        to_day: Annotated[date, Query(alias="to")],
+        project: Annotated[str | None, Query(max_length=64)] = None,
+    ) -> Response:
+        require_usage()
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if project_usage_store is None:
+            raise HTTPException(404, "Project usage is unavailable")
+        if not 0 <= (to_day - from_day).days < 31:
+            raise HTTPException(422, "Select up to 31 UTC days")
+
+        def read() -> dict[str, Any]:
+            rows, truncated = project_usage_store.list_days(
+                owner,
+                project_id=project,
+                from_day=from_day.isoformat(),
+                to_day=to_day.isoformat(),
+                limit=5000,
+            )
+            days: dict[tuple[str, str], dict[str, Any]] = {}
+            for row in rows:
+                day = days.setdefault(
+                    (row.day_utc, row.project_id),
+                    {
+                        "day": row.day_utc,
+                        "project_id": row.project_id,
+                        "total_tokens": 0,
+                        "cost_usd": 0.0,
+                        "sessions": 0,
+                    },
+                )
+                day["total_tokens"] += row.total_tokens
+                day["cost_usd"] += row.cost_usd
+                day["sessions"] += row.project_sessions
+            if truncated and rows:
+                # The last project/day may be split across the storage scan boundary.
+                last = rows[-1]
+                days.pop((last.day_utc, last.project_id), None)
+            return {"days": list(reversed(days.values())), "truncated": truncated}
+
+        return JSONResponse(
+            await asyncio.to_thread(read), headers={"Cache-Control": "private, no-store"}
         )
 
     @router.get("/me/usage/analysis/hours", response_model=UsageAnalysisHoursView)

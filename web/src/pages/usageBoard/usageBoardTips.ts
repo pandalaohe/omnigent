@@ -13,6 +13,7 @@ import {
   formatPercentReading,
   paceChip,
   windowName,
+  windowExplanation,
 } from "./usageBoardFormat";
 import type { UsageTipModel } from "./UsageTip";
 import { t } from "./usageText";
@@ -77,6 +78,8 @@ export function windowTip(
   if (options.stale && account.age_s !== null) {
     rows.push({ label: t("tipLastRead"), value: t("tipAgo", { age: formatAge(account.age_s) }) });
   }
+  const explanation = windowExplanation(window.id);
+  if (explanation) rows.push({ label: t("windowLabel"), value: explanation });
 
   return {
     title: windowName(window),
