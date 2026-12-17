@@ -503,17 +503,18 @@ async def test_sys_session_send_and_async_include_agent_origin_and_effort_fields
             return httpx.Response(201, json={"id": _CHILD_SESSION})
         return httpx.Response(200, json={"id": _CHILD_SESSION})
 
+    from omnigent.runner.tool_dispatch import _execute_rest_tool
+
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(async_handler),
         base_url="http://server",
     ) as client:
-        async_out = await execute_tool(
-            tool_name="sys_call_async",
-            arguments=json.dumps({"prompt": "work"}),
-            server_client=client,
-            conversation_id=_PARENT_SESSION,
+        async_out = await _execute_rest_tool(
+            "sys_call_async",
+            {"prompt": "work"},
+            client,
             agent_id="ag_parent",
-            session_inbox=asyncio.Queue(),
+            conversation_id=_PARENT_SESSION,
         )
         info_out = await execute_tool(
             tool_name="sys_session_get_info",

@@ -7118,6 +7118,7 @@ async def test_cxrouter_create_admits_on_official_and_falls_back_to_krill_when_a
         env,
         agent_id=codex["id"],
         model_override="cxrouter/gpt-6.2-sol",
+        reasoning_effort="high",
         choice_reason="need sol fallback",
     )
     assert named_fallback.status_code == 201, named_fallback.text
