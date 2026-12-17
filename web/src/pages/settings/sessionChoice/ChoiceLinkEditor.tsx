@@ -6,17 +6,21 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
+import { OverflowTooltip } from "@/components/ui/overflow-tooltip";
 import { useHostModelOptions, type Host } from "@/hooks/useHosts";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
-import type {
-  ChoiceFallbackMode,
-  ChoiceLink,
-  ChoiceLimit,
-  ChoicePermissionTier,
+import {
+  useChoiceMeters,
+  type ChoiceFallbackMode,
+  type ChoiceLink,
+  type ChoiceLimit,
+  type ChoiceMeters,
+  type ChoicePermissionTier,
 } from "./sessionChoiceData";
 import type { ChoiceDrainTag } from "./choiceDrainLocks";
 import { guessMeter, type ChoiceAgent } from "./sessionChoiceEdits";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
+import { startEffortLevelsFor } from "@/lib/modelEffortOptions";
 import { splitModelId } from "@/lib/modelReference";
 import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
@@ -24,6 +28,30 @@ import { SettingsOwner } from "../search/settingsOwnership";
 
 export const CHOICE_SELECT =
   "h-8 min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+function meterName(meter: string | null | undefined, meters: UsageAccountView[]): string {
+  return meter ? (meters.find((item) => item.id === meter)?.display_name ?? meter) : "No meter";
+}
+
+/** For a Codex `cxrouter/*` link: the pool judged from the relay's live route and the fallback. */
+function cxrouterMeter(
+  link: ChoiceLink,
+  harnessKey: string | null,
+  data: ChoiceMeters | undefined,
+  meters: UsageAccountView[],
+) {
+  const slash = (link.model ?? "").indexOf("/");
+  if (slash < 0 || link.model?.slice(0, slash) !== "cxrouter" || !link.model.slice(slash + 1))
+    return null;
+  if (!harnessKey || data?.products?.[harnessKey] !== "codex") return null;
+  const route = data.codex_route;
+  const fallback = route?.fallback_pool ?? link.meter;
+  return {
+    route: route?.route ?? null,
+    now: route?.pool ? meterName(route.pool, meters) : null,
+    fallback: fallback ? meterName(fallback, meters) : null,
+  };
+}
 
 export function ChoiceLinkEditor({
   link,
@@ -48,8 +76,11 @@ export function ChoiceLinkEditor({
   meterPicked: boolean;
   onPickMeter: () => void;
 }) {
-  const listId = useId();
   const agent = agents.find((a) => a.id === link.agent);
+  const harnessKey = agent?.harness
+    ? canonicalNativeHarness(agent.harness.replaceAll("_", "-"))
+    : null;
+  const choiceMeters = useChoiceMeters(host?.host_id ?? "");
   const usableAgents = agents.filter(
     (item) =>
       item.harness &&
@@ -78,8 +109,11 @@ export function ChoiceLinkEditor({
   const model =
     options.find((m) => m.id === link.model) ?? (variants.length === 1 ? variants[0] : undefined);
   const offered = options.some((item) => item.id === link.model);
-  const efforts =
+  const modelEfforts =
     model?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? model?.efforts ?? [];
+  const harnessEfforts = startEffortLevelsFor(harnessKey, options, link.model);
+  const efforts = [...new Set(harnessEfforts.length ? harnessEfforts : modelEfforts)];
+  const cxrouter = cxrouterMeter(link, harnessKey, choiceMeters.data, meters);
   function changeIdentity(patch: Partial<ChoiceLink>) {
     const next = { ...link, ...patch };
     if (!meterPicked) next.meter = guessMeter(next, agents, meters, host?.host_id);
@@ -92,47 +126,58 @@ export function ChoiceLinkEditor({
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs">
           Agent
           {usableAgents.length > COMBOBOX_OPTION_THRESHOLD ? (
-            <Combobox
-              mode="select"
-              options={[
-                ...(link.agent && !usableAgents.some((item) => item.id === link.agent)
-                  ? [
-                      {
-                        key: link.agent,
-                        label: `${agent ? agentLabel(agent) : link.agent} (saved; not ready)`,
-                        disabled: true,
-                      },
-                    ]
-                  : []),
-                ...usableAgents.map((item) => ({ key: item.id, label: agentLabel(item) })),
-              ]}
-              value={link.agent}
-              onValueChange={(value) => changeIdentity({ agent: value, model: null, effort: null })}
-              placeholder="Choose an agent"
-              aria-label="Link agent"
-              className="h-auto w-full rounded-none! bg-transparent p-0"
-            />
+            <OverflowTooltip text={agent ? agentLabel(agent) : link.agent}>
+              <div className="flex min-w-0">
+                <Combobox
+                  mode="select"
+                  options={[
+                    ...(link.agent && !usableAgents.some((item) => item.id === link.agent)
+                      ? [
+                          {
+                            key: link.agent,
+                            label: `${agent ? agentLabel(agent) : link.agent} (saved; not ready)`,
+                            disabled: true,
+                          },
+                        ]
+                      : []),
+                    ...usableAgents.map((item) => ({ key: item.id, label: agentLabel(item) })),
+                  ]}
+                  value={link.agent}
+                  onValueChange={(value) =>
+                    changeIdentity({ agent: value, model: null, effort: null })
+                  }
+                  placeholder="Choose an agent"
+                  aria-label="Link agent"
+                  wrapOptions
+                  className="h-auto w-full rounded-none! bg-transparent p-0"
+                />
+              </div>
+            </OverflowTooltip>
           ) : (
-            <select
-              aria-label="Link agent"
-              className={CHOICE_SELECT}
-              value={link.agent}
-              onChange={(e) => changeIdentity({ agent: e.target.value, model: null, effort: null })}
-            >
-              <option value="" disabled>
-                Choose an agent
-              </option>
-              {link.agent && !usableAgents.some((item) => item.id === link.agent) && (
-                <option value={link.agent} disabled hidden>
-                  {agent ? agentLabel(agent) : link.agent} (saved; not ready)
+            <OverflowTooltip text={agent ? agentLabel(agent) : link.agent}>
+              <select
+                aria-label="Link agent"
+                className={CHOICE_SELECT}
+                value={link.agent}
+                onChange={(e) =>
+                  changeIdentity({ agent: e.target.value, model: null, effort: null })
+                }
+              >
+                <option value="" disabled>
+                  Choose an agent
                 </option>
-              )}
-              {usableAgents.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {agentLabel(a)}
-                </option>
-              ))}
-            </select>
+                {link.agent && !usableAgents.some((item) => item.id === link.agent) && (
+                  <option value={link.agent} disabled hidden>
+                    {agent ? agentLabel(agent) : link.agent} (saved; not ready)
+                  </option>
+                )}
+                {usableAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {agentLabel(a)}
+                  </option>
+                ))}
+              </select>
+            </OverflowTooltip>
           )}
         </label>
         {removable && (
@@ -147,56 +192,66 @@ export function ChoiceLinkEditor({
           </Button>
         )}
       </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(80px,0.55fr)] gap-2">
-        <div className="flex min-w-0 flex-col gap-1 text-xs">
-          <span>Model</span>
-          <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="refreshModel">
-            <CatalogModelField
-              hostId={host?.host_id ?? null}
-              harness={agent?.harness ?? ""}
-              label="Link model"
-              value={link.model ?? null}
-              defaultLabel="Agent default"
-              onChange={(nextModel) => changeIdentity({ model: nextModel, effort: null })}
-            />
-          </SettingsOwner>
-        </div>
-        <label className="flex min-w-0 flex-col gap-1 text-xs">
-          Effort
-          <Input
-            aria-label="Link effort"
-            className="h-8"
-            placeholder="Default"
-            value={link.effort ?? ""}
-            list={`${listId}-efforts`}
-            onChange={(e) => onChange({ ...link, effort: e.target.value || null })}
+      <div className="flex min-w-0 flex-col gap-1 text-xs">
+        <span>Model</span>
+        <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="refreshModel">
+          <CatalogModelField
+            hostId={host?.host_id ?? null}
+            harness={agent?.harness ?? ""}
+            label="Link model"
+            value={link.model ?? null}
+            defaultLabel="Agent default"
+            onChange={(nextModel) => changeIdentity({ model: nextModel, effort: null })}
+            secondRow={
+              <div className="flex min-w-0 flex-1 flex-col gap-1 text-xs">
+                <span>Effort</span>
+                <OverflowTooltip text={link.effort ?? ""}>
+                  <div className="flex min-w-0">
+                    <Combobox
+                      mode="editable"
+                      aria-label="Link effort"
+                      placeholder="Default"
+                      value={link.effort ?? ""}
+                      options={efforts.map((effort) => ({ key: effort, label: effort }))}
+                      wrapOptions
+                      className="h-auto w-full min-w-0 rounded-none! bg-transparent p-0"
+                      onValueChange={(effort) =>
+                        onChange({ ...link, effort: effort.trim() || null })
+                      }
+                    />
+                  </div>
+                </OverflowTooltip>
+              </div>
+            }
           />
-          <datalist id={`${listId}-efforts`}>
-            {efforts.map((e) => (
-              <option key={e} value={e} />
-            ))}
-          </datalist>
-        </label>
+        </SettingsOwner>
       </div>
       <label className="flex min-w-0 flex-col gap-1 text-xs">
         Permission tier
-        <select
-          {...settingsControlProps(SESSION_CHOICE_ENTRY, "linkPermission")}
-          className={CHOICE_SELECT}
-          value={link.permissionTier ?? ""}
-          onChange={(e) => {
-            const next = { ...link };
-            if (e.target.value) next.permissionTier = e.target.value as ChoicePermissionTier;
-            else delete next.permissionTier;
-            onChange(next);
-          }}
+        <OverflowTooltip
+          text={
+            LINK_PERMISSION_CHOICES.find(({ value }) => value === (link.permissionTier ?? ""))
+              ?.label ?? ""
+          }
         >
-          {LINK_PERMISSION_CHOICES.map(({ value, label }) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
+          <select
+            {...settingsControlProps(SESSION_CHOICE_ENTRY, "linkPermission")}
+            className={CHOICE_SELECT}
+            value={link.permissionTier ?? ""}
+            onChange={(e) => {
+              const next = { ...link };
+              if (e.target.value) next.permissionTier = e.target.value as ChoicePermissionTier;
+              else delete next.permissionTier;
+              onChange(next);
+            }}
+          >
+            {LINK_PERMISSION_CHOICES.map(({ value, label }) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </OverflowTooltip>
       </label>
       {variants.length > 1 && (
         <label className="flex min-w-0 flex-col gap-1 text-xs">
@@ -228,49 +283,56 @@ export function ChoiceLinkEditor({
       )}
       <div className="flex items-end gap-2">
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs">
-          Meter · quota counter
+          {cxrouter ? "Fallback meter · quota counter" : "Meter · quota counter"}
           {meters.length > COMBOBOX_OPTION_THRESHOLD ? (
-            <Combobox
-              mode="select"
-              options={[
-                { key: "__none__", label: "No meter" },
-                ...(link.meter && !meters.some((meter) => meter.id === link.meter)
-                  ? [{ key: link.meter, label: `${link.meter} (tile gone)` }]
-                  : []),
-                ...meters.map((meter) => ({ key: meter.id, label: meter.display_name })),
-              ]}
-              value={link.meter ?? "__none__"}
-              onValueChange={(value) => {
-                onPickMeter();
-                const next = { ...link, meter: value === "__none__" ? null : value };
-                if (next.meter) delete next.maxRunning;
-                onChange(next);
-              }}
-              aria-label="Link meter"
-              className="h-auto w-full rounded-none! bg-transparent p-0"
-            />
+            <OverflowTooltip text={meterName(link.meter, meters)}>
+              <div className="flex min-w-0">
+                <Combobox
+                  mode="select"
+                  options={[
+                    { key: "__none__", label: "No meter" },
+                    ...(link.meter && !meters.some((meter) => meter.id === link.meter)
+                      ? [{ key: link.meter, label: `${link.meter} (tile gone)` }]
+                      : []),
+                    ...meters.map((meter) => ({ key: meter.id, label: meter.display_name })),
+                  ]}
+                  value={link.meter ?? "__none__"}
+                  onValueChange={(value) => {
+                    onPickMeter();
+                    const next = { ...link, meter: value === "__none__" ? null : value };
+                    if (next.meter) delete next.maxRunning;
+                    onChange(next);
+                  }}
+                  aria-label="Link meter"
+                  wrapOptions
+                  className="h-auto w-full rounded-none! bg-transparent p-0"
+                />
+              </div>
+            </OverflowTooltip>
           ) : (
-            <select
-              aria-label="Link meter"
-              className={CHOICE_SELECT}
-              value={link.meter ?? ""}
-              onChange={(e) => {
-                onPickMeter();
-                const next = { ...link, meter: e.target.value || null };
-                if (next.meter) delete next.maxRunning;
-                onChange(next);
-              }}
-            >
-              <option value="">No meter</option>
-              {link.meter && !meters.some((m) => m.id === link.meter) && (
-                <option value={link.meter}>{link.meter} (tile gone)</option>
-              )}
-              {meters.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.display_name}
-                </option>
-              ))}
-            </select>
+            <OverflowTooltip text={meterName(link.meter, meters)}>
+              <select
+                aria-label="Link meter"
+                className={CHOICE_SELECT}
+                value={link.meter ?? ""}
+                onChange={(e) => {
+                  onPickMeter();
+                  const next = { ...link, meter: e.target.value || null };
+                  if (next.meter) delete next.maxRunning;
+                  onChange(next);
+                }}
+              >
+                <option value="">No meter</option>
+                {link.meter && !meters.some((m) => m.id === link.meter) && (
+                  <option value={link.meter}>{link.meter} (tile gone)</option>
+                )}
+                {meters.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.display_name}
+                  </option>
+                ))}
+              </select>
+            </OverflowTooltip>
           )}
         </label>
         {!link.meter && (
@@ -297,6 +359,28 @@ export function ChoiceLinkEditor({
           </label>
         )}
       </div>
+      {cxrouter && (
+        <p className="text-xs" role="note" aria-label="cxrouter live route">
+          Follows cxrouter&apos;s live route.{" "}
+          {cxrouter.now ? (
+            <>
+              Judged now: <span className="font-medium">{cxrouter.now}</span> (route{" "}
+              {cxrouter.route}). The fallback{cxrouter.fallback ? ` ${cxrouter.fallback}` : ""}{" "}
+              applies when that pool is at a quota line.
+            </>
+          ) : cxrouter.route ? (
+            <>
+              Live route {cxrouter.route} maps to no pool, so admission uses the fallback
+              {cxrouter.fallback ? ` ${cxrouter.fallback}` : ""}.
+            </>
+          ) : (
+            <>
+              No live route is reported right now, so admission uses the fallback
+              {cxrouter.fallback ? ` ${cxrouter.fallback}` : ""}.
+            </>
+          )}
+        </p>
+      )}
       <p className="text-xs text-muted-foreground">
         The quota counter this link spends from, used by Limits, warning/stop lines and quota
         display; it is separate from provider, model and effort.

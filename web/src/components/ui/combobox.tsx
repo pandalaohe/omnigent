@@ -30,6 +30,8 @@ interface ComboboxProps {
   emptyText?: (typed: string) => string;
   maxRendered?: number;
   autoOpen?: boolean;
+  /** Wrap long option rows (description under the label) instead of cutting them off. */
+  wrapOptions?: boolean;
   className?: string;
 }
 
@@ -65,6 +67,7 @@ export function Combobox({
   emptyText,
   maxRendered = 50,
   autoOpen = false,
+  wrapOptions = false,
   className,
 }: ComboboxProps) {
   const settings = useSettingsOwnership();
@@ -219,9 +222,20 @@ export function Combobox({
                   onSelect={() => finish(mode === "editable" ? option.label : option.key, option)}
                 >
                   {option.icon}
-                  <span className="truncate">{option.label}</span>
-                  {option.description && (
-                    <span className="truncate text-muted-foreground">{option.description}</span>
+                  {wrapOptions ? (
+                    <span className="flex min-w-0 flex-col break-all">
+                      <span>{option.label}</span>
+                      {option.description && (
+                        <span className="text-muted-foreground">{option.description}</span>
+                      )}
+                    </span>
+                  ) : (
+                    <>
+                      <span className="truncate">{option.label}</span>
+                      {option.description && (
+                        <span className="truncate text-muted-foreground">{option.description}</span>
+                      )}
+                    </>
                   )}
                 </CommandItem>
               ))}

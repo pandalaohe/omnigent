@@ -172,7 +172,17 @@ export const EMPTY_CHOICE: SessionChoiceDocument = {
   hosts: {},
   abilityOrder: [],
 };
+/** cxrouter's live relay route on the host and the pool it maps to; `fallback_pool`
+ *  is what admission falls back to when that pool is at a quota line or unknown. */
+export interface ChoiceCodexRoute {
+  route: string | null;
+  at: number | null;
+  pool: string | null;
+  fallback_pool: string | null;
+}
+
 export interface ChoiceMeters {
+  codex_route?: ChoiceCodexRoute;
   products?: Record<string, string | null>;
   meters: UsageAccountView[];
   running: Record<string, string[]>;

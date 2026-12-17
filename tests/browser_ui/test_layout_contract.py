@@ -6531,3 +6531,154 @@ def test_sidebar_worktree_mark_layout(
     shots.mkdir(parents=True, exist_ok=True)
     assert_layout(sidebar, f"sidebar-worktree-mark-{width}", shots)
     page.screenshot(path=str(shots / f"sidebar-worktree-mark-{width}.png"), full_page=False)
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "surface"),
+    [(1440, 900, "desktop"), (390, 844, "phone"), (480, 900, "side-panel")],
+)
+def test_session_choice_link_editor_fits_narrow_panels(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+    surface: str,
+) -> None:
+    model = "cxrouter/gpt-6.3-astra"
+    long_model = "cxrouter/gpt-6.3-astra-with-an-uncommonly-long-routing-variant-name"
+    settings = {
+        "enabled": True,
+        "strategy": "drain",
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [],
+        "hosts": {
+            "example-host": {
+                "work": [
+                    [
+                        {
+                            "name": "Primary route with a long descriptive name for narrow panels",
+                            "links": [{"agent": "agent-sdk", "model": model, "meter": "krill"}],
+                        }
+                    ]
+                ]
+            }
+        },
+        "abilityOrder": [],
+        "limits": {},
+        "codexRoutePools": {"cxrouter": "krill", "official": "official", "krill": "krill"},
+    }
+    browser_contract.json(
+        "/v1/agents",
+        list_payload(
+            [
+                {
+                    "id": "agent-sdk",
+                    "name": "codex-sdk",
+                    "harness": "codex",
+                    "product_of": "codex",
+                    "builtin": True,
+                }
+            ]
+        ),
+    )
+    browser_contract.json(
+        "/v1/hosts",
+        {
+            "hosts": [
+                {
+                    "host_id": "example-host",
+                    "name": "Example host",
+                    "owner": "example",
+                    "status": "online",
+                    "configured_harnesses": {"codex": True},
+                }
+            ]
+        },
+    )
+    browser_contract.json(
+        "/v1/calling-defaults/catalogs",
+        {
+            "rows": [
+                {
+                    "host_id": "example-host",
+                    "harness": "codex",
+                    "fetched_at": 1_796_600_000,
+                    "stale": False,
+                    "error": None,
+                    "models": [
+                        {
+                            "id": name,
+                            "displayName": name,
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": effort} for effort in ("low", "medium", "high")
+                            ],
+                        }
+                        for name in (model, long_model)
+                    ],
+                }
+            ]
+        },
+    )
+    browser_contract.json(
+        "/v1/me/session-choice", lambda _: {"settings": settings, "revision": "a"}
+    )
+    browser_contract.json(
+        "/v1/me/session-choice/meters",
+        {
+            "codex_route": {
+                "route": "official",
+                "at": time.time(),
+                "pool": "official",
+                "fallback_pool": "krill",
+            },
+            "products": {"codex": "codex"},
+            "meters": [
+                {
+                    "id": "official",
+                    "display_name": "Official",
+                    "freshness": "fresh",
+                    "windows": [],
+                },
+                {"id": "krill", "display_name": "Krill", "freshness": "fresh", "windows": []},
+            ],
+            "running": {},
+            "floors": {},
+        },
+    )
+    browser_contract.json("/v1/me/usage/lines", {"schema": 1, "tiles": {}})
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(f"{appearance_url}/settings/general#session-choice")
+    section = page.get_by_role("region", name="Session routing settings")
+    section.get_by_role("button", name=re.compile(r"^Primary route")).click()
+    editor = section.locator("div.rounded-md.border", has=page.get_by_label("Link model")).last
+    model_field = editor.get_by_label("Link model")
+    effort_field = editor.get_by_label("Link effort")
+    expect(model_field).to_have_value(model)
+    note = editor.get_by_role("note", name="cxrouter live route")
+    expect(note).to_contain_text("Judged now: Official (route official)")
+    expect(note).to_contain_text("The fallback Krill applies")
+    expect(editor.get_by_text("Fallback meter · quota counter")).to_be_visible()
+    # The model owns a full-width row; refresh and effort share the row below it.
+    model_box = model_field.bounding_box()
+    effort_box = effort_field.bounding_box()
+    editor_box = editor.bounding_box()
+    assert model_box and effort_box and editor_box
+    assert effort_box["y"] >= model_box["y"] + model_box["height"]
+    assert model_box["width"] >= editor_box["width"] * 0.8
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    shots = Path(output_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    editor.scroll_into_view_if_needed()
+    assert_layout(editor, f"session-choice-link-editor-{surface}", shots)
+    editor.screenshot(path=str(shots / f"session-choice-link-editor-{surface}.png"))
+    model_field.click()
+    rows = page.get_by_role("option", name=long_model, exact=True)
+    expect(rows).to_have_count(1)
+    expect(rows).to_have_text(long_model)
+    page.screenshot(path=str(shots / f"session-choice-link-models-{surface}.png"))
+    page.keyboard.press("Escape")
+    effort_field.click()
+    expect(page.get_by_role("option", name="medium", exact=True)).to_be_visible()
+    page.screenshot(path=str(shots / f"session-choice-link-effort-{surface}.png"))

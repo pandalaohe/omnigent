@@ -4,22 +4,36 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Host } from "@/hooks/useHosts";
 import type * as UseHostsModule from "@/hooks/useHosts";
+import type { NativeModelOption } from "@/lib/types";
+import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { ChoiceLinkEditor } from "./ChoiceLinkEditor";
-import type { ChoiceLink } from "./sessionChoiceData";
+import type * as SessionChoiceDataModule from "./sessionChoiceData";
+import type { ChoiceLink, ChoiceMeters } from "./sessionChoiceData";
 
-const catalog = vi.hoisted(() => ({ data: [] as { id: string }[] }));
+const catalog = vi.hoisted(() => ({ data: [] as Partial<NativeModelOption>[] }));
+const choiceMeters = vi.hoisted(() => ({ data: undefined as ChoiceMeters | undefined }));
 vi.mock("@/hooks/useHosts", async (original) => ({
   ...(await original<typeof UseHostsModule>()),
   useHostModelOptions: () => catalog,
   refreshHostModelOptions: async () => [],
 }));
+vi.mock("./sessionChoiceData", async (original) => ({
+  ...(await original<typeof SessionChoiceDataModule>()),
+  useChoiceMeters: () => choiceMeters,
+}));
 afterEach(cleanup);
 beforeEach(() => {
   catalog.data = [{ id: "provider-a/x" }];
+  choiceMeters.data = undefined;
 });
 
-function Editor({ initial }: { initial?: string }) {
-  const [link, setLink] = useState<ChoiceLink>({ agent: "agent-a", model: initial });
+const METERS = [
+  { id: "pool-official", display_name: "Official" },
+  { id: "pool-krill", display_name: "Krill" },
+] as unknown as UsageAccountView[];
+
+function Editor({ initial, meter }: { initial?: string; meter?: string }) {
+  const [link, setLink] = useState<ChoiceLink>({ agent: "agent-a", model: initial, meter });
   const [client] = useState(() => new QueryClient());
   return (
     <QueryClientProvider client={client}>
@@ -35,7 +49,7 @@ function Editor({ initial }: { initial?: string }) {
           },
         ]}
         host={{ host_id: "host-a", configured_harnesses: { codex: true } } as unknown as Host}
-        meters={[]}
+        meters={METERS}
         onChange={setLink}
         onRemove={() => {}}
         removable={false}
@@ -44,6 +58,7 @@ function Editor({ initial }: { initial?: string }) {
       />
       <output aria-label="Saved model">{link.model}</output>
       <output aria-label="Saved permission tier">{link.permissionTier ?? "none"}</output>
+      <output aria-label="Saved effort">{link.effort ?? "none"}</output>
     </QueryClientProvider>
   );
 }
@@ -82,4 +97,69 @@ it("edits optional link permissionTier and omits it when reset to Host default",
   expect(screen.getByLabelText("Saved permission tier")).toHaveTextContent("accept-edits");
   fireEvent.change(select, { target: { value: "" } });
   expect(screen.getByLabelText("Saved permission tier")).toHaveTextContent("none");
+});
+
+it("lists a model that repeats its id once, provider prefix included", async () => {
+  catalog.data = [{ id: "cxrouter/gpt-6.3-astra", displayName: "gpt-6.3-astra" }];
+  render(<Editor />);
+  fireEvent.change(screen.getByLabelText("Link model"), { target: { value: "astra" } });
+  const option = await screen.findByRole("option", { name: "cxrouter/gpt-6.3-astra" });
+  expect(option).toHaveTextContent(/^cxrouter\/gpt-6\.3-astra$/);
+});
+
+it("suggests the harness's efforts and keeps a typed one", async () => {
+  catalog.data = [
+    {
+      id: "provider-a/x",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low", description: "" },
+        { reasoningEffort: "high", description: "" },
+      ],
+    },
+  ];
+  render(<Editor initial="provider-a/x" />);
+  const effort = screen.getByLabelText("Link effort");
+  fireEvent.click(effort);
+  expect(await screen.findByRole("option", { name: "low" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("option", { name: "high" }));
+  expect(screen.getByLabelText("Saved effort")).toHaveTextContent("high");
+  fireEvent.change(effort, { target: { value: "turbo" } });
+  fireEvent.keyDown(effort, { key: "Enter" });
+  expect(screen.getByLabelText("Saved effort")).toHaveTextContent("turbo");
+});
+
+it("shows the pool cxrouter's live route judges now and labels the stored meter as fallback", () => {
+  choiceMeters.data = {
+    products: { codex: "codex" },
+    codex_route: { route: "official", at: 1, pool: "pool-official", fallback_pool: null },
+    meters: [],
+    running: {},
+    floors: {},
+  };
+  const { rerender } = render(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByText("Fallback meter · quota counter")).toBeInTheDocument();
+  const note = screen.getByRole("note", { name: "cxrouter live route" });
+  expect(note).toHaveTextContent("Judged now: Official (route official)");
+  expect(note).toHaveTextContent("The fallback Krill applies when that pool is at a quota line.");
+  choiceMeters.data = {
+    ...choiceMeters.data,
+    codex_route: { route: null, at: null, pool: null, fallback_pool: null },
+  };
+  rerender(<Editor initial="cxrouter/gpt-x" meter="pool-krill" />);
+  expect(screen.getByRole("note", { name: "cxrouter live route" })).toHaveTextContent(
+    "No live route is reported right now, so admission uses the fallback Krill.",
+  );
+});
+
+it("keeps the plain meter label for links outside cxrouter", () => {
+  choiceMeters.data = {
+    products: { codex: "codex" },
+    codex_route: { route: "official", at: 1, pool: "pool-official", fallback_pool: null },
+    meters: [],
+    running: {},
+    floors: {},
+  };
+  render(<Editor initial="provider-a/x" meter="pool-krill" />);
+  expect(screen.getByText("Meter · quota counter")).toBeInTheDocument();
+  expect(screen.queryByRole("note", { name: "cxrouter live route" })).not.toBeInTheDocument();
 });

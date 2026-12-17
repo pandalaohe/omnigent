@@ -124,11 +124,17 @@ def create_session_choice_router(
         from dataclasses import asdict
 
         from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
+        from omnigent.models.model_reference import canonical_pool
         from omnigent.runtime.instruction_layers import (
             instruction_agents,
             quota_product_for_harness,
         )
-        from omnigent.server.session_choice_runtime import choice_settings, context_request, inputs
+        from omnigent.server.session_choice_runtime import (
+            choice_settings,
+            codex_relay_route,
+            context_request,
+            inputs,
+        )
 
         owner = await owned_host(request, host_id)
         settings = await asyncio.to_thread(choice_settings, request.app, owner)
@@ -166,7 +172,22 @@ def create_session_choice_router(
         for harness in sorted(extra_harnesses):
             if harness.startswith("acp:"):
                 products[harness] = quota_product_for_harness(harness, host_capabilities=host_caps)
+        # cxrouter links are admitted against the pool of the relay's live route;
+        # the configured pool is only the fallback, so the editor shows both.
+        route_pools = settings.codex_route_pools
+        groups = context.provider_groups
+        live = codex_relay_route(request.app, owner, host_id)
+        live_pool = route_pools.get(live.route) if live is not None else None
+        fallback_pool = route_pools.get("cxrouter")
         return {
+            "codex_route": {
+                "route": live.route if live is not None else None,
+                "at": live.at if live is not None else None,
+                "pool": canonical_pool(live_pool, groups) if live_pool is not None else None,
+                "fallback_pool": canonical_pool(fallback_pool, groups)
+                if fallback_pool is not None
+                else None,
+            },
             "products": products,
             "meters": [reading.model_dump(mode="json") for reading in readings.values()],
             "running": dict(running),

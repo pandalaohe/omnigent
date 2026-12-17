@@ -7,9 +7,11 @@ import { applyPolicyDrop } from "./choicePolicyDrop";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
+import { OverflowTooltip } from "@/components/ui/overflow-tooltip";
 import { Textarea } from "@/components/ui/textarea";
 import type { Host } from "@/hooks/useHosts";
 import type { CallingDefaultsCatalogRow } from "@/lib/callingDefaultsApi";
+import { cn } from "@/lib/utils";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import {
   choiceRequest,
@@ -516,6 +518,12 @@ export function ChoicePolicyEditor({
                               document.presets.find((p) => p.id === row.preset)?.name ??
                               "Adjusted preset";
                             const first = row.links[0];
+                            const summary = `${agents.find((a) => a.id === first?.agent)?.display_name ?? first?.agent}${first?.model ? ` · ${first.model}` : " · default"}${first?.permissionTier ? ` · ${first.permissionTier}` : ""}`;
+                            // An open row shows its title in full; a closed one clips it.
+                            const clip =
+                              editRow?.tier === tierIndex && editRow.row === index
+                                ? "break-all"
+                                : "truncate";
                             const allPaused =
                               row.links.length > 0 &&
                               row.links.every((item) => linkPaused(item, document));
@@ -531,39 +539,40 @@ export function ChoicePolicyEditor({
                                   data={{ kind: "row", tier: tierIndex, row: index }}
                                   label={`${name} in Tier ${tierIndex + 1}`}
                                 >
-                                  <button
-                                    type="button"
-                                    className="min-w-0 flex-1 text-left text-sm"
-                                    onClick={() =>
-                                      setEditRow(
-                                        editRow?.tier === tierIndex && editRow.row === index
-                                          ? null
-                                          : { tier: tierIndex, row: index },
-                                      )
-                                    }
-                                  >
-                                    <span className="block truncate font-medium">{name}</span>
-                                    <span className="block truncate text-xs text-muted-foreground">
-                                      {agents.find((a) => a.id === first?.agent)?.display_name ??
-                                        first?.agent}
-                                      {first?.model ? ` · ${first.model}` : " · default"}
-                                      {first?.permissionTier ? ` · ${first.permissionTier}` : ""}
-                                    </span>
-                                    {row.links.length > 1 && (
-                                      <span className="text-xs text-muted-foreground">
-                                        → {row.links.length - 1} fallback
-                                        {row.links.length > 2 ? "s" : ""}
+                                  <OverflowTooltip text={`${name}\n${summary}`}>
+                                    <button
+                                      type="button"
+                                      className="min-w-0 flex-1 text-left text-sm"
+                                      onClick={() =>
+                                        setEditRow(
+                                          editRow?.tier === tierIndex && editRow.row === index
+                                            ? null
+                                            : { tier: tierIndex, row: index },
+                                        )
+                                      }
+                                    >
+                                      <span className={cn("block font-medium", clip)}>{name}</span>
+                                      <span
+                                        className={cn("block text-xs text-muted-foreground", clip)}
+                                      >
+                                        {summary}
                                       </span>
-                                    )}
-                                    {row.adjusted && (
-                                      <span className="ml-1 text-xs text-warning">Adjusted</span>
-                                    )}
-                                    {(allPaused || somePaused) && (
-                                      <span className="ml-1 text-xs font-medium text-warning">
-                                        {allPaused ? "Paused" : "Partial pause"}
-                                      </span>
-                                    )}
-                                  </button>
+                                      {row.links.length > 1 && (
+                                        <span className="text-xs text-muted-foreground">
+                                          → {row.links.length - 1} fallback
+                                          {row.links.length > 2 ? "s" : ""}
+                                        </span>
+                                      )}
+                                      {row.adjusted && (
+                                        <span className="ml-1 text-xs text-warning">Adjusted</span>
+                                      )}
+                                      {(allPaused || somePaused) && (
+                                        <span className="ml-1 text-xs font-medium text-warning">
+                                          {allPaused ? "Paused" : "Partial pause"}
+                                        </span>
+                                      )}
+                                    </button>
+                                  </OverflowTooltip>
                                   <button
                                     type="button"
                                     aria-label={`Remove ${name} from Tier ${tierIndex + 1}`}
