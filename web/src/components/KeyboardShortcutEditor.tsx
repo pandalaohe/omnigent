@@ -21,6 +21,8 @@ import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { menuCanBind } from "@/lib/nativeMenuShortcuts";
+import { snippetDisplayTitle } from "@/lib/promptSnippetMatch";
+import { findSnippetConflictsForAppShortcut } from "@/lib/promptSnippetShortcuts";
 import { interfaceText } from "@/lib/interfaceText";
 import { escapeForDisplay, unescapeFromDisplay } from "@/lib/keySequence";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
@@ -256,6 +258,9 @@ function shortcutChangeError(
       // one must never take a key the user has reassigned to another action.
       if (restoring && !hasShortcutBindingOverride(other, platform)) continue;
       conflicts.add(DEFAULT_SHORTCUT_DEFINITIONS[other].label);
+    }
+    for (const snippet of findSnippetConflictsForAppShortcut(action, bindings, platform)) {
+      conflicts.add(`Saved prompt: ${snippetDisplayTitle(snippet)}`);
     }
   }
   return conflicts.size ? `That shortcut is already used by ${[...conflicts].join(", ")}.` : null;
@@ -822,8 +827,25 @@ export function KeyboardShortcutEditor() {
 
   const setEnabled = (actionId: ShortcutActionId, enabled: boolean) => {
     const current = readKeyboardShortcutPreferences().actions[actionId] ?? {};
+    if (enabled) {
+      const labels = new Set<string>();
+      for (const { id: platform } of SHORTCUT_PLATFORMS) {
+        const bindings =
+          current.platformOverrides?.[platform] ??
+          current.common ??
+          defaultsFor(actionId, platform);
+        for (const snippet of findSnippetConflictsForAppShortcut(actionId, bindings, platform)) {
+          labels.add(`Saved prompt: ${snippetDisplayTitle(snippet)}`);
+        }
+      }
+      if (labels.size > 0) {
+        setError(`That shortcut is already used by ${[...labels].join(", ")}.`);
+        return;
+      }
+    }
     const { enabled: _removed, ...rest } = current;
     writeShortcutPreference(actionId, enabled ? rest : { ...rest, enabled: false });
+    setError(null);
   };
 
   const toolbar = (

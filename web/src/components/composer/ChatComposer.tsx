@@ -258,7 +258,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         // Header controls bubble through React portals outside this card.
         if (
           event.currentTarget.contains(event.target) &&
-          !event.target.closest('[data-composer-action="add"]')
+          !event.target.closest('[data-composer-action="add"], [data-composer-action="snippets"]')
         ) {
           setFocusWithin(true);
         }

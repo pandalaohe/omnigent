@@ -104,6 +104,7 @@ _TERMINAL_KEYBOARD_BINDINGS = {
 _SHORTCUT_MODIFIERS = ("primary", "control", "meta", "alt", "shift")
 TASK_BOARD_NAMESPACE = "task_board"
 TASK_BOARD_ORGANIZER_NAMESPACE = "task_board_organizer"
+PROMPT_SNIPPETS_NAMESPACE = "prompt_snippets"
 USER_PREFERENCE_NAMESPACES = frozenset(
     {
         "keyboard_shortcuts",
@@ -134,6 +135,7 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "voice_input",
         "mobile_menu_pins",
         "agent_controls",
+        PROMPT_SNIPPETS_NAMESPACE,
         TASK_BOARD_ORGANIZER_NAMESPACE,
         ALIASES_NAMESPACE,
     }
@@ -623,6 +625,211 @@ _RUNNER_LOG_WARNINGS_RETENTION_S = 30 * 24 * 60 * 60
 
 # How stale a still-confirmed dismissal must be before the server refreshes it.
 _RUNNER_LOG_WARNINGS_TOUCH_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+_MAX_PROMPT_SNIPPETS = 200
+_MAX_PROMPT_SNIPPET_ID_LEN = 64
+_MAX_PROMPT_SNIPPET_ABBR_LEN = 32
+_MAX_PROMPT_SNIPPET_TITLE_LEN = 80
+_MAX_PROMPT_SNIPPET_CONTENT_LEN = 8000
+_MAX_PROMPT_SNIPPETS_BYTES = 128 * 1024
+_ALLOWED_SHORTCUT_MODIFIERS = frozenset({"primary", "meta", "control", "alt", "shift"})
+_REQUIRED_SNIPPET_MODIFIERS = frozenset({"primary", "meta", "control", "alt"})
+_PROMPT_SNIPPET_KEYS = frozenset(
+    {"id", "abbreviation", "title", "content", "shortcut", "updatedAt"}
+)
+
+
+def _validate_prompt_snippet_entry(raw: Any) -> dict[str, Any]:
+    """Validate and normalize one saved prompt snippet entry."""
+    if not isinstance(raw, dict):
+        raise UserPreferencesValidationError("prompt snippet must be an object")
+    extra = set(raw) - _PROMPT_SNIPPET_KEYS
+    if extra:
+        raise UserPreferencesValidationError(
+            f"unsupported prompt snippet field: {sorted(extra)[0]}"
+        )
+    snippet_id = raw.get("id")
+    if (
+        not isinstance(snippet_id, str)
+        or not snippet_id.strip()
+        or len(snippet_id.strip()) > _MAX_PROMPT_SNIPPET_ID_LEN
+    ):
+        raise UserPreferencesValidationError("prompt snippet id must be a non-empty string")
+    snippet_id = snippet_id.strip()
+
+    content = raw.get("content")
+    if (
+        not isinstance(content, str)
+        or not content.strip()
+        or len(content) > _MAX_PROMPT_SNIPPET_CONTENT_LEN
+    ):
+        raise UserPreferencesValidationError("prompt snippet content is invalid")
+
+    updated_at = raw.get("updatedAt")
+    if type(updated_at) is not int or updated_at < 0:
+        raise UserPreferencesValidationError(
+            "prompt snippet updatedAt must be a non-negative integer"
+        )
+
+    entry: dict[str, Any] = {
+        "id": snippet_id,
+        "content": content,
+        "updatedAt": updated_at,
+    }
+
+    abbreviation = raw.get("abbreviation")
+    if abbreviation is not None:
+        if (
+            not isinstance(abbreviation, str)
+            or not abbreviation
+            or abbreviation != abbreviation.strip()
+            or re.search(r"\s", abbreviation)
+            or len(abbreviation) > _MAX_PROMPT_SNIPPET_ABBR_LEN
+        ):
+            raise UserPreferencesValidationError("prompt snippet abbreviation is invalid")
+        entry["abbreviation"] = abbreviation
+
+    title = raw.get("title")
+    if title is not None:
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or "\r" in title
+            or "\n" in title
+            or len(title.strip()) > _MAX_PROMPT_SNIPPET_TITLE_LEN
+        ):
+            raise UserPreferencesValidationError("prompt snippet title is invalid")
+        entry["title"] = title.strip()
+
+    shortcut = raw.get("shortcut")
+    if shortcut is not None:
+        if not isinstance(shortcut, dict) or set(shortcut) != {"code", "modifiers"}:
+            raise UserPreferencesValidationError("prompt snippet shortcut is invalid")
+        code = shortcut.get("code")
+        modifiers = shortcut.get("modifiers")
+        if (
+            not isinstance(code, str)
+            or not code.strip()
+            or len(code.strip()) > 32
+            or not isinstance(modifiers, list)
+            or not all(
+                isinstance(mod, str) and mod in _ALLOWED_SHORTCUT_MODIFIERS for mod in modifiers
+            )
+            or len(set(modifiers)) != len(modifiers)
+            or not any(mod in _REQUIRED_SNIPPET_MODIFIERS for mod in modifiers)
+        ):
+            raise UserPreferencesValidationError("prompt snippet shortcut chord is invalid")
+        entry["shortcut"] = {"code": code.strip(), "modifiers": list(modifiers)}
+
+    return entry
+
+
+def _validate_prompt_snippets_stored(value: Any) -> dict[str, Any]:
+    """Validate a full stored ``prompt_snippets`` payload."""
+    if not isinstance(value, dict) or set(value) != {"version", "snippets"}:
+        raise UserPreferencesValidationError(
+            "prompt_snippets must contain 'version' and 'snippets'"
+        )
+    if type(value.get("version")) is not int or value["version"] != 1:
+        raise UserPreferencesValidationError("prompt_snippets version must be 1")
+    raw_snippets = value.get("snippets")
+    if not isinstance(raw_snippets, list) or len(raw_snippets) > _MAX_PROMPT_SNIPPETS:
+        raise UserPreferencesValidationError("prompt_snippets snippets list is invalid")
+    seen_ids: set[str] = set()
+    seen_abbrs: set[str] = set()
+    snippets: list[dict[str, Any]] = []
+    for item in raw_snippets:
+        entry = _validate_prompt_snippet_entry(item)
+        if entry["id"] in seen_ids:
+            raise UserPreferencesValidationError(f"duplicate prompt snippet id: {entry['id']}")
+        seen_ids.add(entry["id"])
+        abbr = entry.get("abbreviation")
+        if abbr is not None:
+            folded_abbr = abbr.casefold()
+            if folded_abbr in seen_abbrs:
+                raise UserPreferencesValidationError(
+                    f"duplicate prompt snippet abbreviation: {abbr}"
+                )
+            seen_abbrs.add(folded_abbr)
+        snippets.append(entry)
+    normalized = {"version": 1, "snippets": snippets}
+    encoded = json.dumps(
+        normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode("utf-8")
+    if len(encoded) > _MAX_PROMPT_SNIPPETS_BYTES:
+        raise UserPreferencesValidationError("prompt_snippets exceed size limit")
+    return normalized
+
+
+def _validate_prompt_snippets_patch(value: Any) -> tuple[str, dict[str, Any]]:
+    """Validate a full replacement or per-ID delta patch for ``prompt_snippets``."""
+    if isinstance(value, dict) and ("upserts" in value or "deletes" in value):
+        allowed = {"version", "upserts", "deletes"}
+        extra = set(value) - allowed
+        if extra:
+            raise UserPreferencesValidationError(
+                f"unsupported prompt_snippets patch field: {sorted(extra)[0]}"
+            )
+        if type(value.get("version")) is not int or value["version"] != 1:
+            raise UserPreferencesValidationError("prompt_snippets version must be 1")
+        raw_upserts = value.get("upserts", [])
+        raw_deletes = value.get("deletes", [])
+        if (
+            not isinstance(raw_upserts, list)
+            or not isinstance(raw_deletes, list)
+            or len(raw_upserts) > _MAX_PROMPT_SNIPPETS
+            or len(raw_deletes) > _MAX_PROMPT_SNIPPETS
+        ):
+            raise UserPreferencesValidationError("invalid prompt_snippets delta")
+        seen_upsert_ids: set[str] = set()
+        upserts: list[dict[str, Any]] = []
+        for item in raw_upserts:
+            entry = _validate_prompt_snippet_entry(item)
+            if entry["id"] in seen_upsert_ids:
+                raise UserPreferencesValidationError(f"duplicate prompt snippet id: {entry['id']}")
+            seen_upsert_ids.add(entry["id"])
+            upserts.append(entry)
+        deletes: list[str] = []
+        for item_id in raw_deletes:
+            if (
+                not isinstance(item_id, str)
+                or not item_id.strip()
+                or len(item_id.strip()) > _MAX_PROMPT_SNIPPET_ID_LEN
+            ):
+                raise UserPreferencesValidationError("invalid deleted prompt snippet id")
+            deletes.append(item_id.strip())
+        return ("delta", {"version": 1, "upserts": upserts, "deletes": deletes})
+    return ("full", _validate_prompt_snippets_stored(value))
+
+
+def _merge_prompt_snippets(existing: Any, incoming: dict[str, Any]) -> dict[str, Any]:
+    """Apply a validated full snapshot or per-ID delta inside the store lock."""
+    mode, validated = _validate_prompt_snippets_patch(incoming)
+    if mode == "full":
+        return validated
+    delete_ids = set(validated["deletes"])
+    upserts_by_id = {entry["id"]: entry for entry in validated["upserts"]}
+    base_items: list[dict[str, Any]] = []
+    if isinstance(existing, dict) and isinstance(existing.get("snippets"), list):
+        for item in existing["snippets"]:
+            try:
+                base_items.append(_validate_prompt_snippet_entry(item))
+            except UserPreferencesValidationError:
+                continue
+    seen_existing: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for item in base_items:
+        item_id = item["id"]
+        if item_id in delete_ids:
+            continue
+        seen_existing.add(item_id)
+        kept.append(upserts_by_id.get(item_id, item))
+    created = [
+        entry
+        for entry in validated["upserts"]
+        if entry["id"] not in seen_existing and entry["id"] not in delete_ids
+    ]
+    return _validate_prompt_snippets_stored({"version": 1, "snippets": created + kept})
 
 
 def _merge_runner_log_warnings(
@@ -2555,6 +2762,10 @@ def validate_preferences_envelope(
             raise UserPreferencesValidationError(str(exc)) from exc
     if APPROVAL_TIMEOUT_NAMESPACE in settings and settings[APPROVAL_TIMEOUT_NAMESPACE] is not None:
         _validate_approval_timeout_namespace(settings[APPROVAL_TIMEOUT_NAMESPACE])
+    if PROMPT_SNIPPETS_NAMESPACE in settings:
+        settings[PROMPT_SNIPPETS_NAMESPACE] = _validate_prompt_snippets_stored(
+            settings[PROMPT_SNIPPETS_NAMESPACE]
+        )
 
     copied: PreferencesEnvelope = {
         "version": USER_PREFERENCE_VERSION,
@@ -3516,6 +3727,8 @@ class SqlAlchemyUserPreferencesStore:
                     value = validate_agent_controls(value)
                 except ValueError as exc:
                     raise UserPreferencesValidationError(str(exc)) from exc
+            if namespace == PROMPT_SNIPPETS_NAMESPACE:
+                _validate_prompt_snippets_patch(value)
             if namespace == TASK_BOARD_ORGANIZER_NAMESPACE:
                 try:
                     merge_and_validate_organizer_settings({}, value)
@@ -3594,6 +3807,8 @@ class SqlAlchemyUserPreferencesStore:
                     settings[namespace] = merge_and_validate_organizer_settings(existing, value)
                 except (ValueError, ValidationError) as exc:
                     raise UserPreferencesValidationError(str(exc)) from exc
+            elif namespace == PROMPT_SNIPPETS_NAMESPACE and isinstance(value, dict):
+                settings[namespace] = _merge_prompt_snippets(existing, value)
             elif namespace == "attention" and isinstance(value, dict):
                 prior = existing if isinstance(existing, dict) else {}
                 next_attention = {**prior, **deepcopy(value)}

@@ -47,6 +47,8 @@ import {
   ComposerMenuTooltip,
 } from "@/components/composer/ComposerControls";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerPromptSnippetsButton } from "@/components/composer/ComposerPromptSnippetsButton";
+import { PromptSnippetsPicker } from "@/components/composer/PromptSnippetsPicker";
 import { WorkflowDialog } from "@/components/composer/WorkflowDialog";
 import { type SavedWorkflow, useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import {
@@ -88,6 +90,7 @@ import {
 } from "@/components/composer/ChatComposer";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import {
+  isComposerTargetFocused,
   isComposerTextarea,
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
@@ -257,6 +260,9 @@ import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
+import { usePromptSnippetHotkeys } from "@/hooks/usePromptSnippetHotkeys";
+import { insertComposerText } from "@/lib/composerText";
+import { type PromptSnippet, usePromptSnippets } from "@/lib/promptSnippetPreferences";
 import { CliCommandBlock, renderTextWithInlineCode } from "./CliCommandBlock";
 import { isAbsoluteHostPath, isNavigablePath, parentOf } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
@@ -9617,6 +9623,95 @@ function NewChatLandingContent({
   // The panel's prompt sits under the window's top edge, so suggestions open below it.
   const suggestionPlacement = floating ? "below" : "above";
 
+  const composerCardRef = useRef<HTMLDivElement | null>(null);
+  const promptSnippets = usePromptSnippets();
+  const [promptSnippetsOpen, setPromptSnippetsOpen] = useState(false);
+  const savedSnippetSelectionRef = useRef<{ start: number; end: number } | null>(null);
+
+  const openPromptSnippetsPicker = () => {
+    if (creating) return;
+    const target = textareaRef.current;
+    if (target?.isConnected && (focusedFieldRef.current || isComposerTargetFocused(target))) {
+      savedSnippetSelectionRef.current = {
+        start: target.selectionStart ?? target.value.length,
+        end: target.selectionEnd ?? target.value.length,
+      };
+    } else {
+      savedSnippetSelectionRef.current = null;
+    }
+    setPromptSnippetsOpen(true);
+  };
+
+  const insertPromptSnippet = (
+    snippet: PromptSnippet,
+    capturedSelection: { start: number; end: number } | null = null,
+  ) => {
+    if (creating) return;
+    const target = textareaRef.current;
+    const liveText =
+      target?.isConnected && composerEngine === "codemirror" && !isComposerTextarea(target)
+        ? target.value
+        : message;
+    let start: number;
+    let end: number;
+    if (capturedSelection) {
+      start = Math.min(capturedSelection.start, liveText.length);
+      end = Math.min(capturedSelection.end, liveText.length);
+    } else if (target && (focusedFieldRef.current || isComposerTargetFocused(target))) {
+      start = Math.min(target.selectionStart ?? liveText.length, liveText.length);
+      end = Math.min(target.selectionEnd ?? liveText.length, liveText.length);
+    } else {
+      start = liveText.length;
+      end = liveText.length;
+    }
+    const normalizedContent = snippet.content.replace(/\r\n?/g, "\n");
+    const caret = start + normalizedContent.length;
+    let applied = false;
+    if (target?.isConnected) {
+      // Focus on desktop before execCommand so insertText targets the composer,
+      // not an exiting dialog search input, and preserves native undo. On mobile
+      // (unfocused textarea), fall back to React state so we don't summon the
+      // keyboard or leak execCommand into another element.
+      if (!isMobileViewport && !isComposerTargetFocused(target)) {
+        target.focus({ preventScroll: true });
+      }
+      if (!isComposerTextarea(target) || document.activeElement === target) {
+        applied = insertComposerText(target, snippet.content, start, end, { separateUndo: true });
+        if (applied && !isMobileViewport) {
+          target.focus();
+        }
+      }
+    }
+    if (!applied) {
+      setMessage(liveText.slice(0, start) + normalizedContent + liveText.slice(end));
+      pendingCaretRef.current = { caret };
+      if (!isMobileViewport) {
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    }
+    if (!isMobileViewport) {
+      focusedFieldRef.current = true;
+    }
+  };
+
+  usePromptSnippetHotkeys({
+    enabled: !creating,
+    pickerOpen: promptSnippetsOpen,
+    snippets: promptSnippets,
+    containerRef: composerCardRef,
+    paletteSourceId: "new-chat-prompt-snippets",
+    onTogglePicker: () => {
+      if (promptSnippetsOpen) {
+        savedSnippetSelectionRef.current = null;
+        setPromptSnippetsOpen(false);
+      } else {
+        openPromptSnippetsPicker();
+      }
+    },
+    onOpenPicker: openPromptSnippetsPicker,
+    onInsertSnippet: (snippet) => insertPromptSnippet(snippet, null),
+  });
+
   return (
     // Desktop keeps the centered composition; mobile docks the composer. The
     // project home floats just the composer over its board.
@@ -9730,6 +9825,7 @@ function NewChatLandingContent({
               </div>
             )}
             <ChatComposer
+              ref={composerCardRef}
               engine={composerEngine}
               dictating={dictation.hasInterim}
               onActiveInputChange={bindTextarea}
@@ -10014,6 +10110,12 @@ function NewChatLandingContent({
                         />
                       )}
                     </div>
+                    <ComposerPromptSnippetsButton
+                      open={promptSnippetsOpen}
+                      onOpen={openPromptSnippetsPicker}
+                      disabled={creating}
+                      testIdPrefix="new-chat-landing"
+                    />
                     {/* Host chip */}
                     <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
                       <DropdownMenu
@@ -10648,6 +10750,20 @@ function NewChatLandingContent({
                     occupancyByDir.get(normalizeWorkspacePath(absolutePath) ?? "") ?? 0
                 : undefined
             }
+          />
+          <PromptSnippetsPicker
+            open={promptSnippetsOpen}
+            onOpenChange={setPromptSnippetsOpen}
+            onCancel={() => {
+              savedSnippetSelectionRef.current = null;
+            }}
+            draftText={message}
+            onInsertSnippet={(snippet) => {
+              const captured = savedSnippetSelectionRef.current;
+              savedSnippetSelectionRef.current = null;
+              insertPromptSnippet(snippet, captured);
+            }}
+            isMobile={isMobileViewport}
           />
         </fieldset>
         <div

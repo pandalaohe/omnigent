@@ -781,8 +781,12 @@ select optgroup {
       height: 20px;
     }
 
-    &:has([data-composer-action="add"]) {
+    &:has([data-composer-action="add"], [data-composer-action="snippets"]) {
       --composer-compact-start: 56px;
+    }
+
+    &:has([data-composer-action="add"]):has([data-composer-action="snippets"]) {
+      --composer-compact-start: 104px;
     }
 
     &:has([data-composer-action="send"], [data-composer-action="microphone"]) {
@@ -821,7 +825,11 @@ select optgroup {
 
     @media (prefers-reduced-motion: no-preference) {
       [data-composer-action-group="left"]
-        > :not([data-composer-action="add"], :has([data-composer-action="add"])),
+        > :not(
+          [data-composer-action="add"],
+          [data-composer-action="snippets"],
+          :has([data-composer-action="add"], [data-composer-action="snippets"])
+        ),
       [data-composer-action-group="right"]
         > :not(
           [data-composer-action="microphone"],
@@ -834,6 +842,7 @@ select optgroup {
 
     [data-composer-action]:is(
       [data-composer-action="add"],
+      [data-composer-action="snippets"],
       [data-composer-action="microphone"],
       [data-composer-action="send"],
       [data-composer-action="permission"]
@@ -862,7 +871,9 @@ select optgroup {
 
     /* Add opens independently of the compact input layout. */
     &[data-mobile-composer="collapsed"]:not(
-        :has([data-state="open"]:not([data-composer-action="add"]))
+        :has(
+          [data-state="open"]:not([data-composer-action="add"], [data-composer-action="snippets"])
+        )
       ) {
       border-radius: 30px;
 
@@ -900,7 +911,11 @@ select optgroup {
       }
 
       [data-composer-action-group="left"]
-        > :not([data-composer-action="add"], :has([data-composer-action="add"])) {
+        > :not(
+          [data-composer-action="add"],
+          [data-composer-action="snippets"],
+          :has([data-composer-action="add"], [data-composer-action="snippets"])
+        ) {
         display: none;
       }
 

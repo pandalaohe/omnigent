@@ -86,6 +86,8 @@ import {
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerPromptSnippetsButton } from "@/components/composer/ComposerPromptSnippetsButton";
+import { PromptSnippetsPicker } from "@/components/composer/PromptSnippetsPicker";
 import { BackgroundTaskIndicator } from "@/components/composer/BackgroundTaskIndicator";
 import { SubagentTaskIndicator } from "@/components/composer/SubagentTaskIndicator";
 import { subAgentComposerLabel } from "@/shell/subagentLabel";
@@ -132,6 +134,9 @@ import { useFocusComposerHotkey } from "@/hooks/useFocusComposerHotkey";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
+import { usePromptSnippetHotkeys } from "@/hooks/usePromptSnippetHotkeys";
+import { insertComposerText } from "@/lib/composerText";
+import { type PromptSnippet, usePromptSnippets } from "@/lib/promptSnippetPreferences";
 import {
   derivePermissionLevel,
   isEditorLevel,
@@ -5658,11 +5663,108 @@ function ComposerImpl(
   // Files dropped anywhere in the chat column attach here, not just on the
   // composer box. Scoped to the column so the sidebar and workspace rail keep
   // their own drag behavior; with no such ancestor the card is the target.
+  const composerCardRef = useRef<HTMLDivElement | null>(null);
   const [dropTarget, setDropTarget] = useState<HTMLElement | null>(null);
   const bindComposerCard = useCallback((el: HTMLDivElement | null) => {
+    composerCardRef.current = el;
     setDropTarget(el?.closest<HTMLElement>("[data-chat-surface]") ?? el);
   }, []);
   const isDragActive = useFileDropTarget(dropTarget, addFiles);
+
+  const promptSnippets = usePromptSnippets();
+  const [promptSnippetsOpen, setPromptSnippetsOpen] = useState(false);
+  const savedSnippetSelectionRef = useRef<{ start: number; end: number } | null>(null);
+
+  const openPromptSnippetsPicker = () => {
+    if (disabled || isReadOnly || composerLockedByBtw) return;
+    const target = activeField();
+    if (target?.isConnected && (focusedFieldRef.current || isComposerTargetFocused(target))) {
+      savedSnippetSelectionRef.current = {
+        start: target.selectionStart ?? target.value.length,
+        end: target.selectionEnd ?? target.value.length,
+      };
+    } else {
+      savedSnippetSelectionRef.current = null;
+    }
+    setPromptSnippetsOpen(true);
+  };
+
+  const insertPromptSnippet = (
+    snippet: PromptSnippet,
+    capturedSelection: { start: number; end: number } | null = null,
+  ) => {
+    if (disabled || isReadOnly || composerLockedByBtw) return;
+    const target = activeField();
+    const liveText =
+      target?.isConnected && (replyDocument !== null || activeTextId === null)
+        ? target.value
+        : (replyDocument ?? value);
+    let start: number;
+    let end: number;
+    if (capturedSelection) {
+      start = Math.min(capturedSelection.start, liveText.length);
+      end = Math.min(capturedSelection.end, liveText.length);
+    } else if (target && (focusedFieldRef.current || isComposerTargetFocused(target))) {
+      start = Math.min(target.selectionStart ?? liveText.length, liveText.length);
+      end = Math.min(target.selectionEnd ?? liveText.length, liveText.length);
+    } else {
+      start = liveText.length;
+      end = liveText.length;
+    }
+    const normalizedContent = snippet.content.replace(/\r\n?/g, "\n");
+    const caret = start + normalizedContent.length;
+    let applied = false;
+    if (target?.isConnected) {
+      // Focus on desktop before execCommand so insertText targets the composer,
+      // not an exiting dialog search input, and preserves native undo. On mobile
+      // (unfocused textarea), fall back to React state so we don't summon the
+      // keyboard or leak execCommand into another element.
+      if (!isMobileRef.current && !isComposerTargetFocused(target)) {
+        target.focus({ preventScroll: true });
+      }
+      if (!isComposerTextarea(target) || document.activeElement === target) {
+        applied = insertComposerText(target, snippet.content, start, end, { separateUndo: true });
+        if (applied && !isMobileRef.current) {
+          target.focus();
+        }
+      }
+    }
+    if (!applied) {
+      commitFieldEdit(activeTextId, {
+        applied: false,
+        text: liveText.slice(0, start) + normalizedContent + liveText.slice(end),
+        caret,
+      });
+      if (!isMobileRef.current) {
+        requestAnimationFrame(() => activeField()?.focus());
+      }
+    }
+    dirtyRef.current = true;
+    if (!isMobileRef.current) {
+      focusedFieldRef.current = true;
+    }
+    setCommandError(null);
+  };
+
+  usePromptSnippetHotkeys({
+    enabled: !disabled && !isReadOnly && !composerLockedByBtw,
+    pickerOpen: promptSnippetsOpen,
+    snippets: promptSnippets,
+    containerRef: composerCardRef,
+    paletteSourceId: composerSessionId
+      ? `chat-prompt-snippets:${composerSessionId}`
+      : "chat-prompt-snippets",
+    onTogglePicker: () => {
+      if (promptSnippetsOpen) {
+        savedSnippetSelectionRef.current = null;
+        setPromptSnippetsOpen(false);
+      } else {
+        openPromptSnippetsPicker();
+      }
+    },
+    onOpenPicker: openPromptSnippetsPicker,
+    onInsertSnippet: (snippet) => insertPromptSnippet(snippet, null),
+  });
 
   // Fork mod: a removed attachment takes its composer tokens with it; the
   // hook then drops the file, clears the notice and marks the draft dirty.
@@ -6121,6 +6223,7 @@ function ComposerImpl(
   };
 
   const handleSubmit = (e: FormEvent) => {
+    if (e.target !== e.currentTarget) return;
     e.preventDefault();
     if (showInterruptButton) {
       onStop();
@@ -7012,6 +7115,12 @@ function ComposerImpl(
                 onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
                 onOpen={savedWorkflows.refresh}
               />
+              <ComposerPromptSnippetsButton
+                open={promptSnippetsOpen}
+                onOpen={openPromptSnippetsPicker}
+                disabled={disabled || isReadOnly || composerLockedByBtw}
+                testIdPrefix="composer"
+              />
               {!subAgentLabel && composerSessionId && (
                 <MobileHeaderControlPortal
                   sessionId={composerSessionId}
@@ -7247,6 +7356,20 @@ function ComposerImpl(
           onClose={() => setMemberEditorOpen(false)}
         />
       )}
+      <PromptSnippetsPicker
+        open={promptSnippetsOpen}
+        onOpenChange={setPromptSnippetsOpen}
+        onCancel={() => {
+          savedSnippetSelectionRef.current = null;
+        }}
+        draftText={replyDocument ?? value}
+        onInsertSnippet={(snippet) => {
+          const captured = savedSnippetSelectionRef.current;
+          savedSnippetSelectionRef.current = null;
+          insertPromptSnippet(snippet, captured);
+        }}
+        isMobile={isMobile}
+      />
       <ComposerStatusLine codexRateLimits={codexRateLimits} keyboardOpen={keyboardOpen} />
     </form>
   );
