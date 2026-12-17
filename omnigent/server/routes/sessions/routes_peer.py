@@ -2715,6 +2715,7 @@ def register_peer_routes(
             conversation_store=conversation_store,
             owner_for=lambda conv: effective_owner_id(conv, conversation_store, permission_store),
             post_event=post_event_impl,
+            owns=_owns_idle_parent,
         )
         app_state.child_context_notices = child_context_notices
         register_child_context_notices(conversation_store, child_context_notices)
