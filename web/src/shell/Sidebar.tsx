@@ -5150,6 +5150,7 @@ function ConversationList({
   const pollingArchivePrompt = useArchivePrompt(activeId);
   useSessionPollingHotkeys({
     activeId,
+    routeKey: `${location.key}:${location.pathname}:${activeId ?? ""}`,
     getConversations: async () => pollingPopulation,
     isCollapsed: (conversation) => hiddenPollingIds.has(conversation.id),
     onArchive: (conversation) =>

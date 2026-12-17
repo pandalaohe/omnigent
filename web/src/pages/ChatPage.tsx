@@ -11,6 +11,7 @@ import {
   carriesMessageContext,
   claimPendingViewingSubmission,
   finishPendingViewingSubmission,
+  isSlashCommandPayload,
   isViewingMarkerEligiblePayload,
   prepareViewingDelivery,
   recallDraftRecord,
@@ -130,6 +131,7 @@ import {
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { useReplyDraft } from "@/hooks/useReplyDraft";
 import { useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
+import { dispatchSendAdvance } from "@/hooks/useSessionPollingHotkeys";
 import { useFocusComposerHotkey } from "@/hooks/useFocusComposerHotkey";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
@@ -621,6 +623,19 @@ export function BtwSidechatAnswer({ answer }: { answer: string }) {
   );
 }
 
+// Synchronous flag marking direct command dispatches to onSend (e.g. /compact,
+// CommandGoalDialog, WorkflowDialog) without changing onSend call arity.
+let pendingCommandSend = false;
+function runCommandSend(fn: () => void): void {
+  const previous = pendingCommandSend;
+  pendingCommandSend = true;
+  try {
+    fn();
+  } finally {
+    pendingCommandSend = previous;
+  }
+}
+
 /**
  * Single component that drives the chat surface. Streaming + history
  * state lives in `useChatStore` (a Zustand store at module scope), so
@@ -653,7 +668,23 @@ export function ChatPage() {
   // Client-only temp ids must not reach server-scoped hooks before the session exists.
   const sessionConvId = isTempConvId(effectiveConvId) ? undefined : effectiveConvId;
   const navigate = useNavigate();
-  const { pathname, search } = useLocation();
+  const { pathname, search, key: locationKey } = useLocation();
+  const routeVisitKey = `${locationKey}:${pathname}:${effectiveConvId ?? ""}`;
+  const routeVisitRef = useRef({ key: routeVisitKey, seq: 1 });
+  useLayoutEffect(() => {
+    if (routeVisitRef.current.key !== routeVisitKey) {
+      routeVisitRef.current = {
+        key: routeVisitKey,
+        seq: routeVisitRef.current.seq + 1,
+      };
+    }
+  }, [routeVisitKey]);
+  useEffect(
+    () => () => {
+      routeVisitRef.current = { key: "", seq: routeVisitRef.current.seq + 1 };
+    },
+    [],
+  );
   const appName = useAppName();
   const {
     data: agents,
@@ -1262,14 +1293,30 @@ export function ChatPage() {
       // it must POST now even mid-turn rather than park in the queue (see the
       // matching gate in the store's send()). Only the native-fork harness
       // routes /side through send; generic /side is intercepted in the composer.
+      const rawMessageText = baseParts ? composerPartsToText(baseParts) : baseText;
+      const hasSendAttachments = baseParts
+        ? baseParts.some((part) => part.type === "attachment")
+        : (baseFiles?.length ?? 0) > 0;
       const opensSideChat =
         usesNativeSideChatFork(chat.sessionHarness) &&
-        isSideChatCommand(
-          baseParts ? composerPartsToText(baseParts) : baseText,
-          baseParts
-            ? baseParts.some((part) => part.type === "attachment")
-            : (baseFiles?.length ?? 0) > 0,
-        );
+        isSideChatCommand(rawMessageText, hasSendAttachments);
+      const isClaudeCompact =
+        chat.sessionHarness === "claude-native" &&
+        !hasSendAttachments &&
+        /^\s*\/compact(?:\s|$)/.test(rawMessageText);
+      const isClaudeBtw =
+        chat.sessionHarness === "claude-native" &&
+        !hasSendAttachments &&
+        /^\s*\/btw(?:\s|$)/.test(rawMessageText);
+      const isCommandSend = pendingCommandSend || submission?.isCommand === true;
+      const canAdvanceAfterSend =
+        Boolean(effectiveConvId) &&
+        !isCanvasPathname(pathname, rebasePath("/canvas")) &&
+        !isCommandSend &&
+        !opensSideChat &&
+        !isCompactControl(chat.sessionHarness, rawMessageText, baseFiles) &&
+        !isClaudeCompact &&
+        !isClaudeBtw;
       if (
         shouldQueueSend(
           chat.conversationId,
@@ -1287,8 +1334,11 @@ export function ChatPage() {
           baseParts,
           baseReplyDraft,
           effectiveConvId,
-          viewingMeta,
+          canAdvanceAfterSend ? { ...viewingMeta, drainInStore: true } : viewingMeta,
         );
+        if (canAdvanceAfterSend && effectiveConvId) {
+          dispatchSendAdvance(effectiveConvId, routeVisitRef.current.key);
+        }
         return;
       }
       let sendText = text;
@@ -1313,7 +1363,7 @@ export function ChatPage() {
           sendReplyDraft = submission.base.replyDraft;
         }
       }
-      void useChatStore.getState().send(sendText, agentId, baseFiles, {
+      const sendPromise = useChatStore.getState().send(sendText, agentId, baseFiles, {
         ...(sendParts ? { composerParts: sendParts } : {}),
         replyDraft: sendReplyDraft,
         pinnedConversationId: effectiveConvId,
@@ -1327,10 +1377,29 @@ export function ChatPage() {
           navigate(`/c/${newId}`, { replace: true });
         },
       });
+      if (canAdvanceAfterSend && effectiveConvId) {
+        const sentFromId = effectiveConvId;
+        const sentVisitSeq = routeVisitRef.current.seq;
+        const sentRouteKey = routeVisitRef.current.key;
+        void sendPromise.then(
+          (accepted) => {
+            if (
+              accepted &&
+              routeVisitRef.current.seq === sentVisitSeq &&
+              routeVisitRef.current.key === sentRouteKey
+            ) {
+              dispatchSendAdvance(sentFromId, sentRouteKey);
+            }
+          },
+          () => {},
+        );
+      }
     },
     [
       agentId,
       effectiveConvId,
+      pathname,
+      rebasePath,
       runnerOnline,
       routesToResumePicker,
       isUnreachable,
@@ -4945,7 +5014,7 @@ function ComposerImpl(
           // Use the message queue; the store dispatches SDK, Codex, Pi and AG ACP as controls.
           const command = arg ? `/compact ${arg}` : "/compact";
           appendEntry(command);
-          onSend(command);
+          runCommandSend(() => onSend(command));
           return true;
         }
         void useChatStore
@@ -6068,7 +6137,7 @@ function ComposerImpl(
       files,
     );
     const chat = useChatStore.getState();
-    const viewingEligible = isViewingMarkerEligiblePayload(base, {
+    const viewingEligibilityContext = {
       harness: chat.sessionHarness,
       hasContext,
       isCompact: isCompactControl(chat.sessionHarness, base.text, base.sendFiles),
@@ -6076,7 +6145,9 @@ function ComposerImpl(
       anyCaseCommands: hasContext ? [] : anyCaseBuiltinNames,
       goalMatched: goalMessage !== null,
       skillMatched: skill !== null,
-    });
+    };
+    const viewingEligible = isViewingMarkerEligiblePayload(base, viewingEligibilityContext);
+    const isCommand = isSlashCommandPayload(base, viewingEligibilityContext);
     const opensSideChat =
       usesNativeSideChatFork(chat.sessionHarness) &&
       isSideChatCommand(
@@ -6117,6 +6188,7 @@ function ComposerImpl(
       tagsSessions,
       viewingEligible,
       viewingDismissed,
+      isCommand,
     });
     // Sending while a prior response is streaming is fine — the
     // server queues the message and delivers it to the running task
@@ -6150,7 +6222,7 @@ function ComposerImpl(
     setCommandError(null);
     appendEntry(message);
     if (skill !== null) onSendSlashCommand?.(skill.command.slice(1), skill.args);
-    else onSend(message);
+    else runCommandSend(() => onSend(message));
   };
   const runWorkflow = (request: WorkflowRequest) =>
     sendWorkflowMessage(
@@ -7322,7 +7394,7 @@ function ComposerImpl(
             open={goalDialogOpen}
             onOpenChange={setGoalDialogOpen}
             readOnly={isReadOnly}
-            onStartGoal={(condition) => onSend(`/goal ${condition}`)}
+            onStartGoal={(condition) => runCommandSend(() => onSend(`/goal ${condition}`))}
             backendLabel={showClaudeGoalControl ? "Claude" : "Codex"}
           />
         )

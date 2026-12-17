@@ -132,6 +132,27 @@ export const OPEN_AT_LATEST_ENTRY = settingsEntry({
   parts: { toggle: "Scroll to the bottom when opening a session" },
 });
 
+export const ADVANCE_AFTER_SEND_ENTRY = settingsEntry({
+  id: "advance-after-send",
+  section: "general",
+  label: "Move to next session after sending",
+  description:
+    "After sending a message, open the next session waiting for your answer or with unread replies, using the same order and skip rules as Poll sessions. Stays put when nothing needs you.",
+  keywords: [
+    "sessions",
+    "poll",
+    "polling",
+    "advance",
+    "next session",
+    "send",
+    "phone",
+    "mobile",
+    "triage",
+    "unread",
+  ],
+  choices: ["Off", "Phone only", "Everywhere"],
+});
+
 const ADVANCED_MODE = { states: ["advanced mode"] } as const;
 const SIMPLE_MODE = { states: ["simple mode"] } as const;
 
@@ -834,6 +855,7 @@ export const GENERAL_SETTINGS = [
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   SESSION_CHOICE_ENTRY,
   OPEN_AT_LATEST_ENTRY,
+  ADVANCE_AFTER_SEND_ENTRY,
   APPROVAL_TIMEOUT_ENTRY,
   STANDING_APPROVAL_DEFAULTS_ENTRY,
   SOUND_ALERTS_ENTRY,

@@ -6,6 +6,7 @@ export const SESSION_NAVIGATION_CHANGED_EVENT = "omnigent:session-navigation-cha
 export const MAX_SESSION_POLLING_WINDOW_HOURS = 24 * 365;
 
 export type NativeMobileHeaderMode = "server" | "conversation-title";
+export type AdvanceAfterSendMode = "off" | "phone" | "everywhere";
 
 export interface SessionNavigationPreferences {
   showTaskBoard?: boolean;
@@ -19,6 +20,8 @@ export interface SessionNavigationPreferences {
   scrollToBottomOnSessionOpen: boolean;
   /** Native iOS defaults to its official top-of-screen Server switcher. */
   nativeMobileHeaderMode: NativeMobileHeaderMode;
+  /** Optional triage jump after sending in an existing chat: off | phone | everywhere. */
+  advanceAfterSend?: AdvanceAfterSendMode;
 }
 
 const DEFAULT_PREFERENCES: SessionNavigationPreferences = {
@@ -28,6 +31,7 @@ const DEFAULT_PREFERENCES: SessionNavigationPreferences = {
   showGoalSessionMarkers: true,
   scrollToBottomOnSessionOpen: true,
   nativeMobileHeaderMode: "server",
+  advanceAfterSend: "off",
 };
 
 function normalizePollingWindow(value: unknown): number | null {
@@ -36,6 +40,11 @@ function normalizePollingWindow(value: unknown): number | null {
   const hours = Math.round(value);
   if (hours < 1) return null;
   return Math.min(hours, MAX_SESSION_POLLING_WINDOW_HOURS);
+}
+
+function normalizeAdvanceAfterSend(value: unknown): AdvanceAfterSendMode {
+  if (value === "phone" || value === "everywhere") return value;
+  return "off";
 }
 
 function normalizePreferences(value: unknown): SessionNavigationPreferences {
@@ -49,7 +58,21 @@ function normalizePreferences(value: unknown): SessionNavigationPreferences {
     scrollToBottomOnSessionOpen: candidate.scrollToBottomOnSessionOpen !== false,
     nativeMobileHeaderMode:
       candidate.nativeMobileHeaderMode === "conversation-title" ? "conversation-title" : "server",
+    advanceAfterSend: normalizeAdvanceAfterSend(candidate.advanceAfterSend),
   };
+}
+
+function isDefaultPreferences(normalized: SessionNavigationPreferences): boolean {
+  return (
+    normalized.pollingActiveWindowHours === DEFAULT_PREFERENCES.pollingActiveWindowHours &&
+    normalized.showTaskBoard === DEFAULT_PREFERENCES.showTaskBoard &&
+    normalized.deprioritizeBackgroundSessions ===
+      DEFAULT_PREFERENCES.deprioritizeBackgroundSessions &&
+    normalized.showGoalSessionMarkers === DEFAULT_PREFERENCES.showGoalSessionMarkers &&
+    normalized.scrollToBottomOnSessionOpen === DEFAULT_PREFERENCES.scrollToBottomOnSessionOpen &&
+    normalized.nativeMobileHeaderMode === DEFAULT_PREFERENCES.nativeMobileHeaderMode &&
+    normalized.advanceAfterSend === DEFAULT_PREFERENCES.advanceAfterSend
+  );
 }
 
 export function readSessionNavigationPreferences(): SessionNavigationPreferences {
@@ -65,15 +88,9 @@ export function readSessionNavigationPreferences(): SessionNavigationPreferences
 export function writeSessionNavigationPreferences(preferences: SessionNavigationPreferences): void {
   if (typeof window === "undefined") return;
   const normalized = normalizePreferences(preferences);
+  const isDefault = isDefaultPreferences(normalized);
   try {
-    if (
-      normalized.pollingActiveWindowHours === null &&
-      normalized.showTaskBoard === DEFAULT_PREFERENCES.showTaskBoard &&
-      normalized.deprioritizeBackgroundSessions &&
-      normalized.showGoalSessionMarkers &&
-      normalized.scrollToBottomOnSessionOpen &&
-      normalized.nativeMobileHeaderMode === "server"
-    ) {
+    if (isDefault) {
       window.localStorage.removeItem(SESSION_NAVIGATION_STORAGE_KEY);
     } else {
       window.localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify(normalized));
@@ -82,17 +99,17 @@ export function writeSessionNavigationPreferences(preferences: SessionNavigation
     // Storage denial or quota exhaustion must not break navigation.
   }
   window.dispatchEvent(new Event(SESSION_NAVIGATION_CHANGED_EVENT));
-  queueUserPreferencePatch(
-    "session_navigation",
-    normalized.pollingActiveWindowHours === null &&
-      normalized.showTaskBoard === DEFAULT_PREFERENCES.showTaskBoard &&
-      normalized.deprioritizeBackgroundSessions &&
-      normalized.showGoalSessionMarkers &&
-      normalized.scrollToBottomOnSessionOpen &&
-      normalized.nativeMobileHeaderMode === "server"
-      ? null
-      : normalized,
-  );
+  queueUserPreferencePatch("session_navigation", isDefault ? null : normalized);
+}
+
+/** Whether sending a message should auto-advance on the current device. */
+export function shouldAdvanceAfterSend(
+  mode: AdvanceAfterSendMode | undefined,
+  isPhone: boolean,
+): boolean {
+  if (mode === "everywhere") return true;
+  if (mode === "phone") return isPhone;
+  return false;
 }
 
 /**

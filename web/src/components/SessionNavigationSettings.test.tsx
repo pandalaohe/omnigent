@@ -1,8 +1,10 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { readSessionNavigationPreferences } from "@/lib/sessionNavigationPreferences";
 import {
+  AdvanceAfterSendSetting,
   GoalMarkersSetting,
   OpenAtLatestSetting,
   MobileSessionTitleSetting,
@@ -78,5 +80,35 @@ describe("SessionNavigationSettings", () => {
     await waitFor(() =>
       expect(readSessionNavigationPreferences().nativeMobileHeaderMode).toBe("conversation-title"),
     );
+  });
+
+  it("defaults auto-advance after send to off and persists phone and everywhere levels", async () => {
+    const user = userEvent.setup();
+    render(<AdvanceAfterSendSetting />);
+    const combobox = screen.getByRole("combobox", {
+      name: "Move to next session after sending",
+    });
+    expect(combobox).toHaveTextContent("Off");
+    expect(combobox).toHaveAttribute("data-settings-control", "advance-after-send:");
+    expect(combobox).toHaveAttribute("aria-describedby", "settings-advance-after-send-description");
+
+    await user.click(combobox);
+    const listbox = await screen.findByRole("listbox");
+    expect(listbox).toHaveAttribute("data-settings-overlay-owner", "advance-after-send:");
+    await user.click(await screen.findByRole("option", { name: "Phone only" }));
+    await waitFor(() => expect(readSessionNavigationPreferences().advanceAfterSend).toBe("phone"));
+    expect(combobox).toHaveTextContent("Phone only");
+
+    await user.click(combobox);
+    await user.click(await screen.findByRole("option", { name: "Everywhere" }));
+    await waitFor(() =>
+      expect(readSessionNavigationPreferences().advanceAfterSend).toBe("everywhere"),
+    );
+    expect(combobox).toHaveTextContent("Everywhere");
+
+    await user.click(combobox);
+    await user.click(await screen.findByRole("option", { name: "Off" }));
+    await waitFor(() => expect(readSessionNavigationPreferences().advanceAfterSend).toBe("off"));
+    expect(combobox).toHaveTextContent("Off");
   });
 });

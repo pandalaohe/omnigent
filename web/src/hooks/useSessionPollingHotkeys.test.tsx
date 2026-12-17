@@ -5,17 +5,30 @@ import type { Conversation } from "./useConversations";
 import {
   ARCHIVE_SESSION_ACTION_EVENT,
   POLL_SESSIONS_ACTION_EVENT,
+  SEND_ADVANCE_ACTION_EVENT,
+  SEND_ADVANCE_TOAST_DURATION_MS,
+  SEND_ADVANCE_TOAST_ID,
   choosePolledConversation,
+  dispatchSendAdvance,
   useSessionPollingHotkeys,
 } from "./useSessionPollingHotkeys";
 import {
   SESSION_NAVIGATION_STORAGE_KEY,
+  readSessionNavigationPreferences,
   writeSessionNavigationPreferences,
 } from "@/lib/sessionNavigationPreferences";
 import { resetReadStateForTests } from "./useUnseenConversations";
 
 const navigate = vi.fn();
+const phoneState = vi.hoisted(() => ({ isPhone: true }));
+const toastSpy = vi.hoisted(() =>
+  Object.assign(vi.fn(), {
+    error: vi.fn(),
+  }),
+);
 vi.mock("@/lib/routing", () => ({ useNavigate: () => navigate }));
+vi.mock("@/hooks/useIsPhone", () => ({ isPhoneViewport: () => phoneState.isPhone }));
+vi.mock("sonner", () => ({ toast: toastSpy }));
 
 function conversation(
   id: string,
@@ -45,6 +58,9 @@ beforeEach(() => {
   localStorage.clear();
   resetReadStateForTests();
   navigate.mockReset();
+  toastSpy.mockReset();
+  toastSpy.error.mockReset();
+  phoneState.isPhone = true;
 });
 
 describe("choosePolledConversation", () => {
@@ -211,6 +227,42 @@ describe("choosePolledConversation", () => {
         },
       ),
     ).toBeNull();
+  });
+
+  it("stops after Tier 0 and Tier 1 when attentionOnly is enabled", () => {
+    const rows = [
+      conversation("active", 5),
+      conversation("plain-read", 1),
+      conversation("unread-bg", 2, { background_activity_count: 1 }),
+    ];
+    expect(
+      choosePolledConversation(rows, "active", {
+        isUnread: (row) => row.id === "unread-bg",
+        deprioritizeBackgroundSessions: true,
+        attentionOnly: true,
+      }),
+    ).toBeNull();
+
+    expect(
+      choosePolledConversation(rows, "active", {
+        isUnread: (row) => row.id === "unread-bg",
+        deprioritizeBackgroundSessions: false,
+        attentionOnly: true,
+      })?.id,
+    ).toBe("unread-bg");
+
+    const withCard = [
+      conversation("active", 5),
+      conversation("plain", 4),
+      conversation("card", 3, { pending_elicitations_count: 1 }),
+    ];
+    expect(
+      choosePolledConversation(withCard, "active", {
+        isUnread: () => false,
+        needsResponse: (row) => (row.pending_elicitations_count ?? 0) > 0,
+        attentionOnly: true,
+      })?.id,
+    ).toBe("card");
   });
 });
 
@@ -698,5 +750,310 @@ describe("useSessionPollingHotkeys", () => {
       expect(onArchive).toHaveBeenCalledWith(expect.objectContaining({ id: "archive-a" })),
     );
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  describe("send-advance", () => {
+    it("does nothing when advanceAfterSend is off", async () => {
+      const rows = [
+        conversation("s1", 2),
+        conversation("s2", 1, { pending_elicitations_count: 1, title: "Waiting review" }),
+      ];
+      const getConversations = vi.fn().mockResolvedValue(rows);
+      renderHook(() =>
+        useSessionPollingHotkeys({
+          activeId: "s1",
+          getConversations,
+          isUnread: () => true,
+          onArchive: vi.fn(),
+        }),
+      );
+
+      act(() => dispatchSendAdvance("s1"));
+      await act(async () => Promise.resolve());
+
+      expect(getConversations).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("gates phone-only mode on isPhoneViewport and allows everywhere on desktop", async () => {
+      const rows = [
+        conversation("s1", 2),
+        conversation("s2", 1, { pending_elicitations_count: 1, title: "Waiting review" }),
+      ];
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "phone",
+      });
+      phoneState.isPhone = false;
+      const getConversations = vi.fn().mockResolvedValue(rows);
+      renderHook(() =>
+        useSessionPollingHotkeys({
+          activeId: "s1",
+          getConversations,
+          isUnread: () => false,
+          onArchive: vi.fn(),
+        }),
+      );
+
+      act(() => dispatchSendAdvance("s1"));
+      await act(async () => Promise.resolve());
+      expect(navigate).not.toHaveBeenCalled();
+
+      phoneState.isPhone = true;
+      act(() => dispatchSendAdvance("s1"));
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/s2"));
+
+      navigate.mockClear();
+      phoneState.isPhone = false;
+      act(() =>
+        writeSessionNavigationPreferences({
+          ...readSessionNavigationPreferences(),
+          advanceAfterSend: "everywhere",
+        }),
+      );
+      act(() => dispatchSendAdvance("s1"));
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/s2"));
+    });
+
+    it("stays put with no toast when no other session needs attention", async () => {
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "everywhere",
+      });
+      const rows = [conversation("s1", 2), conversation("plain", 1)];
+      renderHook(() =>
+        useSessionPollingHotkeys({
+          activeId: "s1",
+          getConversations: async () => rows,
+          isUnread: () => false,
+          onArchive: vi.fn(),
+        }),
+      );
+
+      act(() =>
+        window.dispatchEvent(
+          new CustomEvent(SEND_ADVANCE_ACTION_EVENT, { detail: { fromSessionId: "s1" } }),
+        ),
+      );
+      await act(async () => Promise.resolve());
+
+      expect(navigate).not.toHaveBeenCalled();
+      expect(toastSpy).not.toHaveBeenCalled();
+    });
+
+    it("shows a quiet Back toast, truncates long titles, and navigates back on click", async () => {
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "everywhere",
+      });
+      const longTitle = "A".repeat(60);
+      const rows = [
+        conversation("s1", 2),
+        conversation("s2", 1, { pending_elicitations_count: 1, title: longTitle }),
+      ];
+      renderHook(() =>
+        useSessionPollingHotkeys({
+          activeId: "s1",
+          getConversations: async () => rows,
+          isUnread: () => false,
+          onArchive: vi.fn(),
+        }),
+      );
+
+      act(() => dispatchSendAdvance("s1"));
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/s2"));
+      expect(toastSpy).toHaveBeenCalledTimes(1);
+      const [message, opts] = toastSpy.mock.calls[0] as [
+        string,
+        {
+          id: string;
+          duration: number;
+          testId: string;
+          action: { label: string; onClick: () => void };
+        },
+      ];
+      expect(message).toBe(`Moved to ${"A".repeat(47)}…`);
+      expect(opts.id).toBe(SEND_ADVANCE_TOAST_ID);
+      expect(opts.duration).toBe(SEND_ADVANCE_TOAST_DURATION_MS);
+      expect(opts.testId).toBe("send-advance-toast-item");
+      expect(opts.action.label).toBe("Back");
+      act(() => opts.action.onClick());
+      expect(navigate).toHaveBeenLastCalledWith("/c/s1");
+    });
+
+    it("falls back to Untitled session when the target title is empty", async () => {
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "everywhere",
+      });
+      const rows = [
+        conversation("s1", 2),
+        conversation("s2", 1, { pending_elicitations_count: 1, title: "   " }),
+      ];
+      renderHook(() =>
+        useSessionPollingHotkeys({
+          activeId: "s1",
+          getConversations: async () => rows,
+          isUnread: () => false,
+          onArchive: vi.fn(),
+        }),
+      );
+
+      act(() => dispatchSendAdvance("s1"));
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/s2"));
+      expect(toastSpy).toHaveBeenCalledWith(
+        "Moved to Untitled session",
+        expect.objectContaining({ id: SEND_ADVANCE_TOAST_ID }),
+      );
+    });
+
+    it("does not jump if the active route or route visit changed before or during list loading", async () => {
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "everywhere",
+      });
+      const pendingRows = deferred<Conversation[]>();
+      const { rerender } = renderHook(
+        ({ activeId, routeKey }: { activeId: string; routeKey?: string }) =>
+          useSessionPollingHotkeys({
+            activeId,
+            routeKey,
+            getConversations: () => pendingRows.promise,
+            isUnread: () => true,
+            onArchive: vi.fn(),
+          }),
+        { initialProps: { activeId: "s1", routeKey: "k1:/c/s1:s1" } },
+      );
+
+      // Mismatched source session or mismatched route visit is ignored immediately.
+      act(() => dispatchSendAdvance("other-session"));
+      act(() => dispatchSendAdvance("s1", "stale-key:/c/s1:s1"));
+      expect(navigate).not.toHaveBeenCalled();
+
+      // Route changed while list load is in flight.
+      act(() => dispatchSendAdvance("s1", "k1:/c/s1:s1"));
+      rerender({ activeId: "s3", routeKey: "k2:/c/s3:s3" });
+      await act(async () => {
+        pendingRows.resolve([
+          conversation("s1", 3),
+          conversation("s2", 1, { pending_elicitations_count: 1 }),
+        ]);
+        await pendingRows.promise;
+      });
+      expect(navigate).not.toHaveBeenCalled();
+
+      // Switching to /canvas/c/s1 keeps activeId === "s1" but changes the route visit.
+      const pendingCanvasRows = deferred<Conversation[]>();
+      const canvasHook = renderHook(
+        ({ activeId, routeKey }: { activeId: string; routeKey?: string }) =>
+          useSessionPollingHotkeys({
+            activeId,
+            routeKey,
+            getConversations: () => pendingCanvasRows.promise,
+            isUnread: () => true,
+            onArchive: vi.fn(),
+          }),
+        { initialProps: { activeId: "s1", routeKey: "k1:/c/s1:s1" } },
+      );
+      act(() => dispatchSendAdvance("s1", "k1:/c/s1:s1"));
+      canvasHook.rerender({ activeId: "s1", routeKey: "k2:/canvas/c/s1:s1" });
+      await act(async () => {
+        pendingCanvasRows.resolve([
+          conversation("s1", 3),
+          conversation("s2", 1, { pending_elicitations_count: 1 }),
+        ]);
+        await pendingCanvasRows.promise;
+      });
+      expect(navigate).not.toHaveBeenCalled();
+      canvasHook.unmount();
+
+      // Leaving s1 and returning (even with the same location key via Back) invalidates the visit.
+      const pendingRevisitRows = deferred<Conversation[]>();
+      const revisitHook = renderHook(
+        ({ activeId, routeKey }: { activeId: string; routeKey?: string }) =>
+          useSessionPollingHotkeys({
+            activeId,
+            routeKey,
+            getConversations: () => pendingRevisitRows.promise,
+            isUnread: () => true,
+            onArchive: vi.fn(),
+          }),
+        { initialProps: { activeId: "s1", routeKey: "k1:/c/s1:s1" } },
+      );
+      act(() => dispatchSendAdvance("s1", "k1:/c/s1:s1"));
+      revisitHook.rerender({ activeId: "s3", routeKey: "k2:/c/s3:s3" });
+      revisitHook.rerender({ activeId: "s1", routeKey: "k1:/c/s1:s1" });
+      await act(async () => {
+        pendingRevisitRows.resolve([
+          conversation("s1", 3),
+          conversation("s2", 1, { pending_elicitations_count: 1 }),
+        ]);
+        await pendingRevisitRows.promise;
+      });
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("cancels phone-only advance if viewport shrinks/expands off phone during list loading", async () => {
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "phone",
+      });
+      phoneState.isPhone = true;
+      const pendingRows = deferred<Conversation[]>();
+      renderHook(() =>
+        useSessionPollingHotkeys({
+          activeId: "s1",
+          getConversations: () => pendingRows.promise,
+          isUnread: () => false,
+          onArchive: vi.fn(),
+        }),
+      );
+
+      act(() => dispatchSendAdvance("s1"));
+      phoneState.isPhone = false;
+      await act(async () => {
+        pendingRows.resolve([
+          conversation("s1", 2),
+          conversation("s2", 1, { pending_elicitations_count: 1 }),
+        ]);
+        await pendingRows.promise;
+      });
+
+      expect(navigate).not.toHaveBeenCalled();
+      expect(toastSpy).not.toHaveBeenCalled();
+    });
+
+    it("lets manual Poll start a fresh round from the target without skipping the source", async () => {
+      writeSessionNavigationPreferences({
+        ...readSessionNavigationPreferences(),
+        advanceAfterSend: "everywhere",
+      });
+      let hasCard = true;
+      // Circular order after s2 wraps to s1, then s3.
+      const rows = [conversation("s1", 3), conversation("s3", 2), conversation("s2", 1)];
+      const { rerender } = renderHook(
+        ({ activeId }) =>
+          useSessionPollingHotkeys({
+            activeId,
+            getConversations: async () =>
+              rows.map((r) =>
+                r.id === "s2" && hasCard ? { ...r, pending_elicitations_count: 1 } : r,
+              ),
+            isUnread: () => false,
+            onArchive: vi.fn(),
+          }),
+        { initialProps: { activeId: "s1" } },
+      );
+
+      // Auto-advance jumps s1 -> s2.
+      act(() => dispatchSendAdvance("s1"));
+      await waitFor(() => expect(navigate).toHaveBeenLastCalledWith("/c/s2"));
+
+      // With the card cleared on arrival, the next manual Poll should start a
+      // fresh round at s2 and visit s1 next instead of skipping s1 as visited.
+      hasCard = false;
+      rerender({ activeId: "s2" });
+      await pressAndExpect("s1");
+    });
   });
 });

@@ -77,6 +77,7 @@ export interface PendingViewingSubmission {
   tagsSessions: boolean;
   viewingEligible: boolean;
   viewingDismissed?: boolean;
+  isCommand?: boolean;
   claimed: boolean;
 }
 
@@ -184,6 +185,57 @@ export interface ViewingEligibilityContext {
 }
 
 /**
+ * Whether `base` is a slash or session-control command rather than an ordinary user prompt.
+ */
+export function isSlashCommandPayload(
+  base: OutgoingMessagePayload,
+  context: ViewingEligibilityContext,
+): boolean {
+  const baseHasAttachments = (base.sendFiles?.length ?? 0) > 0;
+  if (context.isCompact) {
+    return true;
+  }
+  if (
+    usesNativeSideChatFork(context.harness) &&
+    !baseHasAttachments &&
+    (isSideChatCommand(base.text, false) || /^\s*\/side(?:\s|$)/.test(base.text))
+  ) {
+    return true;
+  }
+  if (
+    typeof context.harness === "string" &&
+    isCodexHarness(context.harness) &&
+    !baseHasAttachments &&
+    (context.goalMatched || /^\s*\/goal(?:\s|$)/.test(base.text))
+  ) {
+    return true;
+  }
+  if (
+    context.harness === "claude-native" &&
+    !baseHasAttachments &&
+    (splitKnownSlashCommand(base.text, context.knownCommands) !== null ||
+      splitKnownSlashCommand(base.text, ["/btw"]) !== null)
+  ) {
+    return true;
+  }
+  if (
+    !baseHasAttachments &&
+    splitKnownSlashCommand(base.text, NATIVE_SESSION_CONTROL_COMMANDS) !== null
+  ) {
+    return true;
+  }
+  if (
+    !context.hasContext &&
+    (context.goalMatched ||
+      context.skillMatched ||
+      splitKnownSlashCommand(base.text, context.knownCommands, context.anyCaseCommands) !== null)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Evaluate viewing-marker eligibility on the built `base` payload so decorating never
  * flips harness routing (e.g. turning bare `!` into shell `! [Viewing: ...]`) or
  * injects `[Viewing: ...]` into native `/side`, `/goal`, `/btw`, or slash commands
@@ -198,47 +250,7 @@ export function isViewingMarkerEligiblePayload(
   if (!baseHasAttachments && hasNativeShellPrefix(base.text, context.harness)) {
     return false;
   }
-  if (context.isCompact) {
-    return false;
-  }
-  if (
-    usesNativeSideChatFork(context.harness) &&
-    !baseHasAttachments &&
-    (isSideChatCommand(base.text, false) || /^\s*\/side(?:\s|$)/.test(base.text))
-  ) {
-    return false;
-  }
-  if (
-    typeof context.harness === "string" &&
-    isCodexHarness(context.harness) &&
-    !baseHasAttachments &&
-    (context.goalMatched || /^\s*\/goal(?:\s|$)/.test(base.text))
-  ) {
-    return false;
-  }
-  if (
-    context.harness === "claude-native" &&
-    !baseHasAttachments &&
-    (splitKnownSlashCommand(base.text, context.knownCommands) !== null ||
-      splitKnownSlashCommand(base.text, ["/btw"]) !== null)
-  ) {
-    return false;
-  }
-  if (
-    !baseHasAttachments &&
-    splitKnownSlashCommand(base.text, NATIVE_SESSION_CONTROL_COMMANDS) !== null
-  ) {
-    return false;
-  }
-  if (
-    !context.hasContext &&
-    (context.goalMatched ||
-      context.skillMatched ||
-      splitKnownSlashCommand(base.text, context.knownCommands, context.anyCaseCommands) !== null)
-  ) {
-    return false;
-  }
-  return true;
+  return !isSlashCommandPayload(base, context);
 }
 
 /**
