@@ -83,7 +83,9 @@ TRANSCRIPTION_RULES = (
 
 _TERMINAL_PUNCT_RE = re.compile(r"[。！？.!?…]+\s*$")
 _HESITATION_RE = re.compile(
-    r"呃|额|唔|(?:^|[\s,.;:!?])(?:um+|uh+|er+|erm+)(?=$|[\s,.;:!?])", re.IGNORECASE
+    r"呃|唔|(?:^|[\s,.;:!?，。！？；：、…])额(?=$|[\s,.;:!?，。！？；：、…])"
+    r"|(?:^|[\s,.;:!?])(?:um+|uh+|er+|erm+)(?=$|[\s,.;:!?])",
+    re.IGNORECASE,
 )
 _REPEAT_CJK_RE = re.compile(r"([我你他她它这那就的是了在呃额])\1")
 _REPEAT_CJK_WORD_RE = re.compile(r"([\u4e00-\u9fff]{2,4})\1")

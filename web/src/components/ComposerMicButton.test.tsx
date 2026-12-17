@@ -2397,6 +2397,55 @@ it("discards only the edited segment and keeps external edits intact on Question
   expect(answer).toHaveValue("first RAW Second.");
 });
 
+function CaretQuestionVoiceAnswer({
+  initial = "",
+  caretUpdates,
+}: {
+  initial?: string;
+  caretUpdates: number[];
+}) {
+  const [text, setText] = useState(initial);
+  const textRef = useRef(initial);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const pendingCaretRef = useRef<number | null>(null);
+  const revision = useRef(0);
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (pending === null) return;
+    pendingCaretRef.current = null;
+    inputRef.current?.setSelectionRange(pending, pending);
+  }, [text]);
+  const applyChange = (next: string, caret?: number) => {
+    revision.current += 1;
+    textRef.current = next;
+    setText(next);
+    if (caret !== undefined) {
+      caretUpdates.push(caret);
+      pendingCaretRef.current = caret;
+    }
+  };
+  return (
+    <CapabilitiesContext.Provider value={DICTATION_INFO}>
+      <textarea
+        aria-label="Answer"
+        ref={inputRef}
+        value={text}
+        onChange={(e) => applyChange(e.target.value)}
+      />
+      <QuestionDictationControls
+        inputRef={inputRef}
+        getText={() => textRef.current}
+        getRevision={() => revision.current}
+        getSelection={() => ({
+          start: inputRef.current?.selectionStart ?? 0,
+          end: inputRef.current?.selectionEnd ?? 0,
+        })}
+        onChange={(next, caret) => applyChange(next, caret)}
+      />
+    </CapabilitiesContext.Provider>
+  );
+}
+
 it("keeps both segments cleanable across prefix/suffix edits and shifts the caret in QuestionDictationControls", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,
@@ -2412,49 +2461,7 @@ it("keeps both segments cleanable across prefix/suffix edits and shifts the care
       }),
   );
   const caretUpdates: number[] = [];
-  function CaretQuestionVoiceAnswer() {
-    const [text, setText] = useState("");
-    const textRef = useRef("");
-    const inputRef = useRef<HTMLTextAreaElement>(null);
-    const pendingCaretRef = useRef<number | null>(null);
-    const revision = useRef(0);
-    useLayoutEffect(() => {
-      const pending = pendingCaretRef.current;
-      if (pending === null) return;
-      pendingCaretRef.current = null;
-      inputRef.current?.setSelectionRange(pending, pending);
-    }, [text]);
-    const applyChange = (next: string, caret?: number) => {
-      revision.current += 1;
-      textRef.current = next;
-      setText(next);
-      if (caret !== undefined) {
-        caretUpdates.push(caret);
-        pendingCaretRef.current = caret;
-      }
-    };
-    return (
-      <CapabilitiesContext.Provider value={DICTATION_INFO}>
-        <textarea
-          aria-label="Answer"
-          ref={inputRef}
-          value={text}
-          onChange={(e) => applyChange(e.target.value)}
-        />
-        <QuestionDictationControls
-          inputRef={inputRef}
-          getText={() => textRef.current}
-          getRevision={() => revision.current}
-          getSelection={() => ({
-            start: inputRef.current?.selectionStart ?? 0,
-            end: inputRef.current?.selectionEnd ?? 0,
-          })}
-          onChange={(next, caret) => applyChange(next, caret)}
-        />
-      </CapabilitiesContext.Provider>
-    );
-  }
-  render(<CaretQuestionVoiceAnswer />);
+  render(<CaretQuestionVoiceAnswer caretUpdates={caretUpdates} />);
   await act(async () => {});
   await clickMic();
   act(() => sessionEvents?.onFinal("first raw"));
@@ -2473,6 +2480,47 @@ it("keeps both segments cleanable across prefix/suffix edits and shifts the care
   expect(answer).toHaveValue("note: First. Second. tail");
   expect(caretUpdates.at(-1)).toBe("note: First. Second. ta".length);
   expect(answer.selectionStart).toBe("note: First. Second. ta".length);
+});
+
+it("preserves a user-moved caret across background segment cleanup without editing in QuestionDictationControls", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "server",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  const resolvers: ((value: { text: string }) => void)[] = [];
+  vi.mocked(voiceApi.cleanupDictation).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  const caretUpdates: number[] = [];
+  render(<CaretQuestionVoiceAnswer initial="head  tail" caretUpdates={caretUpdates} />);
+  await act(async () => {});
+  const answer = screen.getByRole("textbox", { name: "Answer" }) as HTMLTextAreaElement;
+  answer.focus();
+  answer.setSelectionRange(5, 5);
+  await clickMic();
+  act(() => sessionEvents?.onFinal("first raw"));
+  act(() => sessionEvents?.onFinal("second raw"));
+  expect(answer).toHaveValue("head first raw second raw tail");
+
+  // User clicks before the take without editing text; cleanup of segment 1 leaves caret at 2.
+  answer.setSelectionRange(2, 2);
+  await act(async () => resolvers[1]({ text: "Second." }));
+  expect(answer).toHaveValue("head first raw Second. tail");
+  expect(caretUpdates.at(-1)).toBe(2);
+  expect(answer.selectionStart).toBe(2);
+
+  // User clicks into trailing text without editing; cleanup of segment 0 shifts caret by delta.
+  const caretInsideTail = "head first raw Second. ta".length;
+  answer.setSelectionRange(caretInsideTail, caretInsideTail);
+  await act(async () => resolvers[0]({ text: "First." }));
+  expect(answer).toHaveValue("head First. Second. tail");
+  expect(caretUpdates.at(-1)).toBe("head First. Second. ta".length);
+  expect(answer.selectionStart).toBe("head First. Second. ta".length);
 });
 
 it("discards cleanup when user types a fused non-whitespace suffix on QuestionDictationControls", async () => {

@@ -467,6 +467,53 @@ describe("useDictationInsert", () => {
       );
       expect(composer.value).toBe("left first KEEP second right");
     });
+
+    it("preserves a user-moved caret across background replacement and inserts the next utterance there", () => {
+      const composer = renderComposer("alpha ");
+      composer.click(6);
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("raw first");
+      expect(composer.value).toBe("alpha raw first");
+
+      // User clicks back to the start without editing any text.
+      composer.click(0);
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("alpha First.");
+      expect(composer.caret).toBe(0);
+
+      composer.appendFinal("Lead:");
+      expect(composer.value).toBe("Lead: alpha First.");
+    });
+
+    it("shifts a user-moved caret in trailing draft text across background replacement without yanking to tail", () => {
+      const composer = renderComposer("draft tail");
+      composer.click(0);
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("raw first");
+      expect(composer.value).toBe("raw first draft tail");
+
+      // User clicks into trailing text without editing; background shrink shifts caret by delta.
+      composer.click("raw first dra".length);
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("First. draft tail");
+      expect(composer.caret).toBe("First. dra".length);
+
+      composer.appendFinal("MID");
+      expect(composer.value).toBe("First. dra MID ft tail");
+    });
+
+    it("falls back to the updated tail on replaceTail when the textarea was never focused", () => {
+      const composer = renderComposer("draft");
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("raw first");
+      expect(composer.value).toBe("draft raw first");
+
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("draft First.");
+      expect(composer.caret).toBe("draft First.".length);
+      composer.appendFinal("second");
+      expect(composer.value).toBe("draft First. second");
+    });
   });
 });
 

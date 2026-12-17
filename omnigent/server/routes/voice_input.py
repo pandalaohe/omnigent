@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import wave
 from pathlib import Path
@@ -50,10 +51,40 @@ class _CleanupFailure(ValueError):
             "parse:field-type",
             "parse:incomplete",
             "model-declined",
+            "rejected:context-echo",
+            "rejected:length",
         ],
     ) -> None:
         super().__init__(kind)
         self.kind = kind
+
+
+_SANITY_PUNCT_RE = re.compile(r"[\s,.;:!?，。！？；：、…\"'“”‘’()（）\[\]【】—–\-]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _sanity_norm(value: str) -> str:
+    return _SANITY_PUNCT_RE.sub("", value.casefold())
+
+
+def _check_cleanup_output(text: str, cleaned: str, context: str | None) -> None:
+    """Reject cleanup outputs that echo previous context or blow up length."""
+    in_text = text.strip()
+    out_text = cleaned.strip()
+    in_len = len(in_text)
+    out_len = len(out_text)
+    if context:
+        ctx_norm = _sanity_norm(context)
+        min_ctx_len = 3 if _CJK_RE.search(ctx_norm) else 4
+        if len(ctx_norm) >= min_ctx_len:
+            in_norm = _sanity_norm(in_text)
+            out_norm = _sanity_norm(out_text)
+            if ctx_norm in out_norm and ctx_norm not in in_norm:
+                raise _CleanupFailure("rejected:context-echo")
+    if out_len > max(in_len * 3, in_len + 40):
+        raise _CleanupFailure("rejected:length")
+    if in_len >= 40 and out_len * 5 < in_len:
+        raise _CleanupFailure("rejected:length")
 
 
 class CleanupRequest(BaseModel):
@@ -233,6 +264,7 @@ async def _run_cleanup(
         raise _CleanupFailure("model-declined")
     if not result.text.strip():
         raise _CleanupFailure("parse:incomplete")
+    _check_cleanup_output(text, result.text, context)
     return result.text
 
 
@@ -320,9 +352,13 @@ def create_voice_input_router(
     async def cleanup(request: Request, body: CleanupRequest) -> dict[str, str]:
         started = time.monotonic()
         metrics = {"output_tokens": 0}
-        outcome, kind = "failed", "provider-error"
+        outcome, kind = "aborted", "aborted"
         try:
-            owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+            try:
+                owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+            except Exception:
+                outcome, kind = "rejected", "auth"
+                raise
             if store is None:
                 outcome, kind = "rejected", "unavailable"
                 raise HTTPException(503, "Voice preferences unavailable")
@@ -354,9 +390,10 @@ def create_voice_input_router(
                             metrics=metrics,
                         )
                 except ConnectionUnavailable as exc:
+                    outcome, kind = "rejected", "provider-unavailable"
                     raise HTTPException(409, "Selected cleanup provider unavailable") from exc
                 except TimeoutError as exc:
-                    kind = "timeout"
+                    outcome, kind = "failed", "timeout"
                     raise HTTPException(504, "Voice cleanup timed out") from exc
                 except Exception as exc:
                     kind = (
@@ -366,10 +403,18 @@ def create_voice_input_router(
                         if _test_error(exc, "unchecked") == "timeout"
                         else "provider-error"
                     )
-                    outcome = "not-applied" if kind == "model-declined" else "failed"
+                    if kind == "model-declined":
+                        outcome = "not-applied"
+                    elif kind.startswith("rejected:"):
+                        outcome = "rejected"
+                    else:
+                        outcome = "failed"
                     raise HTTPException(503, "Voice cleanup unavailable") from exc
             outcome, kind = "ok", "ok"
             return {"text": text}
+        except asyncio.CancelledError:
+            outcome, kind = "aborted", "cancelled"
+            raise
         finally:
             _log_cleanup(outcome, kind, started, metrics["output_tokens"])
 

@@ -136,6 +136,8 @@ export function QuestionDictationControls({
           const currentText = getText();
           const currentRevision = getRevision();
           if (!take.edited && currentText === take.expected && currentRevision === take.revision) {
+            let spanStart = -1;
+            let spanEnd = -1;
             if (range) {
               if (
                 range.startIndex < 0 ||
@@ -148,6 +150,13 @@ export function QuestionDictationControls({
                 .filter(Boolean)
                 .join(" ");
               if (currentSpan !== original) return;
+              for (let i = range.startIndex; i <= range.endIndex; i += 1) {
+                const span = take.spans[i];
+                if (!span) continue;
+                if (spanStart === -1) spanStart = span.start;
+                spanEnd = span.start + span.length;
+              }
+              if (spanStart === -1 || spanEnd < spanStart) return;
               take.segments[range.startIndex] = replacement;
               for (let i = range.startIndex + 1; i <= range.endIndex; i += 1) {
                 take.segments[i] = "";
@@ -155,9 +164,21 @@ export function QuestionDictationControls({
             } else {
               const idx = take.segments.lastIndexOf(original);
               if (idx === -1) return;
+              const span = take.spans[idx];
+              if (!span) return;
+              spanStart = span.start;
+              spanEnd = span.start + span.length;
               take.segments[idx] = replacement;
             }
-            take.expected = apply(take, joinTakeText(take.segments));
+            const nextText = take.before + joinTakeText(take.segments) + take.after;
+            const caret = shiftCaretAcrossReplacement(
+              getSelection().start,
+              spanStart,
+              spanEnd,
+              replacement.length,
+            );
+            take.expected = nextText;
+            onChange(nextText, caret);
             take.spans = segmentSpans(take);
             take.revision = getRevision();
             return;

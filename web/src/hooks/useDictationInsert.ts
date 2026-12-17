@@ -265,8 +265,8 @@ export function useDictationInsert(
       // batch, and until it flushes the DOM caret is stale, so the tail is the
       // only offset that advances per utterance); then the user's caret; then
       // the end of the draft, dictation's pre-positional behavior.
-      const stale = mine !== null && wantCaretRef.current !== null;
-      const at = region?.start ?? (stale ? mine.tail : (live ?? base.length));
+      const pendingCaret = mine !== null ? wantCaretRef.current : null;
+      const at = region?.start ?? pendingCaret ?? live ?? base.length;
       const spliced = splice(base, at, text);
       let nextSegments = (mine?.segments ?? []).map((seg) => {
         let segStart = seg.start;
@@ -448,16 +448,15 @@ export function useDictationInsert(
         segments: nextSegments,
         ...(externalEdit ? { externalEdit: true } : {}),
       };
-      if (externalEdit) {
-        const ta = textareaRef?.current;
-        const currentCaret = ta && focusedRef.current ? ta.selectionStart : null;
-        wantCaretRef.current =
-          currentCaret === null
+      const ta = textareaRef?.current;
+      const liveCaret = ta && focusedRef.current ? ta.selectionStart : null;
+      const currentCaret = wantCaretRef.current ?? liveCaret;
+      wantCaretRef.current =
+        currentCaret !== null
+          ? shiftCaretAcrossReplacement(currentCaret, start, end, replacement.length)
+          : externalEdit
             ? null
-            : shiftCaretAcrossReplacement(currentCaret, start, end, replacement.length);
-      } else {
-        wantCaretRef.current = nextTail;
-      }
+            : nextTail;
       const written = setDraft(next, { from: start, to: end, insert: replacement }, true) ?? next;
       draftRef.current = written;
       if (written !== next) {
