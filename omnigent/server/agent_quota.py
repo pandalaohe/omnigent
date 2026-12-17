@@ -4328,6 +4328,7 @@ class AgentQuotaService:
         owner: str,
         route: str,
         *,
+        explicit_host_id: str | None = None,
         default_host_id: str | None = None,
     ) -> _RouteTarget:
         from omnigent.harness_plugins import native_agents
@@ -4335,17 +4336,22 @@ class AgentQuotaService:
         target = _parse_route_target(route)
         if target.product is None:
             return target
-        known_products = {"antigravity", *(agent.key for agent in native_agents())}
+        known_products = {"antigravity", "acp", *(agent.key for agent in native_agents())}
         if target.product in known_products:
             return target
-        from omnigent.runtime.instruction_layers import quota_product_for_harness
         from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+        from omnigent.server.session_choice import choice_quota_product
 
-        host_caps = self._host_capabilities(owner, target.host_id or default_host_id)
+        cap_host = (
+            explicit_host_id
+            if explicit_host_id is not None
+            else (target.host_id or default_host_id)
+        )
+        host_caps = self._host_capabilities(owner, cap_host)
         if not target.from_array:
             return replace(
                 target,
-                product=quota_product_for_harness(
+                product=choice_quota_product(
                     target.product,
                     host_capabilities=host_caps,
                 )
@@ -4364,7 +4370,7 @@ class AgentQuotaService:
             agent_cache=self.agent_cache,
             preserve_acp_namespace=True,
         )
-        normalized = quota_product_for_harness(
+        normalized = choice_quota_product(
             harness or target.product,
             host_capabilities=host_caps,
         )
@@ -4572,7 +4578,8 @@ class AgentQuotaService:
             self._normalize_route_target(
                 owner,
                 route,
-                default_host_id=host_id if host_id is not None else snapshot.host_id,
+                explicit_host_id=host_id,
+                default_host_id=snapshot.host_id,
             )
             if route is not None
             else _RouteTarget()
@@ -4593,10 +4600,10 @@ class AgentQuotaService:
             if product in known_products:
                 resolved_product = product
             else:
-                from omnigent.runtime.instruction_layers import quota_product_for_harness
+                from omnigent.server.session_choice import choice_quota_product
 
                 resolved_product = (
-                    quota_product_for_harness(
+                    choice_quota_product(
                         product,
                         host_capabilities=self._host_capabilities(owner, effective_host),
                     )

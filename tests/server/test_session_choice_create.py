@@ -8351,7 +8351,7 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
         state_for,
     )
     from omnigent.server.session_choice_runtime import with_resolved_quotas
-    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.contract import UsageAccountView, UsageReportV2
 
     env = choice_env
     owner = RESERVED_USER_LOCAL
@@ -8580,7 +8580,7 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
     assert cleared.hold_state == "cleared"
 
     # Proxied candidate with QuotaResolution(view=None) drops native reading from scoped pool.
-    from omnigent.usage.contract import QuotaResolution, UsageAccountView
+    from omnigent.usage.contract import QuotaResolution
 
     proxy_link = Link(agent=env.agents[0]["id"], model="cxrouter/gpt-5")
     proxy_req = ChoiceRequest(
@@ -8934,6 +8934,7 @@ async def test_ag_acp_context_request_and_two_host_route_claims_resolve_without_
         Link,
         SessionChoice,
         build_pool_state_summary,
+        pool_of,
         pool_of_session,
     )
     from omnigent.server.session_choice_runtime import (
@@ -8941,10 +8942,11 @@ async def test_ag_acp_context_request_and_two_host_route_claims_resolve_without_
         inputs,
         session_identity,
         session_products,
+        stop_targets,
         tile_of_session,
         with_resolved_quotas,
     )
-    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.contract import UsageAccountView, UsageReportV2
     from omnigent.usage.routes import HarnessRoutes
 
     env = choice_env
@@ -9237,8 +9239,80 @@ async def test_ag_acp_context_request_and_two_host_route_claims_resolve_without_
         )
         == "antigravity:gemini-3-pro"
     )
-    # Without a configured meter, pool_of resolves to antigravity:<model> consistently.
+    # Heterogeneous host capabilities: host_b advertises custom-ag, host_no_cap does not.
+    host_no_cap = "3" * 32
+    env.app.state.host_store.upsert_on_connect(host_no_cap, "plain-host", owner)
+    plain_conn = env.app.state.host_registry.register(
+        host_no_cap,
+        AsyncMock(),
+        HostHelloFrame("test", 1, "plain-host", capabilities=[], routes={}),
+        owner,
+    )
+    plain_conn.owner = owner
+    hetero_settings = SessionChoice.model_validate(
+        {
+            "schemaVersion": 1,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                host_b: {
+                    "work": [
+                        [{"links": [{"agent": harness_agents["acp:custom-ag"], "model": "m1"}]}]
+                    ]
+                },
+                host_no_cap: {
+                    "work": [
+                        [{"links": [{"agent": harness_agents["acp:custom-ag"], "model": "m1"}]}]
+                    ]
+                },
+            },
+        }
+    )
+    running_custom_b = env.store.create_conversation(
+        agent_id=harness_agents["acp:custom-ag"],
+        host_id=host_b,
+        workspace="/opt/work/project",
+        model_override="m1",
+    )
+    running_custom_plain = env.store.create_conversation(
+        agent_id=harness_agents["acp:custom-ag"],
+        host_id=host_no_cap,
+        workspace="/opt/work/project",
+        model_override="m1",
+    )
+    env.store.set_runner_id(running_custom_b.id, "r" * 32)
+    env.store.set_runner_id(running_custom_plain.id, "r" * 32)
+    env.store.touch_runner_liveness(["r" * 32], int(now))
+    env.store.set_session_live_status(running_custom_b.id, "running")
+    env.store.set_session_live_status(running_custom_plain.id, "running")
+    hetero_readings = {
+        "antigravity:m1": gem_claim.view,
+        "acp:m1": UsageAccountView(
+            id="acp:m1",
+            kind="account",
+            display_name="ACP",
+            product="acp",
+            state="ok",
+            freshness="fresh",
+        ),
+    }
+    hetero_targets = stop_targets(
+        env.app,
+        owner,
+        hetero_settings,
+        hetero_readings,
+        {},
+        {"antigravity:m1", "acp:m1"},
+        now,
+    )
+    assert running_custom_b.id in hetero_targets["antigravity:m1"]
+    assert running_custom_plain.id in hetero_targets["acp:m1"]
+
+    # Unmetered link resolves via pool_of to antigravity:<model>.
     unmetered = Link(agent=ag_agent["id"], model="gemini-3-pro")
+    assert pool_of(custom_settings, unmetered, products_map[unmetered.agent_id]) == (
+        "antigravity:gemini-3-pro"
+    )
     assert (
         pool_of_session(
             env.store.create_conversation(
@@ -9251,4 +9325,3 @@ async def test_ag_acp_context_request_and_two_host_route_claims_resolve_without_
         )
         is None
     )
-    assert f"{products_map[unmetered.agent_id]}:{unmetered.model}" == "antigravity:gemini-3-pro"

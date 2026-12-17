@@ -234,10 +234,17 @@ def _host_capabilities_for(
     return tuple(dict.fromkeys(caps))
 
 
-def session_identity(app, session, settings: SessionChoice | None = None):
+def session_identity(
+    app,
+    session,
+    settings: SessionChoice | None = None,
+    *,
+    owner: str | None = None,
+):
     """Use the configured pool for limit identity, and the launch route for events."""
     from omnigent.runner.routing import routing_host_id
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
+    from omnigent.server.session_collab import collab_owner_for
 
     model = (
         session.reported_model
@@ -249,7 +256,12 @@ def session_identity(app, session, settings: SessionChoice | None = None):
         )
     )
     host = routing_host_id(session, app.state.conversation_store)
-    host_capabilities = _host_capabilities_for(app, host_id=host)
+    effective_owner = owner
+    if effective_owner is None and host and getattr(app.state, "host_registry", None) is not None:
+        perms = getattr(app.state, "permission_store", None)
+        if perms is not None:
+            effective_owner = collab_owner_for(session, app.state.conversation_store, perms)
+    host_capabilities = _host_capabilities_for(app, host_id=host, owner=effective_owner)
     product = choice_quota_product(
         _resolve_harness_impl(
             session,
@@ -401,7 +413,7 @@ def session_lines(app, session, settings, readings, products, floors, now):
     )
     if tile is None:
         return None, ()
-    identity = session_identity(app, session, settings)
+    identity = session_identity(app, session, settings, owner=owner)
     if any(
         scope.agent == identity.agent
         and (scope.host is None or identity.host is None or scope.host == identity.host)
@@ -592,6 +604,7 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
     store = app.state.conversation_store
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
     result = {tile: [] for tile in tiles}
+    products_by_host: dict[str | None, dict[str, str | None]] = {}
     after = None
     while True:
         page = store.list_conversations(
@@ -610,25 +623,35 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
                 or collab_owner_for(session, store, app.state.permission_store) != owner
             ):
                 continue
+            session_host = routing_host_id(session, store)
+            session_prods = products_by_host.get(session_host)
+            if session_prods is None:
+                session_prods = {
+                    **(products or {}),
+                    **session_products(app, settings, host=session_host, owner=owner),
+                }
+                products_by_host[session_host] = session_prods
             if stopping and settings.schema_version == 2:
-                tile, lines = session_lines(app, session, settings, readings, products, {}, now)
+                tile, lines = session_lines(
+                    app, session, settings, readings, session_prods, {}, now
+                )
                 if not any(line.state == "stop" for _, line in lines):
                     continue
             else:
                 host_caps = _host_capabilities_for(
                     app,
-                    host_id=routing_host_id(session, store),
+                    host_id=session_host,
                     owner=owner,
                 )
                 tile = tile_of_session(
                     session,
                     settings,
                     readings,
-                    products,
+                    session_prods,
                     agent_store=getattr(app.state, "agent_store", None),
                     agent_cache=getattr(app.state, "agent_cache", None),
                     groups=groups,
-                    host=routing_host_id(session, store) if settings.external_admission else None,
+                    host=session_host if settings.external_admission else None,
                     enforcing=stopping,
                     host_capabilities=host_caps,
                 )
@@ -640,6 +663,7 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
 
 
 def _stopped_tile(app, conv, resolved=None):
+    from omnigent.runner.routing import routing_host_id
     from omnigent.server.session_collab import collab_owner_for
 
     def read():
@@ -648,15 +672,19 @@ def _stopped_tile(app, conv, resolved=None):
         now = time.time()
         readings = app.state.agent_quota_service.pool_readings(QuotaContext(owner, None), now=now)
         floors = app.state.user_preferences_store.choice_floor_off(owner)
+        session_host = routing_host_id(conv, app.state.conversation_store)
         tile, lines = session_lines(
             app,
             conv,
             settings,
             readings,
-            # Products resolved for other settings would map the session to a stale pool.
+            # Products resolved for other settings or hosts would map the session to a stale pool.
             resolved[1]
-            if resolved is not None and resolved[0] == settings
-            else session_products(app, settings, owner=owner),
+            if resolved is not None
+            and resolved[0] == settings
+            and len(resolved) > 2
+            and resolved[2] == session_host
+            else session_products(app, settings, host=session_host, owner=owner),
             floors,
             now,
         )
@@ -996,7 +1024,7 @@ def _hydrate_route_holds(
 
 
 def _session_admission_route(app: Any, session: Conversation, host: str, owner: str) -> str:
-    identity = session_identity(app, session)
+    identity = session_identity(app, session, owner=owner)
     identity = replace(identity, host=host)
     settings = SessionChoice()
     with suppress(HTTPException):
@@ -1179,7 +1207,7 @@ async def record_quota_exhaustion(
         # Older status producers have no generation receipt. Preserve router refusal
         # overlays, and scope owner /events quota windows to routes when known.
         attempt = state.provider_attempts.get((owner, session.id))
-        current = session_identity(app, session)
+        current = session_identity(app, session, owner=owner)
         generation_matched_attempt = (
             attempt is not None
             and from_runner
@@ -1370,7 +1398,7 @@ async def record_provider_recovery(
         groups = await asyncio.to_thread(
             read_provider_groups, getattr(app.state, "user_preferences_store", None), owner
         )
-        current = session_identity(app, session)
+        current = session_identity(app, session, owner=owner)
         route_pools = settings.codex_route_pools
         route = _session_provider_route(app, session, current, current.model, route_pools, groups)
         model = record.get("model") if record else None
@@ -1401,7 +1429,7 @@ async def record_provider_recovery(
         canonical_pool(pool, attempt.provider_groups) if pool is not None else None,
     ):
         return
-    current = session_identity(app, session)
+    current = session_identity(app, session, owner=owner)
     if (
         _session_provider_route(
             app,
@@ -2279,7 +2307,7 @@ def running_pools(
             resolved_owner = owners.get(session.id)
             if resolved_owner is not None and resolved_owner != owner:
                 continue
-            identity = session_identity(app, session, settings)
+            identity = session_identity(app, session, settings, owner=owner)
             pool = pool_of_session(
                 session,
                 settings,
@@ -4010,7 +4038,9 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             update={"meter": record.get("pool") if record.get("meter") else None}
         )
         if settings.schema_version == 2:
-            identity = await asyncio.to_thread(session_identity, app, current, settings)
+            identity = await asyncio.to_thread(
+                session_identity, app, current, settings, owner=owner
+            )
             if identity.agent is None or identity.host != host:
                 return False
             link = link.model_copy(update={"agent_id": identity.agent, "model": identity.model})

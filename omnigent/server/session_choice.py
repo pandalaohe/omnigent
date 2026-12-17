@@ -1058,7 +1058,14 @@ def choice_quota_product(
     """Resolve the quota product key for session choice without changing other harnesses."""
     if harness is None:
         return None
-    if quota_product_for_harness(harness, host_capabilities=host_capabilities) == "antigravity":
+    canonical = (
+        harness if harness.startswith("acp:") else (canonicalize_harness(harness) or harness)
+    )
+    if (
+        canonical in {"ag-acp", "ag_acp"} or canonical.startswith("acp:")
+    ) and quota_product_for_harness(
+        canonical, host_capabilities=host_capabilities
+    ) == "antigravity":
         return "antigravity"
     return agent_key_for_harness(canonicalize_harness(harness) or harness)
 

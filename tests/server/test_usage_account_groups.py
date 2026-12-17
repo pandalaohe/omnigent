@@ -2406,7 +2406,8 @@ def test_ag_acp_target_matches_antigravity_route_claim_and_other_products_do_not
         assert miss.matched_claim is False, other_product
         assert miss.view is None, other_product
 
-    # Dict route without inline host_id still uses effective_host capabilities.
+    # Dict route without inline host_id still uses effective_host capabilities,
+    # and explicit host_id overrides inline host_id for capability checks.
     service.host_registry = SimpleNamespace(
         get=lambda hid: (
             SimpleNamespace(
@@ -2414,7 +2415,14 @@ def test_ag_acp_target_matches_antigravity_route_claim_and_other_products_do_not
                 hello=SimpleNamespace(capabilities=("agy_acp_permissions:acp:custom-ag",)),
             )
             if hid == "host-a"
-            else None
+            else (
+                SimpleNamespace(
+                    owner=OWNER,
+                    hello=SimpleNamespace(capabilities=()),
+                )
+                if hid == "host-b"
+                else None
+            )
         )
     )
     cap_dict_res = service.resolve_quota(
@@ -2426,3 +2434,67 @@ def test_ag_acp_target_matches_antigravity_route_claim_and_other_products_do_not
     )
     assert cap_dict_res.matched_claim is True
     assert cap_dict_res.view is not None and cap_dict_res.view.id == "gemini"
+
+    override_miss = service.resolve_quota(
+        OWNER,
+        "unmatched-pool",
+        json.dumps(
+            {
+                "product": "acp:custom-ag",
+                "host_id": "host-a",
+                "launcher": True,
+                "model": "gemini-3-pro",
+            }
+        ),
+        NOW,
+        host_id="host-b",
+    )
+    assert override_miss.matched_claim is False
+    assert override_miss.view is None
+
+    # Array route with remote non-AG ACP slug normalizes to stable "acp", matching claim.
+    service.report_account(
+        OWNER,
+        "acp-pool",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 3600,
+                "product": "acp",
+                "host_id": "host-a",
+                "route": {"product": "acp", "host_id": "host-a", "models": []},
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 10.0,
+                        "window_minutes": 300,
+                        "resets_at": NOW + 3600,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    remote_acp_agent = SimpleNamespace(
+        id="remote-acp-agent-id",
+        bundle_location="unused",
+        operator_authored=False,
+    )
+    service.agent_store = SimpleNamespace(
+        get=lambda aid: remote_acp_agent if aid == remote_acp_agent.id else None
+    )
+    service.agent_cache = SimpleNamespace(
+        load_spec=lambda aid, *_a, **_kw: SimpleNamespace(
+            executor=SimpleNamespace(type="omnigent", config={"harness": "acp:remotex"})
+        )
+    )
+    remote_acp_res = service.resolve_quota(
+        OWNER,
+        "fallback",
+        json.dumps(["host-a", remote_acp_agent.id, "default"]),
+        NOW,
+    )
+    assert remote_acp_res.matched_claim is True
+    assert remote_acp_res.view is not None and remote_acp_res.view.id == "acp-pool"
