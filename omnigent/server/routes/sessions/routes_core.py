@@ -4926,6 +4926,7 @@ def register_core_routes(
             preserve_acp_harness,
             require_session_effort,
         )
+        from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
         bundle_effort_harness = preserve_acp_harness(spec.executor.harness_kind, spec=spec)
         bundle_effort_source: EffortSource | None = (
@@ -4940,6 +4941,7 @@ def register_core_routes(
         )
         is_agent_bundle_start = (
             agent_originated_create(request.headers)
+            or request_from_agent(request)
             or parsed_metadata.parent_session_id is not None
         )
         effort, bundle_effort_source = require_session_effort(
@@ -10095,6 +10097,7 @@ def register_core_routes(
                 ),
                 terminal_launch_args=terminal_launch_args,
                 label_updates=settings_labels or None,
+                remove_labels=[EFFORT_SOURCE_LABEL_KEY] if clear_effort else None,
                 move_to_project=body.project_id
                 if archive_moves_project and not defer_archive
                 else None,

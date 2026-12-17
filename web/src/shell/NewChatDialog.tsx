@@ -8702,11 +8702,10 @@ function NewChatLandingContent({
             ? undefined
             : (normalizedModelOverride ??
               (createProjectId !== null && modelTouchedRef.current ? null : undefined)),
-          reasoning_effort:
-            blocklistRejectedTheRememberedPick || pickerEffortOptions.length === 0
-              ? undefined
-              : (normalizedReasoningEffort ??
-                (createProjectId !== null && effortTouchedRef.current ? null : undefined)),
+          reasoning_effort: blocklistRejectedTheRememberedPick
+            ? undefined
+            : (normalizedReasoningEffort ??
+              (createProjectId !== null && effortTouchedRef.current ? null : undefined)),
           ...(hasGenericPermissionMode &&
           acpHarness !== null &&
           permissionMode.startsWith("host-tier:")

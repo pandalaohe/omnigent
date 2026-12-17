@@ -20288,6 +20288,7 @@ async def _create_session_from_existing_agent_impl(
     )
     is_agent_start = (
         agent_create
+        or request_from_agent(request)
         or created_by_session_id is not None
         or (body.sub_agent_name is not None and bool(body.sub_agent_name.strip()))
     )
