@@ -72,7 +72,7 @@ export function useCursorTooltip(text: string): {
             ...placeTooltip(cursorPos, size),
             pointerEvents: "none",
           }}
-          className="z-50 inline-flex w-max items-center wrap-anywhere rounded-md border border-border bg-popover px-3 py-1.5 text-sm text-popover-foreground shadow-tooltip"
+          className="menu-surface z-50 inline-flex w-max items-center wrap-anywhere rounded-md border border-border bg-popover px-3 py-1.5 text-sm text-popover-foreground shadow-tooltip"
         >
           {text}
         </div>,

@@ -6531,3 +6531,406 @@ def test_sidebar_worktree_mark_layout(
     shots.mkdir(parents=True, exist_ok=True)
     assert_layout(sidebar, f"sidebar-worktree-mark-{width}", shots)
     page.screenshot(path=str(shots / f"sidebar-worktree-mark-{width}.png"), full_page=False)
+
+
+def _computed_bg_alpha(locator_or_page: Any, *, css_var: str | None = None) -> float:
+    """Resolve the rendered alpha [0, 1] of an element's background or a scoped CSS variable."""
+    raw = (
+        locator_or_page.evaluate(
+            """(el, varName) => {
+                if (varName) {
+                    const probe = document.createElement('span');
+                    probe.style.backgroundColor = `var(${varName})`;
+                    el.appendChild(probe);
+                    const color = getComputedStyle(probe).backgroundColor;
+                    probe.remove();
+                    return color;
+                }
+                return getComputedStyle(el).backgroundColor;
+            }""",
+            css_var,
+        )
+        or ""
+    ).strip()
+    if raw == "transparent":
+        return 0.0
+    if raw.startswith("rgb(") and "/" not in raw:
+        return 1.0
+    rgba_match = re.match(r"rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)", raw)
+    if rgba_match:
+        return float(rgba_match.group(1))
+    slash_match = re.search(r"/\s*([0-9.]+)(%?)\s*\)", raw)
+    if slash_match:
+        val = float(slash_match.group(1))
+        return val / 100.0 if slash_match.group(2) == "%" else val
+    return 1.0
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_task_board_side_panel_opaque_across_themes(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    theme: str,
+    width: int,
+    height: int,
+) -> None:
+    """Keep side panel, waiting card, and header spacing opaque and clear across themes."""
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    now_ts = time.time()
+    browser_contract.json(
+        "/v1/info",
+        {"task_board_enabled": True, "single_user": True, "features": {}},
+    )
+    browser_contract.json(
+        "/v1/me/tasks/sources",
+        {"sources": [{"id": "example", "name": "Example"}]},
+    )
+    overview = empty_task_board_overview(now_iso)
+    overview["projects"] = [
+        {
+            "key": "src:example",
+            "name": "Example",
+            "open": 2,
+            "activeOpen": 2,
+            "shelved": 0,
+            "now": 2,
+            "wait": 1,
+            "run": 1,
+        }
+    ]
+    browser_contract.json("/v1/me/tasks/overview", overview)
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": now_iso,
+            "openProject": "src:example",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example",
+                    "open": 2,
+                    "activeOpen": 2,
+                    "shelved": 0,
+                    "now": 2,
+                    "wait": 1,
+                    "run": 1,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "group-0",
+                            "name": "Group 1",
+                            "open": 2,
+                            "activeOpen": 2,
+                            "shelved": 0,
+                            "now": 2,
+                            "wait": 1,
+                            "run": 1,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
+    )
+
+    wait_task = {
+        "uid": "panel-wait-1",
+        "title": "Opaque panel waiting approval details",
+        "updated": now_iso,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:key": "APP-101",
+        "omnigent.ai:project": "src:example",
+        "omnigent.ai:group": {"id": "group-0", "name": "Group 1"},
+        "omnigent.ai:next": "Verify panel opacity across themes",
+        "omnigent.ai:workedBy": [{"session": "wait-session-1", "from": now_iso}],
+        "omnigent.ai:waiting": {
+            "on": "user",
+            "note": "Please confirm whether underlying headers are still visible.",
+        },
+    }
+    work_task = {
+        "uid": "panel-work-2",
+        "title": "Secondary task behind the floating drawer",
+        "updated": now_iso,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:key": "APP-102",
+        "omnigent.ai:project": "src:example",
+        "omnigent.ai:group": {"id": "group-0", "name": "Group 1"},
+        "omnigent.ai:next": "Confirm desktop and 390 px drawer readability",
+    }
+    browser_contract.json("/v1/me/tasks", {"entries": [wait_task, work_task], "updated": now_iso})
+    browser_contract.json(
+        "/v1/me/tasks/item",
+        lambda req: (
+            work_task
+            if (parse_qs(urlparse(req.url).query).get("uid") or [""])[0] == "panel-work-2"
+            else wait_task
+        ),
+    )
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json(
+        "/v1/me/tasks/by-session",
+        {"session": "wait-session-1", "entries": [wait_task]},
+    )
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                {
+                    "host_id": "h-mac",
+                    "owner": None,
+                    "name": "mac-station.example.test",
+                    "state": "online",
+                    "since": None,
+                    "last_runner_count": 2,
+                    "load_per_core": 0.4,
+                    "cpu_count": 12,
+                    "cpu_pct": {"10s": 22, "60s": 20},
+                    "level_basis": "cpu",
+                    "level": "spare",
+                    "cpu_lines": {"heavy": 85, "new_session": 95},
+                    "mem_pct": 42,
+                    "queued_children": 0,
+                },
+                {
+                    "host_id": "h-win",
+                    "owner": None,
+                    "name": "win-station.example.test",
+                    "state": "online",
+                    "since": None,
+                    "last_runner_count": 1,
+                    "load_per_core": 0.6,
+                    "cpu_count": 16,
+                    "cpu_pct": {"10s": 40, "60s": 38},
+                    "level_basis": "cpu",
+                    "level": "normal",
+                    "cpu_lines": {"heavy": 85, "new_session": 95},
+                    "mem_pct": 55,
+                    "queued_children": 0,
+                },
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    browser_contract.json("/v1/sessions/projects", [{"id": "p-app", "name": "Example App"}])
+
+    sessions_data = [
+        {
+            "id": "wait-session-1",
+            "title": "Opaque details drawer worker",
+            "status": "idle",
+            "pending_approval_ids": ["ask-1"],
+            "pending_elicitations_count": 1,
+            "agent_id": "claude",
+            "host_id": "h-mac",
+            "project_id": "p-app",
+            "updated_at": now_ts - 15,
+            "last_message_preview": "Waiting for decision on opaque details panel.",
+        },
+        {
+            "id": "run-session-2",
+            "title": "Background verification session",
+            "status": "running",
+            "agent_id": "codex",
+            "host_id": "h-win",
+            "project_id": "p-app",
+            "updated_at": now_ts - 5,
+            "last_message_preview": "Checking dark theme surface opacity.",
+        },
+    ]
+    browser_contract.json(
+        "/v1/sessions",
+        lambda req: list_payload([] if "archived_only" in req.url else sessions_data),
+    )
+    for row in sessions_data:
+        browser_contract.json(f"/v1/sessions/{row['id']}", row)
+
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {
+            "version": 1,
+            "settings": {"task_board": {"theme": theme, "defaultView": "overview", "refresh": 0}},
+        },
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+
+    shots = Path(output_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    page.emulate_media(color_scheme=theme)
+    page.set_viewport_size({"width": width, "height": height})
+
+    # 1) Overview: verify dark/light theme application + clearance above `2 hosts` rail heading
+    page.goto(appearance_url + "/frame/task-board#tab=overview")
+    layout = page.locator(".tb-side-panel-layout")
+    if theme == "dark":
+        expect(layout).to_have_class(re.compile(r"\bdark\b"))
+        assert _computed_bg_alpha(layout, css_var="--card") < 1.0
+    else:
+        expect(layout).not_to_have_class(re.compile(r"\bdark\b"))
+
+    rail_head = page.locator(".tb-ov-rail-head")
+    expect(rail_head).to_be_visible()
+    expect(rail_head).to_contain_text("2 hosts")
+    header_box = page.locator(".tb-page-header").bounding_box()
+    rail_head_box = rail_head.bounding_box()
+    assert header_box and rail_head_box
+    if width >= 1101:
+        assert rail_head_box["y"] - (header_box["y"] + header_box["height"]) >= 10
+    assert_layout(page.locator(".tb-page"), f"tb-overview-spacing-{theme}-{width}", shots)
+    page.screenshot(path=str(shots / f"tb_overview_{theme}_{width}.png"), full_page=True)
+
+    # 2) Sessions: open side panel over table header (`Agent · Host`) and verify opacity
+    page.goto(appearance_url + "/frame/task-board#tab=sessions")
+    sessions_region = page.get_by_role("region", name="Sessions", exact=True)
+    expect(sessions_region.get_by_text("Agent · Host")).to_be_visible()
+    header_box_s = page.locator(".tb-page-header").bounding_box()
+    toolbar_box = sessions_region.locator(".tb-s2-toolbar").bounding_box()
+    assert header_box_s and toolbar_box
+    assert toolbar_box["y"] - (header_box_s["y"] + header_box_s["height"]) >= 8
+
+    sessions_region.get_by_role(
+        "button", name="Session details: Opaque details drawer worker"
+    ).click()
+    side = page.get_by_role("complementary", name="Selected item details")
+    expect(side.get_by_text("Opaque panel waiting approval details")).to_be_visible()
+    assert _computed_bg_alpha(side) == pytest.approx(1.0)
+    wait_block = side.locator(".tb-sd-block.is-wait")
+    expect(wait_block).to_be_visible()
+    assert _computed_bg_alpha(wait_block) == pytest.approx(1.0)
+    assert _computed_bg_alpha(wait_block.locator("header")) == pytest.approx(1.0)
+    assert_layout(side, f"tb-sessions-side-{theme}-{width}", shots)
+    page.screenshot(path=str(shots / f"tb_sessions_panel_{theme}_{width}.png"), full_page=True)
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # 3) Routes (Tasks): open side panel over tasks tree and verify opacity + spacing
+    page.goto(appearance_url + "/frame/task-board#tab=routes")
+    routes_region = page.get_by_role("region", name="Tasks", exact=True)
+    task_trigger = routes_region.get_by_role(
+        "button", name=re.compile("Opaque panel waiting approval details")
+    )
+    expect(task_trigger).to_be_visible()
+    header_box_r = page.locator(".tb-page-header").bounding_box()
+    tree_bar_box = routes_region.locator(".tb-tree-bar").bounding_box()
+    assert header_box_r and tree_bar_box
+    assert tree_bar_box["y"] - (header_box_r["y"] + header_box_r["height"]) >= 8
+
+    task_trigger.click()
+    expect(side).to_be_visible()
+    expect(side.get_by_text("APP-101")).to_be_visible()
+    assert _computed_bg_alpha(side) == pytest.approx(1.0)
+    if side.locator(".tb-attention").count() > 0:
+        assert _computed_bg_alpha(side.locator(".tb-attention").first) == pytest.approx(1.0)
+    assert_layout(side, f"tb-routes-side-{theme}-{width}", shots)
+    page.screenshot(path=str(shots / f"tb_routes_panel_{theme}_{width}.png"), full_page=True)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_usage_board_vertical_spacing_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Usage board header and subpage controls maintain non-zero spacing without overlap."""
+    now_ts = int(time.time())
+    browser_contract.json("/v1/info", {"usage_board_enabled": True, "features": {}})
+    browser_contract.json("/v1/me/usage/activity", {"accounts": []})
+    browser_contract.json("/v1/me/usage/analysis", {"complete": True})
+    browser_contract.json("/v1/me/usage/pricing-baseline", {"defaults": {}, "cards": []})
+    browser_contract.json(
+        "/v1/me/usage/activity/spend",
+        {
+            key: {
+                "state": "exact",
+                "currency": "USD",
+                "formatted": {"low": val, "high": val},
+            }
+            for key, val in (("d30", "64.20"), ("today", "3.10"), ("h24", "4.80"), ("d7", "18.50"))
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "accounts": [
+                {
+                    "id": "pool-a",
+                    "display_name": "Primary Pool",
+                    "kind": "account",
+                    "windows": [],
+                    "freshness": "fresh",
+                    "state": "ok",
+                    "hosts": [
+                        {
+                            "host_id": "h-mac",
+                            "name": "mac-station.example.test",
+                            "read_at": now_ts - 60,
+                        }
+                    ],
+                }
+            ],
+            "attention": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage/issues",
+        {
+            "failures": [
+                {
+                    "account": "pool-a",
+                    "requests": 100,
+                    "failed": 2,
+                    "failure_pct": 2.0,
+                    "reasons": {"timeout": 2},
+                }
+            ],
+            "unpriced_models": [],
+            "source_reports": [],
+            "price_source": [],
+        },
+    )
+
+    shots = Path(output_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    page.set_viewport_size({"width": width, "height": height})
+
+    page.goto(appearance_url + "/frame/usage/board?theme=dark")
+    top_box = page.locator(".usage-top").bounding_box()
+    pools_box = page.locator(".usage-pools").bounding_box()
+    assert top_box and pools_box
+    assert pools_box["y"] - (top_box["y"] + top_box["height"]) >= 10
+    assert_layout(page.locator(".usage-surface"), f"usage-board-spacing-{width}", shots)
+    page.screenshot(path=str(shots / f"usage_board_dark_{width}.png"), full_page=True)
+
+    page.goto(appearance_url + "/frame/usage/board/issues?theme=dark")
+    back_link = page.locator(".usage-surface a").filter(has_text="Back").first
+    expect(back_link).to_be_visible()
+    search_input = page.get_by_role("textbox").first
+    expect(search_input).to_be_visible()
+    back_box = back_link.bounding_box()
+    search_box = search_input.bounding_box()
+    assert back_box and search_box
+    assert search_box["y"] - (back_box["y"] + back_box["height"]) >= 8
+
+    failures_section = page.get_by_role("region", name=re.compile("Failures", re.I))
+    count_p = failures_section.locator("p").first
+    list_box_el = failures_section.locator("div.overflow-auto").first
+    count_box = count_p.bounding_box()
+    list_box = list_box_el.bounding_box()
+    assert count_box and list_box
+    assert list_box["y"] - (count_box["y"] + count_box["height"]) >= 6
+    assert_layout(page.locator(".usage-surface"), f"usage-issues-spacing-{width}", shots)
+    page.screenshot(path=str(shots / f"usage_issues_dark_{width}.png"), full_page=True)

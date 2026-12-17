@@ -1116,7 +1116,7 @@ export function McpServiceForm({
                     <div
                       id="mcp-env-listbox"
                       role="listbox"
-                      className="absolute inset-x-0 top-[calc(100%+4px)] z-30 max-h-44 overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
+                      className="menu-surface absolute inset-x-0 top-[calc(100%+4px)] z-30 max-h-44 overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
                     >
                       {envLoading ? (
                         <div className="px-2 py-1.5 text-xs text-muted-foreground">

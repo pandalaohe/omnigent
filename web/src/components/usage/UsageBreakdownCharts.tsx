@@ -44,7 +44,7 @@ function BreakdownTooltip({
 }) {
   if (!active || !payload?.length) return null;
   return (
-    <div className="rounded-md border border-border bg-popover px-3 py-1.5 text-sm shadow-md">
+    <div className="rounded-md border border-border bg-card-solid px-3 py-1.5 text-sm shadow-md">
       <p className="truncate text-muted-foreground">{label}</p>
       <p className="font-medium tabular-nums">${payload[0].value?.toFixed(2)}</p>
     </div>
