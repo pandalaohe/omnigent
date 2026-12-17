@@ -71,11 +71,13 @@ the default locations.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -126,6 +128,8 @@ DEFAULT_NUM_THREADS = 4
 _RULE1_MIN_TRAILING_SILENCE_S = 3.5
 _RULE2_MIN_TRAILING_SILENCE_S = 1.6
 _RULE3_MIN_UTTERANCE_LENGTH_S = 30.0
+_HOTWORDS_SCORE = 2.0
+_HOTWORDS_CACHE_LIMIT = 2
 
 _PUNCT_STRIP_RE = re.compile(r"[.,?!:;…]+")
 _NATIVE_PUNCT_TOKENS = frozenset({",", ".", "?", "!", "，", "。", "？", "！"})
@@ -298,6 +302,47 @@ def _asr_has_punctuation(tokens_path: Path) -> bool:
         if token in _NATIVE_PUNCT_TOKENS:
             return True
     return False
+
+
+def _asr_bpe_vocab(model_dir: Path) -> Path | None:
+    """Optional BPE vocabulary used to tokenize hotwords for zh-en models."""
+    vocab = model_dir / "bpe.vocab"
+    return vocab if vocab.is_file() else None
+
+
+def hotwords_from_word_list(words: str) -> str:
+    """Convert the user word list into sherpa hotwords-file text (one phrase per line).
+
+    Each line names a preferred term with optional ``may be heard as``
+    alternatives. Every phrase becomes its own hotword so both the preferred
+    spelling and common mishearings are boosted without duplicating lines.
+    """
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for raw_line in words.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = re.split(r"\s+may be heard as\s+", line, flags=re.IGNORECASE)
+        term = parts[0].strip()
+        candidates = [term]
+        if len(parts) > 1:
+            for alternative in re.split(r"\s*[,;/、]\s*", parts[1]):
+                alternative = alternative.strip()
+                if alternative:
+                    candidates.append(alternative)
+        for candidate in candidates:
+            normalized = " ".join(candidate.split())
+            if not normalized or len(normalized) > 80:
+                continue
+            key = normalized.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            phrases.append(normalized)
+        if len(phrases) >= 256:
+            break
+    return "\n".join(phrases) + ("\n" if phrases else "")
 
 
 def _normalize_cjk_spacing(text: str) -> str:
@@ -505,6 +550,13 @@ class SherpaDictationEngine:
             decoding_method="greedy_search",
             provider="cpu",
         )
+        self._asr_dir = asr_dir
+        self._asr_files = files
+        self._bpe_vocab = _asr_bpe_vocab(asr_dir)
+        self._modeling_unit = "cjkchar+bpe" if self._bpe_vocab is not None else "cjkchar"
+        self._hotword_recognizers: dict[str, Any] = {}
+        self._hotword_order: list[str] = []
+        self._hotwords_dir: Path | None = None
         self._native_punctuation = _asr_has_punctuation(files["tokens"])
         self._punct: Any = None
         self._final_punctuation = None if self._native_punctuation else punctuation_restorer
@@ -560,17 +612,61 @@ class SherpaDictationEngine:
                 _logger.warning("final dictation punctuation failed (%s)", type(exc).__name__)
         return self._beautify(text)
 
-    def create_stream(self) -> _SherpaStream:
-        """Open a recognizer stream for one connection."""
+    def _hotwords_recognizer(self, hotwords: str) -> Any:
+        """Build or reuse the modified-beam recognizer for one hotwords text."""
+        cached = self._hotword_recognizers.get(hotwords)
+        if cached is not None:
+            return cached
+        import sherpa_onnx  # type: ignore[import-not-found]
+
+        if self._hotwords_dir is None:
+            self._hotwords_dir = Path(tempfile.mkdtemp(prefix="omnigent-dictation-hotwords-"))
+        digest = hashlib.sha256(hotwords.encode("utf-8")).hexdigest()[:16]
+        hotwords_file = self._hotwords_dir / f"hotwords-{digest}.txt"
+        if not hotwords_file.exists():
+            hotwords_file.write_text(hotwords, encoding="utf-8")
+        files = self._asr_files
+        recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+            tokens=str(files["tokens"]),
+            encoder=str(files["encoder"]),
+            decoder=str(files["decoder"]),
+            joiner=str(files["joiner"]),
+            num_threads=num_threads(),
+            sample_rate=SAMPLE_RATE,
+            feature_dim=80,
+            enable_endpoint_detection=True,
+            rule1_min_trailing_silence=_RULE1_MIN_TRAILING_SILENCE_S,
+            rule2_min_trailing_silence=_RULE2_MIN_TRAILING_SILENCE_S,
+            rule3_min_utterance_length=_RULE3_MIN_UTTERANCE_LENGTH_S,
+            decoding_method="modified_beam_search",
+            max_active_paths=4,
+            hotwords_file=str(hotwords_file),
+            hotwords_score=_HOTWORDS_SCORE,
+            modeling_unit=self._modeling_unit,
+            bpe_vocab=str(self._bpe_vocab) if self._bpe_vocab is not None else "",
+            provider="cpu",
+        )
+        self._hotword_recognizers[hotwords] = recognizer
+        self._hotword_order.append(hotwords)
+        while len(self._hotword_order) > _HOTWORDS_CACHE_LIMIT:
+            evicted = self._hotword_order.pop(0)
+            self._hotword_recognizers.pop(evicted, None)
+        return recognizer
+
+    def create_stream(self, hotwords: str = "") -> _SherpaStream:
+        """Open a recognizer stream, optionally biased by the word-list hotwords."""
+        hotwords = hotwords.strip()
         with self._lock:
-            return _SherpaStream(self, self._recognizer.create_stream())
+            recognizer = self._hotwords_recognizer(hotwords) if hotwords else self._recognizer
+            return _SherpaStream(self, recognizer, recognizer.create_stream())
 
 
 class _SherpaStream:
     """Per-connection recognizer stream (see :class:`DictationStreamHandle`)."""
 
-    def __init__(self, engine: SherpaDictationEngine, stream: Any) -> None:
+    def __init__(self, engine: SherpaDictationEngine, recognizer: Any, stream: Any) -> None:
         self._engine = engine
+        self._recognizer = recognizer
         self._stream = stream
 
     def feed_pcm16(self, data: bytes) -> DictationUpdate:
@@ -584,7 +680,7 @@ class _SherpaStream:
             return DictationUpdate(partial="")
         samples = np.frombuffer(data[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         engine = self._engine
-        recognizer = engine._recognizer
+        recognizer = self._recognizer
         with engine._lock:
             self._stream.accept_waveform(SAMPLE_RATE, samples)
             while recognizer.is_ready(self._stream):
@@ -609,7 +705,7 @@ class _SherpaStream:
         import numpy as np
 
         engine = self._engine
-        recognizer = engine._recognizer
+        recognizer = self._recognizer
         with engine._lock:
             # One second of silence pushes trailing speech past the
             # feature window so the last words decode.

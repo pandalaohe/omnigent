@@ -8,6 +8,7 @@ itself unless the extra and a model are installed (developer machines).
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -341,6 +342,67 @@ def test_fake_stream_finish_returns_tail() -> None:
     stream = dictation.FakeDictationEngine().create_stream()
     stream.feed_pcm16(word * 3)
     assert stream.finish() == " ".join(words[:3])
+
+
+def test_hotwords_from_word_list_builds_deduplicated_lines() -> None:
+    raw = (
+        "ExampleApp may be heard as example app, example app\n\n# comment\n"
+        "语音识别\n语音识别\nAnotherTerm\n"
+    )
+    assert dictation.hotwords_from_word_list(raw) == (
+        "ExampleApp\nexample app\n语音识别\nAnotherTerm\n"
+    )
+    assert dictation.hotwords_from_word_list("  \n") == ""
+
+
+def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tokens = tmp_path / "tokens.txt"
+    tokens.touch()
+    observed: list[dict[str, object]] = []
+
+    class FakeRecognizer:
+        @classmethod
+        def from_transducer(cls, **kwargs: object) -> FakeRecognizer:
+            observed.append(kwargs)
+            return cls()
+
+        def create_stream(self) -> object:
+            return object()
+
+    engine = object.__new__(dictation.SherpaDictationEngine)
+    engine._lock = threading.Lock()
+    engine._recognizer = FakeRecognizer()
+    engine._asr_dir = tmp_path
+    engine._asr_files = {
+        "tokens": tokens,
+        "encoder": tokens,
+        "decoder": tokens,
+        "joiner": tokens,
+    }
+    engine._bpe_vocab = None
+    engine._modeling_unit = "cjkchar"
+    engine._hotword_recognizers = {}
+    engine._hotword_order = []
+    engine._hotwords_dir = None
+    engine._native_punctuation = False
+    engine._punct = None
+    engine._final_punctuation = None
+    monkeypatch.setitem(
+        sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=FakeRecognizer)
+    )
+
+    engine.create_stream(hotwords="语音识别\nExampleApp")
+    engine.create_stream(hotwords="语音识别\nExampleApp")
+
+    assert len(observed) == 1
+    kwargs = observed[0]
+    assert kwargs["decoding_method"] == "modified_beam_search"
+    assert kwargs["hotwords_score"] == dictation._HOTWORDS_SCORE
+    assert kwargs["modeling_unit"] == "cjkchar"
+    hotwords_file = Path(str(kwargs["hotwords_file"]))
+    assert hotwords_file.read_text(encoding="utf-8") == "语音识别\nExampleApp"
 
 
 def test_sherpa_engine_transcribes_test_wav() -> None:

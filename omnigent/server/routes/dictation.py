@@ -87,6 +87,7 @@ from omnigent.server.dictation import (
     PunctuationRestorer,
     get_engine,
     get_punctuation_restorer,
+    hotwords_from_word_list,
     max_streams,
 )
 from omnigent.server.routes._auth_helpers import require_user
@@ -285,6 +286,14 @@ def create_dictation_router(
                         return engine.create_stream(force_whole_take=True)  # type: ignore[call-arg]
                     except TypeError:
                         return engine.create_stream()
+                if not third:
+                    hotwords = hotwords_from_word_list(settings.words)
+                    if hotwords:
+                        try:
+                            return engine.create_stream(hotwords=hotwords)  # type: ignore[call-arg]
+                        except TypeError as exc:
+                            if "hotwords" not in str(exc):
+                                raise
                 return engine.create_stream()
 
             try:
