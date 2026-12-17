@@ -2695,6 +2695,10 @@ def register_peer_routes(
     if app_state is not None:
         from omnigent.server.auth import effective_admin
         from omnigent.server.auto_rotation_notices import AutoRotationNotices
+        from omnigent.server.child_context_pressure import (
+            ChildContextNotices,
+            register_child_context_notices,
+        )
         from omnigent.server.host_load_notices import HostLoadNotices
 
         app_state.auto_rotation_notices = AutoRotationNotices(
@@ -2707,6 +2711,13 @@ def register_peer_routes(
             true_state=_true_state,
             post_event=post_event_impl,
         )
+        child_context_notices = ChildContextNotices(
+            conversation_store=conversation_store,
+            owner_for=lambda conv: effective_owner_id(conv, conversation_store, permission_store),
+            post_event=post_event_impl,
+        )
+        app_state.child_context_notices = child_context_notices
+        register_child_context_notices(conversation_store, child_context_notices)
         app_state.host_load_notices = HostLoadNotices(
             conversation_store=conversation_store,
             owner_for=lambda conv: effective_owner_id(conv, conversation_store, permission_store),

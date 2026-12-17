@@ -204,6 +204,10 @@ async def record_subagent_activity(
         if parent_id is not None and child.parent_conversation_id != parent_id:
             return
         parent_id = child.parent_conversation_id
+        if phase == "returned" and status == "failed":
+            from omnigent.server.child_context_pressure import note_child_failure
+
+            await note_child_failure(store, child_id)
         native_completion = False
         if phase == "returned" and status == "completed":
             from omnigent.server.routes._sessions.orchestration import _native_pane_harness

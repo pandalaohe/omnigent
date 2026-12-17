@@ -4834,6 +4834,7 @@ async def _persist_external_session_usage(
             if getattr(auto_rotation_app_state, "attention_hub", None) is not None
             else None
         )
+        _child_signals: list[Any] = []
         context_payload, rotation_status = await asyncio.to_thread(
             record_auto_rotation_usage,
             session_id,
@@ -4844,10 +4845,14 @@ async def _persist_external_session_usage(
             conv,
             label_updates=label_updates,
             on_compaction=on_compaction,
+            child_signals=_child_signals,
         )
         notices = getattr(auto_rotation_app_state, "auto_rotation_notices", None)
         if rotation_status is not None and rotation_status.due and notices is not None:
             notices.mark_due(session_id, rotation_status.round_marker)
+        child_notices = getattr(auto_rotation_app_state, "child_context_notices", None)
+        if _child_signals and child_notices is not None:
+            child_notices.mark_due(session_id, _child_signals)
     else:
         context_payload = await asyncio.to_thread(
             persist_context_reading, conversation_store, session_id, body.data
@@ -16706,6 +16711,7 @@ async def _relay_runner_stream_once(
                                     is not None
                                     else None
                                 )
+                                _child_signals: list[Any] = []
                                 _context_payload, _rotation_status = await asyncio.to_thread(
                                     record_auto_rotation_usage,
                                     session_id,
@@ -16714,6 +16720,7 @@ async def _relay_runner_stream_once(
                                     getattr(_rotation_app_state, "permission_store", None),
                                     getattr(_rotation_app_state, "user_preferences_store", None),
                                     on_compaction=_on_compaction,
+                                    child_signals=_child_signals,
                                 )
                                 _notices = getattr(
                                     _rotation_app_state, "auto_rotation_notices", None
@@ -16724,6 +16731,11 @@ async def _relay_runner_stream_once(
                                     and _notices is not None
                                 ):
                                     _notices.mark_due(session_id, _rotation_status.round_marker)
+                                _child_notices = getattr(
+                                    _rotation_app_state, "child_context_notices", None
+                                )
+                                if _child_signals and _child_notices is not None:
+                                    _child_notices.mark_due(session_id, _child_signals)
                             else:
                                 _context_payload = await asyncio.to_thread(
                                     persist_context_reading,
