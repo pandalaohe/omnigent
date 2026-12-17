@@ -3453,6 +3453,7 @@ _WORK_TYPE_HINT_GROUPS = (
         "Investigate",
         (("debug", "unknown defect"), ("research", "open investigation/audit")),
     ),
+    ("Media", (("multimodal", "video/audio/image analysis"),)),
     ("Review", (("review", "code"),)),
     ("Create", (("writing", "prose"),)),
     ("Security", (("security", "audits/testing"),)),
