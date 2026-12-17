@@ -1890,7 +1890,19 @@ describe("TasksPanel", () => {
       setSession({ sessionStatus: "idle" });
       renderPanel();
 
-      const [hold, after] = screen.getAllByTestId("tasks-row");
+      const toggle = screen.getByTestId("tasks-queued-toggle");
+      expect(toggle).toHaveTextContent("Queued (1)");
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId)).toEqual([
+        "after",
+      ]);
+      expect(screen.queryByText("Waiting for child slot")).toBeNull();
+
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const rows = screen.getAllByTestId("tasks-row");
+      const hold = rows.find((row) => row.dataset.stepId === "hold")!;
+      const after = rows.find((row) => row.dataset.stepId === "after")!;
       expect(hold).toHaveAttribute("data-state", "queued");
       const glyph = within(hold).getByRole("img", { name: "Queued" });
       expect(glyph).toHaveClass("text-amber-600");
@@ -1989,7 +2001,18 @@ describe("TasksPanel", () => {
     setSession({ sessionStatus: "idle" });
     renderPanel();
 
+    const toggle = screen.getByTestId("tasks-queued-toggle");
+    expect(toggle).toHaveTextContent("Queued (2)");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const foldedRows = screen.getAllByTestId("tasks-row");
+    expect(foldedRows).toHaveLength(5);
+    expect(foldedRows.some((row) => row.dataset.stepId === "arch")).toBe(false);
+    expect(foldedRows.some((row) => row.dataset.stepId === "unlinked")).toBe(false);
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
     const rows = screen.getAllByTestId("tasks-row");
+    expect(rows).toHaveLength(7);
     // Derived child wait row ("review") is pinned first!
     expect(rows[0]).toHaveAttribute("data-step-id", "review");
     expect(rows[0]).toHaveAttribute("data-state", "needs_input");
@@ -2086,6 +2109,15 @@ describe("TasksPanel", () => {
     setSession({ sessionStatus: "idle" });
     renderPanel();
 
+    const toggle = screen.getByTestId("tasks-queued-toggle");
+    expect(toggle).toHaveTextContent("Queued (1)");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId)).toEqual([
+      "run-stale",
+    ]);
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
     const rows = screen.getAllByTestId("tasks-row");
     const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
 
@@ -2130,8 +2162,13 @@ describe("TasksPanel", () => {
       qc.setQueryData(["session", "conv"], { id: "conv", parentSessionId: null });
     });
     await waitFor(() =>
-      expect(screen.getByTestId("tasks-row")).toHaveAttribute("data-state", "queued"),
+      expect(screen.getByTestId("tasks-queued-toggle")).toHaveTextContent("Queued (1)"),
     );
+    const queuedToggle = screen.getByTestId("tasks-queued-toggle");
+    expect(queuedToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("tasks-row")).toBeNull();
+    fireEvent.click(queuedToggle);
+    expect(screen.getByTestId("tasks-row")).toHaveAttribute("data-state", "queued");
     expect(screen.getByText("Linked session unavailable")).toBeInTheDocument();
     cleanup();
 
@@ -2188,6 +2225,14 @@ describe("TasksPanel", () => {
     onTestFinished(() => act(withdraw));
     setSession({ sessionStatus: "idle" });
     renderPanel();
+    const toggle = screen.getByTestId("tasks-queued-toggle");
+    expect(toggle).toHaveTextContent("Queued (1)");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId)).not.toContain(
+      "unlinked",
+    );
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
     const rows = screen.getAllByTestId("tasks-row");
     const byStep = Object.fromEntries(rows.map((row) => [row.dataset.stepId, row]));
     expect(byStep.linked).toHaveAttribute("data-state", "running");
@@ -2279,5 +2324,197 @@ describe("TasksPanel", () => {
     expect(row).toHaveAttribute("data-state", "needs_input");
     expect(row).toHaveTextContent("Waiting for you · Waiting on linked session");
     expect(within(row).getByTestId("tasks-row-open-linked-session")).toBeInTheDocument();
+  });
+
+  it("folds queued steps and completed steps independently on a large mother plan", () => {
+    vi.mocked(useChildSessions).mockReturnValue({
+      children: [
+        {
+          id: "worker-1",
+          title: "worker:worker-1",
+          task_summary: null,
+          tool: "worker",
+          session_name: "worker-1",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ],
+    } as never);
+    showJournal([
+      journalPlan(
+        0,
+        ["running-step"],
+        ["needs-step"],
+        ["failed-step"],
+        ["queued-a"],
+        ["queued-b"],
+        ["done-a"],
+        ["done-b"],
+        ["done-c"],
+        ["queued-c"],
+        ["queued-d"],
+      ),
+      status(1, "running-step", "started", "Working"),
+      status(2, "needs-step", "needs_input", "Waiting for you"),
+      status(3, "failed-step", "failed", "Failed"),
+      status(4, "done-a", "done"),
+      status(5, "done-b", "done"),
+      status(6, "done-c", "done"),
+    ]);
+    setSession({ sessionStatus: "idle" });
+    renderPanel();
+
+    const order = () => screen.getAllByTestId("tasks-row").map((row) => row.dataset.stepId);
+    expect(order()).toEqual(["running-step", "needs-step", "failed-step"]);
+    const queuedToggle = screen.getByTestId("tasks-queued-toggle");
+    expect(queuedToggle).toHaveTextContent("Queued (4)");
+    expect(queuedToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Show completed (3)" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    fireEvent.click(queuedToggle);
+    expect(queuedToggle).toHaveAttribute("aria-expanded", "true");
+    expect(order()).toEqual([
+      "running-step",
+      "needs-step",
+      "failed-step",
+      "queued-a",
+      "queued-b",
+      "queued-c",
+      "queued-d",
+    ]);
+    expect(screen.getByRole("button", { name: "Show completed (3)" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(order()).not.toContain("done-a");
+
+    fireEvent.click(queuedToggle);
+    expect(queuedToggle).toHaveAttribute("aria-expanded", "false");
+    expect(order()).toEqual(["running-step", "needs-step", "failed-step"]);
+  });
+
+  it("expands queued steps and flashes a queued row when its progress segment is clicked", async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      showJournal([journalPlan(0, ["hold"]), status(1, "hold", "queued", "Waiting")]);
+      renderPanel();
+      const toggle = screen.getByTestId("tasks-queued-toggle");
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("tasks-row")).toBeNull();
+
+      fireEvent.click(screen.getByTestId("tasks-progress-segment"));
+      await waitFor(() => expect(toggle).toHaveAttribute("aria-expanded", "true"));
+      const row = await screen.findByTestId("tasks-row");
+      await waitFor(() => expect(row).toHaveAttribute("data-flash", "true"));
+      expect(row).toHaveAttribute("data-step-id", "hold");
+      expect(scrollIntoView.mock.contexts[0]).toBe(row);
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
+  it("resets queued expansion when the conversation changes or the plan clears and restarts", () => {
+    showJournal([journalPlan(0, ["hold"]), status(1, "hold", "queued", "Waiting")]);
+    const { rerender } = renderPanel();
+    const order = () => screen.queryAllByTestId("tasks-row").map((row) => row.dataset.stepId);
+    const toggle = () => screen.getByTestId("tasks-queued-toggle");
+
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    expect(order()).toEqual(["hold"]);
+
+    rerender(
+      <>
+        <TasksPanel conversationId="next" active />
+        <SearchProbe />
+      </>,
+    );
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(order()).toEqual([]);
+
+    rerender(
+      <>
+        <TasksPanel conversationId="conv" active />
+        <SearchProbe />
+      </>,
+    );
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+
+    showJournal([
+      journalPlan(0, ["hold"]),
+      status(1, "hold", "queued", "Waiting"),
+      journalEntry(2, {
+        kind: "plan",
+        content: { name: "", version: 2, source: "agent", steps: [], cleared: true },
+      }),
+      journalPlan(3, ["hold"]),
+      status(4, "hold", "queued", "Waiting again"),
+    ]);
+    rerender(
+      <>
+        <TasksPanel conversationId="conv" active />
+        <SearchProbe />
+      </>,
+    );
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(order()).toEqual([]);
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+
+    showJournal([
+      journalPlan(0, ["hold"]),
+      status(1, "hold", "queued", "Waiting"),
+      journalEntry(6, { kind: "plan_status", content: { status: "started" } }),
+      journalPlan(7, ["hold"]),
+      status(8, "hold", "queued", "Waiting after restart"),
+    ]);
+    rerender(
+      <>
+        <TasksPanel conversationId="conv" active />
+        <SearchProbe />
+      </>,
+    );
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(order()).toEqual([]);
+  });
+
+  it("preserves row history expansion and focus when an expanded queued step starts running", () => {
+    setSession({ status: "streaming" });
+    showJournal([journalPlan(0, ["hold"]), status(1, "hold", "queued", "Queued note")]);
+    const { rerender } = renderPanel();
+
+    fireEvent.click(screen.getByTestId("tasks-queued-toggle"));
+    expect(screen.getByTestId("tasks-row")).toHaveAttribute("data-state", "queued");
+    const historyBtn = screen.getByTestId("tasks-row-history");
+    historyBtn.focus();
+    fireEvent.click(historyBtn);
+    expect(historyBtn).toHaveAttribute("aria-expanded", "true");
+    expect(document.activeElement).toBe(historyBtn);
+
+    showJournal([
+      journalPlan(0, ["hold"]),
+      status(1, "hold", "queued", "Queued note"),
+      status(2, "hold", "started", "Started now"),
+    ]);
+    rerender(
+      <>
+        <TasksPanel conversationId="conv" active />
+        <SearchProbe />
+      </>,
+    );
+
+    expect(screen.getByTestId("tasks-row")).toHaveAttribute("data-state", "running");
+    const updatedHistoryBtn = screen.getByTestId("tasks-row-history");
+    expect(updatedHistoryBtn).toBe(historyBtn);
+    expect(updatedHistoryBtn).toHaveAttribute("aria-expanded", "true");
+    expect(document.activeElement).toBe(updatedHistoryBtn);
   });
 });

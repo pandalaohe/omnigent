@@ -1661,6 +1661,14 @@ function TasksHeader({
   );
 }
 
+function isPinnedStep(item: StepProgress, waits: ReadonlyMap<string, TaskWait>): boolean {
+  return waits.has(item.step.id) || Boolean(item.derivedChildWait);
+}
+
+function isFoldedQueuedStep(item: StepProgress, waits: ReadonlyMap<string, TaskWait>): boolean {
+  return !isPinnedStep(item, waits) && item.state === "queued";
+}
+
 function TaskList({
   progress,
   waits,
@@ -1668,6 +1676,8 @@ function TaskList({
   fold,
   expanded,
   onToggle,
+  queuedExpanded,
+  onToggleQueued,
   entries,
   names,
   flashStep,
@@ -1682,6 +1692,8 @@ function TaskList({
   fold: "none" | "inline" | "end";
   expanded: boolean;
   onToggle: () => void;
+  queuedExpanded: boolean;
+  onToggleQueued: () => void;
   entries: readonly JournalEntry[];
   names: ReadonlyMap<string, string>;
   flashStep: string | null;
@@ -1695,12 +1707,12 @@ function TaskList({
   const done = new Set(
     progress.filter((item) => item.state === "done").map((item) => item.step.id),
   );
-  const isPinned = (item: StepProgress) =>
-    waits.has(item.step.id) || Boolean(item.derivedChildWait);
-  const pinned = progress.filter(isPinned);
+  const pinned = progress.filter((item) => isPinnedStep(item, waits));
+  const queued = progress.filter((item) => isFoldedQueuedStep(item, waits));
   const others = progress.filter(
     (item) =>
-      !isPinned(item) &&
+      !isPinnedStep(item, waits) &&
+      item.state !== "queued" &&
       (item.state !== "done" || fold === "none" || (expanded && fold === "inline")),
   );
   const visible = [...pinned, ...others];
@@ -1725,27 +1737,52 @@ function TaskList({
         failedNames={blocked.get(item.step.id)?.map((id) => names.get(id) ?? id)}
       />
     ));
+  const listItems: ReactNode[] = [
+    ...rows(visible),
+    ...(queued.length > 0
+      ? [
+          <li key="__queued-toggle__" role="presentation" className="list-none">
+            <button
+              type="button"
+              aria-expanded={queuedExpanded}
+              onClick={onToggleQueued}
+              data-testid="tasks-queued-toggle"
+              className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              <ChevronRightIcon
+                aria-hidden
+                className={cn("size-4 transition-transform", queuedExpanded && "rotate-90")}
+              />
+              {`Queued (${queued.length})`}
+            </button>
+          </li>,
+        ]
+      : []),
+    ...(queued.length > 0 && queuedExpanded ? rows(queued) : []),
+    ...(fold !== "none" && done.size > 0
+      ? [
+          <li key="__done-toggle__" role="presentation" className="list-none">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={onToggle}
+              className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted"
+            >
+              <ChevronRightIcon aria-hidden className={cn("size-4", expanded && "rotate-90")} />
+              {fold === "end"
+                ? `Completed (${done.size})`
+                : expanded
+                  ? `Hide completed (${done.size})`
+                  : `Show completed (${done.size})`}
+            </button>
+          </li>,
+        ]
+      : []),
+    ...(expanded && fold === "end" ? rows(progress.filter((item) => item.state === "done")) : []),
+  ];
   return (
     <section aria-label="Tasks">
-      <ol className="flex flex-col">{rows(visible)}</ol>
-      {fold !== "none" && done.size > 0 && (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={onToggle}
-          className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted"
-        >
-          <ChevronRightIcon aria-hidden className={cn("size-4", expanded && "rotate-90")} />
-          {fold === "end"
-            ? `Completed (${done.size})`
-            : expanded
-              ? `Hide completed (${done.size})`
-              : `Show completed (${done.size})`}
-        </button>
-      )}
-      {expanded && fold === "end" && (
-        <ol className="flex flex-col">{rows(progress.filter((item) => item.state === "done"))}</ol>
-      )}
+      <ol className="flex flex-col">{listItems}</ol>
     </section>
   );
 }
@@ -1794,6 +1831,16 @@ export function TasksPanel({
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
   if (expandedGroup !== null && expandedGroup !== group) setExpandedGroup(null);
   const expanded = expandedGroup === group;
+  const queuedGroup = JSON.stringify([
+    conversationId,
+    boundary?.id,
+    plan?.scheduled_task_run_id,
+    active,
+  ]);
+  const [expandedQueuedGroup, setExpandedQueuedGroup] = useState<string | null>(null);
+  if (expandedQueuedGroup !== null && expandedQueuedGroup !== queuedGroup)
+    setExpandedQueuedGroup(null);
+  const queuedExpanded = expandedQueuedGroup === queuedGroup;
   const startWorkflow = useSessionTasksActions((state) => state.startWorkflow[conversationId]);
   const saveWorkflow = useSessionTasksActions((state) => state.saveWorkflow[conversationId]);
   const taskAction = useSessionTasksActions((state) => state.taskAction[conversationId]);
@@ -1839,6 +1886,13 @@ export function TasksPanel({
       setExpandedGroup(group);
       return;
     }
+    if (
+      !queuedExpanded &&
+      progress.some((item) => item.step.id === taskToShow.stepId && isFoldedQueuedStep(item, waits))
+    ) {
+      setExpandedQueuedGroup(queuedGroup);
+      return;
+    }
     let frame = 0;
     let attempts = 0;
     const attempt = () => {
@@ -1852,7 +1906,20 @@ export function TasksPanel({
     };
     frame = requestAnimationFrame(attempt);
     return () => cancelAnimationFrame(frame);
-  }, [active, showPlan, taskToShow, conversationId, jumpToStep, expanded, group, fold, progress]);
+  }, [
+    active,
+    showPlan,
+    taskToShow,
+    conversationId,
+    jumpToStep,
+    expanded,
+    group,
+    fold,
+    progress,
+    queuedExpanded,
+    queuedGroup,
+    waits,
+  ]);
   const [graphOpen, setGraphOpen] = useState(false);
   // The panel stays mounted across sessions, so a switch closes the graph rather than hiding it.
   const [graphConversationId, setGraphConversationId] = useState(conversationId);
@@ -2006,6 +2073,8 @@ export function TasksPanel({
               fold={fold}
               expanded={expanded}
               onToggle={() => setExpandedGroup(expanded ? null : group)}
+              queuedExpanded={queuedExpanded}
+              onToggleQueued={() => setExpandedQueuedGroup(queuedExpanded ? null : queuedGroup)}
               entries={entries}
               names={names}
               flashStep={flashStep}
