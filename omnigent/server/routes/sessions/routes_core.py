@@ -4968,6 +4968,8 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
             )
+            if parent_conv is None:
+                raise _session_not_found()
             if "project_id" not in request_fields_set and project_store is not None:
                 parent_project_id = parent_conv.project_id if parent_conv is not None else None
                 if (

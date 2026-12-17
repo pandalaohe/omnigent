@@ -761,7 +761,9 @@ def test_conversion_replaces_only_the_proved_link_cap(db_uri, location):
 
 
 def document():
-    links = [{"agent": "codex-native", "model": "gpt-example", "meter": "account-a"}]
+    links = [
+        {"agent": "codex-native", "model": "gpt-example", "meter": "account-a", "effort": "high"}
+    ]
     return {
         "enabled": True,
         "workTypes": [{"id": "implementation", "label": "Implementation"}],

@@ -4664,6 +4664,7 @@ async def test_named_create_clears_saved_link_model_and_effort(claude_choice_env
     # Human UI create (without X-Omnigent-Create-Origin: agent) still clears link model/effort.
     response = await env.client.post(
         "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1"},
         json={
             "parent_session_id": env.parent.id,
             "work_type": "work",
@@ -7071,6 +7072,7 @@ async def test_cxrouter_create_admits_on_official_and_falls_back_to_krill_when_a
         env,
         agent_id=codex["id"],
         model_override="cxrouter/gpt-6.2-sol",
+        reasoning_effort="high",
         choice_reason="need sol",
     )
     assert named_ok.status_code == 201, named_ok.text

@@ -121,7 +121,7 @@ it("uses start_efforts and shows Required vs Not used effort placeholders", () =
   const { unmount } = render(<AgLinkEditor initial="model-with-start-efforts" />);
   const effortInput = screen.getByLabelText("Link effort");
   expect(effortInput).toHaveAttribute("placeholder", "Required");
-  const datalist = document.querySelector("#" + effortInput.getAttribute("list")!);
+  const datalist = document.getElementById(effortInput.getAttribute("list")!);
   expect(Array.from(datalist?.querySelectorAll("option") ?? []).map((o) => o.value)).toEqual([
     "low",
     "high",

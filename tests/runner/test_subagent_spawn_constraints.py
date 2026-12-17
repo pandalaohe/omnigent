@@ -461,7 +461,9 @@ async def test_sys_session_send_and_async_include_agent_origin_and_effort_fields
             return httpx.Response(200, json={})
         if request.method == "POST" and path == "/v1/sessions":
             seen_send_headers.append({k.lower(): v for k, v in request.headers.items()})
-            return httpx.Response(400, json={"detail": long_detail})
+            return httpx.Response(
+                400, json={"error": {"code": "invalid_input", "message": long_detail}}
+            )
         return httpx.Response(200, json={"children": []})
 
     async with httpx.AsyncClient(
