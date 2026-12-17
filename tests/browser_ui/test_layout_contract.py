@@ -5890,6 +5890,18 @@ def test_tasks_tab_rendering_layout(
     expect(panel.get_by_text("Ready to start")).to_be_visible()
     expect(panel.get_by_text("Waiting for Build state icons and legend to finish")).to_be_visible()
     expect(panel.get_by_text("Can't start · Publish preview build failed")).to_be_visible()
+    queued_toggle = panel.get_by_test_id("tasks-queued-toggle")
+    expect(queued_toggle).to_be_visible()
+    expect(queued_toggle).to_have_text("Queued (1)")
+    expect(queued_toggle).to_have_attribute("aria-expanded", "false")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+    queued_toggle.click()
+    expect(queued_toggle).to_have_attribute("aria-expanded", "true")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(8)
+    expect(panel.get_by_text("Waiting for child session slot")).to_be_visible()
+    queued_box = panel.get_by_text("Waiting for child session slot").bounding_box()
+    assert queued_box is not None and queued_box["height"] <= 26, queued_box
+    # Keep queued expanded so the long-plan folded counts below stay unchanged.
     # Every row detail stays clamped to one line (line-clamp-1, ~20px line height).
     for detail_text in (
         "Pick whether to ship tonight or tomorrow",
@@ -6021,6 +6033,12 @@ def test_tasks_tab_rendering_layout(
         preview.click()
         expect(drawer).to_have_attribute("data-state", "open")
         drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+        expect(panel.get_by_test_id("tasks-summary")).to_have_text("Unfinished 7")
+        expect(panel.get_by_test_id("tasks-row")).to_have_count(6)
+        reopened_queued = panel.get_by_test_id("tasks-queued-toggle")
+        expect(reopened_queued).to_have_attribute("aria-expanded", "false")
+        reopened_queued.click()
+        expect(reopened_queued).to_have_attribute("aria-expanded", "true")
     expect(panel.get_by_test_id("tasks-summary")).to_have_text("Unfinished 7")
     expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
     folded = panel.get_by_role("button", name="Completed (53)")
@@ -6414,6 +6432,21 @@ def test_tasks_tab_mother_plan_child_status_layout(
     expect(panel.get_by_text("Paused")).to_have_count(0)
     expect(panel.get_by_text("I've handled this")).to_have_count(0)
 
+    rows = panel.get_by_test_id("tasks-row")
+    expect(rows).to_have_count(4)
+    expect(rows.first).to_have_attribute("data-step-id", "approve-cutover")
+    expect(rows.first).to_have_attribute("data-state", "needs_input")
+    queued_toggle = panel.get_by_test_id("tasks-queued-toggle")
+    expect(queued_toggle).to_be_visible()
+    expect(queued_toggle).to_have_text("Queued (2)")
+    expect(queued_toggle).to_have_attribute("aria-expanded", "false")
+    expect(panel.locator('[data-step-id="old-attempt"]')).to_have_count(0)
+    expect(panel.locator('[data-step-id="release-notes"]')).to_have_count(0)
+    assert_layout(panel, f"mother-tasks-tab-folded-{width}", shots)
+    page.screenshot(path=str(shots / f"mother-tasks-tab-folded-{width}.png"), full_page=False)
+
+    queued_toggle.click()
+    expect(queued_toggle).to_have_attribute("aria-expanded", "true")
     rows = panel.get_by_test_id("tasks-row")
     expect(rows).to_have_count(6)
     expect(rows.first).to_have_attribute("data-step-id", "approve-cutover")
