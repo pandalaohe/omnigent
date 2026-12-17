@@ -43,7 +43,11 @@ export function UsagePoolSpend({ accountIds }: { accountIds: string[] }) {
         const amount = query.data?.[range];
         return (
           <div key={range} className="usage-card usage-pool-spend-card">
-            <Link className="usage-pool-spend-link" to={boardPath(analysisLink(search, { range }))}>
+            <Link
+              className="usage-pool-spend-link"
+              data-layout-overlay="hit-area"
+              to={boardPath(analysisLink(search, { range }))}
+            >
               <span className="usage-pool-spend-label">
                 {t(label)}
                 <ArrowRightIcon aria-hidden="true" className="size-3.5 shrink-0" />

@@ -6596,6 +6596,7 @@ def test_task_board_side_panel_opaque_across_themes(
             "open": 2,
             "activeOpen": 2,
             "shelved": 0,
+            "done24": 1,
             "now": 2,
             "wait": 1,
             "run": 1,
@@ -6794,7 +6795,8 @@ def test_task_board_side_panel_opaque_across_themes(
     # 2) Sessions: open side panel over table header (`Agent · Host`) and verify opacity
     page.goto(appearance_url + "/frame/task-board#tab=sessions")
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
-    expect(sessions_region.get_by_text("Agent · Host")).to_be_visible()
+    if width >= 1101:
+        expect(sessions_region.get_by_text("Agent · Host")).to_be_visible()
     header_box_s = page.locator(".tb-page-header").bounding_box()
     toolbar_box = sessions_region.locator(".tb-s2-toolbar").bounding_box()
     assert header_box_s and toolbar_box

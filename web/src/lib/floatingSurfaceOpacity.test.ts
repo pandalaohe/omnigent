@@ -237,7 +237,7 @@ describe("floating surface opacity contract", () => {
     const found = new Set<string>();
     const posPattern = /\b(?:fixed|absolute|sticky)\b/;
     const translucentBgPattern =
-      /(?:^|\s)(?:(?:max-md|md|sm|lg|dark):)*bg-(?:popover|muted|sidebar(?!-accent)|tray)(?:\/\d+)?\b/;
+      /(?:^|\s)(?:(?:max-md|md|sm|lg|dark):)*bg-(?:popover|muted|sidebar(?!-accent)|tray)(?:\/\d+)?(?![-\w])/;
 
     for (const file of tsxFiles) {
       const rel = relative(WEB_SRC_ROOT, file).replaceAll("\\", "/");
