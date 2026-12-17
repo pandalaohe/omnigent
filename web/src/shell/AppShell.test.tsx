@@ -9470,6 +9470,11 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
     expect(searchDrawer).toHaveAttribute("data-state", "open");
     fireEvent.click(within(searchDrawer).getByRole("button", { name: "Open README.md at line 1" }));
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(searchDrawer).toHaveAttribute("data-state", "open");
+    fireEvent.click(within(searchDrawer).getByRole("button", { name: "Open README.md at line 1" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
 
     resize(1280);
     fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
@@ -9485,6 +9490,81 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
       "closed",
     );
     expect(filesDrawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("resets mobile origin for external opens and skips restored desktop history", () => {
+    mockPhoneResizableViewport(390);
+    writeSessionWorkspaceState("conv_mobile_restore_r2", {
+      openFiles: ["README.md"],
+      selectedFilePath: "README.md",
+    });
+    setupDesktopFilesSession("conv_mobile_restore_r2");
+    renderShell("/c/conv_mobile_restore_r2", undefined, {
+      sessionNavTo: "/c/conv_mobile_restore_r2?file=AGENTS.md",
+    });
+
+    const filesDrawer = screen.getByTestId("files-panel-drawer");
+    const closeActiveFile = () =>
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+    const openReadmeFromFiles = () => {
+      fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+      expect(filesDrawer).toHaveAttribute("data-state", "open");
+      fireEvent.click(
+        within(filesDrawer).getByRole("button", { name: "files-drawer: select README.md" }),
+      );
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    };
+
+    // 1) Restored desktop selection must not seed mobile history when another file opens.
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    openInPanel("conv_mobile_restore_r2", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 2) ui_open_file opening B over Files-opened A starts a chat-origin chain.
+    openReadmeFromFiles();
+    act(() =>
+      emitUiOpenFile({ type: "ui_open_file", path: "AGENTS.md" }, "conv_mobile_restore_r2"),
+    );
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 3) ui_open_file reopening A itself over Files-opened A also resets origin to chat.
+    openReadmeFromFiles();
+    act(() =>
+      emitUiOpenFile({ type: "ui_open_file", path: "README.md" }, "conv_mobile_restore_r2"),
+    );
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 4) Same-session ?file= over Files-opened A resets origin to chat.
+    openReadmeFromFiles();
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "closed");
+
+    // 5) Control: non-override open over Files-opened A preserves B -> A -> Files chain.
+    openReadmeFromFiles();
+    openInPanel("conv_mobile_restore_r2", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    closeActiveFile();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    closeActiveFile();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(filesDrawer).toHaveAttribute("data-state", "open");
   });
 });
 

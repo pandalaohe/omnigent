@@ -1398,13 +1398,22 @@ function AppShellImpl() {
         mobileFileStackRef.current = { conversationId, paths: [] };
         return;
       }
+      const explicitOrigin = mobileOriginOverride !== undefined;
+      if (explicitOrigin) {
+        const prev = viewBeforeFileRef.current;
+        viewBeforeFileRef.current = {
+          conversationId,
+          desktop: prev.conversationId === conversationId ? prev.desktop : null,
+          mobile: mobileOriginOverride,
+        };
+      }
       const priorMobileStack =
         mobileFileStackRef.current.conversationId === conversationId
           ? mobileFileStackRef.current.paths
           : [];
       mobileFileStackRef.current = {
         conversationId,
-        paths: pushMobileFileStack(priorMobileStack, path, !wasViewingFile),
+        paths: pushMobileFileStack(priorMobileStack, path, !wasViewingFile || explicitOrigin),
       };
     },
     [captureViewBeforeFile, conversationId],
@@ -2109,10 +2118,7 @@ function AppShellImpl() {
       desktop: restoredWorkspace?.desktopBeforeFile ?? null,
       mobile: null,
     };
-    mobileFileStackRef.current = {
-      conversationId,
-      paths: isMobileViewport() && selectedFilePathRef.current ? [selectedFilePathRef.current] : [],
-    };
+    mobileFileStackRef.current = { conversationId, paths: [] };
     contentSearchFileRef.current = null;
     cancelRightPanelVisibilityMotion();
     if (restoredWorkspace?.exitedMaximized) restoreSidebarAfterMaximize();
