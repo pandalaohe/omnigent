@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.errors import StaleCursorError
 from omnigent.server.child_context_pressure import (
     ChildContextSignal,
+    is_manageable_child,
     observe_child_context,
 )
 from omnigent.server.schemas import AutoRotationStatus, RotationRequestState
@@ -271,11 +272,8 @@ def record_auto_rotation_usage(
     compaction_detected = False
     observed_child_signals: list[ChildContextSignal] = []
     child_compaction_stats: Any = None
-    if (
-        conv.parent_conversation_id is not None
-        and not conv.archived
-        and type(context_patch.get("context_tokens")) is int
-    ):
+    child_tokens = context_patch.get("context_tokens")
+    if is_manageable_child(conv) and type(child_tokens) is int and child_tokens >= 0:
         try:
             child_compaction_stats = conversation_store.get_compaction_stats(session_id)
         except Exception:

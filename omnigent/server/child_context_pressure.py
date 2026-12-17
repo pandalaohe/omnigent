@@ -57,7 +57,7 @@ class ChildContextSignal:
     detail: str | None = None
 
 
-def _is_manageable_child(conv: Conversation) -> bool:
+def is_manageable_child(conv: Conversation) -> bool:
     """Whether child context pressure applies to this conversation."""
     if (
         conv.parent_conversation_id is None
@@ -68,6 +68,14 @@ def _is_manageable_child(conv: Conversation) -> bool:
     from omnigent.server.child_session_recovery import is_parent_owned_subagent
 
     return not is_parent_owned_subagent(conv)
+
+
+def _is_active_child(conv: Conversation) -> bool:
+    """Whether the child is mid-turn according to the live-status cache or row."""
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    status = _session_status_cache.get(conv.id) or conv.live_status
+    return status in ACTIVE_CHILD_STATUSES
 
 
 def _label_int(value: str | None, minimum: int = 0) -> int | None:
@@ -134,9 +142,7 @@ def observe_child_context(
     updates: dict[str, str] = {}
     deletes: set[str] = set()
     signals: list[ChildContextSignal] = []
-    if not tokens_observed or not _is_manageable_child(conv):
-        return updates, deletes, signals
-    if conv.live_status not in ACTIVE_CHILD_STATUSES:
+    if not tokens_observed or not is_manageable_child(conv):
         return updates, deletes, signals
 
     before_tokens = _label_int(current_labels.get(_TOKEN_LABEL))
@@ -201,7 +207,7 @@ def observe_child_context(
             )
         )
 
-    if _crossed_checkpoint(tokens, line):
+    if _is_active_child(conv) and _crossed_checkpoint(tokens, line):
         if current_labels.get(CHECKPOINT_ROUND_LABEL) != str(round_count):
             signals.append(
                 ChildContextSignal(
@@ -233,7 +239,7 @@ def signal_for_child_death(
     conv: Conversation, *, detail: str | None = None
 ) -> ChildContextSignal | None:
     """Build the near-line failure signal for a child that disconnected or failed."""
-    if not _is_manageable_child(conv):
+    if not is_manageable_child(conv):
         return None
     labels = conv.labels
     if not child_near_line(labels):
@@ -424,11 +430,11 @@ class ChildContextNotices:
     ) -> Literal["done", "retry"]:
         """Attempt one delivery and mark its state label only when forwarded."""
         conv = await asyncio.to_thread(self._store.get_conversation, session_id)
-        if conv is None or not _is_manageable_child(conv):
+        if conv is None or not is_manageable_child(conv):
             return "done"
         labels = conv.labels
         if signal.kind == "checkpoint":
-            if conv.live_status not in ACTIVE_CHILD_STATUSES:
+            if not _is_active_child(conv):
                 return "done"
             if self._owns is not None and not self._owns(conv):
                 return "done"
@@ -496,8 +502,11 @@ class ChildContextNotices:
             ),
             timeout=DELIVERY_TIMEOUT_S,
         )
+        queued = (
+            isinstance(result, dict) and result.get("queued") is True and "forwarded" not in result
+        )
         terminal = isinstance(result, dict) and (
-            result.get("forwarded") is True or result.get("denied") is True
+            result.get("forwarded") is True or result.get("denied") is True or queued
         )
         if terminal:
             await asyncio.to_thread(self._mark_delivered, session_id, marker_key, marker_value)
