@@ -1,52 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { isValidElement, type ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-
-vi.mock("@/components/ui/select", () => {
-  const SelectTrigger = ({ children }: { children?: ReactNode }) => children;
-  const Select = ({
-    value,
-    onValueChange,
-    disabled,
-    children,
-  }: {
-    value: string;
-    onValueChange: (v: string) => void;
-    disabled?: boolean;
-    children: ReactNode;
-  }) => {
-    const kids = (Array.isArray(children) ? children : [children]).flat();
-    const trigger = kids.find((c) => isValidElement(c) && c.type === SelectTrigger);
-    const triggerProps: Record<string, unknown> =
-      isValidElement(trigger) && trigger.props && typeof trigger.props === "object"
-        ? (trigger.props as Record<string, unknown>)
-        : {};
-    const stringProp = (name: string) =>
-      typeof triggerProps[name] === "string" ? triggerProps[name] : undefined;
-    return (
-      <select
-        data-testid={stringProp("data-testid")}
-        data-settings-control={stringProp("data-settings-control")}
-        aria-label={stringProp("aria-label")}
-        aria-labelledby={stringProp("aria-labelledby")}
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onValueChange(e.target.value)}
-      >
-        {kids.filter((c) => !(isValidElement(c) && c.type === SelectTrigger))}
-      </select>
-    );
-  };
-  return {
-    Select,
-    SelectTrigger,
-    SelectValue: () => null,
-    SelectContent: ({ children }: { children?: ReactNode }) => children,
-    SelectItem: ({ value, children }: { value: string; children: ReactNode }) => (
-      <option value={value}>{children}</option>
-    ),
-  };
-});
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import { readSessionNavigationPreferences } from "@/lib/sessionNavigationPreferences";
 import {
@@ -129,23 +83,32 @@ describe("SessionNavigationSettings", () => {
   });
 
   it("defaults auto-advance after send to off and persists phone and everywhere levels", async () => {
+    const user = userEvent.setup();
     render(<AdvanceAfterSendSetting />);
-    const select = screen.getByTestId("advance-after-send-select");
-    expect(select).toHaveValue("off");
-    expect(screen.getByText("Move to next session after sending")).toBeInTheDocument();
+    const combobox = screen.getByRole("combobox", {
+      name: "Move to next session after sending",
+    });
+    expect(combobox).toHaveTextContent("Off");
+    expect(combobox).toHaveAttribute("data-settings-control", "advance-after-send:");
+    expect(combobox).toHaveAttribute("aria-describedby", "settings-advance-after-send-description");
 
-    fireEvent.change(select, { target: { value: "phone" } });
+    await user.click(combobox);
+    const listbox = await screen.findByRole("listbox");
+    expect(listbox).toHaveAttribute("data-settings-overlay-owner", "advance-after-send:");
+    await user.click(await screen.findByRole("option", { name: "Phone only" }));
     await waitFor(() => expect(readSessionNavigationPreferences().advanceAfterSend).toBe("phone"));
-    expect(select).toHaveValue("phone");
+    expect(combobox).toHaveTextContent("Phone only");
 
-    fireEvent.change(select, { target: { value: "everywhere" } });
+    await user.click(combobox);
+    await user.click(await screen.findByRole("option", { name: "Everywhere" }));
     await waitFor(() =>
       expect(readSessionNavigationPreferences().advanceAfterSend).toBe("everywhere"),
     );
-    expect(select).toHaveValue("everywhere");
+    expect(combobox).toHaveTextContent("Everywhere");
 
-    fireEvent.change(select, { target: { value: "off" } });
+    await user.click(combobox);
+    await user.click(await screen.findByRole("option", { name: "Off" }));
     await waitFor(() => expect(readSessionNavigationPreferences().advanceAfterSend).toBe("off"));
-    expect(select).toHaveValue("off");
+    expect(combobox).toHaveTextContent("Off");
   });
 });

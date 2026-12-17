@@ -140,6 +140,21 @@ def test_mobile_send_advances_to_next_attention_session_and_supports_back(
     expect(page).to_have_url(chat_session_contract.url)
 
 
+def _await_settled_send(page: Page, chat_session_contract: ChatSessionContract, text: str) -> None:
+    events_path = f"/v1/sessions/{chat_session_contract.session_id}/events"
+    with page.expect_response(
+        lambda response: (
+            urlparse(response.url).path == events_path and response.request.method == "POST"
+        )
+    ) as response_info:
+        page.get_by_role("button", name="Send", exact=True).click()
+    assert response_info.value.status == 200
+    expect(page.get_by_text(text)).to_be_visible()
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
+
+
 def test_mobile_send_stays_put_when_setting_is_off_by_default(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
@@ -155,7 +170,7 @@ def test_mobile_send_stays_put_when_setting_is_off_by_default(
     page.goto(chat_session_contract.url)
     composer = page.get_by_label("Message the agent")
     composer.fill("Keep me in this thread")
-    page.get_by_role("button", name="Send", exact=True).click()
+    _await_settled_send(page, chat_session_contract, "Keep me in this thread")
 
     expect(composer).to_have_value("")
     expect(page).to_have_url(chat_session_contract.url)
@@ -182,7 +197,7 @@ def test_mobile_send_stays_put_when_no_other_session_needs_attention(
     page.goto(chat_session_contract.url)
     composer = page.get_by_label("Message the agent")
     composer.fill("Nothing else needs me")
-    page.get_by_role("button", name="Send", exact=True).click()
+    _await_settled_send(page, chat_session_contract, "Nothing else needs me")
 
     expect(composer).to_have_value("")
     expect(page).to_have_url(chat_session_contract.url)
@@ -203,10 +218,13 @@ def test_mobile_settings_general_sessions_select_persists_without_overflow(
 
     sessions_group = page.get_by_test_id("settings-group-sessions")
     expect(sessions_group).to_be_visible()
-    trigger = sessions_group.get_by_test_id("advance-after-send-select")
+    trigger = sessions_group.get_by_role("combobox", name="Move to next session after sending")
     trigger.scroll_into_view_if_needed()
     expect(trigger).to_be_visible()
     expect(trigger).to_have_text("Off")
+    expect(trigger).to_have_attribute(
+        "aria-describedby", "settings-advance-after-send-description"
+    )
 
     overflow = page.evaluate(
         "document.documentElement.scrollWidth > document.documentElement.clientWidth"
@@ -214,6 +232,8 @@ def test_mobile_settings_general_sessions_select_persists_without_overflow(
     assert overflow is False
 
     trigger.click()
+    listbox = page.get_by_role("listbox")
+    expect(listbox).to_have_attribute("data-settings-overlay-owner", "advance-after-send:")
     page.get_by_role("option", name="Phone only", exact=True).click()
     expect(trigger).to_have_text("Phone only")
 

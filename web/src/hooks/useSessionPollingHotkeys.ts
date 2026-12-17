@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 
 import type { Conversation } from "@/hooks/useConversations";
@@ -24,6 +24,7 @@ const SEND_ADVANCE_TITLE_MAX_CHARS = 48;
 
 export interface SendAdvanceEventDetail {
   fromSessionId: string;
+  fromRouteKey?: string;
 }
 
 export function dispatchPollSessions(): void {
@@ -34,11 +35,14 @@ export function dispatchArchiveSession(): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(ARCHIVE_SESSION_ACTION_EVENT));
 }
 
-export function dispatchSendAdvance(fromSessionId: string): void {
+export function dispatchSendAdvance(fromSessionId: string, fromRouteKey?: string): void {
   if (typeof window === "undefined" || !fromSessionId) return;
   window.dispatchEvent(
     new CustomEvent<SendAdvanceEventDetail>(SEND_ADVANCE_ACTION_EVENT, {
-      detail: { fromSessionId },
+      detail: {
+        fromSessionId,
+        ...(fromRouteKey !== undefined ? { fromRouteKey } : {}),
+      },
     }),
   );
 }
@@ -135,6 +139,8 @@ export function choosePolledConversation(
 
 export interface SessionPollingHotkeysOptions {
   activeId: string | undefined;
+  /** Route-visit key distinguishing `/c/:id`, `/canvas/c/:id`, and revisits. */
+  routeKey?: string;
   getConversations: () => Promise<Conversation[]>;
   // The whole row, not just its id: the post-archive Undo pill re-injects the
   // archived rows into the sidebar, so the caller needs them in hand.
@@ -149,6 +155,16 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
   const navigate = useNavigate();
   const { pollingActiveWindowHours, deprioritizeBackgroundSessions, advanceAfterSend } =
     useSessionNavigationPreferences();
+  const activeRouteKey = options.routeKey ?? options.activeId ?? "";
+  const routeVisitRef = useRef({ key: activeRouteKey, seq: 1 });
+  useLayoutEffect(() => {
+    if (routeVisitRef.current.key !== activeRouteKey) {
+      routeVisitRef.current = {
+        key: activeRouteKey,
+        seq: routeVisitRef.current.seq + 1,
+      };
+    }
+  }, [activeRouteKey]);
   const latest = useRef({
     ...options,
     pollingActiveWindowHours,
@@ -298,22 +314,33 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
       }
     };
 
-    const advanceAfterSendHandler = async (fromSessionId: string) => {
+    const advanceAfterSendHandler = async (fromSessionId: string, fromRouteKey?: string) => {
       if (busy.current || !fromSessionId) return;
       const operation = latest.current;
       if (operation.activeId !== fromSessionId) return;
+      if (
+        fromRouteKey !== undefined &&
+        operation.routeKey !== undefined &&
+        operation.routeKey !== fromRouteKey
+      ) {
+        return;
+      }
       if (!shouldAdvanceAfterSend(operation.advanceAfterSend, isPhoneViewport())) return;
+      const startVisitSeq = routeVisitRef.current.seq;
+      const startRouteKey = routeVisitRef.current.key;
       busy.current = true;
       try {
         const { choose } = await loadRows(operation);
         if (latest.current.activeId !== fromSessionId) return;
+        if (
+          routeVisitRef.current.seq !== startVisitSeq ||
+          routeVisitRef.current.key !== startRouteKey
+        ) {
+          return;
+        }
         if (!shouldAdvanceAfterSend(latest.current.advanceAfterSend, isPhoneViewport())) return;
         const target = choose(undefined, true);
         if (!target) return;
-        const cycle = pollCycle.current;
-        cycle.visited.add(fromSessionId);
-        cycle.visited.add(target.id);
-        cycle.expectedActiveId = target.id;
         navigate(`/c/${target.id}`);
         toast(`Moved to ${formatAdvanceTargetTitle(target.title)}`, {
           id: SEND_ADVANCE_TOAST_ID,
@@ -347,7 +374,7 @@ export function useSessionPollingHotkeys(options: SessionPollingHotkeysOptions):
       if (!(event instanceof CustomEvent)) return;
       const detail = event.detail as Partial<SendAdvanceEventDetail> | undefined;
       if (typeof detail?.fromSessionId === "string" && detail.fromSessionId) {
-        void advanceAfterSendHandler(detail.fromSessionId);
+        void advanceAfterSendHandler(detail.fromSessionId, detail.fromRouteKey);
       }
     };
     window.addEventListener("keydown", onKeyDown);
