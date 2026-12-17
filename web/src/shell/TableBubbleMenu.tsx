@@ -229,7 +229,7 @@ function HandleMenu({
   return createPortal(
     <div
       data-table-handle-menu
-      className="fixed z-[9999] min-w-[180px] overflow-hidden rounded-[12px] border border-border bg-popover p-2 shadow-menu"
+      className="menu-surface fixed z-[9999] min-w-[180px] overflow-hidden rounded-[12px] border border-border bg-popover p-2 shadow-menu"
       style={{ top: anchorTop, left: anchorLeft }}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}

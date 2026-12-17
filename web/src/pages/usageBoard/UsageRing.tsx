@@ -147,7 +147,12 @@ export function UsageRing({
         data-stale={stale || undefined}
         data-glyph={glyph || undefined}
       >
-        <svg viewBox="0 0 100 100" aria-hidden="true" className="usage-ring-art">
+        <svg
+          viewBox="0 0 100 100"
+          aria-hidden="true"
+          data-layout-overlay=""
+          className="usage-ring-art"
+        >
           {percent === null ? (
             <circle
               cx={50}

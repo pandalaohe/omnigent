@@ -400,7 +400,7 @@
   padding: 6px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--panel);
+  background: var(--panel, var(--card-solid, var(--background)));
   box-shadow: 0 4px 16px rgb(0 0 0 / 12%);
 }
 .s-pick-pop button {
@@ -857,7 +857,7 @@
   padding: 8px 10px;
   border-radius: 8px;
   font-size: 12px;
-  background: var(--panel);
+  background: var(--panel, var(--card-solid, var(--background)));
   border: 1px solid var(--line);
   box-shadow: 0 4px 16px rgb(0 0 0 / 12%);
 }

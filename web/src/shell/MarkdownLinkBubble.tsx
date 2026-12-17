@@ -210,7 +210,7 @@ export function MarkdownLinkBubble({
         e.preventDefault();
         editor.view.focus();
       }}
-      className="fixed z-50 flex max-w-[min(28rem,calc(100vw-1rem))] items-center gap-2 rounded-lg border border-border bg-popover py-1 pr-1 pl-2.5 text-sm shadow-menu"
+      className="menu-surface fixed z-50 flex max-w-[min(28rem,calc(100vw-1rem))] items-center gap-2 rounded-lg border border-border bg-popover py-1 pr-1 pl-2.5 text-sm shadow-menu"
     >
       <span className="min-w-0 truncate text-muted-foreground" title={href}>
         {href}

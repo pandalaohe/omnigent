@@ -98,7 +98,7 @@ function AgentCallingDefaults({
             <tr>
               <th
                 scope="col"
-                className="sticky left-0 z-10 w-40 border-r border-b border-border bg-muted/40 px-3 py-1 text-left text-xs font-medium text-muted-foreground"
+                className="sticky left-0 z-10 w-40 border-r border-b border-border bg-card-solid px-3 py-1 text-left text-xs font-medium text-muted-foreground"
               >
                 {interfaceText("agentDetailDefaultsHostColumn")}
               </th>

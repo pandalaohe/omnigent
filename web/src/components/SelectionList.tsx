@@ -227,7 +227,7 @@ export function SelectionList(props: Props) {
           {entry.label}
         </button>
       ) : (
-        <div className="sticky top-0 z-10 bg-popover px-3 py-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        <div className="sticky top-0 z-10 bg-card-solid px-3 py-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           {entry.label}
           {entry.gloss && <p className="font-normal normal-case tracking-normal">{entry.gloss}</p>}
         </div>
@@ -349,7 +349,7 @@ export function SelectionList(props: Props) {
               Select ▾
             </Button>
             {menuOpen && (
-              <div className="absolute left-0 top-full z-30 mt-1 min-w-44 rounded-md border bg-popover p-1 shadow-lg">
+              <div className="menu-surface absolute left-0 top-full z-30 mt-1 min-w-44 rounded-md border bg-popover p-1 shadow-lg">
                 {(["all", "none", "invert"] as const).map((action) => (
                   <button
                     key={action}

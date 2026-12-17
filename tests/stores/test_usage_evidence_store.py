@@ -380,6 +380,28 @@ def test_quota_tier_changes_are_durable_and_edge_triggered(db_uri):
     assert store.read_events(OWNER)[2] == 3
 
 
+def test_quota_tiers_for_composite_account_ids_keep_the_id_in_source(db_uri):
+    from omnigent.quota_pace import QuotaTiers
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
+
+    store = UsageEvidenceStore(db_uri)
+    account_id = f"native:antigravity:{'a' * 32}:claude-gpt"
+    account = UsageAccountView(
+        id=account_id, kind="account", display_name="A", state="ok", freshness="fresh"
+    )
+    now = now_epoch()
+    for remaining in (40, 10, 60):
+        account.windows = [
+            UsageWindowView(id="7d", kind="weekly", state="ok", remaining_pct=remaining)
+        ]
+        store.record_quota_tiers(OWNER, [account], QuotaTiers(), now)
+        now += 1
+    rows = UsageEvidenceService(store).read_events(OWNER)["events"]
+    assert [row["severity"] for row in rows] == ["error", "warn"]
+    assert {(row["account"], row["source"]) for row in rows} == {(None, f"quota:{account_id}")}
+    assert rows[0]["episode"] is not None
+
+
 def test_host_registry_disconnect_reconnect_archives_one_episode(db_uri):
     from omnigent.host.frames import HostHelloFrame
     from omnigent.server.host_registry import HostRegistry

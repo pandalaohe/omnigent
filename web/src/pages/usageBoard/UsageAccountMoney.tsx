@@ -44,6 +44,7 @@ export function UsageAccountMoney({
       <div className={title}>
         {t("moneyLabel")} · {t("overviewUnknown")} ·{" "}
         <Link
+          className="whitespace-nowrap"
           onClick={(event) => event.stopPropagation()}
           to={boardPath(`/usage/board?${pricingSearch}#usage-pricing`)}
           replace={currentPool !== null}

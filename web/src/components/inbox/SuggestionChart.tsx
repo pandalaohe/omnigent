@@ -81,7 +81,7 @@ function Decorations({ chart }: { chart: Chart }) {
       <Tooltip
         formatter={(value) => (typeof value === "number" ? format(value) : String(value))}
         contentStyle={{
-          background: "var(--popover)",
+          background: "var(--card-solid)",
           border: "1px solid var(--border)",
           borderRadius: 6,
           fontSize: 12,
