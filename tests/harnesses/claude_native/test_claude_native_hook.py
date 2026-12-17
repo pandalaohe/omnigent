@@ -338,7 +338,7 @@ def test_startup_context_timeout_recovery_keeps_subsequent_events_ordered(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Timeout + late predecessor must not leave stale .ready markers for the next event."""
+    """Timeout + late predecessor and dead-predecessor recovery keep subsequent events fast."""
     from concurrent.futures import Future, ThreadPoolExecutor
 
     from omnigent.harnesses.claude_native.bridge import (
@@ -351,18 +351,39 @@ def test_startup_context_timeout_recovery_keeps_subsequent_events_ordered(
     assert len(chunks) == 4
     (tmp_path / CLAUDE_STARTUP_CONTEXT_FILE).write_text(text, encoding="utf-8")
 
-    # Event 1: chunk 1 runs alone (times out), then late chunk 0 runs.
+    # Event 1: chunk 0 stalls past chunk 1's timeout after starting concurrently;
+    # the late predecessor sees the newer timeout and leaves zero stale ready state.
     monkeypatch.setattr(claude_native_hook, "_STARTUP_CHUNK_WAIT_TIMEOUT_S", 0.02)
-    for chunk_idx in (1, 0):
-        monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
-        assert (
-            claude_native_hook.main(
-                ["startup-context", "--bridge-dir", str(tmp_path), "--chunk", str(chunk_idx)]
-            )
-            == 0
+    chunk0_started = threading.Event()
+    chunk1_timed_out = threading.Event()
+    real_split = claude_native_hook.split_startup_context
+
+    def _delayed_chunk0_split(source_text: str) -> tuple[str, ...]:
+        chunk0_started.set()
+        assert chunk1_timed_out.wait(timeout=2.0)
+        return real_split(source_text)
+
+    def _run_stalled_chunk0() -> int:
+        return claude_native_hook.main(
+            ["startup-context", "--bridge-dir", str(tmp_path), "--chunk", "0"]
         )
-        capsys.readouterr()
-    assert not list(tmp_path.glob("startup_context.edge_*.ready"))
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+    monkeypatch.setattr(claude_native_hook, "split_startup_context", _delayed_chunk0_split)
+    stalled = ThreadPoolExecutor(max_workers=1)
+    chunk0_future = stalled.submit(_run_stalled_chunk0)
+    assert chunk0_started.wait(timeout=2.0)
+    monkeypatch.setattr(claude_native_hook, "split_startup_context", real_split)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+    assert (
+        claude_native_hook.main(["startup-context", "--bridge-dir", str(tmp_path), "--chunk", "1"])
+        == 0
+    )
+    chunk1_timed_out.set()
+    assert chunk0_future.result(timeout=5.0) == 0
+    stalled.shutdown(wait=True)
+    capsys.readouterr()
+    assert not list(tmp_path.glob("startup_context.edge_*"))
 
     # Event 2: chunks 1..3 start before chunk 0; chunk 0 still leads completion order.
     completion_order: list[int] = []
@@ -407,7 +428,7 @@ def test_startup_context_timeout_recovery_keeps_subsequent_events_ordered(
     assert delivered == text
     assert not list(tmp_path.glob("startup_context.edge_*"))
 
-    # Dead-predecessor recovery must clear in one cycle instead of timing out forever.
+    # Dead-predecessor recovery: a subsequent healthy event recovers immediately without timeout.
     dead_dir = tmp_path / "dead_predecessor"
     dead_dir.mkdir()
     two_chunk_text = ("Alpha." + ("A" * 8_990)) + "\n\n" + ("Beta." + ("B" * 500))
@@ -421,17 +442,24 @@ def test_startup_context_timeout_recovery_keeps_subsequent_events_ordered(
     )
     capsys.readouterr()
 
-    # Recovery clears .timed_out cleanly; the following event sees no timeout or stale state.
-    for _cycle in range(2):
-        for chunk_idx in (0, 1):
-            monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
-            assert (
-                claude_native_hook.main(
-                    ["startup-context", "--bridge-dir", str(dead_dir), "--chunk", str(chunk_idx)]
-                )
-                == 0
-            )
-            capsys.readouterr()
+    monkeypatch.setattr(claude_native_hook, "_STARTUP_CHUNK_WAIT_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert (
+        claude_native_hook.main(["startup-context", "--bridge-dir", str(dead_dir), "--chunk", "0"])
+        == 0
+    )
+    capsys.readouterr()
+    recovery_state = claude_native_hook._read_edge_state(
+        claude_native_hook._edge_state_path(dead_dir, 0, 1)
+    )
+    assert recovery_state is not None and recovery_state[0] == "ready"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert (
+        claude_native_hook.main(["startup-context", "--bridge-dir", str(dead_dir), "--chunk", "1"])
+        == 0
+    )
+    recovery_out = json.loads(capsys.readouterr().out)
+    assert "Beta." in recovery_out["hookSpecificOutput"]["additionalContext"]
     assert not list(dead_dir.glob("startup_context.edge_*"))
 
 
@@ -454,7 +482,8 @@ def test_startup_context_chunk_waits_for_predecessor_process_exit_lock(
         "d = Path(sys.argv[1]); "
         "fd = os.open(d / 'startup_context.chunk_0.lock', os.O_CREAT | os.O_RDWR, 0o600); "
         "hook._try_startup_lock_fd(fd); "
-        "(d / 'startup_context.edge_0_1.ready').write_text('1', encoding='utf-8'); "
+        "p = hook._edge_state_path(d, 0, 1); "
+        "hook._write_edge_state(p, status='ready', at_ns=time.time_ns()); "
         "print('held', flush=True); "
         "time.sleep(0.2); "
         "os._exit(0)"

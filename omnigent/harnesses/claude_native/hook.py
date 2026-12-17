@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import errno
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import sys
 import threading
 import time
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TextIO
 
@@ -1298,7 +1299,8 @@ def _parse_framework_context_args(argv: list[str]) -> argparse.Namespace:
 
 _STARTUP_CHUNK_WAIT_TIMEOUT_S = 1.5
 _STARTUP_CHUNK_POLL_INTERVAL_S = 0.005
-_STARTUP_CHUNK_STALE_READY_AGE_NS = 10_000_000_000
+_STARTUP_CHUNK_STALE_READY_AGE_NS = 3_000_000_000
+_LOCK_RETRY_ERRNOS = frozenset((errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK))
 _RETAIN_STARTUP_LOCKS_UNTIL_EXIT = False
 _STARTUP_EXIT_LOCK_FDS: list[int] = []
 
@@ -1337,11 +1339,15 @@ def _acquire_startup_lock(lock_path: Path, *, deadline: float | None = None) -> 
         try:
             _try_startup_lock_fd(fd)
             return fd
-        except OSError:
+        except OSError as exc:
             with contextlib.suppress(OSError):
                 os.close(fd)
-        if deadline is None or time.monotonic() >= deadline:
-            return None
+            if (
+                exc.errno not in _LOCK_RETRY_ERRNOS
+                or deadline is None
+                or time.monotonic() >= deadline
+            ):
+                return None
         time.sleep(_STARTUP_CHUNK_POLL_INTERVAL_S)
 
 
@@ -1372,55 +1378,92 @@ def _wait_for_lock_release(lock_path: Path, *, deadline: float) -> bool:
     return True
 
 
-def _write_edge_marker(path: Path) -> None:
-    tmp_path = path.with_name(f"{path.name}.tmp.{secrets.token_hex(6)}")
+def _edge_state_path(bridge_dir: Path, prev_index: int, curr_index: int) -> Path:
+    return bridge_dir / f"startup_context.edge_{prev_index}_{curr_index}.state.json"
+
+
+def _edge_mutex_path(bridge_dir: Path, prev_index: int, curr_index: int) -> Path:
+    return bridge_dir / f"startup_context.mutex_{prev_index}_{curr_index}.lock"
+
+
+def _read_edge_state(state_path: Path) -> tuple[str, int] | None:
     try:
-        tmp_path.write_text("1", encoding="utf-8")
-        os.replace(tmp_path, path)
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    status = raw.get("status")
+    at_ns = raw.get("at_ns")
+    if not isinstance(status, str) or not isinstance(at_ns, int):
+        return None
+    return status, at_ns
+
+
+def _write_edge_state(state_path: Path, *, status: str, at_ns: int) -> None:
+    tmp_path = state_path.with_name(f"{state_path.name}.tmp.{secrets.token_hex(6)}")
+    try:
+        tmp_path.write_text(json.dumps({"status": status, "at_ns": at_ns}), encoding="utf-8")
+        os.replace(tmp_path, state_path)
     except OSError:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
 
 
-def _consume_edge_marker(path: Path, *, max_age_ns: int | None = None) -> bool:
-    claimed = path.with_name(f"{path.name}.claimed.{secrets.token_hex(6)}")
+@contextlib.contextmanager
+def _edge_mutex(
+    bridge_dir: Path, prev_index: int, curr_index: int, *, deadline: float
+) -> Iterator[bool]:
+    mutex_fd = _acquire_startup_lock(
+        _edge_mutex_path(bridge_dir, prev_index, curr_index),
+        deadline=deadline,
+    )
     try:
-        os.replace(path, claimed)
-    except OSError:
+        yield mutex_fd is not None
+    finally:
+        _release_startup_lock_fd(mutex_fd)
+
+
+def _consume_ready_edge_locked(state_path: Path) -> bool:
+    state = _read_edge_state(state_path)
+    if state is None or state[0] != "ready":
         return False
-    fresh = True
-    if max_age_ns is not None:
-        try:
-            fresh = (time.time_ns() - claimed.stat().st_mtime_ns) <= max_age_ns
-        except OSError:
-            fresh = True
     with contextlib.suppress(OSError):
-        claimed.unlink(missing_ok=True)
-    return fresh
+        state_path.unlink(missing_ok=True)
+    return (time.time_ns() - state[1]) <= _STARTUP_CHUNK_STALE_READY_AGE_NS
 
 
 def _wait_for_previous_startup_chunk(bridge_dir: Path, chunk_index: int) -> bool:
     """Wait until the previous chunk has emitted output and exited, or return False on timeout."""
     if chunk_index <= 0:
         return True
-    edge = f"startup_context.edge_{chunk_index - 1}_{chunk_index}"
-    ready = bridge_dir / f"{edge}.ready"
-    timed_out_path = bridge_dir / f"{edge}.timed_out"
-    suppressed_path = bridge_dir / f"{edge}.suppressed"
-    prev_lock_path = bridge_dir / f"startup_context.chunk_{chunk_index - 1}.lock"
+    prev_index = chunk_index - 1
+    state_path = _edge_state_path(bridge_dir, prev_index, chunk_index)
+    prev_lock_path = bridge_dir / f"startup_context.chunk_{prev_index}.lock"
     waiter_lock_path = bridge_dir / f"startup_context.waiter_{chunk_index}.lock"
     deadline = time.monotonic() + _STARTUP_CHUNK_WAIT_TIMEOUT_S
-    waiter_fd = _acquire_startup_lock(waiter_lock_path)
+    waiter_fd = _acquire_startup_lock(waiter_lock_path, deadline=deadline)
+    if waiter_fd is None:
+        return False
     try:
         while time.monotonic() < deadline:
-            if _consume_edge_marker(ready, max_age_ns=_STARTUP_CHUNK_STALE_READY_AGE_NS):
+            consumed = False
+            with _edge_mutex(bridge_dir, prev_index, chunk_index, deadline=deadline) as locked:
+                if locked:
+                    consumed = _consume_ready_edge_locked(state_path)
+            if consumed:
                 _release_startup_lock_fd(waiter_fd)
                 waiter_fd = None
                 return _wait_for_lock_release(prev_lock_path, deadline=deadline)
             time.sleep(_STARTUP_CHUNK_POLL_INTERVAL_S)
-        # Consume a prior recovery's suppressed marker once; otherwise disarm a late predecessor.
-        if not _consume_edge_marker(suppressed_path):
-            _write_edge_marker(timed_out_path)
+        final_deadline = time.monotonic() + 0.05
+        with _edge_mutex(bridge_dir, prev_index, chunk_index, deadline=final_deadline) as locked:
+            if locked:
+                if _consume_ready_edge_locked(state_path):
+                    _release_startup_lock_fd(waiter_fd)
+                    waiter_fd = None
+                    return _wait_for_lock_release(prev_lock_path, deadline=final_deadline)
+                _write_edge_state(state_path, status="timed_out", at_ns=time.time_ns())
         return False
     finally:
         _release_startup_lock_fd(waiter_fd)
@@ -1431,29 +1474,35 @@ def _signal_next_startup_chunk(
     chunk_index: int,
     total_chunks: int,
     *,
+    chunk_started_ns: int,
     predecessor_timed_out: bool,
 ) -> None:
     if chunk_index + 1 >= total_chunks:
         return
-    edge = f"startup_context.edge_{chunk_index}_{chunk_index + 1}"
-    timed_out_path = bridge_dir / f"{edge}.timed_out"
-    suppressed_path = bridge_dir / f"{edge}.suppressed"
-    ready_path = bridge_dir / f"{edge}.ready"
-    if _consume_edge_marker(timed_out_path):
-        _write_edge_marker(suppressed_path)
-        return
-    with contextlib.suppress(OSError):
-        suppressed_path.unlink(missing_ok=True)
-    # After timing out, avoid leaving an orphaned .ready if no next waiter is active.
-    if predecessor_timed_out and not _is_startup_lock_held(
-        bridge_dir / f"startup_context.waiter_{chunk_index + 1}.lock"
-    ):
-        return
-    _write_edge_marker(ready_path)
+    next_index = chunk_index + 1
+    state_path = _edge_state_path(bridge_dir, chunk_index, next_index)
+    deadline = time.monotonic() + 0.1
+    with _edge_mutex(bridge_dir, chunk_index, next_index, deadline=deadline) as locked:
+        if not locked:
+            return
+        state = _read_edge_state(state_path)
+        if state is not None and state[0] == "timed_out":
+            with contextlib.suppress(OSError):
+                state_path.unlink(missing_ok=True)
+            if state[1] >= chunk_started_ns:
+                return
+        if predecessor_timed_out and not _is_startup_lock_held(
+            bridge_dir / f"startup_context.waiter_{next_index}.lock"
+        ):
+            with contextlib.suppress(OSError):
+                state_path.unlink(missing_ok=True)
+            return
+        _write_edge_state(state_path, status="ready", at_ns=time.time_ns())
 
 
 def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
     """Return persistent startup context or consume one pending prompt notice."""
+    chunk_started_ns = time.time_ns()
     args = _parse_framework_context_args(argv)
     sys.stdin.read()
     bridge_dir = Path(args.bridge_dir)
@@ -1501,6 +1550,7 @@ def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
                 bridge_dir,
                 args.chunk,
                 total_chunks,
+                chunk_started_ns=chunk_started_ns,
                 predecessor_timed_out=predecessor_timed_out,
             )
     finally:
