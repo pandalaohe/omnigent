@@ -4875,6 +4875,7 @@ async def test_put_session_choice_rejects_missing_effort_and_allows_no_effort_mo
                     "schemaVersion": 2,
                     "enabled": True,
                     "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [],
                     "presets": [
                         {
                             "id": "p-codex",
@@ -4898,6 +4899,7 @@ async def test_put_session_choice_rejects_missing_effort_and_allows_no_effort_mo
                     "schemaVersion": 2,
                     "enabled": True,
                     "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [],
                     "presets": [
                         {
                             "id": "p-ag-o",

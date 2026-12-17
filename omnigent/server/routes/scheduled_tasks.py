@@ -2110,7 +2110,7 @@ def create_scheduled_tasks_router(
                 )
                 if sched_model is None and lib_exec is not None:
                     sched_model = getattr(lib_exec, "model", None)
-                if sched_effort is None and "reasoning_effort" not in explicit_null_fields:
+                if sched_effort is None:
                     sched_effort = (
                         getattr(lib_exec, "reasoning_effort", None) if lib_exec else None
                     )
@@ -2135,11 +2135,7 @@ def create_scheduled_tasks_router(
                         spec_exec = getattr(spec, "executor", None)
                         if sched_model is None and spec_exec is not None:
                             sched_model = getattr(spec_exec, "model", None)
-                        if (
-                            sched_effort is None
-                            and spec_exec is not None
-                            and "reasoning_effort" not in explicit_null_fields
-                        ):
+                        if sched_effort is None and spec_exec is not None:
                             sched_effort = getattr(spec_exec, "reasoning_effort", None)
                     except (
                         OSError,

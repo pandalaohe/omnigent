@@ -5855,6 +5855,7 @@ describe("NewChatLandingScreen", () => {
     expect(firstSubmit.body.reasoning_effort).toBe("high");
 
     openAgentModels("a2");
+    authenticatedFetchMock.mockClear();
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-no-effort-model"));
     const secondSubmit = await submitAndReadBody();
     expect(secondSubmit.body.reasoning_effort).toBeUndefined();

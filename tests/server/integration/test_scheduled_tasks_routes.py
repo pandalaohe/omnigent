@@ -4410,7 +4410,10 @@ async def test_legacy_runner_project_hint_never_copies_history(
     response = await auth_client.post(
         "/v1/scheduled-tasks",
         json=_create_body(
-            source_session_id=source_id, session_mode=session_mode, run_placement=placement
+            source_session_id=source_id,
+            session_mode=session_mode,
+            run_placement=placement,
+            reasoning_effort="high",
         ),
         headers={
             **_headers(),

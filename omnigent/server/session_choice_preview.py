@@ -269,7 +269,10 @@ def _resolve_link_harness_and_default_model(
 
     agent_store = getattr(app.state, "agent_store", None)
     agent_cache = getattr(app.state, "agent_cache", None)
-    agent_row = agent_store.get(agent_id) if agent_store is not None else None
+    agent_row = None
+    if agent_store is not None:
+        with suppress(Exception):
+            agent_row = agent_store.get(agent_id)
     display_agent = agent_id
     harness: str | None = None
     default_model: str | None = None

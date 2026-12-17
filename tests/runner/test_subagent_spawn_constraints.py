@@ -447,7 +447,19 @@ async def test_sys_session_send_and_async_include_agent_origin_and_effort_fields
     )
 
     def send_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/v1/sessions":
+        path = request.url.path
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}":
+            return httpx.Response(
+                200,
+                json={"id": _PARENT_SESSION, "agent_id": "ag_parent_constraints", "labels": {}},
+            )
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}/labels":
+            return httpx.Response(200, json={"labels": {}})
+        if request.method == "GET" and path == "/v1/calling-defaults/resolve":
+            return httpx.Response(200, json={})
+        if request.method == "POST" and path == "/v1/sessions":
             seen_send_headers.append({k.lower(): v for k, v in request.headers.items()})
             return httpx.Response(400, json={"detail": long_detail})
         return httpx.Response(200, json={"children": []})
@@ -458,7 +470,9 @@ async def test_sys_session_send_and_async_include_agent_origin_and_effort_fields
     ) as client:
         output = await execute_tool(
             tool_name="sys_session_send",
-            arguments=json.dumps({"agent": "worker", "args": {"input": "run task"}}),
+            arguments=json.dumps(
+                {"agent": "worker", "title": "new-child", "args": {"input": "run task"}}
+            ),
             server_client=client,
             conversation_id=_PARENT_SESSION,
             agent_spec=_parent_spec(),

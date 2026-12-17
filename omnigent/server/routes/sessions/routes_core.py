@@ -4921,39 +4921,6 @@ def register_core_routes(
         )
         if effort != parsed_metadata.reasoning_effort:
             parsed_metadata = parsed_metadata.model_copy(update={"reasoning_effort": effort})
-        from omnigent.server.routes._session_create_validation import (
-            load_effort_catalog,
-            preserve_acp_harness,
-            require_session_effort,
-        )
-        from omnigent.server.routes.scheduled_task_permissions import request_from_agent
-
-        bundle_effort_harness = preserve_acp_harness(spec.executor.harness_kind, spec=spec)
-        bundle_effort_source: EffortSource | None = (
-            "explicit"
-            if "reasoning_effort" in request_fields_set and effort is not None
-            else ("agent_spec" if effort is not None else None)
-        )
-        bundle_catalog = await load_effort_catalog(
-            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
-            host_id=parsed_metadata.host_id,
-            harness=bundle_effort_harness,
-        )
-        is_agent_bundle_start = (
-            agent_originated_create(request.headers)
-            or request_from_agent(request)
-            or parsed_metadata.parent_session_id is not None
-        )
-        effort, bundle_effort_source = require_session_effort(
-            agent_label=spec.name,
-            harness=bundle_effort_harness,
-            model=parsed_metadata.model_override or spec.executor.model,
-            reasoning_effort=effort,
-            effort_source=bundle_effort_source,
-            catalog_models=bundle_catalog,
-            enforce=is_agent_bundle_start,
-            allow_codex_persistent="reasoning_effort" in request_fields_set,
-        )
         spec_speed = spec.executor.config.get("service_tier")
         if SPEED_TIER_LABEL_KEY not in parsed_metadata.labels and valid_speed_tier(
             spec_speed, spec.executor.harness_kind
@@ -5013,6 +4980,41 @@ def register_core_routes(
                     parsed_metadata = parsed_metadata.model_copy(
                         update={"project_id": parent_project_id}
                     )
+        from omnigent.server.routes._session_create_validation import (
+            load_effort_catalog,
+            preserve_acp_harness,
+            require_session_effort,
+        )
+        from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+        bundle_effort_harness = preserve_acp_harness(spec.executor.harness_kind, spec=spec)
+        bundle_effort_source: EffortSource | None = (
+            "explicit"
+            if "reasoning_effort" in request_fields_set and effort is not None
+            else ("agent_spec" if effort is not None else None)
+        )
+        bundle_catalog = await load_effort_catalog(
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            host_id=parsed_metadata.host_id,
+            harness=bundle_effort_harness,
+        )
+        is_agent_bundle_start = (
+            agent_originated_create(request.headers)
+            or request_from_agent(request)
+            or parsed_metadata.parent_session_id is not None
+        )
+        effort, bundle_effort_source = require_session_effort(
+            agent_label=spec.name,
+            harness=bundle_effort_harness,
+            model=parsed_metadata.model_override or spec.executor.model,
+            reasoning_effort=effort,
+            effort_source=bundle_effort_source,
+            catalog_models=bundle_catalog,
+            enforce=is_agent_bundle_start,
+            allow_codex_persistent="reasoning_effort" in request_fields_set,
+        )
+        if effort != parsed_metadata.reasoning_effort:
+            parsed_metadata = parsed_metadata.model_copy(update={"reasoning_effort": effort})
         sandbox_profile = await prepare_profile(
             request,
             parsed_metadata,
@@ -12173,6 +12175,7 @@ def register_core_routes(
         )
         if clear_override_effort:
             fork_dropped_label_keys = {*fork_dropped_label_keys, EFFORT_SOURCE_LABEL_KEY}
+        fork_extra_labels = fork_extra_labels or None
 
         fork_conversation = conversation_store.fork_conversation
         if fork_inference_snapshot is not None:

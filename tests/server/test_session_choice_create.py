@@ -363,6 +363,7 @@ async def test_drain_writes_only_after_admission_and_db_failure_preserves_create
         env,
         agent_id=env.agents[1]["id"],
         model_override="test-model",
+        reasoning_effort="high",
         user_named=True,
     )
     assert named.status_code == 201, named.text
@@ -904,7 +905,9 @@ async def test_codex_route_pool_aliases_share_billing_refusals_and_running_count
         lambda *a, **kw: "codex-native",
     )
     first_model, second_model = "route-a/gpt-example", "route-b/gpt-example"
-    links = [{"agent": agent, "model": model} for model in (first_model, second_model)]
+    links = [
+        {"agent": agent, "model": model, "effort": "high"} for model in (first_model, second_model)
+    ]
     env.settings["codexRoutePools"] = {"route-a": old_pool, "route-b": pool}
     env.settings["presets"][0]["links"] = links
     env.settings["hosts"][HOST]["work"] = [[{"links": links}]]
@@ -983,7 +986,7 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
         "omnigent.server.routes._sessions.helpers._resolve_llm_model",
         lambda *a, **kw: model,
     )
-    link = {"agent": env.agents[0]["id"], "meter": "pool-primary"}
+    link = {"agent": env.agents[0]["id"], "meter": "pool-primary", "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     env.settings["limits"] = {
@@ -1109,7 +1112,12 @@ async def test_codex_meter_sessions_persist_through_create_queue_and_stop_target
         "pool-secondary": {"maxRunning": 1},
     }
     for index, pool in enumerate(("pool-primary", "pool-secondary")):
-        link = {"agent": env.agents[index]["id"], "model": "gpt-example", "meter": pool}
+        link = {
+            "agent": env.agents[index]["id"],
+            "model": "gpt-example",
+            "meter": pool,
+            "effort": "high",
+        }
         if model_source != "explicit":
             link.pop("model")
         env.settings["presets"][index]["links"] = [link]
@@ -1206,7 +1214,12 @@ async def test_plain_codex_model_launches_as_written_and_keeps_its_pool(
     catalogs.upsert(HOST, harness, [{"id": "gpt-6.1-sol"}], time.time())
     env.app.state.host_model_catalog_cache_store = catalogs
     for index, pool in enumerate(("pool-primary", "pool-secondary")):
-        link = {"agent": env.agents[index]["id"], "model": "gpt-6.1-sol", "meter": pool}
+        link = {
+            "agent": env.agents[index]["id"],
+            "model": "gpt-6.1-sol",
+            "meter": pool,
+            "effort": "high",
+        }
         env.settings["presets"][index]["links"] = [link]
         env.settings["hosts"][HOST]["work"][index][0]["links"] = [link]
     env.settings["limits"] = {
@@ -1232,7 +1245,11 @@ async def test_plain_codex_model_launches_as_written_and_keeps_its_pool(
     record = choice_record(env.store.get_conversation(child["id"]))
     assert (record["pool"], record["model"]) == ("pool-primary", "gpt-6.1-sol")
     named = await create(
-        env, agent_id=env.agents[1]["id"], user_named=True, model_override="gpt-6.1-sol"
+        env,
+        agent_id=env.agents[1]["id"],
+        user_named=True,
+        model_override="gpt-6.1-sol",
+        reasoning_effort="high",
     )
     assert named.status_code == 201, named.text
     assert named.json()["model_override"] == named.json()["session_choice"]["model"]
@@ -1643,10 +1660,16 @@ async def test_codex_reviewer_quota_does_not_close_secondary_drain(
         [
             {
                 "links": [
-                    {"agent": agent, "model": "gpt-small", "meter": "pool-primary"},
+                    {
+                        "agent": agent,
+                        "model": "gpt-small",
+                        "meter": "pool-primary",
+                        "effort": "high",
+                    },
                     {
                         "agent": agent,
                         "model": "route-secondary-alt/gpt-small",
+                        "effort": "high",
                         "fallbackMode": "drain",
                     },
                 ]
@@ -2354,7 +2377,7 @@ async def test_named_reason_checks_cap_but_user_can_override(
         assert detail["savedRevision"] == env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
         assert detail["effectiveLimits"]["maxRunning"]["sourceRuleId"] == "scoped"
         assert detail["effectiveLimits"]["maxRunning"]["runningCount"] == 1
-    allowed = await create(env, **{**named, "user_named": True})
+    allowed = await create(env, **{**named, "user_named": True, "reasoning_effort": "high"})
     assert allowed.status_code == 201, allowed.text
 
 
@@ -2373,8 +2396,10 @@ async def test_named_chain_keeps_own_cap_or_inherits_legacy_same_pool_cap(
     monkeypatch.setattr(
         "omnigent.server.routes._sessions.helpers._resolve_llm_model", lambda *a, **kw: model
     )
-    env.settings["presets"][0]["links"] = [{"agent": agent, "model": model, "maxRunning": 1}]
-    link = {"agent": agent, "model": model}
+    env.settings["presets"][0]["links"] = [
+        {"agent": agent, "model": model, "maxRunning": 1, "effort": "high"}
+    ]
+    link = {"agent": agent, "model": model, "effort": "high"}
     if link_cap is not None:
         link["maxRunning"] = link_cap
     env.settings["hosts"][HOST]["work"][0] = [{"links": [link]}]
@@ -2394,7 +2419,7 @@ async def test_named_chain_keeps_own_cap_or_inherits_legacy_same_pool_cap(
         assert response.status_code == 409, response.text
         assert response.json()["detail"]["code"] == "agent_busy"
         assert response.json()["detail"]["running"] == [first.json()["id"]]
-        user_named = await create(env, **named, user_named=True)
+        user_named = await create(env, **named, user_named=True, reasoning_effort="high")
         assert user_named.status_code == 201, user_named.text
 
 
@@ -2525,7 +2550,11 @@ async def test_user_named_host_hold_keeps_priority_at_release(
         },
     )
     response = await create(
-        env, agent_id=env.agents[0]["id"], user_named=True, model_override="test-model"
+        env,
+        agent_id=env.agents[0]["id"],
+        user_named=True,
+        model_override="test-model",
+        reasoning_effort="high",
     )
     assert response.status_code == 201, response.text
     held_id = response.json()["id"]
@@ -2789,6 +2818,7 @@ async def test_named_quota_lines(choice_env, used, user_named, exempt, code, sch
         env,
         agent_id=env.agents[0]["id"],
         model_override="test-model",
+        reasoning_effort="high",
         choice_reason="specific need",
         user_named=user_named,
     )
@@ -2894,7 +2924,7 @@ async def test_scoped_codex_limits_follow_an_explicit_route_pin(
     env = choice_env
     agent = env.agents[0]["id"]
     model = f"{route}/gpt-example"
-    link = {"agent": agent, "model": model}
+    link = {"agent": agent, "model": model, "effort": "high"}
     mapped = pool is not None
     if pool is None:
         pool = "pool-standalone"
@@ -3005,7 +3035,7 @@ async def test_scoped_codex_limits_follow_a_plain_launch_model(
     catalogs = HostModelCatalogCacheStore(db_uri)
     catalogs.upsert(HOST, "codex-native", [{"id": "gpt-example"}], int(time.time()))
     env.app.state.host_model_catalog_cache_store = catalogs
-    link = {"agent": agent, "model": "gpt-example", "meter": pool}
+    link = {"agent": agent, "model": "gpt-example", "meter": pool, "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     rule = {"id": "launch", "agent": agent, "model": "gpt-example", "maxRunning": 1}
@@ -3348,6 +3378,7 @@ async def test_admission_receipt_binds_locked_revision_sources_and_legacy(
         else {
             "agent_id": agent,
             "model_override": "test-model",
+            "reasoning_effort": "high",
             **(
                 {"user_named": True}
                 if mode == "user_named"
@@ -3628,7 +3659,12 @@ async def test_persisted_period_rule_reaches_create_choice(
             lambda *a, **kw: "codex-native",
         )
     links = [
-        {"agent": agent["id"], "model": f"{route}/{model}" if route else model, "meter": pool_id}
+        {
+            "agent": agent["id"],
+            "model": f"{route}/{model}" if route else model,
+            "meter": pool_id,
+            "effort": "high",
+        }
         for agent, model in zip(env.agents, ("model-a", "model-b"), strict=True)
     ]
     default_models = {link["agent"]: link["model"] for link in links}
@@ -3958,8 +3994,8 @@ async def test_multi_member_cap_refuses_fourth_launch_across_hosts_and_reports_e
     parent_b = env.store.create_conversation(
         agent_id=env.agents[1]["id"], host_id=host_b, workspace="/opt/work/project"
     )
-    link_a = {"agent": env.agents[0]["id"], "model": "claude-opus-5-5"}
-    link_b = {"agent": env.agents[1]["id"], "model": "claude-opus-5-5"}
+    link_a = {"agent": env.agents[0]["id"], "model": "claude-opus-5-5", "effort": "high"}
+    link_b = {"agent": env.agents[1]["id"], "model": "claude-opus-5-5", "effort": "high"}
     settings = {
         "schemaVersion": 2,
         "enabled": True,
@@ -4103,17 +4139,20 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             "tiered": {
                 "agent": pi_agent["id"],
                 "model": "test-model",
+                "effort": "high",
                 "permissionTier": "plan",
             },
-            "default": {"agent": pi_agent["id"], "model": "test-model"},
+            "default": {"agent": pi_agent["id"], "model": "test-model", "effort": "high"},
             "invalid": {
                 "agent": codex_agent["id"],
                 "model": "test-model",
+                "effort": "high",
                 "permissionTier": "accept-edits",
             },
             "escalated": {
                 "agent": pi_agent["id"],
                 "model": "test-model",
+                "effort": "high",
                 "permissionTier": "auto",
             },
         }
@@ -4223,11 +4262,13 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             "acp-tiered": {
                 "agent": acp_agent["id"],
                 "model": "test-model",
+                "effort": "high",
                 "permissionTier": "accept-edits",
             },
             "pi-tiered": {
                 "agent": pi_agent["id"],
                 "model": "test-model",
+                "effort": "high",
                 "permissionTier": "accept-edits",
             },
         }
@@ -4823,8 +4864,16 @@ async def test_child_choice_effort_checks_renamed_default_model(claude_choice_en
     )
     env.app.state.host_model_catalog_cache_store = catalogs
 
-    response = await create(env)
+    refused = await create(env)
+    assert refused.status_code == 400, refused.text
+    assert "new/opus" in refused.text or "old/opus" in refused.text
+    assert "high" in refused.text
 
+    response = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1"},
+        json={"parent_session_id": env.parent.id, "work_type": "work"},
+    )
     assert response.status_code == 201, response.text
     assert response.json()["reasoning_effort"] is None
     assert "effortSource" not in response.json()["session_choice"]
@@ -4871,6 +4920,17 @@ async def test_child_choice_effort_checks_native_launch_model(
     env.app.state.host_model_catalog_cache_store = catalogs
 
     response = await create(env)
+
+    if expected_effort is None:
+        assert response.status_code == 400, response.text
+        human = await env.client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Session-Choice": "1"},
+            json={"parent_session_id": env.parent.id, "work_type": "work"},
+        )
+        assert human.status_code == 201, human.text
+        assert human.json()["reasoning_effort"] is None
+        return
 
     assert response.status_code == 201, response.text
     assert response.json()["reasoning_effort"] == expected_effort
@@ -5021,6 +5081,7 @@ async def test_project_blocked_agents_enforced_at_funnel_choice_routing_and_suba
             "project_id": proj_id,
             "parent_session_id": parent_a.id,
             "sub_agent_name": "helper-worker",
+            "reasoning_effort": "high",
         },
     )
     assert r30_sub.status_code == 201, r30_sub.text
@@ -5171,7 +5232,7 @@ async def test_j1_independent_opens_use_project_host_default_and_respect_boundar
             "calling_defaults": {
                 HOST: {
                     "agent_id": agent_b,
-                    "harnesses": {"claude-sdk": {"model": "opus-default"}},
+                    "harnesses": {"claude-sdk": {"model": "opus-default", "effort": "high"}},
                 }
             },
             "orchestration": {"session_choice": "off"},
@@ -5204,6 +5265,7 @@ async def test_j1_independent_opens_use_project_host_default_and_respect_boundar
             "host_id": HOST,
             "workspace": "/opt/work/project",
             "project_id": proj_id,
+            "reasoning_effort": "high",
         },
     )
     assert r21_named.status_code == 201, r21_named.text
@@ -5580,8 +5642,12 @@ async def test_named_create_ignores_zero_cap_on_other_host(choice_env):
     env = choice_env
     agent0 = env.agents[0]["id"]
     env.settings["limits"] = {"pool-other": {"maxRunning": 0}}
-    env.settings["presets"][0]["links"] = [{"agent": agent0, "model": "test-model"}]
-    env.settings["hosts"][HOST]["work"] = [[{"links": [{"agent": agent0, "model": "test-model"}]}]]
+    env.settings["presets"][0]["links"] = [
+        {"agent": agent0, "model": "test-model", "effort": "high"}
+    ]
+    env.settings["hosts"][HOST]["work"] = [
+        [{"links": [{"agent": agent0, "model": "test-model", "effort": "high"}]}]
+    ]
     env.settings["hosts"]["2" * 32] = {
         "work": [
             [
@@ -5590,6 +5656,7 @@ async def test_named_create_ignores_zero_cap_on_other_host(choice_env):
                         {
                             "agent": agent0,
                             "model": "test-model",
+                            "effort": "high",
                             "meter": "pool-other",
                         }
                     ]
@@ -5603,7 +5670,11 @@ async def test_named_create_ignores_zero_cap_on_other_host(choice_env):
         env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
     )
     allowed = await create(
-        env, agent_id=agent0, model_override="test-model", choice_reason="Needs host A"
+        env,
+        agent_id=agent0,
+        model_override="test-model",
+        reasoning_effort="high",
+        choice_reason="Needs host A",
     )
     assert allowed.status_code == 201, allowed.text
     assert allowed.json()["session_choice"]["pool"] == "claude:test-model"
@@ -5622,10 +5693,12 @@ async def test_queued_session_stays_held_while_paused_and_releases_when_reopened
             save_rules(env, [{"id": "cap", "agent": agent0, "maxRunning": cap}])
             return
         env.settings["limits"] = {}
-        env.settings["presets"][0]["links"] = [{"agent": agent0, "model": "test-model"}]
+        env.settings["presets"][0]["links"] = [
+            {"agent": agent0, "model": "test-model", "effort": "high"}
+        ]
         env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]
         env.settings["hosts"][HOST]["work"][0][0]["links"] = [
-            {"agent": agent0, "model": "test-model", "maxRunning": cap}
+            {"agent": agent0, "model": "test-model", "effort": "high", "maxRunning": cap}
         ]
         env.prefs.replace_session_choice(
             RESERVED_USER_LOCAL,
@@ -5673,10 +5746,23 @@ async def test_named_create_v1_ignores_other_host_pool_without_presets(choice_en
     env.settings["hosts"] = {
         "0" * 32: {
             "work": [
-                [{"links": [{"agent": agent0, "model": "test-model", "meter": "other-pool"}]}]
+                [
+                    {
+                        "links": [
+                            {
+                                "agent": agent0,
+                                "model": "test-model",
+                                "effort": "high",
+                                "meter": "other-pool",
+                            }
+                        ]
+                    }
+                ]
             ]
         },
-        HOST: {"work": [[{"links": [{"agent": agent1, "model": "test-model"}]}]]},
+        HOST: {
+            "work": [[{"links": [{"agent": agent1, "model": "test-model", "effort": "high"}]}]]
+        },
     }
     env.prefs.replace_session_choice(
         RESERVED_USER_LOCAL,
@@ -5684,7 +5770,11 @@ async def test_named_create_v1_ignores_other_host_pool_without_presets(choice_en
         env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
     )
     allowed = await create(
-        env, agent_id=agent0, model_override="test-model", choice_reason="Needs host A"
+        env,
+        agent_id=agent0,
+        model_override="test-model",
+        reasoning_effort="high",
+        choice_reason="Needs host A",
     )
     assert allowed.status_code == 201, allowed.text
     assert allowed.json()["session_choice"]["pool"] == "claude:test-model"
@@ -5702,12 +5792,14 @@ async def test_queued_session_matches_recorded_bound_pool_against_live_links(
             {
                 "id": "p0",
                 "name": "Pool A",
-                "links": [{"agent": agent0, "model": "test-model", "meter": "pool-a"}],
+                "links": [
+                    {"agent": agent0, "model": "test-model", "meter": "pool-a", "effort": "high"}
+                ],
             },
             {
                 "id": "p1",
                 "name": "Direct",
-                "links": [{"agent": agent0, "model": "test-model"}],
+                "links": [{"agent": agent0, "model": "test-model", "effort": "high"}],
             },
         ]
         env.settings["limits"] = {"pool-a": {"maxRunning": pool_a_cap}}
@@ -5715,7 +5807,14 @@ async def test_queued_session_matches_recorded_bound_pool_against_live_links(
             [
                 {
                     "preset": "p0",
-                    "links": [{"agent": agent0, "model": "test-model", "meter": "pool-a"}],
+                    "links": [
+                        {
+                            "agent": agent0,
+                            "model": "test-model",
+                            "meter": "pool-a",
+                            "effort": "high",
+                        }
+                    ],
                 }
             ],
             [
@@ -5725,6 +5824,7 @@ async def test_queued_session_matches_recorded_bound_pool_against_live_links(
                         {
                             "agent": agent0,
                             "model": "test-model",
+                            "effort": "high",
                             "maxRunning": tier1_link_cap,
                         }
                     ],
@@ -5790,12 +5890,17 @@ async def test_queued_codex_routed_session_ignores_unmapped_modelless_meter_paus
         {
             "id": "p0",
             "name": "Routed",
-            "links": [{"agent": agent0, "model": "route-b/gpt-example"}],
+            "links": [{"agent": agent0, "model": "route-b/gpt-example", "effort": "high"}],
         }
     ]
     env.settings["limits"] = {"pool-b": {"maxRunning": 1}}
     env.settings["hosts"][HOST]["work"] = [
-        [{"preset": "p0", "links": [{"agent": agent0, "model": "route-b/gpt-example"}]}]
+        [
+            {
+                "preset": "p0",
+                "links": [{"agent": agent0, "model": "route-b/gpt-example", "effort": "high"}],
+            }
+        ]
     ]
     env.prefs.replace_session_choice(
         RESERVED_USER_LOCAL,
@@ -5820,10 +5925,14 @@ async def test_queued_codex_routed_session_ignores_unmapped_modelless_meter_paus
     env.store.set_session_live_status(first_id, "idle")
     # Model-less fallback row carries unmapped meter="pool-a"; only bound pool-b's pause applies.
     env.settings["presets"] = [
-        {"id": "p0", "name": "Fallback", "links": [{"agent": agent0, "meter": "pool-a"}]}
+        {
+            "id": "p0",
+            "name": "Fallback",
+            "links": [{"agent": agent0, "meter": "pool-a", "effort": "high"}],
+        }
     ]
     env.settings["hosts"][HOST]["work"] = [
-        [{"preset": "p0", "links": [{"agent": agent0, "meter": "pool-a"}]}]
+        [{"preset": "p0", "links": [{"agent": agent0, "meter": "pool-a", "effort": "high"}]}]
     ]
     queue = HostLoadQueue(env.store)
     monkeypatch.setattr(queue, "_start", AsyncMock())
@@ -6450,6 +6559,7 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
                                     "agent": env.agents[0]["id"],
                                     "model": "claude-opus-4-6",
                                     "meter": "claude-gpt",
+                                    "effort": "high",
                                 }
                             ]
                         }
@@ -6461,6 +6571,7 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
                                     "agent": env.agents[1]["id"],
                                     "model": "gemini-2.5-pro",
                                     "meter": "gemini",
+                                    "effort": "high",
                                 }
                             ]
                         }
@@ -6787,7 +6898,7 @@ async def test_cxrouter_create_admits_on_official_and_falls_back_to_krill_when_a
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
         "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
     }
-    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     saved = env.prefs.replace_session_choice(
@@ -7047,7 +7158,7 @@ async def test_cxrouter_stop_enforcement_uses_admitted_live_pool(
                 "reserve": {"mode": "total", "window": "7d", "stopPct": 5.0},
             }
         ]
-    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     env.prefs.replace_session_choice(
@@ -7172,7 +7283,7 @@ async def test_cxrouter_release_uses_bound_pool_when_fallback_paused_and_relay_s
         "codex-pro": {"maxRunning": 1, "reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
         "krill": {"maxRunning": 0, "reserve": {"mode": "total", "window": "card", "pct": 4.0}},
     }
-    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     env.prefs.replace_session_choice(
@@ -7267,7 +7378,7 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
         "krill": {"maxRunning": 0, "reserve": {"mode": "total", "window": "card", "pct": 4.0}},
         "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
     }
-    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     env.prefs.replace_session_choice(
@@ -7327,7 +7438,9 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
     )
 
     # 1. Krill maxRunning=0 must NOT block healthy official on choice_reason.
-    admitted = await create(env, agent_id=codex["id"], choice_reason="Need codex")
+    admitted = await create(
+        env, agent_id=codex["id"], reasoning_effort="high", choice_reason="Need codex"
+    )
     assert admitted.status_code == 201, admitted.text
     assert admitted.json()["session_choice"]["pool"] == "codex-pro"
 
@@ -7335,7 +7448,11 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
     state = state_for(env.app)
     state.cooldowns[(owner, "codex-pro")] = now + 300
     cooled = await create(
-        env, agent_id=codex["id"], model_override="cxrouter/gpt-6.2-sol", choice_reason="Need sol"
+        env,
+        agent_id=codex["id"],
+        model_override="cxrouter/gpt-6.2-sol",
+        reasoning_effort="high",
+        choice_reason="Need sol",
     )
     assert cooled.status_code == 409
     assert cooled.json()["detail"]["code"] == "cooldown"
@@ -7357,7 +7474,11 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
         ],
     )
     blocked = await create(
-        env, agent_id=codex["id"], model_override="cxrouter/gpt-6.2-sol", choice_reason="Need sol"
+        env,
+        agent_id=codex["id"],
+        model_override="cxrouter/gpt-6.2-sol",
+        reasoning_effort="high",
+        choice_reason="Need sol",
     )
     assert blocked.status_code == 409
     assert blocked.json()["detail"]["code"] == "pool_unavailable"
@@ -7389,7 +7510,11 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
     )
     state.cooldowns[(owner, "krill")] = now + 300
     krill_cooled = await create(
-        env, agent_id=codex["id"], model_override="cxrouter/gpt-6.2-sol", choice_reason="Need sol"
+        env,
+        agent_id=codex["id"],
+        model_override="cxrouter/gpt-6.2-sol",
+        reasoning_effort="high",
+        choice_reason="Need sol",
     )
     assert krill_cooled.status_code == 409
     assert krill_cooled.json()["detail"]["code"] == "cooldown"
@@ -7424,10 +7549,16 @@ async def test_drain_lock_continuing_on_krill_updates_pool_and_closes_on_krill_r
         [
             {
                 "links": [
-                    {"agent": claude, "model": "test-model", "meter": "claude-primary"},
+                    {
+                        "agent": claude,
+                        "model": "test-model",
+                        "meter": "claude-primary",
+                        "effort": "high",
+                    },
                     {
                         "agent": codex["id"],
                         "model": "cxrouter/gpt-6.2-sol",
+                        "effort": "high",
                         "fallbackMode": "drain",
                     },
                 ]
@@ -7558,9 +7689,22 @@ async def test_unmetered_claude_release_keeps_inline_max_running_over_derived_po
     env.settings["schemaVersion"] = 1
     env.settings.pop("limitRules", None)
     env.settings["limits"] = {"claude:test-model": {"maxRunning": 3}}
-    env.settings["presets"][0]["links"] = [{"agent": claude_agent, "model": "test-model"}]
+    env.settings["presets"][0]["links"] = [
+        {"agent": claude_agent, "model": "test-model", "effort": "high"}
+    ]
     env.settings["hosts"][HOST]["work"] = [
-        [{"links": [{"agent": claude_agent, "model": "test-model", "maxRunning": 1}]}]
+        [
+            {
+                "links": [
+                    {
+                        "agent": claude_agent,
+                        "model": "test-model",
+                        "effort": "high",
+                        "maxRunning": 1,
+                    }
+                ]
+            }
+        ]
     ]
     env.prefs.replace_session_choice(
         owner, env.settings, env.prefs.session_choice(owner)["revision"]
@@ -7613,7 +7757,7 @@ async def test_cxrouter_release_keeps_inline_pause_after_route_removed_from_map(
         "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
     }
-    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "effort": "high"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     env.prefs.replace_session_choice(
@@ -7720,10 +7864,21 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
         },
     }
     env.settings["presets"][0]["links"] = [
-        {"agent": claude, "model": "prov-b/m1", "meter": "claude:prov-b/m1"}
+        {"agent": claude, "model": "prov-b/m1", "meter": "claude:prov-b/m1", "effort": "high"}
     ]
     env.settings["hosts"][HOST]["work"] = [
-        [{"links": [{"agent": claude, "model": "prov-b/m1", "meter": "claude:prov-b/m1"}]}]
+        [
+            {
+                "links": [
+                    {
+                        "agent": claude,
+                        "model": "prov-b/m1",
+                        "meter": "claude:prov-b/m1",
+                        "effort": "high",
+                    }
+                ]
+            }
+        ]
     ]
     env.prefs.replace_session_choice(
         owner, env.settings, env.prefs.session_choice(owner)["revision"]
@@ -7743,7 +7898,11 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
 
     # Single-pool reasoned create honors saved prov-b stopPct=30 (20% left), receipt maxRunning=1.
     stopped = await create(
-        env, agent_id=claude, model_override="prov-b/m1", choice_reason="Need prov-b"
+        env,
+        agent_id=claude,
+        model_override="prov-b/m1",
+        reasoning_effort="high",
+        choice_reason="Need prov-b",
     )
     assert stopped.status_code == 409
     assert stopped.json()["detail"]["code"] == "agent_stopped"
@@ -7833,10 +7992,16 @@ async def test_drain_lock_continuing_after_host_load_hold_refreshes_lock_on_rele
         [
             {
                 "links": [
-                    {"agent": claude, "model": "test-model", "meter": "claude-primary"},
+                    {
+                        "agent": claude,
+                        "model": "test-model",
+                        "meter": "claude-primary",
+                        "effort": "high",
+                    },
                     {
                         "agent": codex["id"],
                         "model": "cxrouter/gpt-6.2-sol",
+                        "effort": "high",
                         "fallbackMode": "drain",
                     },
                 ]
@@ -8123,8 +8288,8 @@ async def test_create_200_and_409_include_all_candidate_pool_state_and_skipped_l
         "hosts": {
             HOST: {
                 "work": [
-                    [{"links": [{"agent": ag_one["id"], "meter": "codex"}]}],
-                    [{"links": [{"agent": ag_two["id"], "meter": "claude"}]}],
+                    [{"links": [{"agent": ag_one["id"], "meter": "codex", "effort": "high"}]}],
+                    [{"links": [{"agent": ag_two["id"], "meter": "claude", "effort": "high"}]}],
                 ]
             }
         },
@@ -8249,7 +8414,12 @@ async def test_g10_cxrouter_route_claim_switches_from_outer_krill_and_keeps_queu
     env.settings["limits"] = {
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0, "stopPct": 4.0}},
     }
-    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol", "meter": "krill"}
+    link = {
+        "agent": codex["id"],
+        "model": "cxrouter/gpt-6.2-sol",
+        "meter": "krill",
+        "effort": "high",
+    }
     env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
     env.prefs.replace_session_choice(
         owner, env.settings, env.prefs.session_choice(owner)["revision"]
@@ -9008,14 +9178,18 @@ async def test_agent_create_refuses_missing_effort_and_allows_ag_o_mode(
     env.app.state.host_model_catalog_cache_store = catalogs
 
     # 1. Refused named agent create when effort is missing on an effort-capable model.
-    refused = await create(env, agent_id=claude["id"], user_named=True)
+    refused = await create(
+        env, agent_id=claude["id"], model_override="claude-opus-4-6", user_named=True
+    )
     assert refused.status_code == 400, refused.text
     assert "choice-claude-req" in refused.text
     assert "claude-opus-4-6" in refused.text
     assert "high" in refused.text
 
     # 2. Allowed create for AG O mode via allow-list, recording effort source.
-    allowed_o = await create(env, agent_id=ag_o["id"], user_named=True)
+    allowed_o = await create(
+        env, agent_id=ag_o["id"], model_override="gemini-pro-orchestrator-neon", user_named=True
+    )
     assert allowed_o.status_code == 201, allowed_o.text
     o_json = allowed_o.json()
     assert o_json["reasoning_effort"] is None
@@ -9023,7 +9197,9 @@ async def test_agent_create_refuses_missing_effort_and_allows_ag_o_mode(
     assert o_json["session_choice"]["effortSource"] == "allowlist"
 
     # 3. Allowed create for model advertising empty efforts list, recording none_supported.
-    allowed_cursor = await create(env, agent_id=acp_cursor["id"], user_named=True)
+    allowed_cursor = await create(
+        env, agent_id=acp_cursor["id"], model_override="cursor-no-effort", user_named=True
+    )
     assert allowed_cursor.status_code == 201, allowed_cursor.text
     c_json = allowed_cursor.json()
     assert c_json["reasoning_effort"] is None

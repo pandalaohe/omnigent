@@ -166,7 +166,9 @@ export function ChoiceLinkEditor({
           <Input
             aria-label="Link effort"
             className="h-8"
-            placeholder={efforts.length > 0 ? "Required" : agent?.harness ? "Not used" : "Default"}
+            placeholder={
+              efforts.length > 0 ? "Required" : model !== undefined ? "Not used" : "Default"
+            }
             value={link.effort ?? ""}
             list={`${listId}-efforts`}
             onChange={(e) => onChange({ ...link, effort: e.target.value || null })}

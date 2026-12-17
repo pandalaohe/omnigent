@@ -1362,6 +1362,7 @@ async def test_late_claude_clear_delivers_note_and_resets_rotation(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override="claude-native",
+        reasoning_effort="high",
         labels={"omnigent.auto_rotation": "on"},
     ).id
     child = _create(store, parent=old, title="worker")

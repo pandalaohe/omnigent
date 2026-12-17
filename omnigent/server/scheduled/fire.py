@@ -2810,11 +2810,7 @@ async def _create_session_resources(
                     agent_store=deps.agent_store,
                     agent_cache=deps.agent_cache,
                 )
-    if (
-        resolved_effort is None
-        and spec_effort is not None
-        and "reasoning_effort" not in (task.explicit_null_fields or ())
-    ):
+    if resolved_effort is None and spec_effort is not None:
         try:
             _, resolved_effort = validate_session_model_metadata(
                 model_override=None,
@@ -2933,6 +2929,8 @@ async def _create_session_resources(
                 launch_args=launch_args,
             )
         reasoning_effort = resolved_effort
+        if reasoning_effort is None:
+            reasoning_effort = await _spec_reasoning_effort(deps, task)
         model_override = conv.model_override if library_agent else task.model_override
         if model_override is not None or reasoning_effort is not None:
             updated: Conversation | None = await asyncio.to_thread(

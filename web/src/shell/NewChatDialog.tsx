@@ -8316,13 +8316,12 @@ function NewChatLandingContent({
           ? submittedModel
           : null;
       const concretePickerEffort =
-        pickerEffortOptions.length > 0
-          ? pickedEffort ||
-            (pickerInheritedEffort &&
-            pickerEffortOptions.some((option) => option.value === pickerInheritedEffort)
-              ? pickerInheritedEffort
-              : "")
-          : "";
+        pickedEffort ||
+        (pickerEffortOptions.length > 0 &&
+        pickerInheritedEffort &&
+        pickerEffortOptions.some((option) => option.value === pickerInheritedEffort)
+          ? pickerInheritedEffort
+          : "");
       const normalizedReasoningEffort =
         !smartRoutingHarnessSelected &&
         !routingOwnsModel &&
