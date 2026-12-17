@@ -899,10 +899,6 @@
   overflow: hidden;
   margin: 0;
 }
-/* Keep the high-contrast station labels and links behind the panel out of the list. */
-.tb-page:has(.tb-route-map) + .tb-side-panel {
-  background: var(--card-solid);
-}
 .rt-children h3 {
   font-size: 1rem;
   font-weight: 650;

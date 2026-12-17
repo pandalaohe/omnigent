@@ -425,7 +425,8 @@
   border-radius: 9px;
   padding: 16px;
   margin-bottom: 20px;
-  background: var(--muted);
+  background-color: var(--card-solid, var(--background));
+  background-image: linear-gradient(var(--muted), var(--muted));
 }
 .tb-attention h2 {
   font-weight: 600;
@@ -605,7 +606,7 @@
   width: min(34rem, 52vw);
   flex: none;
   overflow: hidden;
-  background: var(--card);
+  background: var(--card-solid, var(--background));
   color: var(--card-foreground);
   border: 1px solid var(--border);
   border-radius: 12px 0 0 12px;
@@ -651,7 +652,7 @@
 .tb-detail {
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--card);
+  background: var(--card-solid, var(--background));
   margin-top: 20px;
   padding: 20px;
   overflow-wrap: anywhere;
@@ -674,7 +675,8 @@
 }
 .tb-wait-block {
   border-left: 3px solid #ad7815;
-  background: var(--muted);
+  background-color: var(--card-solid, var(--background));
+  background-image: linear-gradient(var(--muted), var(--muted));
   padding: 12px;
 }
 .tb-wait-block time {
@@ -687,7 +689,8 @@
   gap: 10px;
 }
 .tb-number-tiles > div {
-  background: var(--muted);
+  background-color: var(--card-solid, var(--background));
+  background-image: linear-gradient(var(--muted), var(--muted));
   border-radius: 6px;
   padding: 10px;
   min-width: 75px;
