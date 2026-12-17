@@ -56,6 +56,7 @@ _SETTINGS = {
     ),
     "sharing": ("Session sharing", "Sharing mode"),
     "shortcuts": ("Keyboard shortcuts", "Start a new session"),
+    "skills": ("Skills", "release-check"),
     "system": ("System", "Usage telemetry"),
     "updates": ("Updates", "Update settings are unavailable."),
 }
@@ -2861,6 +2862,49 @@ def test_settings_layout(
             ],
         },
     )
+    if section == "skills":
+        browser_contract.json(
+            "/v1/hosts",
+            {
+                "hosts": [
+                    {"host_id": "example-host", "name": "Example host", "status": "online"},
+                    {"host_id": "offline-host", "name": "Spare host", "status": "offline"},
+                ]
+            },
+        )
+        browser_contract.json(
+            "/v1/skill-inventory",
+            {
+                "projects": [{"id": "demo", "name": "Example project"}],
+                "warnings": [],
+                "items": [
+                    {
+                        "name": "release-check",
+                        "path": "/opt/work/example/.agents/skills/release-check",
+                        "target": "/opt/work/example-library/releases/release-check",
+                        "readers": ["codex", "pi"],
+                        "scope": "project",
+                        "project_ids": ["demo"],
+                        "source": "Workspace publisher",
+                        "version": "1.4.0",
+                        "generation": "17",
+                        "status": "ready",
+                    },
+                    {
+                        "name": "draft-notes",
+                        "path": "/opt/work/example/.claude/skills/draft-notes",
+                        "target": "/opt/work/retired-library/draft-notes",
+                        "readers": ["claude", "opencode"],
+                        "scope": "user",
+                        "project_ids": [],
+                        "source": "Native",
+                        "version": None,
+                        "generation": None,
+                        "status": "dangling",
+                    },
+                ],
+            },
+        )
     if section == "agents":
         browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
         browser_contract.json(
@@ -2972,6 +3016,17 @@ def test_settings_layout(
         matrix.scroll_into_view_if_needed()
         assert_layout(main, f"settings-general-advanced-{width}", shot_dir)
         page.screenshot(path=str(shot_dir / f"settings-general-advanced-{width}.png"))
+    if section == "skills":
+        expect(main.get_by_text("Dangling link", exact=True)).to_be_visible()
+        page.screenshot(path=str(Path(output_path) / f"skills-inventory-{width}.png"))
+        main.get_by_label("Project", exact=True).select_option("demo")
+        expect(main.get_by_text("draft-notes", exact=True)).to_have_count(0)
+        main.get_by_label("Agent", exact=True).select_option("pi")
+        expect(main.get_by_text("release-check", exact=True)).to_be_visible()
+        main.get_by_label("Host", exact=True).select_option("offline-host")
+        expect(main.get_by_text("This host is offline.", exact=True)).to_be_visible()
+        main.get_by_label("Host", exact=True).select_option("example-host")
+        expect(main.get_by_text("release-check", exact=True)).to_be_visible()
     if section == "agents":
         table = main.get_by_role("table", name="Model defaults")
         expect(main.get_by_role("textbox", name="Search agents")).to_have_count(1)

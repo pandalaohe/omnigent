@@ -408,6 +408,7 @@ _CHILD_CHECKIN_TOOLS = frozenset({"sys_child_checkin"})
 _SESSION_WAIT_TOOLS = frozenset({SysSessionWaitTool.name()})
 _SCHEDULE_TOOLS = frozenset({"sys_schedule"})
 _HOST_LOAD_TOOLS = frozenset({"sys_host_load"})
+_SKILL_INVENTORY_TOOLS = frozenset({"sys_skill_inventory_list"})
 _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
 
 # Both sys_session_create create shapes (JSON and config_path multipart)
@@ -853,6 +854,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_WAIT_TOOLS
     | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
+    | _SKILL_INVENTORY_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
     | _TASK_LIFECYCLE_TOOLS
@@ -1527,6 +1529,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_WAIT_TOOLS
     | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
+    | _SKILL_INVENTORY_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
     | _SESSION_QUERY_TOOLS
@@ -13331,6 +13334,34 @@ async def _execute_schedule(
         return json.dumps({"error": f"sys_schedule failed: {exc}"})
 
 
+async def _execute_skill_inventory(
+    args: _JsonObject, client: httpx.AsyncClient | None, conversation_id: str | None
+) -> str:
+    if client is None or not conversation_id:
+        return json.dumps({"error": "Skill inventory requires a connected session"})
+    harness, limit = args.get("harness"), args.get("limit", 50)
+    if harness is not None and (not isinstance(harness, str) or not harness.strip()):
+        return json.dumps({"error": "harness must be a nonempty string"})
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+        return json.dumps({"error": "limit must be an integer from 1 to 200"})
+    params: dict[str, str | int] = {"limit": limit}
+    if isinstance(harness, str):
+        params["harness"] = harness
+    try:
+        response = await client.get(
+            f"/v1/sessions/{conversation_id}/skill-inventory",
+            params=params,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+            timeout=20,
+        )
+        payload = response.json()
+        if response.is_error:
+            return json.dumps({"error": payload, "status_code": response.status_code})
+        return json.dumps(payload)
+    except (httpx.HTTPError, ValueError):
+        return json.dumps({"error": "Skill inventory could not be read"})
+
+
 async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None) -> str:
     if args:
         return json.dumps({"error": "sys_host_load takes no arguments"})
@@ -15614,6 +15645,8 @@ async def execute_tool(
             output = await _execute_schedule(args, server_client, conversation_id)
         elif tool_name in _HOST_LOAD_TOOLS:
             output = await _execute_host_load(args, server_client)
+        elif tool_name in _SKILL_INVENTORY_TOOLS:
+            output = await _execute_skill_inventory(args, server_client, conversation_id)
         elif tool_name in _HOST_RESTART_TOOLS:
             from omnigent.runner.host_restart import execute_host_restart
 

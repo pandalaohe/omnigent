@@ -9,12 +9,58 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import _execute_skill_tool, _granted_tool_names, execute_tool
+from omnigent.session_host import OMNIGENT_SLICE_KEY_HEADER, SessionRoutingTransport
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
 SKILL_MD = (
     "---\nname: example\ndescription: An example skill.\n---\n\nBody of the example skill.\n"
 )
+
+
+async def test_skill_inventory_tool_is_bound_to_the_calling_session() -> None:
+    spec = AgentSpec(spec_version=1)
+    tool = "sys_skill_inventory_list"
+    session_id = "50faad5161594bdab79cc471b55e3c5c"
+    assert tool in _granted_tool_names(spec)
+    requests: list[str | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/sessions/{session_id}/skill-inventory"
+        assert request.headers[ORCHESTRATION_SOURCE_HEADER] == session_id
+        assert dict(request.url.params) == {
+            "limit": "12",
+            "harness": "pi",
+        }
+        requests.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
+        if len(requests) == 1:
+            return httpx.Response(
+                400, json={"error": {"code": "wrong_replica", "slice_key": "host"}}
+            )
+        return httpx.Response(200, json={"items": [], "warnings": []})
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://server.test",
+    ) as client:
+        result = await execute_tool(
+            tool_name=tool,
+            arguments='{"limit": 12, "harness": "pi"}',
+            conversation_id=session_id,
+            server_client=client,
+            agent_spec=spec,
+        )
+        overridden = await execute_tool(
+            tool_name=tool,
+            arguments='{"session_id": "other"}',
+            conversation_id=session_id,
+            server_client=client,
+            agent_spec=spec,
+        )
+        assert "unknown argument" in json.loads(overridden)["error"]
+    assert json.loads(result) == {"items": [], "warnings": []}
+    assert requests == [None, "host"]
 
 
 def _write_host_skill(workspace: Path, name: str = "example") -> None:

@@ -124,6 +124,7 @@ CAP_AGENT_SETTINGS = "agent_settings"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
+CAP_SKILL_INVENTORY = "skill_inventory"
 CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
@@ -188,6 +189,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_PLUGINS,
     CAP_SKILL_CONTENT,
+    CAP_SKILL_INVENTORY,
     CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
     CAP_MCP_SERVER_ENABLED,
@@ -2027,6 +2029,8 @@ class HostSkillsFrame:
     skills_filter: str | list[str] = "all"
     allow_pending: bool = False
     workflows_enabled: bool = False
+    # None keeps the menu protocol; an empty mapping requests user-only inventory.
+    inventory_projects: dict[str, list[str]] | None = None
 
 
 @dataclass
@@ -2042,6 +2046,7 @@ class HostSkillsResultFrame:
     agent_id: str | None = None
     # Sources the host could not read; non-empty means ``skills`` is incomplete.
     warnings: list[str] = field(default_factory=list)
+    inventory: list[_JsonObject] | None = None
 
 
 @dataclass
@@ -3259,6 +3264,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "skills_filter": frame.skills_filter,
                 "allow_pending": frame.allow_pending,
                 "workflows_enabled": frame.workflows_enabled,
+                **(
+                    {"inventory_projects": frame.inventory_projects}
+                    if frame.inventory_projects is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -3273,6 +3283,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "session_id": frame.session_id,
                 "agent_id": frame.agent_id,
                 "warnings": frame.warnings,
+                **({"inventory": frame.inventory} if frame.inventory is not None else {}),
             }
         )
     if isinstance(frame, HostPluginsFrame):
@@ -4227,6 +4238,15 @@ def _decode_known_host_frame(
                 skills_filter = raw_filter
             else:
                 raise ValueError("skills_filter must be all, none, or a list of names")
+            inventory_projects = msg.get("inventory_projects")
+            if inventory_projects is not None and (
+                not isinstance(inventory_projects, dict)
+                or any(
+                    not isinstance(paths, list) or any(not isinstance(path, str) for path in paths)
+                    for paths in inventory_projects.values()
+                )
+            ):
+                raise ValueError("inventory_projects must map project ids to directory lists")
             return HostSkillsFrame(
                 request_id=_required_str(msg, "request_id"),
                 harness=_required_str(msg, "harness"),
@@ -4240,6 +4260,7 @@ def _decode_known_host_frame(
                     _required_bool(msg, "allow_pending") if "allow_pending" in msg else False
                 ),
                 workflows_enabled=msg.get("workflows_enabled") is True,
+                inventory_projects=inventory_projects,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -5182,6 +5203,11 @@ def _decode_skills_result(msg: _JsonObject) -> HostSkillsResultFrame:
         if display_name is not None:
             summary["display_name"] = display_name
         skills.append(summary)
+    inventory = msg.get("inventory")
+    if inventory is not None and (
+        not isinstance(inventory, list) or any(not isinstance(entry, dict) for entry in inventory)
+    ):
+        raise ValueError("inventory must be a list of objects")
     return HostSkillsResultFrame(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
@@ -5192,6 +5218,7 @@ def _decode_skills_result(msg: _JsonObject) -> HostSkillsResultFrame:
         agent_id=_optional_nullable_str(msg, "agent_id"),
         # Absent from older hosts, which never reported partial catalogs.
         warnings=_optional_str_list(msg, "warnings"),
+        inventory=inventory,
     )
 
 
