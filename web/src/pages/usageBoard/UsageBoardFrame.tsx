@@ -143,7 +143,7 @@ export function UsageBoardFrame({
             </span>
           </header>
           {back ? (
-            <Button variant="ghost" size="sm" className="max-w-full" asChild>
+            <Button variant="ghost" size="sm" className="mb-3 max-w-full" asChild>
               <Link to={boardPath(back.to)} title={back.label}>
                 <span aria-hidden="true" className="shrink-0">
                   ‹{" "}

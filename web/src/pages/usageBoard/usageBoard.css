@@ -8,7 +8,7 @@
   --usage-ink: var(--foreground);
   --usage-ink-2: color-mix(in srgb, var(--foreground) 78%, var(--background));
   --usage-ink-3: var(--muted-foreground);
-  --usage-tile: var(--card-solid, var(--card));
+  --usage-tile: var(--card-solid, var(--background));
   --usage-line: var(--border);
   --usage-band: color-mix(in srgb, var(--muted) 75%, var(--background));
   --usage-sunk: color-mix(in srgb, var(--foreground) 5%, var(--background));
@@ -43,6 +43,10 @@
   --usage-fs-l: calc(var(--text-ui) + 8px);
   --usage-figure-cap: var(--usage-fs-l);
   --usage-fs-xl: calc(var(--text-ui) + 14px);
+  --usage-space-xs: calc(var(--spacing, 0.25rem) * 1);
+  --usage-space-sm: calc(var(--spacing, 0.25rem) * 2);
+  --usage-space-md: calc(var(--spacing, 0.25rem) * 3);
+  --usage-space-lg: calc(var(--spacing, 0.25rem) * 4);
 }
 .usage-scroll {
   color: var(--usage-ink);
@@ -130,7 +134,7 @@ main[data-shell-header="visible"] .usage-scroll {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 16px;
-  margin-bottom: 16px;
+  margin-bottom: var(--usage-space-lg);
 }
 .usage-top h1 {
   min-width: 0;
@@ -191,7 +195,8 @@ main[data-shell-header="visible"] .usage-scroll {
   right: 0;
   display: flex;
   padding: 4px;
-  background: var(--popover);
+  background-color: var(--background);
+  background-image: linear-gradient(var(--popover), var(--popover));
   border: 1px solid var(--border);
   border-radius: 10px;
   box-shadow: var(--shadow-menu);
@@ -205,7 +210,7 @@ main[data-shell-header="visible"] .usage-scroll {
   gap: 12px 24px;
   align-items: end;
   padding: 14px 18px;
-  margin-bottom: 6px;
+  margin-bottom: var(--usage-space-md);
   background: var(--usage-tile);
   border: 1px solid var(--usage-line);
   border-radius: 14px;
@@ -405,7 +410,7 @@ main[data-shell-header="visible"] .usage-scroll {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 6px;
+  gap: calc(var(--spacing, 0.25rem) * 0.5) 6px;
 }
 .usage-tile-title {
   min-width: 0;
@@ -489,8 +494,8 @@ main[data-shell-header="visible"] .usage-scroll {
   align-self: stretch;
   grid-template-columns: 16px minmax(1.2em, 1fr) auto auto;
   align-items: center;
-  gap: 1px 5px;
-  padding-top: 2px;
+  gap: var(--usage-space-xs) 5px;
+  padding-top: var(--usage-space-xs);
   font-size: max(11px, calc(var(--text-ui) - 2.5px));
   line-height: 17px;
   color: var(--usage-ink-3);
@@ -757,7 +762,7 @@ main[data-shell-header="visible"] .usage-scroll {
   max-width: 100%;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 0 6px;
+  gap: var(--usage-space-xs) 6px;
   font-weight: 700;
 }
 
@@ -1286,7 +1291,7 @@ main[data-shell-header="visible"] .usage-scroll {
 @media (max-width: 640px) {
   .usage-top {
     gap: 6px 10px;
-    margin-bottom: 10px;
+    margin-bottom: var(--usage-space-md);
   }
 
   .usage-top h1 {

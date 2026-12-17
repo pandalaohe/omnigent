@@ -143,7 +143,7 @@ export function UsageTile({
         {!account.windows.length && account.balances?.length ? null : (
           <UsageRing window={first?.window ?? null} stale={stale || empty} size={54} />
         )}
-        <div className="flex min-w-0 flex-1 flex-col leading-tight">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5 leading-tight">
           <UsageName className="usage-mini-name">{name}</UsageName>
           {plan ? <UsageName className="usage-caption">{plan}</UsageName> : null}
           {shownModel && <UsageName className="usage-caption">{shownModel}</UsageName>}

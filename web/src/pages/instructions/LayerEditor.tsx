@@ -93,7 +93,7 @@ export function LayerEditor({
         {confirmDiscard && (
           <div
             role="alert"
-            className="sticky top-0 z-10 shrink-0 rounded-md border bg-popover p-3 text-sm"
+            className="sticky top-0 z-10 shrink-0 rounded-md border bg-card-solid p-3 text-sm"
           >
             You have unsaved changes.
             <div className="mt-2 flex flex-wrap gap-2">

@@ -181,7 +181,7 @@ export function UsagePage() {
               <p className="mt-1 text-2xl font-semibold tabular-nums">
                 {formatSessionCostUsd(totalCost)}
               </p>
-              <p className="mt-0.5 text-xs text-muted-foreground">
+              <p className="mt-1 text-xs text-muted-foreground">
                 {filteredSessions.length} session{filteredSessions.length !== 1 && "s"}
               </p>
             </div>

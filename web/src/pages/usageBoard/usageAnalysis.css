@@ -3,7 +3,7 @@
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 8px;
+  margin-bottom: var(--usage-space-sm);
 }
 /* Analysis colour roles: time blue for selection, section titles and the
    selected series; green and red only where a value is good or failing;
@@ -62,7 +62,7 @@
 }
 .ua-kpi {
   display: grid;
-  gap: 1px;
+  gap: var(--usage-space-xs);
   padding: 10px 14px 11px;
   background: var(--usage-tile);
   border: 1px solid var(--usage-line);
@@ -136,7 +136,7 @@
 .ua-unknown,
 .ua-comparisons {
   display: grid;
-  gap: 1px;
+  gap: var(--usage-space-xs);
 }
 .ua-comparisons {
   gap: 12px;
@@ -543,7 +543,7 @@
   top: 0;
   z-index: 4;
   padding: 8px 0;
-  margin-bottom: 8px;
+  margin-bottom: var(--usage-space-md);
   background: var(--usage-sunk);
   border-bottom: 1px solid var(--usage-line);
 }
@@ -606,7 +606,7 @@
   flex-shrink: 0;
 }
 .ua-section-nav {
-  margin-top: 6px;
+  margin-top: var(--usage-space-sm);
   white-space: nowrap;
   flex-wrap: nowrap;
   overflow-x: auto;
@@ -624,7 +624,7 @@
 }
 .ua-v2-results {
   display: grid;
-  gap: 8px;
+  gap: var(--usage-space-md);
   min-width: 0;
 }
 .ua-v2-results[aria-busy="true"] {
@@ -715,6 +715,9 @@
 }
 .ua-v2-host {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--usage-space-xs);
   min-width: 0;
   border: 1px solid var(--usage-line);
   border-radius: 6px;
