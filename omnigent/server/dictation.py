@@ -134,6 +134,9 @@ _RULE2_MIN_TRAILING_SILENCE_S = 0.9
 _RULE3_MIN_UTTERANCE_LENGTH_S = 30.0
 _HOTWORDS_SCORE = 2.0
 _HOTWORDS_CACHE_LIMIT = 2
+_HOTWORDS_FAILED_CACHE_LIMIT = 32
+
+_HotwordCacheKey = tuple[tuple[str, str, str], str]
 
 _PUNCT_STRIP_RE = re.compile(r"[.,?!:;…]+")
 _NATIVE_PUNCT_TOKENS = frozenset({",", ".", "?", "!", "，", "。", "？", "！"})
@@ -540,9 +543,11 @@ class SherpaDictationEngine:
         self._asr_files = files
         self._bpe_vocab = _asr_bpe_vocab(asr_dir)
         self._modeling_unit = "cjkchar+bpe" if self._bpe_vocab is not None else "cjkchar"
-        self._hotword_recognizers: dict[str, Any] = {}
-        self._hotword_order: list[str] = []
-        self._hotword_files: dict[str, Path] = {}
+        self._hotword_recognizers: dict[_HotwordCacheKey, Any] = {}
+        self._hotword_order: list[_HotwordCacheKey] = []
+        self._hotword_files: dict[_HotwordCacheKey, Path] = {}
+        self._failed_hotwords: dict[_HotwordCacheKey, None] = {}
+        self._hotword_build_lock = threading.Lock()
         self._hotwords_dir: Path | None = None
         self._native_punctuation = _asr_has_punctuation(files["tokens"])
         self._punct: Any = None
@@ -599,9 +604,18 @@ class SherpaDictationEngine:
                 _logger.warning("final dictation punctuation failed (%s)", type(exc).__name__)
         return self._beautify(text)
 
-    def _hotwords_file(self, hotwords: str) -> Path:
+    def _hotword_key(self, hotwords: str) -> _HotwordCacheKey:
+        model = (
+            str(self._asr_dir),
+            self._modeling_unit,
+            str(self._bpe_vocab) if self._bpe_vocab is not None else "",
+        )
+        digest = hashlib.sha256(hotwords.encode("utf-8")).hexdigest()
+        return (model, digest)
+
+    def _hotwords_file(self, key: _HotwordCacheKey, hotwords: str) -> Path:
         """Write (once) and remember the hotwords file for one word list."""
-        digest = hashlib.sha256(hotwords.encode("utf-8")).hexdigest()[:16]
+        digest = key[1][:16]
         with self._lock:
             if self._hotwords_dir is None:
                 directory = Path(tempfile.mkdtemp(prefix="omnigent-dictation-hotwords-"))
@@ -610,63 +624,100 @@ class SherpaDictationEngine:
             hotwords_file = self._hotwords_dir / f"hotwords-{digest}.txt"
             if not hotwords_file.exists():
                 hotwords_file.write_text(hotwords, encoding="utf-8")
-            self._hotword_files[hotwords] = hotwords_file
+            self._hotword_files[key] = hotwords_file
             return hotwords_file
 
-    def _hotwords_recognizer(self, hotwords: str) -> Any:
+    def _hotwords_recognizer(self, hotwords: str) -> Any | None:
         """Reuse or build the modified-beam recognizer for one hotwords text.
 
-        Model construction runs outside the decode lock; each cached
-        recognizer holds a full transducer copy, so the cache stays bounded.
+        Model construction runs outside the decode lock while a build lock
+        deduplicates concurrent first builds; failed ``(model, hotwords)``
+        combinations are negatively cached until either changes.
         """
+        key = self._hotword_key(hotwords)
         with self._lock:
-            cached = self._hotword_recognizers.get(hotwords)
-        if cached is not None:
-            return cached
-        hotwords_file = self._hotwords_file(hotwords)
-        import sherpa_onnx  # type: ignore[import-not-found]
+            cached = self._hotword_recognizers.get(key)
+            if cached is not None:
+                return cached
+            if key in self._failed_hotwords:
+                return None
 
-        files = self._asr_files
-        recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-            tokens=str(files["tokens"]),
-            encoder=str(files["encoder"]),
-            decoder=str(files["decoder"]),
-            joiner=str(files["joiner"]),
-            num_threads=num_threads(),
-            sample_rate=SAMPLE_RATE,
-            feature_dim=80,
-            enable_endpoint_detection=True,
-            rule1_min_trailing_silence=_RULE1_MIN_TRAILING_SILENCE_S,
-            rule2_min_trailing_silence=_RULE2_MIN_TRAILING_SILENCE_S,
-            rule3_min_utterance_length=_RULE3_MIN_UTTERANCE_LENGTH_S,
-            decoding_method="modified_beam_search",
-            max_active_paths=4,
-            hotwords_file=str(hotwords_file),
-            hotwords_score=_HOTWORDS_SCORE,
-            modeling_unit=self._modeling_unit,
-            bpe_vocab=str(self._bpe_vocab) if self._bpe_vocab is not None else "",
-            provider="cpu",
-        )
-        with self._lock:
-            existing = self._hotword_recognizers.get(hotwords)
-            if existing is not None:
-                return existing
-            self._hotword_recognizers[hotwords] = recognizer
-            self._hotword_order.append(hotwords)
-            while len(self._hotword_order) > _HOTWORDS_CACHE_LIMIT:
-                evicted = self._hotword_order.pop(0)
-                if self._hotword_recognizers.pop(evicted, None) is None:
-                    continue
-                evicted_file = self._hotword_files.pop(evicted, None)
-                if evicted_file is not None:
+        with self._hotword_build_lock:
+            with self._lock:
+                cached = self._hotword_recognizers.get(key)
+                if cached is not None:
+                    return cached
+                if key in self._failed_hotwords:
+                    return None
+            hotwords_file = self._hotwords_file(key, hotwords)
+            import sherpa_onnx  # type: ignore[import-not-found]
+
+            files = self._asr_files
+            try:
+                recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+                    tokens=str(files["tokens"]),
+                    encoder=str(files["encoder"]),
+                    decoder=str(files["decoder"]),
+                    joiner=str(files["joiner"]),
+                    num_threads=num_threads(),
+                    sample_rate=SAMPLE_RATE,
+                    feature_dim=80,
+                    enable_endpoint_detection=True,
+                    rule1_min_trailing_silence=_RULE1_MIN_TRAILING_SILENCE_S,
+                    rule2_min_trailing_silence=_RULE2_MIN_TRAILING_SILENCE_S,
+                    rule3_min_utterance_length=_RULE3_MIN_UTTERANCE_LENGTH_S,
+                    decoding_method="modified_beam_search",
+                    max_active_paths=4,
+                    hotwords_file=str(hotwords_file),
+                    hotwords_score=_HOTWORDS_SCORE,
+                    modeling_unit=self._modeling_unit,
+                    bpe_vocab=str(self._bpe_vocab) if self._bpe_vocab is not None else "",
+                    provider="cpu",
+                )
+            except Exception:
+                with self._lock:
+                    failed_file = self._hotword_files.pop(key, None)
+                    should_unlink = (
+                        failed_file is not None and failed_file not in self._hotword_files.values()
+                    )
+                    self._failed_hotwords[key] = None
+                    while len(self._failed_hotwords) > _HOTWORDS_FAILED_CACHE_LIMIT:
+                        self._failed_hotwords.pop(next(iter(self._failed_hotwords)), None)
+                if should_unlink and failed_file is not None:
                     with contextlib.suppress(OSError):
-                        evicted_file.unlink()
+                        failed_file.unlink()
+                raise
+
+            evicted_files: list[Path] = []
+            with self._lock:
+                existing = self._hotword_recognizers.get(key)
+                if existing is not None:
+                    return existing
+                self._hotword_recognizers[key] = recognizer
+                self._hotword_order.append(key)
+                while len(self._hotword_order) > _HOTWORDS_CACHE_LIMIT:
+                    evicted = self._hotword_order.pop(0)
+                    if self._hotword_recognizers.pop(evicted, None) is None:
+                        continue
+                    evicted_file = self._hotword_files.pop(evicted, None)
+                    if (
+                        evicted_file is not None
+                        and evicted_file not in self._hotword_files.values()
+                    ):
+                        evicted_files.append(evicted_file)
+            for evicted_file in evicted_files:
+                with contextlib.suppress(OSError):
+                    evicted_file.unlink()
             return recognizer
 
     def create_stream(self, hotwords: str = "") -> _SherpaStream:
         """Open a recognizer stream, optionally biased by the word-list hotwords."""
         hotwords = hotwords.strip()
-        recognizer = self._hotwords_recognizer(hotwords) if hotwords else self._recognizer
+        recognizer = (
+            (self._hotwords_recognizer(hotwords) or self._recognizer)
+            if hotwords
+            else self._recognizer
+        )
         with self._lock:
             return _SherpaStream(self, recognizer, recognizer.create_stream())
 

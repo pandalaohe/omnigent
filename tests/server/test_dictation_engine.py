@@ -355,6 +355,33 @@ def test_hotwords_from_word_list_builds_deduplicated_lines() -> None:
     assert dictation.hotwords_from_word_list("  \n") == ""
 
 
+def _make_fake_sherpa_engine(
+    asr_dir: Path, tokens: Path, recognizer: object
+) -> dictation.SherpaDictationEngine:
+    engine = object.__new__(dictation.SherpaDictationEngine)
+    engine._lock = threading.Lock()
+    engine._recognizer = recognizer
+    engine._asr_dir = asr_dir
+    engine._asr_files = {
+        "tokens": tokens,
+        "encoder": tokens,
+        "decoder": tokens,
+        "joiner": tokens,
+    }
+    engine._bpe_vocab = None
+    engine._modeling_unit = "cjkchar"
+    engine._hotword_recognizers = {}
+    engine._hotword_order = []
+    engine._hotword_files = {}
+    engine._failed_hotwords = {}
+    engine._hotword_build_lock = threading.Lock()
+    engine._hotwords_dir = None
+    engine._native_punctuation = False
+    engine._punct = None
+    engine._final_punctuation = None
+    return engine
+
+
 def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -461,25 +488,7 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
             unknown_kwarg=True,  # type: ignore[call-arg]
         )
 
-    engine = object.__new__(dictation.SherpaDictationEngine)
-    engine._lock = threading.Lock()
-    engine._recognizer = FakeRecognizer()
-    engine._asr_dir = tmp_path
-    engine._asr_files = {
-        "tokens": tokens,
-        "encoder": tokens,
-        "decoder": tokens,
-        "joiner": tokens,
-    }
-    engine._bpe_vocab = None
-    engine._modeling_unit = "cjkchar"
-    engine._hotword_recognizers = {}
-    engine._hotword_order = []
-    engine._hotword_files = {}
-    engine._hotwords_dir = None
-    engine._native_punctuation = False
-    engine._punct = None
-    engine._final_punctuation = None
+    engine = _make_fake_sherpa_engine(tmp_path, tokens, FakeRecognizer())
     real_sig: inspect.Signature | None = None
     if importlib.util.find_spec("sherpa_onnx") is not None:
         import sherpa_onnx  # type: ignore[import-not-found]
@@ -515,6 +524,70 @@ def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
     engine.create_stream(hotwords="ExampleApp")
     assert observed[-1]["modeling_unit"] == "cjkchar+bpe"
     assert observed[-1]["bpe_vocab"] == str(bpe_vocab)
+
+
+def test_sherpa_hotwords_negative_cache_skips_rebuild_until_list_or_model_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tokens = tmp_path / "tokens.txt"
+    tokens.touch()
+    bpe_vocab = tmp_path / "bpe.vocab"
+    bpe_vocab.touch()
+    build_calls: list[tuple[str, str]] = []
+    base_stream = object()
+    hotword_stream = object()
+
+    class BaseRecognizer:
+        def create_stream(self) -> object:
+            return base_stream
+
+    class FlakyHotwordsRecognizer:
+        @classmethod
+        def from_transducer(cls, **kwargs: object) -> FlakyHotwordsRecognizer:
+            hw_path = Path(str(kwargs["hotwords_file"]))
+            hw_text = hw_path.read_text(encoding="utf-8")
+            modeling_unit = str(kwargs["modeling_unit"])
+            build_calls.append((modeling_unit, hw_text))
+            if ":bad" in hw_text and modeling_unit == "cjkchar":
+                raise RuntimeError("invalid hotword prefix")
+            return cls()
+
+        def create_stream(self) -> object:
+            return hotword_stream
+
+    engine = _make_fake_sherpa_engine(tmp_path, tokens, BaseRecognizer())
+    monkeypatch.setitem(
+        sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=FlakyHotwordsRecognizer)
+    )
+
+    with pytest.raises(RuntimeError, match="invalid hotword prefix"):
+        engine.create_stream(hotwords=":bad")
+    assert len(build_calls) == 1
+    assert engine._hotword_files == {}
+    assert engine._hotwords_dir is not None
+    assert list(engine._hotwords_dir.iterdir()) == []
+
+    # Same (model, hotwords) hits the negative cache: no rebuild and plain stream fallback.
+    fallback = engine.create_stream(hotwords=":bad")
+    assert fallback._stream is base_stream
+    assert len(build_calls) == 1
+
+    # Changing the word list retries and builds the hotwords recognizer.
+    good = engine.create_stream(hotwords="GoodTerm")
+    assert good._stream is hotword_stream
+    assert len(build_calls) == 2
+
+    # Switching back to the previously failed list still skips rebuilding.
+    fallback_again = engine.create_stream(hotwords=":bad")
+    assert fallback_again._stream is base_stream
+    assert len(build_calls) == 2
+
+    # Changing the model config clears the match and retries the failed hotwords.
+    engine._bpe_vocab = bpe_vocab
+    engine._modeling_unit = "cjkchar+bpe"
+    retried = engine.create_stream(hotwords=":bad")
+    assert retried._stream is hotword_stream
+    assert len(build_calls) == 3
 
 
 def test_sherpa_engine_transcribes_test_wav() -> None:
