@@ -556,6 +556,64 @@ describe("useDictationInsert with a setter that writes through its input", () =>
     act(() => result.current.replaceInterim("hello"));
     expect(result.current.value).toBe("hello");
   });
+
+  it("leaves caret and segment offsets untouched when replaceTail is refused", () => {
+    let refuse = false;
+    const box: {
+      api: Api | null;
+      ta: HTMLTextAreaElement | null;
+    } = { api: null, ta: null };
+
+    function WriteThroughComposer() {
+      const [value, setValue] = useState("alpha ");
+      const ref = useRef<HTMLTextAreaElement>(null);
+      box.api = useDictationInsert(
+        value,
+        (next) => {
+          if (refuse) return value;
+          setValue(next);
+          return next;
+        },
+        ref,
+      );
+      return (
+        <textarea
+          ref={ref}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onFocus={() => box.api?.noteFocus()}
+        />
+      );
+    }
+
+    const { container } = render(<WriteThroughComposer />);
+    const ta = container.querySelector("textarea")!;
+    box.ta = ta;
+    act(() => {
+      ta.focus();
+      ta.setSelectionRange(6, 6);
+    });
+    act(() => box.api!.beginTake());
+    act(() => box.api!.appendFinal("raw first"));
+    expect(ta.value).toBe("alpha raw first");
+
+    refuse = true;
+    act(() => box.api!.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+    expect(ta.value).toBe("alpha raw first");
+
+    // Moving the caret and dictating again must use the clicked caret, not a stranded tail.
+    act(() => {
+      ta.focus();
+      ta.setSelectionRange(0, 0);
+    });
+    refuse = false;
+    act(() => box.api!.appendFinal("Lead:"));
+    expect(ta.value).toBe("Lead: alpha raw first");
+
+    // Segment offsets remained uncorrupted across the refused write, so cleanup still targets it.
+    act(() => box.api!.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+    expect(ta.value).toBe("Lead: alpha First.");
+  });
 });
 
 describe("useDictationInsert's setter arguments and offsets", () => {

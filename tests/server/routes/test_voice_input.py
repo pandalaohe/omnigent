@@ -886,6 +886,12 @@ async def test_external_adapter_redacts_provider_error_body(voice_store, monkeyp
             "rejected:context-echo",
         ),
         (
+            "再重启服务",
+            "看日志。",
+            "看日志，再重启服务。",
+            "rejected:context-echo",
+        ),
+        (
             "short raw",
             None,
             "expanded " * 12,
@@ -955,6 +961,39 @@ async def test_cleanup_allows_output_when_input_already_contained_context(
         )
     assert response.status_code == 200
     assert response.json() == {"text": "重复一下第一段。"}
+
+
+@pytest.mark.parametrize(
+    "text,context,output",
+    [
+        ("看日历", "看日志。", "看日志。"),
+        ("ok let's go", "Okay.", "Okay, let's go."),
+    ],
+)
+async def test_cleanup_allows_short_context_legitimate_fixes(
+    voice_store: SqlAlchemyUserPreferencesStore,
+    llm: SimpleNamespace,
+    text: str,
+    context: str,
+    output: str,
+) -> None:
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.return_value.output[0].content[0].text = json.dumps(
+        {"complete": True, "text": output}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/dictation/cleanup",
+            json={"text": text, "context": context},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"text": output}
 
 
 async def test_cleanup_logs_accurate_outcomes_for_auth_provider_and_cancel(

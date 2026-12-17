@@ -75,12 +75,20 @@ def _check_cleanup_output(text: str, cleaned: str, context: str | None) -> None:
     out_len = len(out_text)
     if context:
         ctx_norm = _sanity_norm(context)
-        min_ctx_len = 3 if _CJK_RE.search(ctx_norm) else 4
-        if len(ctx_norm) >= min_ctx_len:
+        is_cjk = bool(_CJK_RE.search(ctx_norm))
+        long_min = 6 if is_cjk else 10
+        short_min = 3 if is_cjk else 4
+        if len(ctx_norm) >= short_min:
             in_norm = _sanity_norm(in_text)
             out_norm = _sanity_norm(out_text)
-            if ctx_norm in out_norm and ctx_norm not in in_norm:
-                raise _CleanupFailure("rejected:context-echo")
+            if ctx_norm not in in_norm:
+                if len(ctx_norm) >= long_min:
+                    if ctx_norm in out_norm:
+                        raise _CleanupFailure("rejected:context-echo")
+                elif out_norm.startswith(ctx_norm) and len(out_norm) >= len(in_norm) + len(
+                    ctx_norm
+                ):
+                    raise _CleanupFailure("rejected:context-echo")
     if out_len > max(in_len * 3, in_len + 40):
         raise _CleanupFailure("rejected:length")
     if in_len >= 40 and out_len * 5 < in_len:

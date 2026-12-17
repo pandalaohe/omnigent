@@ -440,34 +440,25 @@ export function useDictationInsert(
         : null;
       const nextTail = mine.tail + (mine.tail >= end ? delta : 0);
       const externalEdit = mine.externalEdit === true;
-      draftRef.current = next;
+      const ta = textareaRef?.current;
+      const liveCaret = ta && focusedRef.current ? ta.selectionStart : null;
+      const currentCaret = wantCaretRef.current ?? liveCaret;
+      const written = setDraft(next, { from: start, to: end, insert: replacement }, true) ?? next;
+      if (written === current) return;
+      draftRef.current = written;
       producedRef.current = {
-        value: next,
+        value: written,
         region: nextRegion,
         tail: nextTail,
         segments: nextSegments,
         ...(externalEdit ? { externalEdit: true } : {}),
       };
-      const ta = textareaRef?.current;
-      const liveCaret = ta && focusedRef.current ? ta.selectionStart : null;
-      const currentCaret = wantCaretRef.current ?? liveCaret;
       wantCaretRef.current =
         currentCaret !== null
           ? shiftCaretAcrossReplacement(currentCaret, start, end, replacement.length)
           : externalEdit
             ? null
             : nextTail;
-      const written = setDraft(next, { from: start, to: end, insert: replacement }, true) ?? next;
-      draftRef.current = written;
-      if (written !== next) {
-        producedRef.current = {
-          value: written,
-          region: nextRegion,
-          tail: nextTail,
-          segments: nextSegments,
-          ...(externalEdit ? { externalEdit: true } : {}),
-        };
-      }
     },
     [setDraft, textareaRef],
   );
@@ -475,6 +466,7 @@ export function useDictationInsert(
   return {
     beginTake: useCallback(() => {
       producedRef.current = null;
+      wantCaretRef.current = null;
       setInterimPending(false);
     }, []),
     ownsDraft: useCallback(
