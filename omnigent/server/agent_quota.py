@@ -5204,7 +5204,11 @@ class AgentQuotaService:
 
         missing = AgentQuota("unknown", None, None, (), reason="no_report")
         if record_evidence and self.event_store is not None:
-            self.event_store.record_quota_tiers(owner, accounts, tiers, now)
+            # Tier history is a side record; a failure there must not fail the read.
+            try:
+                self.event_store.record_quota_tiers(owner, accounts, tiers, now)
+            except Exception:
+                _logger.exception("Recording quota tier changes failed for owner %s", owner)
         if display_source_rejections:
             records = dict(account_records)
             for account in accounts:
