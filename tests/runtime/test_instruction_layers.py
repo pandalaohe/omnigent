@@ -246,3 +246,59 @@ def test_quota_product_maps_antigravity_acp_without_changing_instruction_keys(mo
     assert quota_product_for_harness("acp:other") == "acp:other"
     assert quota_product_for_harness("codex-native") == "codex"
     assert quota_product_for_harness(None) is None
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected_product"),
+    [
+        ("claude", "claude"),
+        ("claude-sdk", "claude"),
+        ("claude-native", "claude"),
+        ("codex", "codex"),
+        ("codex-native", "codex"),
+        ("pi", "pi"),
+        ("pi-native", "pi"),
+        ("opencode", "opencode"),
+        ("opencode-native", "opencode"),
+        ("cursor", "cursor"),
+        ("cursor-native", "cursor"),
+        ("kiro-native", "kiro"),
+        ("goose", "goose"),
+        ("goose-native", "goose"),
+        ("devin", "devin"),
+        ("devin-acp", "devin"),
+        ("devin-native", "devin"),
+        ("antigravity", "antigravity"),
+        ("antigravity-native", "antigravity"),
+        ("qwen", "qwen"),
+        ("qwen-code", "qwen"),
+        ("qwen-native", "qwen"),
+        ("kimi", "kimi"),
+        ("kimi-code", "kimi"),
+        ("kimi-native", "kimi"),
+        ("hermes", "hermes"),
+        ("hermes-native", "hermes"),
+        ("openai-agents", "openai-agents"),
+        ("ag-acp", "antigravity"),
+        ("ag_acp", "antigravity"),
+        ("acp:ag", "antigravity"),
+        ("acp:other", "acp:other"),
+    ],
+)
+def test_quota_product_table_keeps_other_harnesses_unchanged(
+    monkeypatch, harness: str, expected_product: str
+):
+    from types import SimpleNamespace
+
+    from omnigent.runtime.instruction_layers import quota_product_for_harness
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.acp_auth.acp_agents",
+        lambda: [
+            SimpleNamespace(slug="ag", name="Antigravity ACP", command="agy acp --stdio"),
+            SimpleNamespace(slug="other", name="Other ACP", command="other-cli --acp"),
+        ],
+    )
+    assert quota_product_for_harness(harness) == expected_product
+    if harness not in {"ag-acp", "ag_acp", "acp:ag"}:
+        assert expected_product == agent_key_for_harness(harness)

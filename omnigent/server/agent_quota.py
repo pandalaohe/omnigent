@@ -4323,19 +4323,34 @@ class AgentQuotaService:
         sorted_members = {aid: sorted(groups) for aid, groups in member_of_map.items()}
         return all_views, sorted_members
 
-    def _normalize_route_target(self, owner: str, route: str) -> _RouteTarget:
+    def _normalize_route_target(
+        self,
+        owner: str,
+        route: str,
+        *,
+        default_host_id: str | None = None,
+    ) -> _RouteTarget:
         from omnigent.harness_plugins import native_agents
 
         target = _parse_route_target(route)
         if target.product is None:
             return target
         known_products = {"antigravity", *(agent.key for agent in native_agents())}
-        if target.product in known_products or not target.from_array:
+        if target.product in known_products:
             return target
         from omnigent.runtime.instruction_layers import quota_product_for_harness
         from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
-        host_caps = self._host_capabilities(owner, target.host_id)
+        host_caps = self._host_capabilities(owner, target.host_id or default_host_id)
+        if not target.from_array:
+            return replace(
+                target,
+                product=quota_product_for_harness(
+                    target.product,
+                    host_capabilities=host_caps,
+                )
+                or target.product,
+            )
         probe = Conversation(
             id="",
             created_at=0,
@@ -4343,13 +4358,14 @@ class AgentQuotaService:
             root_conversation_id="",
             agent_id=target.product,
         )
+        harness = _resolve_harness_impl(
+            probe,
+            agent_store=self.agent_store,
+            agent_cache=self.agent_cache,
+            preserve_acp_namespace=True,
+        )
         normalized = quota_product_for_harness(
-            _resolve_harness_impl(
-                probe,
-                agent_store=self.agent_store,
-                agent_cache=self.agent_cache,
-                preserve_acp_namespace=True,
-            ),
+            harness or target.product,
             host_capabilities=host_caps,
         )
         return replace(target, product=normalized)
@@ -4553,7 +4569,13 @@ class AgentQuotaService:
         display_records = snapshot.display_records
 
         target = (
-            self._normalize_route_target(owner, route) if route is not None else _RouteTarget()
+            self._normalize_route_target(
+                owner,
+                route,
+                default_host_id=host_id if host_id is not None else snapshot.host_id,
+            )
+            if route is not None
+            else _RouteTarget()
         )
         if model is not None:
             m_prefix, m_sep, m_name = model.partition("/")
@@ -4563,10 +4585,27 @@ class AgentQuotaService:
             effective_model = target.model
             effective_prefix = target.route_prefix
         effective_host = host_id if host_id is not None else (target.host_id or snapshot.host_id)
+        resolved_product = target.product
+        if product is not None:
+            from omnigent.harness_plugins import native_agents
+
+            known_products = {"antigravity", "acp", *(agent.key for agent in native_agents())}
+            if product in known_products:
+                resolved_product = product
+            else:
+                from omnigent.runtime.instruction_layers import quota_product_for_harness
+
+                resolved_product = (
+                    quota_product_for_harness(
+                        product,
+                        host_capabilities=self._host_capabilities(owner, effective_host),
+                    )
+                    or product
+                )
         target = replace(
             target,
             host_id=effective_host,
-            product=product if product is not None else target.product,
+            product=resolved_product,
             endpoint=endpoint if endpoint is not None else target.endpoint,
             is_launcher=is_launcher if is_launcher is not None else target.is_launcher,
             model=effective_model,

@@ -1050,6 +1050,19 @@ def ordered_links(settings: SessionChoice):
                     yield from row.links
 
 
+def choice_quota_product(
+    harness: str | None,
+    *,
+    host_capabilities: Sequence[str] | None = None,
+) -> str | None:
+    """Resolve the quota product key for session choice without changing other harnesses."""
+    if harness is None:
+        return None
+    if quota_product_for_harness(harness, host_capabilities=host_capabilities) == "antigravity":
+        return "antigravity"
+    return agent_key_for_harness(canonicalize_harness(harness) or harness)
+
+
 def pool_of_session(
     session: Conversation,
     settings: SessionChoice,
@@ -1058,6 +1071,7 @@ def pool_of_session(
     model: str | None = None,
     products: Mapping[str, str | None] | None = None,
     groups: ProviderGroups | None = None,
+    host_capabilities: Sequence[str] | None = None,
 ) -> str | None:
     """A Codex route pin wins over meters; unpinned sessions keep their saved pool."""
     from omnigent.server.json_labels import decode_json_labels
@@ -1079,10 +1093,12 @@ def pool_of_session(
     ):
         return canonical_pool(saved_pool, groups or {})
     if product is None:
-        from omnigent.runtime.instruction_layers import agent_key_for_harness
         from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
-        product = agent_key_for_harness(_resolve_harness_impl(session))
+        product = choice_quota_product(
+            _resolve_harness_impl(session, preserve_acp_namespace=True),
+            host_capabilities=host_capabilities,
+        )
     for pinned in (
         session.model_override,
         saved_model,
@@ -1101,9 +1117,10 @@ def pool_of_session(
     for link in ordered_links(settings):
         link_product = (products or {}).get(link.agent_id)
         if link_product is None:
-            from omnigent.runtime.instruction_layers import agent_key_for_harness
-
-            link_product = agent_key_for_harness(link.agent_id)
+            link_product = choice_quota_product(
+                link.agent_id,
+                host_capabilities=host_capabilities,
+            )
         if link_product == product and (
             canonical_model(link.model or "", groups or {})
             == canonical_model(model or "", groups or {})
