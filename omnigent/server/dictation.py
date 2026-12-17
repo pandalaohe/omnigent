@@ -126,7 +126,7 @@ DEFAULT_NUM_THREADS = 4
 # hard stop (rule1, silence with no text yet), a shorter pause once
 # something was said (rule2), and a max utterance length (rule3).
 _RULE1_MIN_TRAILING_SILENCE_S = 3.5
-_RULE2_MIN_TRAILING_SILENCE_S = 1.6
+_RULE2_MIN_TRAILING_SILENCE_S = 0.9
 _RULE3_MIN_UTTERANCE_LENGTH_S = 30.0
 _HOTWORDS_SCORE = 2.0
 _HOTWORDS_CACHE_LIMIT = 2
