@@ -6232,7 +6232,7 @@ function ComposerImpl(
   });
   const handleVoiceReplaceTranscript = useStableCallback(
     (original: string, next: string, range?: { startIndex: number; endIndex: number }) => {
-      if (!voiceCleanup.canInsert()) return;
+      if (!voiceCleanup.canReplaceSegment()) return;
       dictation.replaceTail(original, next, range);
     },
   );

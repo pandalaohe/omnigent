@@ -96,6 +96,15 @@ export interface TranscriptSegmentRange {
   endIndex: number;
 }
 
+interface TranscriptEntry {
+  index: number;
+  displayed: string;
+  raw: string;
+  meta?: FinalMeta;
+  excluded: boolean;
+  previous?: TranscriptEntry;
+}
+
 export interface ComposerMicButtonProps {
   /** Question-card keys belong to this take while it is active. */
   questionCard?: boolean;
@@ -260,11 +269,13 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   onTranscriptRef.current = onTranscript;
   const onReplaceTranscriptRef = useRef(onReplaceTranscript);
   onReplaceTranscriptRef.current = onReplaceTranscript;
-  const segmentsRef = useRef<
-    { index: number; displayed: string; raw: string; meta?: FinalMeta; excluded: boolean }[]
-  >([]);
+  const segmentsRef = useRef<TranscriptEntry[]>([]);
   const serverOneStepRef = useRef(false);
-  const cleanupAbortRef = useRef<AbortController | null>(null);
+  const cleanupControllersRef = useRef<Set<AbortController>>(new Set());
+  const cleanupTasksRef = useRef<Set<Promise<void>>>(new Set());
+  const cleanupFailedRef = useRef(false);
+  const takeHadCleanupRef = useRef(false);
+  const stopStartedAtRef = useRef<number | null>(null);
   const applyingReplacementRef = useRef(false);
   const applyReplacement = useCallback(
     (original: string, replacement: string, range: TranscriptSegmentRange) => {
@@ -277,26 +288,30 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     },
     [],
   );
-  const deliverTranscript = useCallback((text: string, meta?: FinalMeta, excluded = false) => {
-    const entry = {
-      index: segmentsRef.current.length,
-      displayed: text,
-      raw: meta?.raw ?? text,
-      meta,
-      excluded,
-    };
-    segmentsRef.current.push(entry);
-    if (meta?.cleaned || excluded || cleanupEnabledRef.current) {
-      onTranscriptRef.current(text, {
-        raw: entry.raw,
-        cleaned: meta?.cleaned ?? false,
-        cleanupHandled: true,
-      });
-    } else {
-      onTranscriptRef.current(text);
-    }
-    return entry;
-  }, []);
+  const deliverTranscript = useCallback(
+    (text: string, meta?: FinalMeta, excluded = false): TranscriptEntry => {
+      const entry: TranscriptEntry = {
+        index: segmentsRef.current.length,
+        displayed: text,
+        raw: meta?.raw ?? text,
+        meta,
+        excluded,
+        previous: segmentsRef.current[segmentsRef.current.length - 1],
+      };
+      segmentsRef.current.push(entry);
+      if (meta?.cleaned || excluded || cleanupEnabledRef.current) {
+        onTranscriptRef.current(text, {
+          raw: entry.raw,
+          cleaned: meta?.cleaned ?? false,
+          cleanupHandled: true,
+        });
+      } else {
+        onTranscriptRef.current(text);
+      }
+      return entry;
+    },
+    [],
+  );
   const takeInputRef = useRef<{
     field: ComposerTextTarget | null;
     edited: boolean;
@@ -362,6 +377,63 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // one and scramble the composer's word order.
   const takeGenerationRef = useRef(0);
   const punctuationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const abortSegmentCleanup = useCallback(() => {
+    for (const controller of cleanupControllersRef.current) controller.abort();
+    cleanupControllersRef.current.clear();
+  }, []);
+  const resetTakeCleanup = useCallback(() => {
+    abortSegmentCleanup();
+    cleanupTasksRef.current.clear();
+    cleanupFailedRef.current = false;
+    takeHadCleanupRef.current = false;
+    stopStartedAtRef.current = null;
+  }, [abortSegmentCleanup]);
+  const startSegmentCleanup = useCallback(
+    (entry: TranscriptEntry) => {
+      if (!cleanupEnabledRef.current || entry.excluded || entry.meta?.cleaned) return;
+      if (disabledRef.current && !thirdSelectedRef.current) return;
+      const input = entry.displayed.trim();
+      if (!input) return;
+      takeHadCleanupRef.current = true;
+      const generation = takeGenerationRef.current;
+      const controller = new AbortController();
+      cleanupControllersRef.current.add(controller);
+      const task = (async () => {
+        try {
+          const result = await cleanupDictation(
+            input,
+            controller.signal,
+            entry.previous?.displayed.trim() || undefined,
+          );
+          if (controller.signal.aborted) return;
+          if (
+            !mountedRef.current ||
+            discardingRef.current ||
+            generation !== takeGenerationRef.current ||
+            (disabledRef.current && !thirdSelectedRef.current)
+          )
+            return;
+          if (!result.text || result.text === entry.displayed) return;
+          const original = entry.displayed;
+          entry.displayed = result.text;
+          applyReplacement(original, result.text, {
+            startIndex: entry.index,
+            endIndex: entry.index,
+          });
+        } catch {
+          if (!controller.signal.aborted && !cleanupFailedRef.current) {
+            cleanupFailedRef.current = true;
+            showToast("Cleanup unavailable; original kept.");
+          }
+        } finally {
+          cleanupControllersRef.current.delete(controller);
+        }
+      })();
+      cleanupTasksRef.current.add(task);
+      void task.finally(() => cleanupTasksRef.current.delete(task));
+    },
+    [applyReplacement],
+  );
   const enqueueWebTranscriptRef = useRef<(text: string) => void>(() => {});
   enqueueWebTranscriptRef.current = (text: string) => {
     const transcript = text.trim();
@@ -370,7 +442,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     const takeGeneration = takeGenerationRef.current;
     // Deliver recognized words immediately; optional punctuation applies asynchronously after.
     const entry = deliverTranscript(transcript);
-    if (!punctuationAvailableRef.current) return;
+    if (!punctuationAvailableRef.current) {
+      startSegmentCleanup(entry);
+      return;
+    }
     const restore = async () => {
       let displayText: string;
       try {
@@ -378,6 +453,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       } catch {
         // Punctuation is an enhancement. Preserve recognized words when the
         // model is cold, unavailable, or the request times out.
+        startSegmentCleanup(entry);
         return;
       }
       if (
@@ -398,6 +474,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
           endIndex: entry.index,
         });
       }
+      if (mountedRef.current && takeGeneration === takeGenerationRef.current)
+        startSegmentCleanup(entry);
     };
     punctuationQueueRef.current = punctuationQueueRef.current.then(restore, restore);
   };
@@ -410,7 +488,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       !discardingRef.current &&
       mountedRef.current
     ) {
-      deliverTranscript(transcript, meta, serverOneStepRef.current);
+      const entry = deliverTranscript(transcript, meta, serverOneStepRef.current);
+      startSegmentCleanup(entry);
     }
   };
   // Click guard: true between toggle() and the matching start/end event.
@@ -445,7 +524,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     punctuationQueueRef.current = Promise.resolve();
     segmentsRef.current = [];
     interimRef.current = "";
-    cleanupAbortRef.current?.abort();
+    resetTakeCleanup();
     webSpeechTakeRef.current = null;
     setProcessing(false);
     setRetrying(false);
@@ -458,13 +537,12 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       /* Already stopped. */
     }
     setIsListening(false);
-  }, [releaseTakeInput]);
+  }, [releaseTakeInput, resetTakeCleanup]);
 
   const completeTake = useCallback(() => {
     const generation = takeGenerationRef.current;
     if (activeTake?.owner === ownerRef.current) activeTake = null;
     if (mountedRef.current) setProcessing(false);
-    const segments = segmentsRef.current;
     segmentsRef.current = [];
     if (!mountedRef.current || discardingRef.current || generation !== takeGenerationRef.current) {
       releaseTakeInput();
@@ -472,59 +550,19 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     }
     // Text is already on screen; notify end immediately so nothing blocks the user.
     onVoiceEndRef.current?.();
-    const first = segments.findIndex((segment) => !segment.excluded && !segment.meta?.cleaned);
-    const shouldCleanup = segments.length > 0 && cleanupEnabledRef.current && first !== -1;
-    if (!shouldCleanup) {
-      void punctuationQueueRef.current.finally(() => {
-        if (generation === takeGenerationRef.current) releaseTakeInput();
-      });
-      return;
-    }
-    const completion = punctuationQueueRef.current.then(async () => {
-      if (
-        !mountedRef.current ||
-        discardingRef.current ||
-        (disabledRef.current && !thirdSelectedRef.current) ||
-        generation !== takeGenerationRef.current
-      )
-        return;
-      const suffixRaw = segments
-        .slice(first)
-        .map((segment) => segment.raw)
-        .join(" ");
-      if (!suffixRaw.trim()) return;
-      const controller = new AbortController();
-      cleanupAbortRef.current = controller;
-      try {
-        const result = await cleanupDictation(suffixRaw, controller.signal);
-        if (
-          !mountedRef.current ||
-          discardingRef.current ||
-          (disabledRef.current && !thirdSelectedRef.current) ||
-          generation !== takeGenerationRef.current ||
-          (takeInputRef.current &&
-            (takeInputRef.current.edited ||
-              takeInputRef.current.field !== (inputRef?.current ?? null)))
-        )
-          return;
-        const suffixDisplayed = segments
-          .slice(first)
-          .map((segment) => segment.displayed)
-          .join(" ");
-        if (result.text && result.text !== suffixDisplayed) {
-          applyReplacement(suffixDisplayed, result.text, {
-            startIndex: segments[first].index,
-            endIndex: segments[segments.length - 1].index,
-          });
-        }
-      } catch {
-        if (!controller.signal.aborted) showToast("Cleanup unavailable; original kept.");
+    const stoppedAt = stopStartedAtRef.current ?? performance.now();
+    const logTiming = takeHadCleanupRef.current;
+    void punctuationQueueRef.current.then(async () => {
+      const tasks = [...cleanupTasksRef.current];
+      if (tasks.length) await Promise.allSettled(tasks);
+      if (generation !== takeGenerationRef.current) return;
+      if (logTiming) {
+        const elapsed = Math.round(performance.now() - stoppedAt);
+        console.info(`[voice-cleanup] stop to last replacement ${elapsed} ms`);
       }
+      releaseTakeInput();
     });
-    void completion.finally(() => {
-      if (generation === takeGenerationRef.current) releaseTakeInput();
-    });
-  }, [applyReplacement, inputRef, releaseTakeInput]);
+  }, [releaseTakeInput]);
 
   useEffect(() => {
     if (isListening) {
@@ -601,7 +639,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       takeGenerationRef.current += 1;
       punctuationQueueRef.current = Promise.resolve();
       segmentsRef.current = [];
-      cleanupAbortRef.current?.abort();
+      resetTakeCleanup();
       setError(null);
       setIsListening(true);
       // Snapshot point: let the parent record the text so Esc can revert to it.
@@ -732,7 +770,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       recognition.stop();
       recognitionRef.current = null;
     };
-  }, [Ctor, electron, lang, reportError, captureTakeInput]);
+  }, [Ctor, electron, lang, reportError, captureTakeInput, resetTakeCleanup]);
 
   // Auto-stop if the composer goes disabled mid-dictation. Stops the
   // recognizer; the disabledRef guard in handleResult catches any final
@@ -744,7 +782,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     releaseTakeInput();
     takeGenerationRef.current += 1;
     punctuationQueueRef.current = Promise.resolve();
-    cleanupAbortRef.current?.abort();
+    resetTakeCleanup();
     segmentsRef.current = [];
     setProcessing(false);
     if (!isListening) return;
@@ -763,7 +801,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       // .stop() on an already-stopped recognizer can throw in some
       // browsers; safe to ignore — the end event will reconcile state.
     }
-  }, [disabled, isListening, releaseTakeInput]);
+  }, [disabled, isListening, releaseTakeInput, resetTakeCleanup]);
 
   // Release the mic if the component unmounts mid-take (e.g. the
   // new-chat dialog closes while dictating).
@@ -778,11 +816,11 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       takeGenerationRef.current += 1;
       punctuationQueueRef.current = Promise.resolve();
       segmentsRef.current = [];
-      cleanupAbortRef.current?.abort();
+      resetTakeCleanup();
       sessionRef.current?.cancel();
       sessionRef.current = null;
     };
-  }, [releaseTakeInput]);
+  }, [releaseTakeInput, resetTakeCleanup]);
 
   // Second getUserMedia stream just for visualization — Web Speech API
   // hides its audio buffer. Chrome batches the permission to one prompt.
@@ -860,6 +898,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       serverBusyRef.current = true;
       const session = sessionRef.current;
       if (session) {
+        stopStartedAtRef.current = performance.now();
         setProcessing(true);
         const generation = takeGenerationRef.current;
         let stopped: Awaited<ReturnType<DictationSession["stop"]>>;
@@ -918,7 +957,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
           takeGenerationRef.current += 1;
           punctuationQueueRef.current = Promise.resolve();
           segmentsRef.current = [];
-          cleanupAbortRef.current?.abort();
+          resetTakeCleanup();
           onVoiceStartRef.current?.();
           captureTakeInput();
         }
@@ -1007,7 +1046,14 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       setConnecting(false);
       serverBusyRef.current = false;
     },
-    [reportError, reportRetainedFailure, thirdSelected, deliverTranscript, captureTakeInput],
+    [
+      reportError,
+      reportRetainedFailure,
+      thirdSelected,
+      deliverTranscript,
+      captureTakeInput,
+      resetTakeCleanup,
+    ],
   );
   toggleServerRef.current = toggleServer;
   retryTakeRef.current = () => {
@@ -1019,6 +1065,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     discardingRef.current = false;
     punctuationQueueRef.current = Promise.resolve();
     segmentsRef.current = [];
+    resetTakeCleanup();
     captureTakeInput();
     sessionRef.current = session;
     serverBusyRef.current = true;
@@ -1106,6 +1153,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     transitionRef.current = true;
     try {
       if (isListening) {
+        stopStartedAtRef.current = performance.now();
         webSpeechTakeRef.current = null;
         recognition.stop();
       } else {
@@ -1121,7 +1169,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         };
         takeGenerationRef.current += 1;
         punctuationQueueRef.current = Promise.resolve();
-        cleanupAbortRef.current?.abort();
+        resetTakeCleanup();
         segmentsRef.current = [];
         recognition.start();
       }
@@ -1144,6 +1192,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     startMacDictation,
     toggleServer,
     cancelTake,
+    resetTakeCleanup,
     questionCard,
     speechSource,
   ]);
@@ -1187,7 +1236,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         punctuationQueueRef.current = Promise.resolve();
         segmentsRef.current = [];
         interimRef.current = "";
-        cleanupAbortRef.current?.abort();
+        resetTakeCleanup();
         releaseTakeInput();
         onVoiceDiscardRef.current?.();
         const session = sessionRef.current;
@@ -1208,7 +1257,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [isListening, retrying, toggle, questionCard, cancelTake, releaseTakeInput]);
+  }, [isListening, retrying, toggle, questionCard, cancelTake, releaseTakeInput, resetTakeCleanup]);
 
   if (questionCard && systemDictation) {
     return (

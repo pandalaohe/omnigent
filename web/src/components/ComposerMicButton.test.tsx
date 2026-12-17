@@ -1832,7 +1832,7 @@ it("starts a third-party take with built-in recognition unavailable and keeps fi
 });
 
 it.each([false, true])(
-  "cleans the entire take asynchronously on the shared mic path when enabled (question card: %s)",
+  "cleans each finalized browser segment asynchronously on the shared mic path (question card: %s)",
   async (questionCard) => {
     vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
       ...voiceApi.defaultVoiceInputSettings,
@@ -1840,7 +1840,11 @@ it.each([false, true])(
       mode: "automatic",
       model: "cleanup-model",
     });
-    vi.mocked(voiceApi.cleanupDictation).mockResolvedValue({ text: "Whole take, including tail." });
+    vi.mocked(voiceApi.cleanupDictation).mockImplementation((text) =>
+      Promise.resolve(
+        text === "whole take" ? { text: "Whole take." } : { text: "Including tail." },
+      ),
+    );
     const onTranscript = vi.fn();
     const onReplaceTranscript = vi.fn();
     const onVoiceEnd = vi.fn();
@@ -1865,15 +1869,26 @@ it.each([false, true])(
     // Web Speech may return its last words after stop(), before end.
     act(() => handlers.result?.(resultEvent("including tail")));
     await act(async () => handlers.end?.({}));
-    expect(voiceApi.cleanupDictation).toHaveBeenCalledWith(
-      "whole take including tail",
+    expect(voiceApi.cleanupDictation).toHaveBeenNthCalledWith(
+      1,
+      "whole take",
       expect.any(AbortSignal),
+      undefined,
     );
-    expect(onReplaceTranscript).toHaveBeenCalledWith(
-      "whole take including tail",
-      "Whole take, including tail.",
-      { startIndex: 0, endIndex: 1 },
+    expect(voiceApi.cleanupDictation).toHaveBeenNthCalledWith(
+      2,
+      "including tail",
+      expect.any(AbortSignal),
+      "whole take",
     );
+    expect(onReplaceTranscript).toHaveBeenNthCalledWith(1, "whole take", "Whole take.", {
+      startIndex: 0,
+      endIndex: 0,
+    });
+    expect(onReplaceTranscript).toHaveBeenNthCalledWith(2, "including tail", "Including tail.", {
+      startIndex: 1,
+      endIndex: 1,
+    });
     expect(onVoiceEnd).toHaveBeenCalledOnce();
   },
 );
@@ -1910,7 +1925,7 @@ it("keeps the complete original on cleanup failure without asking insertion adap
 });
 
 it.each(["unmount", "discard", "new take"])(
-  "rejects late whole-take cleanup after %s",
+  "rejects late segment cleanup after %s",
   async (change) => {
     vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
       ...voiceApi.defaultVoiceInputSettings,
@@ -1934,20 +1949,174 @@ it.each(["unmount", "discard", "new take"])(
     fireEvent.click(button);
     act(() => handlers.start?.({}));
     act(() => handlers.result?.(resultEvent("old take")));
+    await act(async () => Promise.resolve());
+    expect(voiceApi.cleanupDictation).toHaveBeenCalledOnce();
     if (change === "discard") {
       fireEvent.keyDown(window, { key: "Escape" });
       await act(async () => handlers.end?.({}));
-      expect(voiceApi.cleanupDictation).not.toHaveBeenCalled();
-      return;
+    } else {
+      await finishBrowserTake();
+      if (change === "unmount") view.unmount();
+      else fireEvent.click(button);
     }
-    await finishBrowserTake();
-    expect(voiceApi.cleanupDictation).toHaveBeenCalledOnce();
-    if (change === "unmount") view.unmount();
-    else fireEvent.click(button);
     await act(async () => resolve({ text: "late cleanup" }));
     expect(onReplaceTranscript).not.toHaveBeenCalled();
   },
 );
+
+it("cleans each finalized server segment in the background with the previous segment as context", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "server",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  let now = 1_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const consoleSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+  let resolveCleanup!: (value: { text: string }) => void;
+  let cleanupCount = 0;
+  vi.mocked(voiceApi.cleanupDictation).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        cleanupCount += 1;
+        resolveCleanup = resolve;
+      }),
+  );
+  const onTranscript = vi.fn();
+  const onReplaceTranscript = vi.fn();
+  renderServerMode({ onTranscript, onReplaceTranscript });
+  await clickMic();
+
+  act(() => sessionEvents?.onFinal("first segment"));
+  expect(onTranscript).toHaveBeenCalledWith(
+    "first segment",
+    expect.objectContaining({ cleanupHandled: true }),
+  );
+  expect(voiceApi.cleanupDictation).toHaveBeenCalledWith(
+    "first segment",
+    expect.any(AbortSignal),
+    undefined,
+  );
+  await act(async () => resolveCleanup({ text: "First segment." }));
+  expect(onReplaceTranscript).toHaveBeenCalledWith("first segment", "First segment.", {
+    startIndex: 0,
+    endIndex: 0,
+  });
+
+  act(() => sessionEvents?.onFinal("second segment"));
+  expect(voiceApi.cleanupDictation).toHaveBeenLastCalledWith(
+    "second segment",
+    expect.any(AbortSignal),
+    "First segment.",
+  );
+  await act(async () => resolveCleanup({ text: "Second segment." }));
+  expect(onReplaceTranscript).toHaveBeenCalledWith("second segment", "Second segment.", {
+    startIndex: 1,
+    endIndex: 1,
+  });
+
+  // Only the tail is pending after stop; the whole take is never re-cleaned.
+  sessionStopMock.mockResolvedValue("tail segment");
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+  });
+  expect(cleanupCount).toBe(3);
+  expect(voiceApi.cleanupDictation).toHaveBeenLastCalledWith(
+    "tail segment",
+    expect.any(AbortSignal),
+    "Second segment.",
+  );
+  now = 1_380;
+  await act(async () => resolveCleanup({ text: "Tail segment." }));
+  expect(onReplaceTranscript).toHaveBeenCalledWith("tail segment", "Tail segment.", {
+    startIndex: 2,
+    endIndex: 2,
+  });
+  expect(consoleSpy).toHaveBeenCalledWith(
+    expect.stringContaining("stop to last replacement 380 ms"),
+  );
+  expect(voiceApi.cleanupDictation).toHaveBeenCalledTimes(3);
+  nowSpy.mockRestore();
+  consoleSpy.mockRestore();
+});
+
+function MainVoiceComposer() {
+  const [draft, setDraft] = useState("");
+  const field = useRef<HTMLTextAreaElement>(null);
+  const voice = useComposerVoiceCleanup(draft, setDraft, field, "main");
+  const dictation = useDictationInsert(draft, voice.produce, field);
+  return (
+    <>
+      <textarea
+        aria-label="Main"
+        ref={field}
+        value={draft}
+        onChange={(event) => {
+          voice.invalidate("typing");
+          setDraft(event.target.value);
+        }}
+        onFocus={() => dictation.noteFocus()}
+      />
+      <ComposerMicButton
+        inputRef={field}
+        onVoiceStart={() => {
+          voice.begin();
+          dictation.beginTake();
+        }}
+        onTranscript={(text) => {
+          if (!voice.canContinueTake()) return;
+          dictation.appendFinal(text);
+        }}
+        onInterim={(text) => {
+          if (!voice.canContinueTake()) return;
+          dictation.replaceInterim(text);
+        }}
+        onReplaceTranscript={(original, next, range) => {
+          if (!voice.canReplaceSegment()) return;
+          dictation.replaceTail(original, next, range);
+        }}
+      />
+    </>
+  );
+}
+
+it("discards only the edited segment's cleanup result", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "server",
+    mode: "automatic",
+    model: "cleanup-model",
+  });
+  vi.stubGlobal("SpeechRecognition", undefined);
+  vi.stubGlobal("webkitSpeechRecognition", undefined);
+  const resolvers: ((value: { text: string }) => void)[] = [];
+  vi.mocked(voiceApi.cleanupDictation).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  render(
+    <CapabilitiesContext.Provider value={DICTATION_INFO}>
+      <MainVoiceComposer />
+    </CapabilitiesContext.Provider>,
+  );
+  await act(async () => {});
+  await clickMic();
+  act(() => sessionEvents?.onFinal("first raw"));
+  act(() => sessionEvents?.onFinal("second raw"));
+  const field = screen.getByRole("textbox", { name: "Main" }) as HTMLTextAreaElement;
+  expect(field.value).toBe("first raw second raw");
+  expect(resolvers).toHaveLength(2);
+
+  fireEvent.change(field, { target: { value: "first RAW second raw" } });
+  expect(field.value).toBe("first RAW second raw");
+  await act(async () => resolvers[0]({ text: "First cleaned." }));
+  expect(field.value).toBe("first RAW second raw");
+  await act(async () => resolvers[1]({ text: "Second cleaned." }));
+  expect(field.value).toBe("first RAW Second cleaned.");
+});
 
 it("keeps a third-party take active after recognition failure without switching providers", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({

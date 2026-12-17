@@ -105,6 +105,11 @@ export function useComposerVoiceCleanup(
   return {
     notice,
     canInsert: () => take.current !== null && matches(take.current),
+    canReplaceSegment: () =>
+      take.current !== null &&
+      !take.current.programmaticBreak &&
+      live.current.scope === take.current.scope &&
+      inputRef.current === take.current.field,
     canContinueTake: () =>
       take.current !== null &&
       !take.current.programmaticBreak &&

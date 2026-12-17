@@ -57,6 +57,45 @@ interface Produced {
   region: { start: number; text: string } | null;
   tail: number;
   segments: SegmentSpan[];
+  /** Set when the draft was edited outside dictation after this write. */
+  externalEdit?: boolean;
+}
+
+/** Map previously dictated segments across an external draft edit.
+ *
+ * An edit strictly between segments shifts later spans; an edit touching a
+ * segment (its text or either boundary) drops only that segment's span.
+ */
+function reconcileProduced(previous: Produced, draft: string): Produced | null {
+  if (previous.value === draft) return previous;
+  const old = previous.value;
+  const shortest = Math.min(old.length, draft.length);
+  let prefix = 0;
+  while (prefix < shortest && old[prefix] === draft[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < shortest - prefix &&
+    old[old.length - 1 - suffix] === draft[draft.length - 1 - suffix]
+  )
+    suffix += 1;
+  const changeStart = prefix;
+  const changeEnd = old.length - suffix;
+  const delta = draft.length - old.length;
+  const segments = previous.segments.map((span) => {
+    if (span.length === 0) return span;
+    const end = span.start + span.length;
+    if (end < changeStart) return span;
+    if (span.start > changeEnd) return { start: span.start + delta, length: span.length };
+    return { start: span.start, length: 0 };
+  });
+  if (!segments.some((span) => span.length > 0)) return null;
+  return {
+    value: draft,
+    region: null,
+    tail: draft.length,
+    segments,
+    externalEdit: true,
+  };
 }
 
 /** What follows the insertion point when no separating space belongs after the
@@ -165,6 +204,9 @@ export function useDictationInsert(
   // win, and written on insert so a second transcript in the same batch
   // doesn't read a pre-render value.
   const draftRef = useRef(draft);
+  // Caret this hook has asked for but not yet applied, or null when none is
+  // outstanding. Non-null means the DOM caret is stale.
+  const wantCaretRef = useRef<number | null>(null);
   // What this hook last wrote, or null when it doesn't own the draft. Ownership
   // is tracked rather than inferred by comparing text: an edit away and back
   // (an undo, or the same string retyped) restores equality, and trusting that
@@ -174,7 +216,12 @@ export function useDictationInsert(
   if (draftRef.current !== draft) {
     // The draft changed under us. Released here rather than in an effect so a
     // transcript arriving before effects flush can't act on a dead region.
-    if (producedRef.current?.value !== draft) producedRef.current = null;
+    if (producedRef.current?.value !== draft) {
+      producedRef.current = producedRef.current
+        ? reconcileProduced(producedRef.current, draft)
+        : null;
+      wantCaretRef.current = null;
+    }
     draftRef.current = draft;
   }
   // Whether the textarea has EVER held focus. Until it has, its selectionStart
@@ -182,9 +229,6 @@ export function useDictationInsert(
   // reset on blur, deliberately: clicking the mic button blurs the composer,
   // and the caret the user left behind is still the one they can see and mean.
   const focusedRef = useRef(false);
-  // Caret this hook has asked for but not yet applied, or null when none is
-  // outstanding. Non-null means the DOM caret is stale.
-  const wantCaretRef = useRef<number | null>(null);
   // Whether a streaming partial is in the draft, as state so a change always re-renders.
   const [interimPending, setInterimPending] = useState(false);
 
@@ -217,7 +261,9 @@ export function useDictationInsert(
       // the hook gives up the draft, as a render would, and builds on the text the input holds.
       const held = readDraft?.() ?? null;
       if (held !== null && held !== draftRef.current) {
-        producedRef.current = null;
+        producedRef.current = producedRef.current
+          ? reconcileProduced(producedRef.current, held)
+          : null;
         wantCaretRef.current = null;
         draftRef.current = held;
       }
@@ -354,9 +400,11 @@ export function useDictationInsert(
           return;
         const firstSeg = mine.segments[range.startIndex];
         const lastSeg = mine.segments[range.endIndex];
+        if (!firstSeg || !lastSeg || firstSeg.length === 0 || lastSeg.length === 0) return;
         for (let i = range.startIndex; i < range.endIndex; i += 1) {
           const prevSeg = mine.segments[i];
           const nextSeg = mine.segments[i + 1];
+          if (!prevSeg || !nextSeg || prevSeg.length === 0 || nextSeg.length === 0) return;
           const prevEnd = prevSeg.start + prevSeg.length;
           if (nextSeg.start < prevEnd || !/^\s*$/.test(current.slice(prevEnd, nextSeg.start))) {
             return;
@@ -367,22 +415,33 @@ export function useDictationInsert(
         if (start < 0 || end < start || end > current.length) return;
         if (range.startIndex === range.endIndex && current.slice(start, end) !== original) return;
       } else {
-        const takeStart = mine.segments[0].start;
-        const searchEnd = mine.region ? mine.region.start : mine.tail;
-        if (searchEnd <= takeStart) return;
-        const offset = current.slice(takeStart, searchEnd).lastIndexOf(original);
-        if (offset === -1) return;
-        start = takeStart + offset;
-        end = start + original.length;
+        if (mine.externalEdit) {
+          const index = mine.segments.findIndex(
+            (seg) =>
+              seg.length === original.length &&
+              current.slice(seg.start, seg.start + seg.length) === original,
+          );
+          if (index === -1) return;
+          start = mine.segments[index].start;
+          end = start + original.length;
+        } else {
+          const takeStart = mine.segments[0].start;
+          const searchEnd = mine.region ? mine.region.start : mine.tail;
+          if (searchEnd <= takeStart) return;
+          const offset = current.slice(takeStart, searchEnd).lastIndexOf(original);
+          if (offset === -1) return;
+          start = takeStart + offset;
+          end = start + original.length;
+        }
       }
 
       const delta = replacement.length - (end - start);
       const next = current.slice(0, start) + replacement + current.slice(end);
       const nextSegments = mine.segments.map((seg, index) => {
         if (range) {
+          if (index < range.startIndex) return seg;
           if (index === range.startIndex) return { start, length: replacement.length };
-          if (index > range.startIndex && index <= range.endIndex)
-            return { start: start + replacement.length, length: 0 };
+          if (index <= range.endIndex) return { start: start + replacement.length, length: 0 };
           if (seg.start >= end) return { start: seg.start + delta, length: seg.length };
           return seg;
         }
@@ -427,7 +486,10 @@ export function useDictationInsert(
       setInterimPending(false);
     }, []),
     ownsDraft: useCallback(
-      () => producedRef.current !== null && producedRef.current.value === draftRef.current,
+      () =>
+        producedRef.current !== null &&
+        !producedRef.current.externalEdit &&
+        producedRef.current.value === draftRef.current,
       [],
     ),
     appendFinal: useCallback((text: string) => insert(text, true), [insert]),

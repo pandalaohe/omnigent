@@ -15,7 +15,7 @@ from omnigent.server import dictation_hosted, model_connections
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes import voice_input
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-from omnigent.server.voice_input import VoiceInputSettings
+from omnigent.server.voice_input import VoiceInputSettings, rule_gate_skips
 
 
 def save_settings(store, settings, *, user_id):
@@ -362,7 +362,8 @@ async def test_failure_keeps_text_client_side(
     ) as client:
         response = await client.post("/v1/dictation/cleanup", json={"text": "keep original"})
     assert response.status_code == status
-    assert f"Voice cleanup failed ({kind})" in caplog.text
+    assert f"Voice cleanup outcome=failed kind={kind}" in caplog.text
+    assert "duration_ms=" in caplog.text and "output_tokens=0" in caplog.text
     assert "private provider data" not in caplog.text + response.text
     assert "keep original" not in caplog.text
 
@@ -405,13 +406,91 @@ async def test_cleanup_logs_only_failure_class(voice_store, llm, caplog, output,
         response = await client.post("/v1/dictation/cleanup", json={"text": "private user data"})
     assert response.status_code == 503
     records = [record for record in caplog.records if record.name == voice_input.__name__]
-    event = "not applied" if kind == "model-declined" else "failed"
-    assert [record.getMessage() for record in records] == [f"Voice cleanup {event} ({kind})"]
+    outcome = "not-applied" if kind == "model-declined" else "failed"
+    assert len(records) == 1
+    assert (
+        records[0]
+        .getMessage()
+        .startswith(f"Voice cleanup outcome={outcome} kind={kind} duration_ms=")
+    )
+    assert records[0].getMessage().endswith(" output_tokens=0")
     assert all(record.exc_info is None for record in records)
     assert all(
         value not in caplog.text + response.text
         for value in ("private model data", "private user data", "private status data")
     )
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("嗯嗯", True),
+        ("嗯嗯。", True),
+        ("嗯，好的。", True),
+        ("今天天气不错。", True),
+        ("hello world.", True),
+        ("呃，今天天气不错。", False),
+        ("我们我们明天见。", False),
+        ("this this works.", False),
+        ("no terminal punctuation", False),
+    ],
+)
+def test_rule_gate(text: str, expected: bool) -> None:
+    assert rule_gate_skips(text) is expected
+
+
+async def test_cleanup_gate_skips_llm_and_logs_outcome(voice_store, llm, caplog) -> None:
+    caplog.set_level("INFO", logger=voice_input.__name__)
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        for text in ("今天天气不错。", "嗯嗯"):
+            response = await client.post("/v1/dictation/cleanup", json={"text": text})
+            assert response.status_code == 200
+            assert response.json() == {"text": text}
+    llm.responses.create.assert_not_called()
+    records = [record for record in caplog.records if record.name == voice_input.__name__]
+    assert len(records) == 2
+    assert all(
+        record.getMessage().startswith("Voice cleanup outcome=skipped kind=gate duration_ms=")
+        and record.getMessage().endswith(" output_tokens=0")
+        for record in records
+    )
+
+
+async def test_cleanup_logs_success_tokens_and_sends_read_only_context(
+    voice_store, llm, caplog
+) -> None:
+    caplog.set_level("INFO", logger=voice_input.__name__)
+    llm.responses.create.return_value.usage = SimpleNamespace(output_tokens=17)
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/dictation/cleanup",
+            json={"text": "second segment", "context": "first segment."},
+        )
+    assert response.status_code == 200
+    kwargs = llm.responses.create.call_args.kwargs
+    assert "never repeat it or edit anything outside the segment" in kwargs["instructions"]
+    payload = json.loads(kwargs["input"][0]["content"])
+    assert payload["previous_segment"] == "first segment."
+    assert payload["segment"] == "second segment"
+    records = [record for record in caplog.records if record.name == voice_input.__name__]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert message.startswith("Voice cleanup outcome=ok kind=ok duration_ms=")
+    assert message.endswith(" output_tokens=17")
 
 
 @pytest.mark.parametrize("fence", ["```", "```json"])
