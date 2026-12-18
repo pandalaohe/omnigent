@@ -26,7 +26,34 @@ export interface Evidence {
   round: number;
   excerpt: string;
   authorized: boolean;
+  redacted?: boolean;
+  full_available?: boolean;
   source: string;
+}
+export interface SeatApproval {
+  seat_letter: string;
+  seat_session_id: string;
+  seat_title: string;
+  elicitation_id: string;
+  event: Record<string, unknown>;
+}
+export type Sourcing = "reuse" | "starter" | "fresh_others" | "fresh_all";
+export type SeatSource =
+  | { session_id: string; auto_source?: boolean }
+  | { create: { agent_id?: string; host_id?: string; workspace?: string } };
+export interface DiscussionSetup {
+  starting_session_id: string;
+  question: string;
+  seats: (SeatSource & { letter: string; role: "moderator" | "member" })[];
+  settings: {
+    seat_sourcing: Sourcing;
+    max_seats: number;
+    max_rounds: number;
+    max_minutes: number;
+    at_limit: "ask" | "cut";
+    early_stop_resolved: boolean;
+    early_stop_no_change: boolean;
+  };
 }
 export interface Summary {
   discussion_id: string;
@@ -43,6 +70,7 @@ export interface Summary {
   evidence_ids?: string[];
 }
 export interface Discussion extends DiscussionRow {
+  pending_approvals?: SeatApproval[];
   settings: { at_limit: "cut" | "ask" };
   clock_checkpoint_s: number;
   max_time_s: number;
@@ -131,6 +159,19 @@ export function listDiscussions(session: string, after: string | null, signal: A
 }
 export function discussionPath(id: string) {
   return "/v1/discussions/" + encodeURIComponent(id);
+}
+export function createDiscussion(setup: DiscussionSetup) {
+  return request<DiscussionRow>("/v1/discussions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(setup),
+  });
+}
+export function getEvidenceText(discussion: string, id: string, signal: AbortSignal) {
+  return request<{ id: string; full_text: string; redacted: boolean; host: string }>(
+    discussionPath(discussion) + "/evidence/" + encodeURIComponent(id.slice(1)) + "/full",
+    { signal, cache: "no-store" },
+  );
 }
 export function getRecord(id: string, signal: AbortSignal, after?: string) {
   return request<Discussion>(

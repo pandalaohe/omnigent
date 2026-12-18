@@ -12,7 +12,7 @@ import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { buildBubbles } from "@/lib/renderItems";
 import { parseEvent } from "@/lib/sse";
 import { DiscussionAsk, schemaOptions } from "./DiscussionAsk";
-import { DiscussionRows, HeldMessageBanner } from "./DiscussionLinks";
+import { ArchivedDiscussionLinks, DiscussionRows, HeldMessageBanner } from "./DiscussionLinks";
 import { DiscussionView } from "./DiscussionView";
 import { SummaryCard } from "./SummaryCard";
 import { summaryFromItem, type Discussion } from "./api";
@@ -86,6 +86,111 @@ function mount(
 }
 
 describe("discussion decisions", () => {
+  it("follows an approval arriving between contributions only while reading the bottom", async () => {
+    const client = new QueryClient();
+    const approval = {
+      seat_session_id: "seat-b",
+      seat_letter: "B",
+      seat_title: "Review",
+      elicitation_id: "first",
+      event: { elicitation_id: "first", params: { message: "Run test?" } },
+    };
+    fetchMock
+      .mockResolvedValueOnce(Response.json(discussion))
+      .mockResolvedValueOnce(Response.json({ ...discussion, pending_approvals: [approval] }))
+      .mockResolvedValueOnce(Response.json(discussion));
+    mount(
+      <TooltipProvider>
+        <DiscussionView session="parent" id="meeting" canEdit />
+      </TooltipProvider>,
+      true,
+      client,
+    );
+    const stream = (await screen.findByText("暂无发言")).parentElement!.parentElement!;
+    Object.defineProperties(stream, {
+      scrollHeight: { value: 1000 },
+      clientHeight: { value: 300 },
+    });
+    stream.scrollTop = 700;
+    fireEvent.scroll(stream);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["discussion"] });
+    });
+    await screen.findByText("Seat B · Review");
+    expect(stream.scrollTop).toBe(1000);
+    stream.scrollTop = 300;
+    fireEvent.scroll(stream);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["discussion"] });
+    });
+    await waitFor(() => expect(screen.queryByText("Seat B · Review")).toBeNull());
+    expect(stream.scrollTop).toBe(300);
+  });
+  it("routes a mirrored verdict to its own seat and lets the user retry a failed submission", async () => {
+    const current = {
+      ...discussion,
+      pending_approvals: [
+        {
+          seat_session_id: "seat-b",
+          seat_letter: "B",
+          seat_title: "Search",
+          elicitation_id: "permission",
+          event: {
+            elicitation_id: "permission",
+            params: { message: "Run search?", phase: "tool_call", allow_auto_mode: true },
+          },
+        },
+      ],
+    };
+    fetchMock
+      .mockResolvedValueOnce(Response.json(current))
+      .mockResolvedValueOnce(Response.json({ message: "offline" }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(current))
+      .mockResolvedValueOnce(Response.json({ queued: false }))
+      .mockResolvedValueOnce(Response.json(discussion));
+    mount(
+      <TooltipProvider>
+        <DiscussionView session="parent" id="meeting" canEdit />
+      </TooltipProvider>,
+    );
+    await screen.findByText("Seat B · Search");
+    fireEvent.click(screen.getByText(/switch Seat B to auto mode/));
+    await screen.findByText("提交失败，请重试");
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/seat-b/elicitations/permission/resolve");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      action: "accept",
+      content: { allow_auto_mode: true },
+    });
+    fireEvent.click(screen.getByText("Reject"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+    expect(JSON.parse(fetchMock.mock.calls[3][1].body)).toEqual({ action: "decline" });
+    await waitFor(() => expect(screen.queryByText("Seat B · Search")).toBeNull());
+  });
+  it("reads redacted full evidence on demand and drops it when record access changes", async () => {
+    const client = new QueryClient();
+    fetchMock
+      .mockResolvedValueOnce(
+        Response.json({
+          ...discussion,
+          evidence: [{ ...discussion.evidence[0], authorized: true, redacted: true }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ id: "E1", full_text: "Filtered result", redacted: true }),
+      )
+      .mockResolvedValueOnce(Response.json(discussion));
+    mount(<DiscussionView session="parent" id="meeting" canEdit={false} />, true, client);
+    fireEvent.click(await screen.findByText("查看全文"));
+    await screen.findByText("Filtered result");
+    expect(screen.getAllByText("已脱敏")).toHaveLength(2);
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/discussions/meeting/evidence/1/full");
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["discussion"] });
+    });
+    await screen.findByText(/无权查看此证据/);
+    expect(screen.queryByText("Filtered result")).toBeNull();
+    expect(screen.queryByText("查看全文")).toBeNull();
+  });
   it("preserves the recipient and draft through a failed refresh and manual retry", async () => {
     const client = new QueryClient();
     const current = {
@@ -285,6 +390,34 @@ describe("discussion decisions", () => {
 });
 
 describe("discussion in session history", () => {
+  it("allows retry after a later archive page fails", async () => {
+    const page = { items: [discussion], next_cursor: "more" };
+    fetchMock
+      .mockResolvedValueOnce(Response.json(page))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(page));
+    mount(<ArchivedDiscussionLinks session="parent" />);
+    fireEvent.click(await screen.findByText("更多讨论"));
+    fireEvent.click(await screen.findByText("讨论加载失败，重试"));
+    expect((await screen.findByRole("link")).textContent).toContain("Index offline?");
+  });
+  it("links an archived seat to its starter without exposing a denied record", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.startsWith("/v1/sessions/")
+        ? Response.json({ items: [] })
+        : url.endsWith("/hidden")
+          ? Response.json({}, { status: 403 })
+          : Response.json(discussion),
+    );
+    const first = mount(<ArchivedDiscussionLinks session="seat" seatOf="meeting" />);
+    expect((await screen.findByRole("link")).getAttribute("href")).toBe(
+      "/c/parent?discussion=meeting",
+    );
+    first.unmount();
+    mount(<ArchivedDiscussionLinks session="seat" seatOf="hidden" />);
+    await screen.findByText(/记录不可用/);
+    expect(screen.queryByRole("link")).toBeNull();
+  });
   it("renders a persisted summary and the live item through the same block path", () => {
     const item = {
       type: "resource_event",

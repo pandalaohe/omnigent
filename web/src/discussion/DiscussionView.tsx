@@ -16,6 +16,8 @@ import { getCurrentUserId } from "@/lib/identity";
 import { cn } from "@/lib/utils";
 import { type Action, type Discussion, loadDiscussion, postAction, statusLabel } from "./api";
 import { DiscussionAsk } from "./DiscussionAsk";
+import { DiscussionApproval } from "./DiscussionApproval";
+import { EvidenceText } from "./EvidenceText";
 import { EvidenceChips, SummaryCard } from "./SummaryCard";
 
 function clock(seconds: number) {
@@ -106,6 +108,7 @@ function RecordPanel({
               <p className="truncate text-muted-foreground" title={item.source}>
                 {item.by_seat} · 第 {item.round} 轮 · {item.source}
               </p>
+              <EvidenceText discussion={record.id} item={item} />
             </>
           )}
         </div>
@@ -217,10 +220,13 @@ export function DiscussionView({
   const record = query.data;
   const count = record?.contributions.length;
   const ask = record?.open_ask;
+  const approvals = record?.pending_approvals
+    ?.map((a) => a.seat_session_id + "/" + a.elicitation_id)
+    .join(",");
   useEffect(() => {
     const node = stream.current;
     if (node && follow.current) node.scrollTop = node.scrollHeight;
-  }, [count, ask?.ask_id, record?.status, tab]);
+  }, [count, ask?.ask_id, approvals, record?.status, tab]);
   const back = (
     <Link
       className="shrink-0 text-xs text-muted-foreground hover:underline"
@@ -437,6 +443,18 @@ export function DiscussionView({
                   </div>
                 </div>
               ))}
+              {!immutable &&
+                record.pending_approvals?.map((approval) => (
+                  <DiscussionApproval
+                    key={JSON.stringify([
+                      approval.seat_session_id,
+                      approval.elicitation_id,
+                      approval.event.params,
+                    ])}
+                    approval={approval}
+                    refresh={() => void query.refetch()}
+                  />
+                ))}
               {currentAsk && writable && (
                 <div className="space-y-2 rounded-xl border border-amber-500/60 bg-amber-500/5 p-3">
                   <strong>

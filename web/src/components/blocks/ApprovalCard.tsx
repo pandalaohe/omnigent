@@ -450,6 +450,7 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 }
 
 interface ApprovalCardProps {
+  discussionSeat?: { letter: string; title: string };
   triage?: ApprovalTriage;
   reviewerReason?: string | null;
   approvalClass?: ApprovalClassStamp | null;
@@ -647,6 +648,7 @@ function TerminalAccessActions({
 }
 
 export function ApprovalCard({
+  discussionSeat,
   triage,
   reviewerReason,
   approvalClass,
@@ -712,7 +714,7 @@ export function ApprovalCard({
   const scopedConversationId = useContext(ConversationScopeContext);
   // Mirrored child cards carry a source stamp; show it only when the card
   // is actually a mirror (targetSessionId set), never on a top-level card.
-  const showSource = Boolean(targetSessionId && source);
+  const showSource = Boolean(!discussionSeat && targetSessionId && source);
   // The mirrored card is read in the session whose view carries it: that
   // session's cached children are the only rows that may corroborate its host.
   const sourceAncestorId = requester?.ancestorSessionId ?? scopedConversationId ?? null;
@@ -985,7 +987,9 @@ export function ApprovalCard({
           componentId="approval.approve_session"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Approve for this session
+          {discussionSeat
+            ? `Approve for Seat ${discussionSeat.letter}’s session`
+            : "Approve for this session"}
         </Button>
       )}
       {codexPersistModes.includes("always") && (
@@ -1022,7 +1026,9 @@ export function ApprovalCard({
           componentId="approval.approve_auto_mode"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Approve &amp; switch to auto mode
+          {discussionSeat
+            ? `Approve & switch Seat ${discussionSeat.letter} to auto mode`
+            : "Approve & switch to auto mode"}
         </Button>
       )}
       {!hasPermissionDirectories && allowAllEdits && (
@@ -1456,6 +1462,16 @@ export function ApprovalCard({
       data-async-kind={asyncKind ?? undefined}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
+      {discussionSeat && (
+        <div className="space-y-1 text-xs [overflow-wrap:anywhere]">
+          <strong className="text-amber-700 dark:text-amber-300">
+            Seat {discussionSeat.letter} · {discussionSeat.title}
+          </strong>
+          <p className="text-muted-foreground">
+            等待批准也计时。会话级授权将更改席位 {discussionSeat.letter} 的会话权限。
+          </p>
+        </div>
+      )}
       {(approvalClass || approvalExpiry) && (
         <div
           className="flex flex-wrap items-center gap-1.5"

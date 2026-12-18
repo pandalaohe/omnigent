@@ -127,3 +127,68 @@ export function HeldMessageBanner({ label }: { label: string }) {
     </div>
   );
 }
+
+export function ArchivedDiscussionLinks({ session, seatOf }: { session: string; seatOf?: string }) {
+  const parent = useQuery({
+    queryKey: ["archived-seat", seatOf, getCurrentUserId()],
+    enabled: !!seatOf,
+    queryFn: async ({ signal }) => {
+      const record = await getRecord(seatOf!, signal);
+      return { question: record.question, session: record.starting_session_id };
+    },
+    gcTime: 0,
+    retry: false,
+  });
+  const rows = useInfiniteQuery({
+    queryKey: ["archive-discussions", session, getCurrentUserId()],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) => listDiscussions(session, pageParam, signal),
+    getNextPageParam: (page) => page.next_cursor,
+    gcTime: 0,
+    retry: false,
+  });
+  const items = rows.isError ? [] : (rows.data?.pages.flatMap((page) => page.items) ?? []);
+  if (!seatOf && !items.length && !rows.isError) return null;
+  return (
+    <nav
+      aria-label="归档讨论"
+      className="max-h-32 shrink-0 overflow-y-auto border-b px-3 py-2 text-sm"
+    >
+      {seatOf &&
+        (parent.data && !parent.isError && parent.isFetchedAfterMount ? (
+          <Link
+            className="block truncate text-primary hover:underline"
+            to={discussionUrl(parent.data.session, seatOf)}
+          >
+            参与讨论 · {parent.data.question}
+          </Link>
+        ) : (
+          <span className="text-muted-foreground">讨论席位{parent.isError && " · 记录不可用"}</span>
+        ))}
+      {items.map((row) => (
+        <Link
+          key={row.id}
+          className="block truncate text-primary hover:underline"
+          to={discussionUrl(session, row.id)}
+        >
+          讨论 · {row.question}
+        </Link>
+      ))}
+      {rows.isError ? (
+        <button type="button" disabled={rows.isFetching} onClick={() => void rows.refetch()}>
+          讨论加载失败，重试
+        </button>
+      ) : (
+        rows.hasNextPage && (
+          <button
+            type="button"
+            disabled={rows.isFetchingNextPage}
+            onClick={() => void rows.fetchNextPage()}
+          >
+            更多讨论
+          </button>
+        )
+      )}
+    </nav>
+  );
+}

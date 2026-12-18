@@ -8,6 +8,7 @@ import { getCurrentUserId } from "@/lib/identity";
 import { Link, useNavigate } from "@/lib/routing";
 import { isRecord } from "@/lib/toolValue";
 import { discussionUrl, getRecord, type Summary } from "./api";
+import { EvidenceText } from "./EvidenceText";
 
 export function EvidenceChips({ ids, select }: { ids?: string[]; select: (id: string) => void }) {
   if (!Array.isArray(ids)) return null;
@@ -37,11 +38,16 @@ function EvidencePreview({ discussion, id }: { discussion: string; id: string })
   return (
     <p className="rounded border p-2 text-xs">
       {id} ·{" "}
-      {query.isFetching || !query.isFetchedAfterMount
-        ? "正在读取…"
-        : query.isError || !item?.authorized
-          ? "无权查看或证据不可用"
-          : item.title + " · " + item.excerpt}
+      {query.isFetching || !query.isFetchedAfterMount ? (
+        "正在读取…"
+      ) : query.isError || !item?.authorized ? (
+        "无权查看或证据不可用"
+      ) : (
+        <>
+          {item.title} · {item.excerpt}
+          <EvidenceText discussion={discussion} item={item} />
+        </>
+      )}
     </p>
   );
 }

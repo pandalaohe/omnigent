@@ -150,3 +150,164 @@ def test_discussion_flow(
     expect(view.get_by_role("region", name="讨论总结")).to_be_visible()
     page.screenshot(path=out / f"summary-{width}.png")
     assert_layout(view, "discussion-summary", out)
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_create_discussion_and_read_seat(
+    page: Page, chat_session_contract: ChatSessionContract, output_path: str, width: int
+) -> None:
+    chat = chat_session_contract
+    chat.update_session(title="会话搜索改版")
+    chat.seed_transcript(1)
+    chat.contract.json(
+        "/v1/info",
+        {"single_user": True, "sharing_mode": "off", "features": {"discussions": True}},
+    )
+    out = Path(output_path)
+    question = "会话搜索要不要从前端过滤改成服务器端全文索引？"
+    record: dict[str, Any] = {
+        "id": "index",
+        "starting_session_id": chat.session_id,
+        "question": question,
+        "status": "running",
+        "round": 1,
+        "max_rounds": 5,
+        "clock_checkpoint_s": 52,
+        "max_time_s": 600,
+        "read_only": False,
+        "settings": {"at_limit": "cut"},
+        "decision_version": 1,
+        "decision": {},
+        "seats": [
+            {
+                "letter": name,
+                "role": "moderator" if name == "A" else "member",
+                "session_id": sid,
+                "state": "ready",
+            }
+            for name, sid in zip("ABC", [chat.session_id, "review", "mobile"], strict=True)
+        ],
+        "contributions": [
+            {
+                "id": "one",
+                "round": 1,
+                "seat_letter": "B",
+                "stance": "propose",
+                "text": "先测两万条会话的本地检索延迟，再核对离线行为。",
+                "created_at": 1704067200000,
+                "cites": ["E1"],
+            }
+        ],
+        "pending_approvals": [
+            {
+                "seat_letter": "B",
+                "seat_title": "搜索性能排查",
+                "seat_session_id": "review",
+                "elicitation_id": "check",
+                "event": {
+                    "elicitation_id": "check",
+                    "params": {
+                        "phase": "tool_call",
+                        "message": "运行索引对照测试？",
+                        "content_preview": "pnpm test search",
+                        "allow_auto_mode": True,
+                    },
+                },
+            }
+        ],
+        "evidence": [
+            {
+                "id": "E1",
+                "title": "搜索延迟基线",
+                "round": 1,
+                "by_seat": "B",
+                "source": "本地对照测试",
+                "excerpt": "本地过滤中位耗时 180 ms。",
+                "authorized": True,
+                "redacted": True,
+            }
+        ],
+    }
+    requests = []
+
+    def create(request: Request) -> dict[str, Any]:
+        requests.append(request.post_data_json)
+        return record
+
+    def resolve(request: Request) -> dict[str, bool]:
+        requests.append(request.post_data_json)
+        record["pending_approvals"] = []
+        return {"queued": False}
+
+    chat.contract.json(f"/v1/sessions/{chat.session_id}/discussions", {"items": []})
+    chat.contract.json("/v1/discussions", create, method="POST")
+    chat.contract.json("/v1/discussions/index", record)
+    chat.contract.json("/v1/sessions/review/elicitations/check/resolve", resolve, method="POST")
+    chat.contract.json(
+        "/v1/discussions/index/evidence/1/full",
+        {
+            "id": "E1",
+            "redacted": True,
+            "full_text": (
+                "样本量 20,000 条会话\n本地过滤中位耗时 180 ms\n"
+                "全文检索中位耗时 6 ms\n原始查询 [REDACTED]"
+            ),
+        },
+    )
+    open_live(page, chat, {"width": width, "height": 844})
+    page.get_by_role("button", name="Conversation actions", exact=True).click()
+    page.get_by_role("menuitem", name="发起讨论").click()
+    dialog = page.get_by_role("dialog", name="发起讨论")
+    dialog.get_by_label("问题", exact=True).fill(question)
+    dialog.get_by_label("C 主持").click(trial=True)
+    page.screenshot(path=out / f"setup-{width}.png")
+    assert_layout(dialog, "discussion-setup", out)
+    dialog.get_by_label("移出席位 C").click()
+    dialog.get_by_text("添加席位（已有会话或新开）").click()
+    dialog.get_by_text("当场新开一个席位").click()
+    dialog.get_by_label("工作区", exact=True).fill("/opt/work/mobile")
+    page.screenshot(path=out / f"new-seat-{width}.png")
+    dialog.get_by_text("加入这个新席位").click()
+    dialog.get_by_label("减少席位上限").click()
+    dialog.get_by_label("到上限时").select_option("cut")
+    dialog.get_by_text("连续两轮没有新进展").scroll_into_view_if_needed()
+    page.screenshot(path=out / f"limits-{width}.png")
+    dialog.get_by_text("开始讨论").click()
+    view = page.get_by_role("region", name="讨论", exact=True)
+    expect(view.get_by_text("Seat B · 搜索性能排查")).to_be_visible()
+    assert requests[0]["settings"]["max_seats"] == 5
+    assert requests[0]["settings"]["at_limit"] == "cut"
+    assert requests[0]["seats"][2]["create"]["workspace"] == "/opt/work/mobile"
+    page.screenshot(path=out / f"approval-{width}.png")
+    assert_layout(view, "discussion-approval", out)
+    view.get_by_role("button", name="Approve", exact=True).click()
+    expect(view.get_by_text("Seat B · 搜索性能排查")).to_have_count(0)
+    assert requests[-1] == {"action": "accept"}
+    view.get_by_role("button", name="E1", exact=True).click()
+    view.get_by_text("查看全文").click()
+    evidence = page.get_by_role("dialog", name="E1 · 搜索延迟基线")
+    expect(evidence.get_by_text("已脱敏")).to_be_visible()
+    expect(evidence.get_by_text("原始查询", exact=False)).to_be_visible()
+    page.screenshot(path=out / f"evidence-{width}.png")
+    assert_layout(evidence, "discussion-evidence", out)
+    page.keyboard.press("Escape")
+    expect(evidence).to_have_count(0)
+    record.update(status="adjourned", read_only=True)
+    chat.contract.json(
+        "/v1/sessions/review",
+        {
+            **chat.session_snapshot(),
+            "id": "review",
+            "archived": True,
+            "title": "搜索性能排查",
+            "labels": {"omnigent.discussion_seat": "index"},
+        },
+    )
+    chat.contract.json("/v1/sessions/review/discussions", {"items": []})
+    chat.contract.json("/v1/sessions/review/items", {"data": [], "has_more": False})
+    page.goto(f"{chat.base_url}/archive/review")
+    link = page.get_by_role("link", name="参与讨论 · " + question)
+    expect(link).to_be_visible()
+    page.screenshot(path=out / f"archive-{width}.png")
+    link.click()
+    expect(page.get_by_text("讨论已散会 · 只读")).to_be_visible()
