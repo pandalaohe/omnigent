@@ -255,7 +255,7 @@ def test_create_discussion_and_read_seat(
         },
     )
     open_live(page, chat, {"width": width, "height": 844})
-    page.get_by_role("button", name="Conversation actions", exact=True).click()
+    page.get_by_test_id("header-conversation-actions").click()
     page.get_by_role("menuitem", name="发起讨论").click()
     dialog = page.get_by_role("dialog", name="发起讨论")
     dialog.get_by_label("问题", exact=True).fill(question)
@@ -266,6 +266,7 @@ def test_create_discussion_and_read_seat(
     dialog.get_by_text("添加席位（已有会话或新开）").click()
     dialog.get_by_text("当场新开一个席位").click()
     dialog.get_by_label("工作区", exact=True).fill("/opt/work/mobile")
+    dialog.get_by_text("加入这个新席位").scroll_into_view_if_needed()
     page.screenshot(path=out / f"new-seat-{width}.png")
     dialog.get_by_text("加入这个新席位").click()
     dialog.get_by_label("减少席位上限").click()

@@ -405,7 +405,7 @@ describe("discussion in session history", () => {
     fetchMock.mockImplementation(async (url: string) =>
       url.startsWith("/v1/sessions/")
         ? Response.json({ items: [] })
-        : url.endsWith("/hidden")
+        : url.split("?")[0] === "/v1/discussions/hidden"
           ? Response.json({}, { status: 403 })
           : Response.json(discussion),
     );
