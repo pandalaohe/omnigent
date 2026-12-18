@@ -91,7 +91,7 @@ describe("promptSnippetShortcuts", () => {
       }),
     );
 
-    // Collides with read-only built-in registry shortcut (Ctrl+Shift+[ fold).
+    // Collides with promoted customizable fold shortcut (Ctrl+Shift+[ fold).
     expect(
       findSnippetShortcutConflicts(
         { code: "BracketLeft", modifiers: ["control", "shift"] },
@@ -99,8 +99,18 @@ describe("promptSnippetShortcuts", () => {
       ),
     ).toContainEqual(
       expect.objectContaining({
-        kind: "builtin",
+        kind: "appAction",
         id: "file.fold",
+      }),
+    );
+
+    // Collides with read-only built-in composer undo chord (Cmd+Z on macOS).
+    expect(
+      findSnippetShortcutConflicts({ code: "KeyZ", modifiers: ["meta"] }, { platform: "macos" }),
+    ).toContainEqual(
+      expect.objectContaining({
+        kind: "builtin",
+        id: "composer-history",
       }),
     );
   });
