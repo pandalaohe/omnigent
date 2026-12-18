@@ -1371,6 +1371,7 @@ class ChoiceRequest:
     pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
     pool_refusals: Mapping[str, RouterRefusalInfo] = field(default_factory=dict)
     codex_relay_route: LiveRoute | None = None
+    effort_catalogs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)
     quota_resolutions: Mapping[tuple[str, str | None], QuotaResolution] = field(
         default_factory=dict
     )

@@ -2278,10 +2278,165 @@ async def test_automatic_create_honors_explicit_options_or_refuses_model(choice_
 
 
 @pytest.mark.asyncio
-async def test_automatic_create_refuses_effort_unsupported_by_selected_harness(choice_env):
+async def test_automatic_create_maps_effort_to_nearest_supported_harness_level(choice_env):
     response = await create(choice_env, reasoning_effort="none")
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["reasoning_effort"] == result["session_choice"]["effort"] == "low"
+    assert choice_env.store.get_conversation(result["id"]).reasoning_effort == "low"
+    warnings = result["session_choice"]["warnings"]
+    assert any("none" in warning and "mapped to low" in warning for warning in warnings), warnings
+
+
+async def _acp_effortless_choice_link(env, db_uri, name):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    agent = await create_test_agent(
+        env.client,
+        name=name,
+        executor={"type": "omnigent", "config": {"harness": "acp:example"}},
+        include_llm=False,
+    )
+    model = "effortless-acp-model"
+    link = {"agent": agent["id"], "model": model, "meter": "pool-0"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"][0][0]["links"] = [link]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(HOST, "acp:example", [{"id": model, "efforts": []}], int(time.time()))
+    env.app.state.host_model_catalog_cache_store = catalogs
+    return agent["id"], model
+
+
+@pytest.mark.asyncio
+async def test_automatic_create_ignores_effort_when_acp_model_advertises_none(choice_env, db_uri):
+    env = choice_env
+    _, model = await _acp_effortless_choice_link(env, db_uri, "acp-effortless-auto")
+
+    response = await create(env, reasoning_effort="high")
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["model_override"] == model
+    assert body["reasoning_effort"] is None
+    choice = body["session_choice"]
+    assert choice.get("effort") is None
+    assert env.store.get_conversation(body["id"]).reasoning_effort is None
+    warnings = choice["warnings"]
+    assert any(
+        "ignored" in warning and "high" in warning and model in warning for warning in warnings
+    ), warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", ["high", "persistent"])
+async def test_named_create_rejects_effort_when_acp_model_advertises_none(
+    choice_env, db_uri, effort
+):
+    env = choice_env
+    agent_id, model = await _acp_effortless_choice_link(env, db_uri, "acp-effortless-named")
+
+    response = await create(
+        env,
+        agent_id=agent_id,
+        model_override=model,
+        user_named=True,
+        reasoning_effort=effort,
+    )
+
     assert response.status_code == 400, response.text
-    assert "Effort 'none' is not supported by claude-sdk" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert model in detail
+    lowered = detail.lower()
+    assert "no supported" in lowered and "level" in lowered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_choice_effort_uses_destination_levels(choice_env, db_uri, monkeypatch, managed):
+    from omnigent.server.routes import sandbox_inference
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+    from omnigent.server.session_choice_runtime import admit_create
+
+    env = choice_env
+    _, model = await _acp_effortless_choice_link(env, db_uri, "acp-destination")
+    if not managed:
+        monkeypatch.setattr(
+            sandbox_inference,
+            "inherited_inference_snapshot",
+            AsyncMock(return_value={"id": "saved"}),
+        )
+    destination = AsyncMock(return_value={"models": [{"id": model, "efforts": ["medium"]}]})
+    monkeypatch.setattr(sandbox_inference, "model_destination_catalog", destination)
+    body = ProjectSessionCreateRequest(
+        parent_session_id=env.parent.id,
+        work_type="work",
+        reasoning_effort="high",
+        **({"host_type": "managed"} if managed else {}),
+    )
+    async with admit_create(env.app, body, env.parent, None) as selection:
+        assert selection.body.model_override == model
+        assert selection.body.reasoning_effort == "medium"
+        assert any("mapped to medium" in warning for warning in selection.choice.warnings)
+    assert destination.await_args.kwargs["managed"] is managed
+    assert destination.await_args.kwargs["snapshot"] == (None if managed else {"id": "saved"})
+
+
+@pytest.mark.asyncio
+async def test_choice_effort_unbound_child_uses_host_catalog(choice_env, db_uri, monkeypatch):
+    from omnigent.server.routes import sandbox_inference
+
+    env = choice_env
+    _, model = await _acp_effortless_choice_link(env, db_uri, "acp-unbound")
+    env.app.state.host_model_catalog_cache_store.upsert(
+        HOST, "acp:example", [{"id": model, "efforts": ["medium"]}], time.time()
+    )
+    monkeypatch.setattr(
+        sandbox_inference, "inherited_inference_snapshot", AsyncMock(return_value={})
+    )
+    response = await create(env, reasoning_effort="high")
+    assert response.status_code == 201, response.text
+    assert response.json()["reasoning_effort"] == "medium"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+async def test_persistent_effort_follows_destination_not_host(
+    choice_env, db_uri, monkeypatch, supported
+):
+    from omnigent.server.routes import sandbox_inference
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+    from omnigent.server.session_choice_runtime import admit_create
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    def catalog(available):
+        levels = ["medium", "persistent"] if available else ["medium"]
+        return [{"id": "test-model", "supportedReasoningEfforts": levels}]
+
+    env = choice_env
+    store = HostModelCatalogCacheStore(db_uri)
+    store.upsert(HOST, "codex-native", catalog(not supported), time.time())
+    env.app.state.host_model_catalog_cache_store = store
+    monkeypatch.setattr(
+        sandbox_inference,
+        "model_destination_catalog",
+        AsyncMock(return_value={"models": catalog(supported)}),
+    )
+    body = ProjectSessionCreateRequest(
+        parent_session_id=env.parent.id,
+        host_type="managed",
+        harness_override="codex-native",
+        work_type="work",
+        reasoning_effort="persistent",
+    )
+    async with admit_create(env.app, body, env.parent, None) as selection:
+        assert selection.body.reasoning_effort == ("persistent" if supported else None)
+        if not supported:
+            assert any("persistent ignored" in warning for warning in selection.choice.warnings)
 
 
 @pytest.mark.asyncio
