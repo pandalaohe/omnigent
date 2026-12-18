@@ -168,6 +168,7 @@ def test_system_work_slots_layout(
     }
     browser_contract.json("/v1/system/history", {"points": []})
     browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json("/v1/test-environments", {"environments": []})
     browser_contract.json(
         "/v1/system/status",
         {
@@ -331,6 +332,7 @@ def test_system_cpu_capacity_layout(
         {"points": [{"t": now.timestamp() - 60, "cpu_avg": 55}]},
     )
     browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json("/v1/test-environments", {"environments": []})
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
     page.goto(appearance_url + "/system")
@@ -373,6 +375,207 @@ def test_system_cpu_capacity_layout(
         card.scroll_into_view_if_needed()
         assert_layout(card, f"cpu-capacity-{name}-{width}", shots)
         card.screenshot(path=shots / f"cpu-capacity-{name}-{width}.png", animations="disabled")
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_system_test_queue_popup_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime.now(UTC)
+
+    def started(minutes: float) -> str:
+        return (now - timedelta(minutes=minutes)).isoformat()
+
+    group_1 = {"id": "gate-2545", "label": "fn gate 2545 · related tests"}
+    group_2 = {"id": "gate-2546", "label": "fn gate 2546 · inner tests"}
+    group_3 = {"id": "gate-2547", "label": "fn gate 2547 · db lanes"}
+    group_hds = {"id": "rehearsal", "label": "Windows rehearsal"}
+
+    def run(
+        run_id: str,
+        status: str,
+        group: dict[str, str],
+        task: str,
+        *,
+        rank: int | None = None,
+        started_at: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": run_id,
+            "label": f"{task} · {run_id}",
+            "status": status,
+            "rank": rank,
+            "started_at": started_at,
+            "task": task,
+            "session": None,
+            "link": None,
+            "group": group,
+        }
+
+    fn_runs = [
+        *[
+            run(
+                f"g1-r{index}",
+                "running",
+                group_1,
+                "T-2041",
+                started_at=started(12 - index),
+            )
+            for index in range(8)
+        ],
+        *[run(f"g1-q{index}", "queued", group_1, "T-2041", rank=index + 1) for index in range(52)],
+        *[
+            run(
+                f"g2-r{index}",
+                "running",
+                group_2,
+                "T-2042",
+                started_at=started(4 - index / 4),
+            )
+            for index in range(4)
+        ],
+        *[
+            run(f"g2-q{index}", "queued", group_2, "T-2042", rank=index + 53)
+            for index in range(48)
+        ],
+        *[
+            run(f"g3-q{index}", "queued", group_3, "T-2043", rank=index + 101)
+            for index in range(40)
+        ],
+    ]
+    browser_contract.json(
+        "/v1/test-environments",
+        {
+            "environments": [
+                {
+                    "id": "fn",
+                    "label": "fn",
+                    "state": "live",
+                    "reported_at": now.isoformat(),
+                    "running": 12,
+                    "queued": 140,
+                    "runs": fn_runs,
+                },
+                {
+                    "id": "hds",
+                    "label": "hds",
+                    "state": "live",
+                    "reported_at": now.isoformat(),
+                    "running": 1,
+                    "queued": 0,
+                    "runs": [
+                        run(
+                            "hds-r0",
+                            "running",
+                            group_hds,
+                            "T-2038",
+                            started_at=started(1),
+                        )
+                    ],
+                },
+            ]
+        },
+    )
+    browser_contract.json("/v1/system/history", {"points": []})
+    browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 1,
+            "level": "ok",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp(),
+                "last_point": None,
+            },
+            "hosts": [
+                {
+                    "host_id": "builder",
+                    "name": "Builder",
+                    "state": "online",
+                    "since": now.timestamp(),
+                    "last_snapshot": None,
+                    "last_runner_count": 0,
+                }
+            ],
+            "monitor_overhead": {
+                "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
+                "hosts": {},
+            },
+        },
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
+    page.goto(appearance_url + "/system")
+    expect(page.get_by_role("heading", name="System status", exact=True)).to_be_visible()
+    trigger = page.get_by_test_id("test-queue-trigger")
+    expect(trigger).to_be_visible()
+    expect(trigger).to_have_text("Test queue · 4 groups (153 shards)")
+    trigger.click()
+    dialog = page.locator('[data-slot="popover-content"]')
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_text("Test queue · 4 groups (153 shards)", exact=True)).to_be_visible()
+    header_counts = dialog.get_by_test_id("test-queue-header-counts")
+    expect(header_counts).to_contain_text("3 groups running")
+    expect(header_counts).to_contain_text("1 waiting")
+    rows = dialog.get_by_test_id("test-queue-group")
+    expect(rows).to_have_count(4)
+    expect(rows.nth(0).get_by_test_id("test-queue-group-label")).to_have_text(
+        "fn gate 2545 · related tests"
+    )
+    expect(rows.nth(1).get_by_test_id("test-queue-group-label")).to_have_text(
+        "fn gate 2546 · inner tests"
+    )
+    expect(rows.nth(2).get_by_test_id("test-queue-group-label")).to_have_text("Windows rehearsal")
+    expect(rows.nth(3).get_by_test_id("test-queue-group-label")).to_have_text(
+        "fn gate 2547 · db lanes"
+    )
+    expect(rows.nth(0).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "8 running · 52 queued shards"
+    )
+    expect(rows.nth(1).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "4 running · 48 queued shards"
+    )
+    expect(rows.nth(2).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "1 running · 0 queued shards"
+    )
+    expect(rows.nth(3).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "0 running · 40 queued shards"
+    )
+    expect(rows.nth(0).get_by_test_id("test-queue-group-oldest")).to_contain_text(
+        re.compile(r"oldest start \d{2}:\d{2} · 12 min")
+    )
+    expect(rows.nth(1).get_by_test_id("test-queue-group-oldest")).to_contain_text(
+        re.compile(r"oldest start \d{2}:\d{2} · 4 min")
+    )
+    expect(rows.nth(2).get_by_test_id("test-queue-group-oldest")).to_contain_text(
+        re.compile(r"oldest start \d{2}:\d{2} · 1 min")
+    )
+    expect(rows.nth(3).get_by_test_id("test-queue-group-first-rank")).to_have_text(
+        "first member #101"
+    )
+    for index in range(3):
+        expect(rows.nth(index).get_by_test_id("test-queue-group-resources")).to_have_text(
+            "Resources not reported"
+        )
+    expect(rows.nth(3).get_by_test_id("test-queue-group-resources")).to_have_count(0)
+    assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    shots = Path(output_path)
+    assert_layout(dialog, f"test-queue-{width}", shots)
+    page.screenshot(path=shots / f"test-queue-open-{width}.png", animations="disabled")
+    rows.nth(0).locator("summary").click()
+    expect(rows.nth(0).get_by_test_id("test-queue-member")).to_have_count(20)
+    expect(rows.nth(0).get_by_test_id("test-queue-more")).to_have_text("+40 more")
+    page.screenshot(path=shots / f"test-queue-expanded-{width}.png", animations="disabled")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])

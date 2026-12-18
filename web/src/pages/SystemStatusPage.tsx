@@ -20,6 +20,7 @@ import { PageScroll } from "@/components/PageScroll";
 import { Sparkline } from "@/components/Sparkline";
 import { CliRetentionFold } from "@/components/CliRetentionSettings";
 import { MonitorSettingsDialog } from "@/components/MonitorSettings";
+import { TestQueuePopover } from "@/components/TestQueuePopover";
 import { HostRestartControl } from "@/components/HostRestartControl";
 import { HostTerminalLink } from "@/components/HostTerminalLink";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -30,6 +31,7 @@ import { useIsAdmin } from "@/hooks/useIsAdmin";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { type HealthCheckNotice, useStartHealthCheck } from "@/hooks/useStartHealthCheck";
+import { useTestEnvironments } from "@/hooks/useTestEnvironments";
 import {
   cpuLoadLinePairError,
   loadLinePairError,
@@ -2069,6 +2071,7 @@ export function SystemStatusPage() {
     setSearchParams(next, { replace: true });
   };
   const status = useSystemStatus({ live: true });
+  const testEnvironments = useTestEnvironments();
   // The thresholds are admin-only; members never see the bytes line.
   const settings = useSystemStatusSettings({ enabled: isAdmin });
   const healthCheck = useStartHealthCheck();
@@ -2111,6 +2114,7 @@ export function SystemStatusPage() {
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-medium">System status</h1>
         <div className="flex flex-wrap items-center gap-2">
+          <TestQueuePopover nowMs={nowMs} state={testEnvironments} />
           {isAdmin && (
             <Button
               variant="outline"

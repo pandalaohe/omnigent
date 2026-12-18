@@ -90,6 +90,7 @@ def appearance_url(
         },
     )
     browser_contract.json("/v1/me", {"user_id": "local", "is_admin": True})
+    browser_contract.json("/v1/test-environments", {"environments": []})
     browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     browser_contract.json("/v1/me/session-choice", {"settings": None, "revision": "empty"})
     browser_contract.json("/v1/me/session-choice/notice", {"notice": None})
