@@ -2777,6 +2777,7 @@ def create_app(
     from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.routes.test_environments import create_test_environments_router
+    from omnigent.server.routes.test_results import create_test_results_router
     from omnigent.server.server_config import (
         attention_hub_enabled,
         task_board_enabled,
@@ -3237,6 +3238,9 @@ def create_app(
                             await host_load_notices.tick(
                                 system_status_hub, app_inst, server_status_poll=server_status_poll
                             )
+                        test_run_notices = getattr(app_inst.state, "test_run_notices", None)
+                        if test_run_notices is not None:
+                            await test_run_notices.tick(app_inst)
                         linked_terminals = getattr(app_inst.state, "linked_host_terminals", None)
                         if linked_terminals is not None:
                             await linked_terminals.sweep()
@@ -3790,6 +3794,9 @@ def create_app(
             host_load_notices = getattr(app_inst.state, "host_load_notices", None)
             if host_load_notices is not None:
                 await host_load_notices.shutdown()
+            test_run_notices = getattr(app_inst.state, "test_run_notices", None)
+            if test_run_notices is not None:
+                await test_run_notices.shutdown()
             await app_inst.state.host_load_queue.shutdown()
             await host_registry.restarts.shutdown()
             if system_status_hub is not None:
@@ -4046,6 +4053,14 @@ def create_app(
     app.include_router(
         create_test_environments_router(
             resolve_data_dir(), conversation_store, auth_provider, permission_store
+        ),
+        prefix="/v1",
+    )
+    app.include_router(
+        create_test_results_router(
+            host_store,
+            auth_provider=auth_provider,
+            user_preferences_store=user_preferences_store,
         ),
         prefix="/v1",
     )

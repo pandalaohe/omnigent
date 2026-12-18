@@ -27863,6 +27863,50 @@
         "title": "TestEnvironmentView",
         "type": "object"
       },
+      "TestNoticesSettings": {
+        "additionalProperties": false,
+        "description": "The user's per-environment test notice policy, stored outside `settings.*`.",
+        "properties": {
+          "environments": {
+            "additionalProperties": {
+              "enum": [
+                "failures",
+                "all",
+                "off"
+              ],
+              "type": "string"
+            },
+            "title": "Environments",
+            "type": "object"
+          },
+          "v": {
+            "const": 1,
+            "default": 1,
+            "format": "int64",
+            "title": "V",
+            "type": "integer"
+          }
+        },
+        "title": "TestNoticesSettings",
+        "type": "object"
+      },
+      "TestResultsBody": {
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/_RunResultInput"
+            },
+            "maxItems": 32,
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "TestResultsBody",
+        "type": "object"
+      },
       "TestRunLink": {
         "properties": {
           "label": {
@@ -33467,6 +33511,150 @@
         "title": "_ProjectStandingApprovalPatch",
         "type": "object"
       },
+      "_RunResultInput": {
+        "properties": {
+          "conclusion": {
+            "enum": [
+              "passed",
+              "failed",
+              "incomplete",
+              "preexisting"
+            ],
+            "title": "Conclusion",
+            "type": "string"
+          },
+          "environment_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Environment Id",
+            "type": "string"
+          },
+          "environment_label": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Environment Label",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "failed_count": {
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Failed Count",
+            "type": "integer"
+          },
+          "failed_first": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Failed First",
+            "type": "array"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "title": "Finished At",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "preexisting_count": {
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Preexisting Count",
+            "type": "integer"
+          },
+          "preexisting_first": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Preexisting First",
+            "type": "array"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record"
+          },
+          "run": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Run",
+            "type": "string"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total"
+          }
+        },
+        "required": [
+          "run",
+          "environment_id",
+          "environment_label",
+          "label",
+          "conclusion",
+          "failed_count",
+          "failed_first",
+          "preexisting_count",
+          "preexisting_first",
+          "finished_at",
+          "expires_at"
+        ],
+        "title": "_RunResultInput",
+        "type": "object"
+      },
       "_SeatCreateInput": {
         "properties": {
           "agent_id": {
@@ -38714,6 +38902,62 @@
         "tags": [
           "hosts"
         ]
+      }
+    },
+    "/v1/hosts/{host_id}/test-results": {
+      "post": {
+        "operationId": "post_test_results_v1_hosts__host_id__test_results_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestResultsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response Post Test Results V1 Hosts  Host Id  Test Results Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Test Results"
       }
     },
     "/v1/hosts/{host_id}/worktree-markers": {
@@ -44837,6 +45081,60 @@
           }
         },
         "summary": "Read Tree"
+      }
+    },
+    "/v1/me/test-notices": {
+      "get": {
+        "operationId": "get_test_notices_v1_me_test_notices_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNoticesSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Test Notices"
+      },
+      "put": {
+        "operationId": "put_test_notices_v1_me_test_notices_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestNoticesSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNoticesSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Test Notices"
       }
     },
     "/v1/me/usage": {

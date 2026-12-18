@@ -57,6 +57,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const taskBoardAttention = taskBoardAvailable(info) && taskBoardNativeAttentionAvailable(info);
+  const taskBoardTestNotices = taskBoardAvailable(info);
   const floatingPanes = usePaneCorners().available;
   const workspaceTabs = useTabsSidebar();
   const blindCredentials = loaded?.features.blind_credentials === true;
@@ -77,6 +78,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       taskBoardAttention,
+      taskBoardTestNotices,
       floatingPanes,
       workspaceTabs,
       blindCredentials,
@@ -98,6 +100,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       taskBoardAttention,
+      taskBoardTestNotices,
       floatingPanes,
       workspaceTabs,
       blindCredentials,

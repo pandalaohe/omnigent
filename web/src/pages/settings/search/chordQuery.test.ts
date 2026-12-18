@@ -356,6 +356,7 @@ const SHOWN: SettingsAvailability = {
   taskBoardAttention: true,
   workspaceTabs: true,
   blindCredentials: true,
+  taskBoardTestNotices: true,
 };
 
 describe("chord results in Settings search", () => {

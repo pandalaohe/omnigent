@@ -30,6 +30,7 @@ import {
 } from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
+import { TestNoticeSettings } from "./TestNoticeSettings";
 import { TaskBoardOrganizerSettings } from "./TaskBoardOrganizerSettings";
 
 type Update = (change: BoardPreferenceChange) => boolean | void;
@@ -373,6 +374,7 @@ export function TaskBoardDisplaySettings({
           </Row>
         </section>
         <PersonalAttentionSettingsSection />
+        <TestNoticeSettings />
         {digestAvailable && <TaskBoardOrganizerSettings projects={projects} />}
         <section>
           <h2>{t("band.quota")}</h2>

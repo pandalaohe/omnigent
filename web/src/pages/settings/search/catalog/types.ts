@@ -204,6 +204,8 @@ export interface SettingsAvailability {
   workspaceTabs: boolean;
   /** The server enables external blind credential sources. */
   blindCredentials: boolean;
+  /** The server offers task board test run notice settings. */
+  taskBoardTestNotices: boolean;
 }
 
 export interface SettingsEntry {
