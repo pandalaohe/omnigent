@@ -567,6 +567,7 @@ def test_system_test_queue_popup_layout(
     expect(rows.nth(3).get_by_test_id("test-queue-group-resources")).to_have_count(0)
     assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    expect(dialog.get_by_role("button", name="Close", exact=True)).to_be_visible()
     shots = Path(output_path)
     assert_layout(dialog, f"test-queue-{width}", shots)
     page.screenshot(path=shots / f"test-queue-open-{width}.png", animations="disabled")
@@ -575,6 +576,10 @@ def test_system_test_queue_popup_layout(
     expect(rows.nth(0).get_by_test_id("test-queue-more")).to_have_text("+40 more")
     page.screenshot(path=shots / f"test-queue-expanded-{width}.png", animations="disabled")
     page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    trigger.click()
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="Close", exact=True).click()
     expect(dialog).to_be_hidden()
 
 

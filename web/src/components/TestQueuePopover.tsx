@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { TestEnvironmentsState } from "@/hooks/useTestEnvironments";
@@ -255,18 +255,30 @@ export function TestQueuePopover({
         aria-labelledby={titleId}
         className="w-[min(34rem,calc(100vw-1.5rem))] max-h-[min(70dvh,36rem)] gap-0 overflow-hidden p-0"
       >
-        <div className="shrink-0 border-b px-3 py-2.5">
-          <div id={titleId} className="text-sm font-medium wrap-anywhere">
-            {hasSnapshot ? queueTitle(summary.totalGroups, summary.totalShards) : "Test queue"}
+        <div className="flex shrink-0 items-start justify-between gap-2 border-b px-3 py-2.5">
+          <div className="min-w-0 flex-1">
+            <div id={titleId} className="text-sm font-medium wrap-anywhere">
+              {hasSnapshot ? queueTitle(summary.totalGroups, summary.totalShards) : "Test queue"}
+            </div>
+            {hasSnapshot && (
+              <p
+                className="mt-0.5 min-w-0 text-xs tabular-nums text-muted-foreground wrap-anywhere"
+                data-testid="test-queue-header-counts"
+              >
+                {headerSummary}
+              </p>
+            )}
           </div>
-          {hasSnapshot && (
-            <p
-              className="mt-0.5 min-w-0 text-xs tabular-nums text-muted-foreground wrap-anywhere"
-              data-testid="test-queue-header-counts"
-            >
-              {headerSummary}
-            </p>
-          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Close"
+            className="-mt-0.5 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={() => setOpen(false)}
+          >
+            <XIcon className="size-4" aria-hidden="true" />
+          </Button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">{content}</div>
         {error === null && environments.length > 0 && (

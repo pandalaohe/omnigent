@@ -241,6 +241,33 @@ describe("TestQueuePopover", () => {
     expect(within(dialog).queryByText("old gate")).toBeNull();
   });
 
+  it("closes the popup from its header close button", () => {
+    render(
+      <TestQueuePopover
+        nowMs={nowMs}
+        state={{
+          environments: [
+            {
+              id: "fn",
+              label: "fn",
+              state: "live",
+              reported_at: "2026-12-18T10:45:00Z",
+              running: 0,
+              queued: 0,
+              runs: [],
+            },
+          ],
+          isLoading: false,
+          error: null,
+          updatedAt: nowMs,
+        }}
+      />,
+    );
+    const dialog = openPopover();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("shows loading text instead of a spinner until the first response", () => {
     render(
       <TestQueuePopover
