@@ -2554,7 +2554,7 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     relaunched_session_ids: list[str] = []
     relaunch_finished = asyncio.Event()
     recovery_finished = asyncio.Event()
-    executed_turns: list[str] = []
+    executed_turns: list[Any] = []
     host_task: asyncio.Task[None] | None = None
     forwarder_task: asyncio.Task[None] | None = None
     host_conn = None
@@ -2628,7 +2628,7 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
         real_run_turn = _EchoHarness.run_turn
 
         async def record_turn(self: Any, request: Any, ctx: Any) -> None:
-            executed_turns.append(ctx.response_id)
+            executed_turns.append(request.input)
             await real_run_turn(self, request, ctx)
 
         monkeypatch.setattr(_EchoHarness, "run_turn", record_turn)
@@ -2939,8 +2939,17 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             if scenario == "host_back_launch_refused":
                 assert sessions_module._session_status_cache[session_id] == "failed"
                 return
+            from omnigent.server.restart_resume import RESTART_RESUME_NOTICE
+
             await asyncio.wait_for(recovery_finished.wait(), timeout=budget(5.0))
-            assert executed_turns == []
+            await poll_until_async(
+                lambda: (
+                    sessions_module._session_status_cache.get(session_id) == "idle"
+                    and len(executed_turns) == 1
+                ),
+                timeout_s=budget(5.0),
+            )
+            assert RESTART_RESUME_NOTICE in str(executed_turns[0])
             assert store.get_item(session_id, original_input.id) == original_input
 
             # A queued follow-up keeps its identity and runs once on the replacement.
@@ -2961,16 +2970,21 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             assert sent.json()["item_id"] == "b" * 32
 
             def completed_followup() -> bool:
-                return sessions_module._session_status_cache.get(session_id) == "idle" and any(
-                    item.type == "message"
-                    and isinstance(item.data, MessageData)
-                    and item.data.role == "assistant"
-                    for item in store.list_items(session_id).data
+                return (
+                    sessions_module._session_status_cache.get(session_id) == "idle"
+                    and store.get_item(session_id, "b" * 32) is not None
+                    and len(executed_turns) == 2
                 )
 
             await poll_until_async(completed_followup, timeout_s=budget(5.0))
             assert store.get_item(session_id, "b" * 32) is not None
-            assert len(executed_turns) == 1
+            assert len(executed_turns) == 2
+            assert "new work" in str(executed_turns[1])
+            assert any(
+                getattr(item.data, "role", None) == "assistant"
+                and "new work" in str(getattr(item.data, "content", ""))
+                for item in store.list_items(session_id).data
+            )
             assert store.get_item(session_id, original_input.id) == original_input
             return
         assert error["code"] == "runner_disconnected"

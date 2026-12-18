@@ -12645,10 +12645,13 @@ def test_windows_session_attachment_pins_ancestor_handles_across_open_and_publis
 
     last_opened_path: list[str | None] = [None]
 
-    def _tracked_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
-        last_opened_path[0] = os.path.normcase(os.path.normpath(str(path)))
-        events.append("open")
-        return real_open(path, flags, mode)
+    def _tracked_open(
+        path: str | os.PathLike[str], flags: int, mode: int = 0o777, **kwargs: object
+    ) -> int:
+        if not kwargs:
+            last_opened_path[0] = os.path.normcase(os.path.normpath(str(path)))
+            events.append("open")
+        return real_open(path, flags, mode, **kwargs)
 
     monkeypatch.setattr(acp_mod, "_open_windows_pinned_dir_handle", _pin)
     monkeypatch.setattr(acp_mod, "_windows_final_handle_path_raw", _raw_path)

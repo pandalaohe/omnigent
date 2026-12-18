@@ -21,6 +21,7 @@ from omnigent.calling_defaults import (
     CallingResolution,
     catalog_default_model,
     check_calling_defaults,
+    default_agent_for_host,
     load_master,
     resolve_calling,
 )
@@ -707,8 +708,37 @@ async def resolve_project_session_create(
                 and "workspace" in body.__class__.model_fields
             ):
                 updates["workspace"] = config["workspace"]
+        named_host_id = updates.get("host_id", getattr(body, "host_id", None))
+        calling_host_id = named_host_id or parent_host_id
+        has_host_default_agent = (
+            apply_calling_defaults
+            and apply_project_calling_defaults
+            and default_agent_for_host(config, calling_host_id) is not None
+        )
+        # Validate non-string legacy config.agent_id only when it is the fallback.
+        if (
+            "agent_id" not in fields_set
+            and "agent_id" not in updates
+            and "agent_id" in config
+            and config["agent_id"] is not None
+            and "agent_id" in body.__class__.model_fields
+            and not has_host_default_agent
+            and (not isinstance(config["agent_id"], str) or not apply_calling_defaults)
+        ):
+            updates["agent_id"] = config["agent_id"]
     else:
         identity_id = None
+
+    if "agent_id" in updates and not isinstance(updates["agent_id"], str):
+        try:
+            body.__class__.model_validate({**body.model_dump(), **updates})
+        except ValidationError as exc:
+            first = exc.errors(include_context=False)[0]
+            field = ".".join(str(part) for part in first.get("loc", ())) or "configuration"
+            raise OmnigentError(
+                f"Invalid project config field {field!r}: {first['msg']}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
 
     speed = permission = None
     effort_source = None

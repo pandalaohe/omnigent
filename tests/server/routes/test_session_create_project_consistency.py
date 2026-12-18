@@ -468,6 +468,62 @@ async def test_malformed_project_config_is_structured_400(
     assert f"Invalid project config field '{field}'" in response.text
 
 
+async def test_malformed_legacy_agent_id_skipped_when_overridden_by_host_or_identity(
+    db_uri: str,
+) -> None:
+    from types import SimpleNamespace
+
+    project_store = SqlAlchemyProjectStore(db_uri)
+    host_project = project_store.create(
+        "487b7cb7ac30abf4debfaa578d052ec1",
+        "host-agent-wins",
+        ALICE,
+        {
+            "agent_id": 123,
+            "calling_defaults": {"host_abc": {"agent_id": CUSTOM_AGENT_ID}},
+        },
+    )
+    resolved_host = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=host_project.id,
+            host_id="host_abc",
+            workspace="/opt/work/project",
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+        apply_calling_defaults=True,
+    )
+    assert resolved_host.body.agent_id == CUSTOM_AGENT_ID
+
+    identity_project = project_store.create(
+        "487b7cb7ac30abf4debfaa578d052ec2",
+        "identity-agent-wins",
+        ALICE,
+        {"agent_id": 123},
+    )
+    fake_factory = SimpleNamespace(
+        enabled_for=lambda _user_id: True,
+        identity_session_fields=lambda *_a, **_kw: SimpleNamespace(
+            identity_id="role-1",
+            fields={"agent_id": OTHER_AGENT_ID},
+            active_session_id=None,
+        ),
+    )
+    resolved_identity = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=identity_project.id,
+            host_id="host_abc",
+            workspace="/opt/work/project",
+            project_identity_id="role-1",
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+        apply_calling_defaults=True,
+        factory=fake_factory,  # type: ignore[arg-type]
+    )
+    assert resolved_identity.body.agent_id == OTHER_AGENT_ID
+
+
 async def test_explicit_null_workspace_is_not_defaulted(
     project_create_client: httpx.AsyncClient,
 ) -> None:

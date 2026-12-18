@@ -1065,8 +1065,11 @@ async def test_run_turn_materializes_zip_without_workspace(
     """Attachment delivery works before any workspace is recorded at launch."""
     sent: list[dict[str, Any]] = []
     monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+    bridge_dir = tmp_path / "without-workspace"
+    bridge_dir.mkdir()
+    shutil.rmtree(attachment_cache_dir(bridge_dir), ignore_errors=True)
 
-    executor = ClaudeNativeExecutor(tmp_path)
+    executor = ClaudeNativeExecutor(bridge_dir)
     events = [
         event
         async for event in executor.run_turn(
@@ -1091,7 +1094,7 @@ async def test_run_turn_materializes_zip_without_workspace(
     assert events == [TurnComplete(response=None)]
     assert (
         sent[0]["content"]
-        == f"[Attached: {attachment_cache_dir(tmp_path) / 'bundle.zip'}]\n\nunpack this"
+        == f"[Attached: {attachment_cache_dir(bridge_dir) / 'bundle.zip'}]\n\nunpack this"
     )
 
 

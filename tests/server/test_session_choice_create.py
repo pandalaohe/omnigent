@@ -4852,6 +4852,65 @@ async def test_create_with_named_agent_resolves_omitted_calling_fields(
         assert session["session_choice"]["effortSource"] == source
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_choice", ["on", "off", "automatic"])
+async def test_explicit_agent_project_defaults_depend_on_choice_reason(
+    claude_choice_env,
+    monkeypatch,
+    session_choice,
+):
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server import session_families
+    from omnigent.server.routes.sessions import routes_core
+
+    env = claude_choice_env
+    save_claude_link(env, 1, None)
+    env.prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "calling_defaults",
+        {HOST: {"claude-native": {"model": "sonnet", "effort": "medium"}}},
+    )
+    config = claude_calling_defaults(env.claude_agent_id, {"model": "opus", "effort": "xhigh"})
+    if session_choice == "automatic":
+        # A project agent would bypass automatic choice via the project default.
+        del config["calling_defaults"][HOST]["agent_id"]
+        config["calling_defaults"][HOST]["harnesses"]["claude-native"]["harness_wide"] = ["model"]
+    if session_choice == "off":
+        config["orchestration"] = {"session_choice": "off"}
+    project = env.projects.create("c" * 32, "Example project", None, config=config)
+    env.store.set_conversation_project(env.parent.id, project.id)
+    env.parent = env.store.get_conversation(env.parent.id)
+    monkeypatch.setattr(routes_core, "require_orchestration_source", lambda *_a, **_kw: env.parent)
+    monkeypatch.setattr(
+        session_families, "authorize_sibling_source", lambda *_a, **_kw: env.parent
+    )
+
+    response = await env.client.post(
+        "/v1/sessions/orchestrated",
+        headers={**HEADERS, ORCHESTRATION_SOURCE_HEADER: env.parent.id},
+        json={
+            "agent_id": env.claude_agent_id,
+            "choice_reason": "" if session_choice == "automatic" else "Specific agent needed",
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": project.id,
+        },
+    )
+    assert response.status_code == 201, response.text
+    session = response.json()
+    persisted = env.store.get_conversation(session["id"])
+    if session_choice == "automatic":
+        assert session["model_override"] == persisted.model_override == "opus"
+        assert session["session_choice"]["model"] == "opus"
+        return
+    assert session["model_override"] == persisted.model_override == "sonnet"
+    assert session["reasoning_effort"] == persisted.reasoning_effort == "medium"
+    if session_choice == "on":
+        assert session["session_choice"]["model"] == "sonnet"
+        assert session["session_choice"]["effort"] == "medium"
+        assert session["session_choice"]["effortSource"] == "master"
+
+
 @pytest.mark.parametrize("link_model", ["opus", None])
 async def test_routed_child_without_project_inherits_master_effort(
     claude_choice_env, db_uri, link_model

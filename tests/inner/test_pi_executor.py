@@ -818,6 +818,7 @@ def test_windows_sandboxed_permission_launcher_preserves_interpreters(monkeypatc
         allow_network=False,
     )
     monkeypatch.setattr(pi_cli, "IS_WINDOWS", True)
+    monkeypatch.setattr(pi_executor, "validate_harness_sandbox", lambda *_, **__: None)
     monkeypatch.setattr(sandbox, "resolve_sandbox", lambda *_: policy)
     monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda *_, **__: (1, 3, 0))
     # Exercise the Windows launcher template without changing pathlib's host semantics.
@@ -859,7 +860,7 @@ def test_windows_sandboxed_permission_launcher_preserves_interpreters(monkeypatc
         monkeypatch.setattr(
             sandbox.subprocess,
             "run",
-            lambda argv: target_calls.append(argv) or SimpleNamespace(returncode=0),
+            lambda argv, **_kwargs: target_calls.append(argv) or SimpleNamespace(returncode=0),
         )
         # Run the actual generated Python wrapper up to the OS spawn boundary.
         launcher = executor._pi_launch_path

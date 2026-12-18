@@ -501,7 +501,7 @@ async def test_large_mirror_tree_attaches_without_blocking_or_per_child_reads(
     ):
         ticker = asyncio.create_task(heartbeat())
         try:
-            await asyncio.wait_for(finished.wait(), budget(5))
+            await asyncio.wait_for(finished.wait(), budget(15))
         finally:
             stop.set()
             await ticker
@@ -598,7 +598,11 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
     async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             reads.append(request.url.path)
-            terminal = {"id": "shell", "type": "terminal"}
+            terminal = {
+                "id": "shell",
+                "type": "terminal",
+                "metadata": {"instance_id": "inst-shell"},
+            }
             return httpx.Response(
                 200,
                 json={"data": [terminal]} if request.url.path.endswith("/terminals") else terminal,

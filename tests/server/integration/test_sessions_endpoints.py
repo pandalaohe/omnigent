@@ -18474,15 +18474,20 @@ async def _publish_while_streaming(
     up that task.
     """
     from omnigent.runtime import session_stream
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
     from tests.server.integration.test_sessions_permissions import _end_stream_via_close
 
     task = asyncio.create_task(client.get(f"/v1/sessions/{session_id}/stream"))
     try:
-        for _ in range(2000):
-            if session_stream.has_subscribers(session_id):
-                break
-            await asyncio.sleep(0)
-        assert session_stream.has_subscribers(session_id), "stream route never subscribed"
+        try:
+            await poll_until_async(
+                lambda: session_stream.has_subscribers(session_id),
+                timeout_s=budget(5.0),
+                interval_s=0.005,
+            )
+        except AssertionError:
+            raise AssertionError("stream route never subscribed") from None
         await publish()
         response = await _end_stream_via_close(session_id, task)
     finally:

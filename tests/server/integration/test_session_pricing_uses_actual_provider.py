@@ -209,10 +209,23 @@ def test_accounting_uses_saved_inference_provider_and_harness(
         inference_snapshot=None if snapshot_state == "legacy" else snapshot,
     )
     captured: dict[str, Any] = {}
+
+    def _increment_with_project(_sid: str, delta: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        captured.update(delta)
+        return dict(captured), None
+
+    def _update_atomic(_sid: str, updater: Any) -> tuple[dict[str, Any], None, Any]:
+        new_usage, extra = updater(dict(captured))
+        captured.clear()
+        captured.update(new_usage)
+        return dict(captured), None, extra
+
     store = SimpleNamespace(
         get_conversation=lambda _: conv,
         increment_session_usage=lambda _, delta: captured.update(delta) or captured,
+        increment_session_usage_with_project=_increment_with_project,
         set_session_usage=lambda _, usage: captured.update(usage),
+        update_session_usage_atomic=_update_atomic,
     )
     monkeypatch.setattr(orchestration, "_resolve_harness", lambda _: current_harness)
     monkeypatch.setattr(

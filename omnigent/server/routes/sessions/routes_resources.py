@@ -3178,7 +3178,11 @@ def register_resources_routes(
         require_terminal_human_control(request, auth_provider)
         path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}"
         resource = await _proxy_get_to_runner(
-            session_id, path, conv, params={"include_stopped": "true"}
+            session_id,
+            path,
+            conv,
+            params={"include_stopped": "true"},
+            for_control=True,
         )
         metadata = resource.get("metadata", {})
         instance_id = metadata.get("instance_id")
