@@ -172,12 +172,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "session-choice-editor",
         "desktop-1440",
         "blind-truncation",
-        "button:Complex Feature Implementation & Mul",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "desktop-1440",
-        "blind-truncation",
         "select:Complex Feature Implementation & Mul",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
@@ -185,18 +179,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "desktop-1440",
         "blind-truncation",
         "select:example-workstation-alpha-with-exten",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "desktop-1440",
-        "blind-truncation",
-        "span:Codex · gateway-alpha/gpt-6.3-astra-",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "desktop-1440",
-        "blind-truncation",
-        "span:Primary Tier Row — Extended Coding G",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
         "session-choice-editor",
@@ -214,12 +196,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "session-choice-editor",
         "phone-390",
         "blind-truncation",
-        "button:Complex Feature Implementation & Mul",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "phone-390",
-        "blind-truncation",
         "select:Complex Feature Implementation & Mul",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
@@ -227,18 +203,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "phone-390",
         "blind-truncation",
         "select:example-workstation-alpha-with-exten",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "phone-390",
-        "blind-truncation",
-        "span:Codex · gateway-alpha/gpt-6.3-astra-",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "phone-390",
-        "blind-truncation",
-        "span:Primary Tier Row — Extended Coding G",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
         "session-choice-editor",
@@ -256,12 +220,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "session-choice-editor",
         "side-panel",
         "blind-truncation",
-        "button:Complex Feature Implementation & Mul",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "side-panel",
-        "blind-truncation",
         "select:Complex Feature Implementation & Mul",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
@@ -271,27 +229,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "select:example-workstation-alpha-with-exten",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
-        "session-choice-editor",
-        "side-panel",
-        "blind-truncation",
-        "span:Codex · gateway-alpha/gpt-6.3-astra-",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "side-panel",
-        "blind-truncation",
-        "span:Primary Tier Row — Extended Coding G",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "settings-appearance",
-        "desktop-1440",
-        "blind-truncation",
-        "span:example-workstation-alpha-with-exten",
-    ): ("host row label span truncates long hostname without title or tooltip"),
-    ("settings-appearance", "phone-390", "blind-truncation", "span:compute-node-charlie.local"): (
-        "host row label span truncates long hostname without title or tooltip"
-    ),
-    (
         "settings-appearance",
         "phone-390",
         "blind-truncation",
@@ -303,20 +240,11 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "blind-truncation",
         "span:workstation-bravo-linux-runner.local",
     ): ("host row label span truncates long hostname without title or tooltip"),
-    ("settings-appearance", "side-panel", "blind-truncation", "span:compute-node-charlie.local"): (
-        "host row label span truncates long hostname without title or tooltip"
-    ),
     (
         "settings-appearance",
         "side-panel",
         "blind-truncation",
         "span:example-workstation-alpha-with-exten",
-    ): ("host row label span truncates long hostname without title or tooltip"),
-    (
-        "settings-appearance",
-        "side-panel",
-        "blind-truncation",
-        "span:workstation-bravo-linux-runner.local",
     ): ("host row label span truncates long hostname without title or tooltip"),
     (
         "settings-agents",
@@ -2458,7 +2386,7 @@ def test_ui_fit_session_choice_editor(
 
 
 # ---------------------------------------------------------------------------
-# Group 5: Usage Board (/usage/board, /frame/usage/board, cost, issues, plan, drawer, /usage)
+# Group 5: Usage Board (/usage/board, cost, issues, plan, drawer, /usage)
 # ---------------------------------------------------------------------------
 
 
@@ -2686,31 +2614,12 @@ def test_ui_fit_usage_board(
 
     _install_ui_env(page, width=width, height=height, desktop_app=desktop)
     routes = [
-        ("usage-board-main", "/frame/usage/board" if vp_label == "side-panel" else "/usage/board"),
-        (
-            "usage-board-cost",
-            "/frame/usage/board/cost" if vp_label == "side-panel" else "/usage/board/cost",
-        ),
-        (
-            "usage-board-issues",
-            "/frame/usage/board/issues" if vp_label == "side-panel" else "/usage/board/issues",
-        ),
-        (
-            "usage-board-account",
-            "/frame/usage/board/plan-1" if vp_label == "side-panel" else "/usage/board/plan-1",
-        ),
-        (
-            "usage-board-models",
-            "/frame/usage/board/plan-1/models"
-            if vp_label == "side-panel"
-            else "/usage/board/plan-1/models",
-        ),
-        (
-            "usage-board-settings",
-            "/frame/usage/board/plan-1/settings"
-            if vp_label == "side-panel"
-            else "/usage/board/plan-1/settings",
-        ),
+        ("usage-board-main", "/usage/board"),
+        ("usage-board-cost", "/usage/board/cost"),
+        ("usage-board-issues", "/usage/board/issues"),
+        ("usage-board-account", "/usage/board/plan-1"),
+        ("usage-board-models", "/usage/board/plan-1/models"),
+        ("usage-board-settings", "/usage/board/plan-1/settings"),
         ("usage-board-drawer", "/usage/board?settings=1"),
         ("usage-page", "/usage"),
     ]
@@ -2761,7 +2670,7 @@ def test_ui_fit_usage_board(
 
 
 # ---------------------------------------------------------------------------
-# Group 6: Tasks Tab + Task Board (/task-board, /frame/task-board) + Automations
+# Group 6: Tasks Tab + Task Board (/task-board) + Automations
 # ---------------------------------------------------------------------------
 
 
@@ -2975,12 +2884,16 @@ def test_ui_fit_tasks_and_automations(
         page, surface="tasks-right-tab", viewport_label=vp_label, output_path=output_path
     )
 
-    # 2. Task Board (+ frame 480x900 on side-panel) + SidePanel
+    # 2. Task Board (480x900 on side-panel) + SidePanel
     tb_w = 480 if vp_label == "side-panel" else width
     page.set_viewport_size({"width": tb_w, "height": height})
-    tb_path = "/frame/task-board" if vp_label == "side-panel" else "/task-board"
-    page.goto(f"{c.base_url}{tb_path}")
+    page.goto(f"{c.base_url}/task-board")
     page.wait_for_load_state("domcontentloaded")
+    if vp_label == "side-panel":
+        shell = page.locator(".app-shell")
+        if shell.get_attribute("data-sidebar-open") == "true":
+            page.get_by_role("button", name="Close sidebar", exact=True).first.click()
+            expect(shell).not_to_have_attribute("data-sidebar-open", "true")
     try:
         expect(
             page.locator("span:visible").filter(has_text="Nightly Cross-Repository").first

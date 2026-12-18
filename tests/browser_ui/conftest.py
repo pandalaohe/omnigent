@@ -258,6 +258,8 @@ def browser_contract(
         ("/v1/custom-agents", {"object": "list", "data": [], "has_more": False}),
         ("/v1/agent-controls", agent_controls_snapshot(None)),
         ("/v1/me/blind-secret-sources", {"sources": []}),
+        ("/v1/me/test-notices", {"v": 1, "environments": {}}),
+        ("/v1/test-environments", {"environments": []}),
         (
             re.compile(
                 rf"^{re.escape(browser_base_url)}/v1/sessions/[^/?]+/blind-secrets/pending$"

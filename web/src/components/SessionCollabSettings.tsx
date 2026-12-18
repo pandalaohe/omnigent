@@ -238,7 +238,7 @@ function HostColorRow({
             placeholder={interfaceText("hostBadgeTextLabel")}
             onChange={(event) => handleLabelChange(event.target.value)}
             className={cn(
-              "h-6 w-16 rounded border bg-background px-1.5 text-center text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "h-6 w-16 rounded border bg-background px-1 text-center text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring",
               labelError ? "border-destructive" : "border-border",
             )}
           />
