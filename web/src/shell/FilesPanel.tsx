@@ -17,6 +17,7 @@ import { useParams } from "@/lib/routing";
 import { useSession } from "@/hooks/useSession";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useChatStore } from "@/store/chatStore";
 import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
@@ -38,6 +39,7 @@ import { cn } from "@/lib/utils";
 import { statusText } from "@/lib/statusFormat";
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { BrowseLocationBar } from "./BrowseLocationBar";
+import { FilesLocationDropdown } from "./fileTree/FilesLocationDropdown";
 import { CopyPathButton } from "./CopyPathButton";
 import { useFileViewer } from "./FileViewerContext";
 import { OpenInMenu } from "./OpenInMenu";
@@ -412,7 +414,7 @@ export const FilesPanel = memo(function FilesPanel({
   const navigateToChild = useCallback(
     (relativePath: string) => {
       if (!workingDir) return;
-      navigateTo(`${workingDir.replace(/\/$/, "")}/${relativePath}`);
+      navigateTo(joinBrowseLocation(workingDir, relativePath));
     },
     [workingDir, navigateTo],
   );
@@ -639,16 +641,26 @@ export const FilesPanel = memo(function FilesPanel({
       <div className="flex h-11 shrink-0 items-center gap-[2px] px-2">
         {flatView && <h2 className="shrink-0 pl-1 font-medium text-ui">Changes</h2>}
         {!flatView && workingDir && workspaceRoot && (
-          <BrowseLocationBar
-            current={workingDir}
-            workspace={workspaceRoot}
-            hostId={session?.hostId ?? null}
-            canBrowseOutside={canBrowseOutside}
-            reach={envQuery.data?.reachable ?? null}
-            onNavigate={navigateTo}
-            onOpenPath={openTypedPath}
-            error={locationError}
-          />
+          <>
+            <FilesLocationDropdown
+              variant="classic"
+              currentHostId={session?.hostId ?? null}
+              workspaceRoot={workspaceRoot}
+              browsed={browseLocation}
+              canBrowseOutside={canBrowseOutside}
+              onSelectLocation={(next) => navigateTo(next ?? workspaceRoot)}
+            />
+            <BrowseLocationBar
+              current={workingDir}
+              workspace={workspaceRoot}
+              hostId={session?.hostId ?? null}
+              canBrowseOutside={canBrowseOutside}
+              reach={envQuery.data?.reachable ?? null}
+              onNavigate={navigateTo}
+              onOpenPath={openTypedPath}
+              error={locationError}
+            />
+          </>
         )}
         {servedFromHost && (
           <TooltipProvider>
@@ -727,7 +739,9 @@ export const FilesPanel = memo(function FilesPanel({
               <XIcon className="size-4" />
             </button>
           )}
-          {!flatView && workingDir && <OpenInMenu path={workingDir} directory />}
+          {!flatView && workingDir && !isServerFolderPath(workingDir) && (
+            <OpenInMenu path={workingDir} directory />
+          )}
         </div>
       </div>
       {/* Content */}

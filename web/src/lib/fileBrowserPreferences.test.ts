@@ -3,7 +3,15 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   FILE_BROWSER_STORAGE_KEY,
+  addFavorite,
+  defaultAliasForPath,
+  hostLocationAliasKey,
+  isLocationFavorite,
+  readFileBrowserPreferences,
   readViewingMarkerMode,
+  removeFavorite,
+  setLocationAlias,
+  truncateMiddlePath,
   useViewingMarkerMode,
   writeViewingMarkerMode,
 } from "./fileBrowserPreferences";
@@ -44,5 +52,39 @@ describe("fileBrowserPreferences", () => {
     });
     expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBeNull();
     expect(result.current).toBe("unchecked");
+  });
+
+  it("persists favorites and aliases while preserving viewing marker changes", () => {
+    expect(hostLocationAliasKey("host-1", "/opt/work/project")).toBe(
+      "host:host-1:/opt/work/project",
+    );
+    expect(hostLocationAliasKey("host-1", "server:sf_shared/")).toBe("server:sf_shared");
+    expect(defaultAliasForPath("/opt/work/my-app")).toBe("my-app");
+    expect(truncateMiddlePath("/opt/very/long/nested/workspace/project/app", 24)).toMatch(/…/);
+
+    addFavorite("host-1", "/opt/work/project", "Main");
+    expect(isLocationFavorite(readFileBrowserPreferences(), "host-1", "/opt/work/project")).toBe(
+      true,
+    );
+
+    writeViewingMarkerMode("checked");
+    expect(readFileBrowserPreferences()).toMatchObject({
+      sendViewingMarker: "checked",
+      aliases: { "host:host-1:/opt/work/project": "Main" },
+    });
+
+    // Reverting viewing marker to default keeps saved favorites & aliases intact.
+    writeViewingMarkerMode("unchecked");
+    expect(readFileBrowserPreferences().favorites).toHaveLength(1);
+    expect(readFileBrowserPreferences().aliases["host:host-1:/opt/work/project"]).toBe("Main");
+
+    setLocationAlias("host-1", "/opt/work/project", "");
+    expect(readFileBrowserPreferences().aliases).toEqual({});
+
+    removeFavorite("host-1", "/opt/work/project");
+    expect(isLocationFavorite(readFileBrowserPreferences(), "host-1", "/opt/work/project")).toBe(
+      false,
+    );
+    expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBeNull();
   });
 });

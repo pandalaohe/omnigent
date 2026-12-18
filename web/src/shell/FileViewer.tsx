@@ -102,6 +102,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { eventMatchesShortcutAction, ownsShortcutKey } from "@/lib/keyboardShortcutPreferences";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE } from "./AnnotationComposer";
 import {
   downloadWorkspaceFile,
@@ -585,7 +586,7 @@ function FileViewerBody({
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
-  const canEdit = permissionLevel == null || permissionLevel >= 2;
+  const canEdit = !isServerFolderPath(path) && (permissionLevel == null || permissionLevel >= 2);
   // Embed hosts carry API calls through a fetcher that an iframe `src` or a
   // top-level artifact URL cannot travel; those surfaces stay on srcdoc.
   const isEmbed = hasOmnigentHostFetcher();
@@ -853,7 +854,10 @@ function FileViewerBody({
   // navigation may already have pointed the viewer at another page.
   const commentPathRef = useRef(commentPath);
   commentPathRef.current = commentPath;
-  const commentsQuery = useComments(conversationId, commentPath);
+  const commentsQuery = useComments(
+    isServerFolderPath(path) ? undefined : conversationId,
+    commentPath,
+  );
   const sessionCommentsQuery = useComments(conversationId);
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);

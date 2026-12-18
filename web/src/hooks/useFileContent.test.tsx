@@ -47,6 +47,7 @@ import {
   fetchWorkspaceVideoBlob,
   fileContentPollInterval,
   fileContentToBlob,
+  fileEndpointUrl,
   readBoundedBinaryPreviewResponse,
   triggerBrowserDownload,
   useBinaryFilePreview,
@@ -2396,5 +2397,37 @@ describe("fetchWorkspaceTextRangeProbe & fetchLargeTextByteRange", () => {
     if (bigHook2.current.data?.kind === "large-text") {
       expect(bigHook2.current.data.source.initialText).toBe("log line 1\nlog line 2\n");
     }
+  });
+
+  it("routes server shared folder files to /v1/server-folders even when runner or workspace is unserveable", async () => {
+    expect(fileEndpointUrl("conv_hook", "server:sf_shared/docs/guide.md")).toBe(
+      "/v1/server-folders/sf_shared/content/docs/guide.md",
+    );
+    expect(
+      fileEndpointUrl("conv_hook", "server:sf_shared/docs/guide.md", { download: "true" }),
+    ).toBe("/v1/server-folders/sf_shared/content/docs/guide.md?download=true");
+
+    onlineMock.mockReturnValue(false);
+    hostOnlineMock.mockReturnValue(false);
+    const serverPayload: FileContentResponse = {
+      object: "server_folder.file_content",
+      path: "docs/guide.md",
+      content_type: "text/markdown",
+      encoding: "utf-8",
+      content: "# Shared Guide\n",
+      bytes: 15,
+      truncated: false,
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse(serverPayload));
+
+    const { result } = renderHook(
+      () => useFileContent("conv_hook", "server:sf_shared/docs/guide.md"),
+      { wrapper: Wrap },
+    );
+    await waitFor(() => expect(result.current.data?.content).toBe("# Shared Guide\n"));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/server-folders/sf_shared/content/docs/guide.md",
+      expect.any(Object),
+    );
   });
 });

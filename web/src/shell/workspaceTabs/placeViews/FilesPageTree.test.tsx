@@ -36,6 +36,8 @@ import {
   forgetTreeFiltersForTests,
 } from "@/shell/filesPane/useTreeFilters";
 import { useFileActionStore } from "@/shell/fileCommands/fileActionStore";
+import { useServerFolders } from "@/hooks/useServerFolders";
+import type * as ServerFoldersModule from "@/hooks/useServerFolders";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { useFileFinderStore } from "@/store/fileFinder";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -45,6 +47,14 @@ import { toast } from "sonner";
 import { FilesPageTree } from "./FilesPageTree";
 
 vi.mock("sonner", () => ({ toast: { info: vi.fn() } }));
+
+vi.mock("@/hooks/useServerFolders", async (importOriginal) => {
+  const actual = await importOriginal<typeof ServerFoldersModule>();
+  return {
+    ...actual,
+    useServerFolders: vi.fn(() => ({ data: [] })),
+  };
+});
 
 // `real` renders the actual tree, for cases that need its own reveal lifecycle.
 const captured = vi.hoisted(() => ({
@@ -1238,5 +1248,41 @@ describe("FilesPageTree", () => {
       renderTree(listed([entry("src")]));
       expect(nameField()).toHaveFocus();
     });
+  });
+
+  it("opens location dropdown, switches to a server shared folder, and returns with Back button", async () => {
+    vi.mocked(useServerFolders).mockReturnValue({
+      data: [
+        {
+          id: "sf_shared",
+          object: "server_folder",
+          alias: "Shared Docs",
+          abilities: { read: true, write: false, delete: false, manage: true },
+          host_access: "read",
+          other_hosts: "none",
+          revision: 1,
+        },
+      ],
+    } as never);
+
+    const { onFileSelect } = renderTree(listed([entry("README.md")]));
+    fireEvent.click(screen.getByTestId("browse-location-menu-trigger"));
+
+    const dropdown = await screen.findByTestId("files-location-dropdown-content");
+    fireEvent.click(
+      within(within(dropdown).getByTestId("server-folder-row-sf_shared")).getByRole("button", {
+        name: /Read-only/,
+      }),
+    );
+
+    expect(rememberedBrowseLocation("conv_1")).toBe("server:sf_shared");
+    expect(listedLocations().at(-1)).toBe("server:sf_shared");
+    expect(screen.getByTestId("files-page-tree-header")).toHaveTextContent("Shared Docs");
+
+    captured.tree?.onFileSelect("guide.md");
+    expect(onFileSelect).toHaveBeenCalledWith("server:sf_shared/guide.md", undefined);
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to working folder" }));
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
   });
 });

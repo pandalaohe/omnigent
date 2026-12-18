@@ -29,6 +29,12 @@ import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
 import { authenticatedFetch } from "@/lib/identity";
+import {
+  isServerFolderPath,
+  parseServerFolderPath,
+  serverFolderEntriesUrl,
+  serverFolderSearchUrl,
+} from "@/lib/serverFolderPaths";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
@@ -447,7 +453,14 @@ function mapFilesystemEntries(
   target = "",
   prefix = "",
 ): WorkspaceFile[] {
-  const echoed = target && !target.startsWith("/") ? `${target}/` : "";
+  const serverTarget = parseServerFolderPath(target);
+  const echoed = serverTarget
+    ? serverTarget.relativePath
+      ? `${serverTarget.relativePath}/`
+      : ""
+    : target && !target.startsWith("/")
+      ? `${target}/`
+      : "";
   // An entry's path, and a directory chain's end, both come back in the listed location's shape.
   const rebased = (path: string) =>
     joinBrowseLocation(
@@ -573,6 +586,14 @@ export async function readListingPages(
 
 /** One page of a folder listing through REST, `after` the previous page's last entry. */
 function listingPageUrl(conversationId: string, target: string, after: string | null): string {
+  const serverTarget = parseServerFolderPath(target);
+  if (serverTarget) {
+    return serverFolderEntriesUrl(serverTarget.folderId, serverTarget.relativePath, {
+      limit: LISTING_PAGE_SIZE,
+      order: "asc",
+      ...(after ? { after } : {}),
+    });
+  }
   const segment = browseLocationSegment(target);
   const params = new URLSearchParams({ limit: String(LISTING_PAGE_SIZE), order: "asc" });
   const base = browseLocationBase(target);
@@ -594,20 +615,22 @@ export async function fetchWorkspaceAllFiles(
   hideIgnored = false,
   signal?: AbortSignal,
 ): Promise<WorkspaceAllFilesResult> {
-  const viaApi = await listViaWorkspaceApi(
-    conversationId,
-    location,
-    LISTING_ENTRY_LIMIT,
-    hideIgnored,
-    signal,
-  );
-  if (viaApi) {
-    return {
-      available: true,
-      data: listingEntries(viaApi, location),
-      truncated: !!viaApi.has_more,
-      ...(viaApi.ignoredHidden ? { ignoredHidden: true } : {}),
-    };
+  if (!isServerFolderPath(location)) {
+    const viaApi = await listViaWorkspaceApi(
+      conversationId,
+      location,
+      LISTING_ENTRY_LIMIT,
+      hideIgnored,
+      signal,
+    );
+    if (viaApi) {
+      return {
+        available: true,
+        data: listingEntries(viaApi, location),
+        truncated: !!viaApi.has_more,
+        ...(viaApi.ignoredHidden ? { ignoredHidden: true } : {}),
+      };
+    }
   }
   const json = await readListingPages(
     async (after) =>
@@ -683,10 +706,11 @@ export function useWorkspaceAllFiles(
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const queryEnabled = options.enabled ?? true;
   const hideIgnored = options.hideIgnored ?? false;
+  const isServerFolder = isServerFolderPath(location);
   const serveable = useWorkspaceServeable(conversationId);
   const retry = useRunnerOfflineRetry(useRunnerRecovering(conversationId));
   const environmentQuery = useWorkspaceEnvironment(conversationId, {
-    enabled: queryEnabled,
+    enabled: queryEnabled && !isServerFolder,
   });
   const sessionActive = useSessionActive(conversationId);
   useTrailingInvalidate(conversationId, sessionActive, "workspace-all-files");
@@ -696,8 +720,7 @@ export function useWorkspaceAllFiles(
     enabled:
       queryEnabled &&
       !!conversationId &&
-      serveable !== false &&
-      environmentQuery.data?.available === true,
+      (isServerFolder || (serveable !== false && environmentQuery.data?.available === true)),
     retry,
     retryDelay: runnerOfflineRetryDelay,
     // Keep the tree warm on revisits: within staleTime a return to a
@@ -759,7 +782,14 @@ export function browseLocationBase(location: string): "host" | null {
  * outside the workspace, which the finder doesn't search, start empty.
  */
 export function finderQueryPrefix(location: string): string {
-  if (location === "" || location.startsWith("/") || /^[A-Za-z]:[\\/]/.test(location)) return "";
+  if (
+    location === "" ||
+    location.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(location) ||
+    isServerFolderPath(location)
+  ) {
+    return "";
+  }
   return `${location.replace(/\/+$/, "")}/`;
 }
 
@@ -773,6 +803,11 @@ export function finderQueryPrefix(location: string): string {
 export function joinBrowseLocation(location: string, relative: string): string {
   if (!relative) return location;
   if (!location) return relative;
+  if (isServerFolderPath(location)) {
+    const base = location.replace(/\/+$/, "");
+    const rel = relative.replace(/^\/+/, "");
+    return rel ? `${base}/${rel}` : base;
+  }
   return location === "/" ? `/${relative}` : `${location}/${relative}`;
 }
 
@@ -795,6 +830,7 @@ export function relativizeToWorkspace(
   workspaceRoot: string | null,
 ): string {
   if (!browsed) return "";
+  if (isServerFolderPath(browsed)) return browsed;
   if (!workspaceRoot) return browsed;
   const root = workspaceRoot.replace(/\/$/, "");
   if (browsed === root) return "";
@@ -845,6 +881,28 @@ async function fetchWorkspaceFileSearch(
   signal?: AbortSignal,
   hideIgnored = false,
 ): Promise<WorkspaceFileSearchResult> {
+  const unavailable = { files: [], truncated: false, hasMore: false, unavailable: true };
+  const serverTarget = parseServerFolderPath(location);
+  if (serverTarget) {
+    const res = await authenticatedFetch(
+      serverFolderSearchUrl(serverTarget.folderId, serverTarget.relativePath, {
+        q: query,
+        ...(include ? { include } : {}),
+        ...(exclude ? { exclude } : {}),
+        limit: FILE_SEARCH_LIMIT,
+      }),
+      { signal },
+    );
+    if (res.status === 404) return unavailable;
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const json = (await res.json()) as FilesystemListResponse;
+    return {
+      files: mapFilesystemEntries(json, location),
+      truncated: !!json.truncated,
+      hasMore: !!json.has_more,
+      unavailable: false,
+    };
+  }
   // The workspace API only searches inside the workspace.
   if (!browseLocationBase(location)) {
     const viaApi = await searchFilesViaWorkspaceApi(
@@ -889,7 +947,6 @@ async function fetchWorkspaceFileSearch(
   // 404 means the runner has no OS environment for this session (cloud-only
   // agent).  Mirror the behaviour of useWorkspaceAllFiles: return empty
   // results rather than surfacing an error.
-  const unavailable = { files: [], truncated: false, hasMore: false, unavailable: true };
   if (res.status === 404) return unavailable;
   if (await isRunnerNotConnected(res)) return unavailable;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
@@ -928,6 +985,7 @@ export function useWorkspaceFileSearch(
 ) {
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
+  const isServerFolder = isServerFolderPath(location);
   const trimmed = query.trim();
   const trimmedInclude = include?.trim() ?? "";
   const trimmedExclude = exclude?.trim() ?? "";
@@ -955,7 +1013,10 @@ export function useWorkspaceFileSearch(
         hideIgnored,
       ),
     enabled:
-      (options.enabled ?? true) && !!conversationId && trimmed.length > 0 && serveable !== false,
+      (options.enabled ?? true) &&
+      !!conversationId &&
+      trimmed.length > 0 &&
+      (isServerFolder || serveable !== false),
     staleTime: 5_000,
     placeholderData: (prev) => prev,
   });
@@ -971,15 +1032,17 @@ async function fetchWorkspaceDirectory(
   signal?: AbortSignal,
 ): Promise<WorkspaceFile[]> {
   const target = joinBrowseLocation(location, dirPath);
-  const viaApi = await listViaWorkspaceApi(
-    conversationId,
-    target,
-    LISTING_ENTRY_LIMIT,
-    hideIgnored,
-    signal,
-  );
-  // The tree addresses children relative to the location it is rooted at.
-  if (viaApi) return listingEntries(viaApi, target, dirPath);
+  if (!isServerFolderPath(target)) {
+    const viaApi = await listViaWorkspaceApi(
+      conversationId,
+      target,
+      LISTING_ENTRY_LIMIT,
+      hideIgnored,
+      signal,
+    );
+    // The tree addresses children relative to the location it is rooted at.
+    if (viaApi) return listingEntries(viaApi, target, dirPath);
+  }
   const json = await readListingPages(async (after) => {
     const res = await authenticatedFetch(listingPageUrl(conversationId, target, after), {
       signal,
@@ -1391,9 +1454,10 @@ export function useWorkspaceDirectory(
 ) {
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
+  const isServerFolder = isServerFolderPath(location);
   return useQuery({
     ...workspaceDirectoryQuery(conversationId ?? "", dirPath ?? "", location),
-    enabled: !!conversationId && !!dirPath && serveable !== false,
+    enabled: !!conversationId && !!dirPath && (isServerFolder || serveable !== false),
   });
 }
 
@@ -1443,14 +1507,19 @@ export async function fetchWorkspaceFolderListing(
   limit = FOLDER_PICKER_ENTRY_LIMIT,
 ): Promise<WorkspaceFolderListing> {
   const target = joinBrowseLocation(location, dirPath);
-  const viaApi = await listViaWorkspaceApi(conversationId, target, limit);
-  if (viaApi) {
-    return { entries: mapFilesystemEntries(viaApi, target, dirPath), hasMore: viaApi.has_more };
+  const serverTarget = parseServerFolderPath(target);
+  if (!serverTarget) {
+    const viaApi = await listViaWorkspaceApi(conversationId, target, limit);
+    if (viaApi) {
+      return { entries: mapFilesystemEntries(viaApi, target, dirPath), hasMore: viaApi.has_more };
+    }
   }
   const params = new URLSearchParams({ order: "asc" });
-  const base = browseLocationBase(target);
+  const base = serverTarget ? null : browseLocationBase(target);
   if (base) params.set("base", base);
-  const url = `/v1/sessions/${encodeURIComponent(conversationId)}/resources/environments/${DEFAULT_ENVIRONMENT_ID}/filesystem/${browseLocationSegment(target)}`;
+  const url = serverTarget
+    ? serverFolderEntriesUrl(serverTarget.folderId, serverTarget.relativePath)
+    : `/v1/sessions/${encodeURIComponent(conversationId)}/resources/environments/${DEFAULT_ENVIRONMENT_ID}/filesystem/${browseLocationSegment(target)}`;
   const entries: WorkspaceFile[] = [];
   let after: string | null = null;
   // Each page needs the cursor the previous one returned.
@@ -1510,7 +1579,7 @@ export function useWorkspaceDirectories(
   hideIgnored = false,
 ): Map<string, DirectoryResult> {
   const serveable = useWorkspaceServeable(conversationId);
-  const enabled = !!conversationId && serveable !== false;
+  const enabled = !!conversationId && (isServerFolderPath(location) || serveable !== false);
   const queryClient = useQueryClient();
   // `combine` lets TanStack memoize the assembled Map. Its recompute gate is a
   // reference check on the combine fn (`combine !== lastCombine`), so the

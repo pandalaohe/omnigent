@@ -66,6 +66,29 @@ export const AUTO_HOST_COLOR = "auto";
 /** User picks keyed by host id; absent and ``"auto"`` entries fall back to the automatic colour. */
 export type HostColorPreferences = Record<string, HostColorKey | typeof AUTO_HOST_COLOR>;
 
+export const HOST_BADGE_PATTERNS = ["solid", "dashed", "dotted", "double"] as const;
+export type HostBadgePattern = (typeof HOST_BADGE_PATTERNS)[number];
+export const AUTO_HOST_BADGE_PATTERN = "auto" as const;
+
+export interface HostBadgePreference {
+  pattern?: HostBadgePattern | typeof AUTO_HOST_BADGE_PATTERN;
+  label?: string;
+}
+
+export type HostBadgePreferences = Record<string, HostBadgePreference>;
+
+export interface ResolvedHostBadge {
+  color: HostColorPaletteEntry;
+  pattern: HostBadgePattern;
+  label: string;
+  isAutoColor: boolean;
+  isAutoPattern: boolean;
+}
+
+export function isHostBadgePattern(value: unknown): value is HostBadgePattern {
+  return typeof value === "string" && (HOST_BADGE_PATTERNS as readonly string[]).includes(value);
+}
+
 export const LOCAL_HOST_LABEL = "Local machine";
 
 /**
@@ -103,4 +126,65 @@ export function hostColor(
   if (picked && BY_KEY.has(picked)) return BY_KEY.get(picked) as HostColorPaletteEntry;
   const fallbackIndex = fnv1a(hostName ?? hostId ?? "local") % AUTOMATIC_COLORS.length;
   return AUTOMATIC_COLORS[fallbackIndex];
+}
+
+/**
+ * Resolve a host's full badge preset (colour, border pattern, optional label).
+ * Unset hosts receive deterministic automatic pattern rotation among hosts sharing
+ * the same resolved colour so badges remain distinguishable without relying solely on hue.
+ */
+export function resolveHostBadge(
+  hostId: string | null | undefined,
+  hostName: string | null | undefined,
+  hosts: readonly Host[],
+  colorPreferences: HostColorPreferences,
+  badgePreferences: HostBadgePreferences,
+): ResolvedHostBadge {
+  const color = hostColor(hostId, hostName, colorPreferences);
+  const pickedColor = hostId ? colorPreferences[hostId] : undefined;
+  const isAutoColor = !pickedColor || !BY_KEY.has(pickedColor);
+  const entry = hostId ? badgePreferences[hostId] : undefined;
+  const label = typeof entry?.label === "string" ? entry.label.trim() : "";
+  const explicitPattern =
+    entry?.pattern && isHostBadgePattern(entry.pattern) ? entry.pattern : null;
+  if (explicitPattern) {
+    return {
+      color,
+      pattern: explicitPattern,
+      label,
+      isAutoColor,
+      isAutoPattern: false,
+    };
+  }
+  const normalizedHostId = hostId ?? "";
+  const siblings = new Map<string, string | undefined>();
+  for (const candidate of hosts) {
+    if (hostColor(candidate.host_id, candidate.name, colorPreferences).key === color.key) {
+      siblings.set(candidate.host_id, candidate.name);
+    }
+  }
+  if (normalizedHostId && !siblings.has(normalizedHostId)) {
+    siblings.set(normalizedHostId, hostName ?? undefined);
+  }
+  const claimedPatterns = new Set<HostBadgePattern>();
+  const autoIds: string[] = [];
+  for (const id of siblings.keys()) {
+    const pattern = badgePreferences[id]?.pattern;
+    if (pattern && isHostBadgePattern(pattern)) {
+      claimedPatterns.add(pattern);
+    } else {
+      autoIds.push(id);
+    }
+  }
+  autoIds.sort();
+  const available = HOST_BADGE_PATTERNS.filter((pattern) => !claimedPatterns.has(pattern));
+  const pool = available.length > 0 ? available : HOST_BADGE_PATTERNS;
+  const index = normalizedHostId ? Math.max(0, autoIds.indexOf(normalizedHostId)) : 0;
+  return {
+    color,
+    pattern: pool[index % pool.length],
+    label,
+    isAutoColor,
+    isAutoPattern: true,
+  };
 }
