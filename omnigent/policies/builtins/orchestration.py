@@ -211,6 +211,7 @@ def _shell_statements(command: str) -> list[list[str]]:
         start = 0
         quote = ""
         escaped = False
+        at_word_start = True
         for index, char in enumerate(line + "\n"):
             # Keep a malformed quote local to its line in a heredoc.
             if char != "\n":
@@ -218,6 +219,7 @@ def _shell_statements(command: str) -> list[list[str]]:
                     escaped = False
                     continue
                 if char == "\\" and quote != "'":
+                    at_word_start = False
                     escaped = True
                     continue
                 if quote:
@@ -225,15 +227,15 @@ def _shell_statements(command: str) -> list[list[str]]:
                         quote = ""
                     continue
                 if char in "'\"":
+                    at_word_start = False
                     quote = char
                     continue
-                if char == "#":
-                    if index != start and not line[index - 1].isspace():
-                        continue
-                elif char not in ";&|":
+                if char not in ";&|" and not (char == "#" and at_word_start):
+                    at_word_start = char in " \t"
                     continue
             piece = line[start:index]
             start = index + 1
+            at_word_start = True
             try:
                 argv = shlex.split(piece)
             except ValueError:

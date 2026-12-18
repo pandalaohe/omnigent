@@ -228,6 +228,7 @@ def test_gate_pushes_false_allows_recoverable_commands_on_gated_harnesses(
         ("--force-with-lease=refs/heads/topic: origin HEAD:refs/heads/topic", "true", "DENY"),
         ('-o "a;b" --force origin main', "true", "DENY"),
         ('-o "a;b" --force origin "$(echo main)"', "true", "DENY"),
+        (r"-o label=\ #topic --force origin main", "true", "DENY"),
     ],
 )
 def test_heredoc_push_force_is_statement_local(push: str, other: str, expected: str) -> None:
