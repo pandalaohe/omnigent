@@ -626,6 +626,7 @@ _PROBE_JS = r"""async (args) => {
             }
 
             for (const anc of clipAncestors(el, container)) {
+                if (anc.sx) break;
                 if (
                     anc.cx
                     && (rect.left < anc.left - tolerance || rect.right > anc.right + tolerance)

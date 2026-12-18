@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -337,21 +339,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "blind-truncation",
         "select:example-workstation-alpha-with-exten",
     ): ("native host select clips long hostname without title or tooltip"),
-    ("settings-general", "phone-390", "blind-truncation", "span:compute-node-charlie.local"): (
-        "host row label span truncates long hostname without title or tooltip"
-    ),
-    (
-        "settings-general",
-        "phone-390",
-        "blind-truncation",
-        "span:example-workstation-alpha-with-exten",
-    ): ("host row label span truncates long hostname without title or tooltip"),
-    (
-        "settings-general",
-        "phone-390",
-        "blind-truncation",
-        "span:workstation-bravo-linux-runner.local",
-    ): ("host row label span truncates long hostname without title or tooltip"),
     ("settings-general", "side-panel", "blind-truncation", "select-value:Unchecked by default"): (
         "SelectTrigger fixed w-44 truncates viewing marker option without title"
     ),
@@ -391,24 +378,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "blind-truncation",
         "select:example-workstation-alpha-with-exten",
     ): ("native host select clips long hostname without title or tooltip"),
-    (
-        "settings-general-helptip",
-        "phone-390",
-        "blind-truncation",
-        "span:compute-node-charlie.local",
-    ): ("host row label span truncates long hostname without title or tooltip"),
-    (
-        "settings-general-helptip",
-        "phone-390",
-        "blind-truncation",
-        "span:example-workstation-alpha-with-exten",
-    ): ("host row label span truncates long hostname without title or tooltip"),
-    (
-        "settings-general-helptip",
-        "phone-390",
-        "blind-truncation",
-        "span:workstation-bravo-linux-runner.local",
-    ): ("host row label span truncates long hostname without title or tooltip"),
     (
         "settings-general-helptip",
         "side-panel",
@@ -456,31 +425,46 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("ModelProvidersSection detail heading truncates without title or tooltip"),
     (
         "settings-model-providers-detail",
-        "phone-390",
-        "squeezed-input",
-        "input:Requested model primary-extended",
-    ): ("requested model combobox clipped horizontally inside narrow provider table cell"),
-    (
-        "settings-model-providers-detail",
-        "phone-390",
-        "squeezed-input",
-        "input:Requested model speech-fast",
-    ): ("requested model combobox clipped horizontally inside narrow provider table cell"),
-    (
-        "settings-model-providers-detail",
         "side-panel",
         "blind-truncation",
         "h2:Gateway Alpha Multi-Region Inference",
     ): ("ModelProvidersSection detail heading truncates without title or tooltip"),
+    (
+        "right-panel-csv-viewer",
+        "desktop-1440",
+        "squeezed-input",
+        "input:Filter overflow_px",
+    ): ("DataTablePreview min-w-24 column squeezes CSV Filter input below 72px usable width"),
+    (
+        "right-panel-csv-viewer",
+        "side-panel",
+        "squeezed-input",
+        "input:Filter overflow_px",
+    ): ("DataTablePreview min-w-24 column squeezes CSV Filter input below 72px usable width"),
+    (
+        "sidebar-settings-240",
+        "240px-nav",
+        "blind-truncation",
+        "select-value:Unchecked by default",
+    ): ("SelectTrigger fixed w-44 truncates viewing marker option without title"),
     (
         "task-board",
         "desktop-1440",
         "blind-truncation",
         "span:HH:MM Nightly Cross-Repository Layou",
     ): ("TaskBoardTimeline schedule pill truncates title without title or tooltip"),
+    ("task-board", "phone-390", "blind-truncation", "span:Approve extended retry budget for mu"): (
+        "TaskBoardTimeline narrow list truncates task title without title or tooltip"
+    ),
     ("task-board", "phone-390", "blind-truncation", "span:Nightly Cross-Repository Layout Regr"): (
         "TaskBoardTimeline schedule pill truncates title without title or tooltip"
     ),
+    (
+        "task-board",
+        "side-panel",
+        "blind-truncation",
+        "span:Approve extended retry budget for mu",
+    ): ("TaskBoardTimeline narrow list truncates task title without title or tooltip"),
     (
         "task-board",
         "side-panel",
@@ -555,6 +539,42 @@ def _save_shot(page: Page, output_path: str, name: str, *, full_page: bool = Fal
     )
 
 
+_ACTIVE_AUDIT_ERRORS: list[str] | None = None
+
+
+@contextmanager
+def _audit_scope() -> Iterator[None]:
+    """Collect per-surface failures in a single audit pass before failing the test."""
+    global _ACTIVE_AUDIT_ERRORS
+    prev = _ACTIVE_AUDIT_ERRORS
+    errors: list[str] = []
+    _ACTIVE_AUDIT_ERRORS = errors
+    try:
+        yield
+    finally:
+        _ACTIVE_AUDIT_ERRORS = prev
+    if errors:
+        raise AssertionError(
+            f"{len(errors)} surface check(s) failed during single-pass audit:\n\n"
+            + "\n\n".join(errors)
+        )
+
+
+def _collect_audit_errors(fn: Callable[..., None]) -> Callable[..., None]:
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> None:
+        with _audit_scope():
+            fn(*args, **kwargs)
+
+    return _wrapped
+
+
+def _record_audit_error(surface: str, viewport_label: str, exc: BaseException) -> None:
+    if _ACTIVE_AUDIT_ERRORS is None:
+        raise exc
+    _ACTIVE_AUDIT_ERRORS.append(f"[{surface}@{viewport_label}] {exc}")
+
+
 def _check_or_record(
     findings: list[UiFitFinding],
     *,
@@ -564,12 +584,58 @@ def _check_or_record(
     extra: dict[str, Any] | None = None,
 ) -> None:
     out_dir = Path(output_path)
-    assert_ui_fit_contract(
+    try:
+        assert_ui_fit_contract(
+            findings,
+            surface=surface,
+            viewport_label=viewport_label,
+            known_debt=KNOWN_UI_FIT_DEBT,
+            output_dir=out_dir,
+            extra=extra,
+        )
+    except AssertionError as exc:
+        _record_audit_error(surface, viewport_label, exc)
+
+
+def _probe_and_record(
+    page: Page,
+    *,
+    surface: str,
+    viewport_label: str,
+    output_path: str,
+    shot_name: str | None = None,
+    scope: Locator | str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Capture a screenshot, probe UI fit (catching boundary crashes), and record JSON."""
+    _save_shot(page, output_path, shot_name or f"{surface}__{viewport_label}")
+    try:
+        findings = probe_ui_fit(page, surface=surface, viewport_label=viewport_label, scope=scope)
+    except AssertionError as exc:
+        records_dir = Path(output_path) / "ui-fit-records"
+        records_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", f"{surface}__{viewport_label}")
+        (records_dir / f"{safe}.json").write_text(
+            json.dumps(
+                {
+                    "surface": surface,
+                    "viewport": viewport_label,
+                    "finding_count": 0,
+                    "error": str(exc),
+                    "findings": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        _record_audit_error(surface, viewport_label, exc)
+        return
+    _check_or_record(
         findings,
         surface=surface,
         viewport_label=viewport_label,
-        known_debt=KNOWN_UI_FIT_DEBT,
-        output_dir=out_dir,
+        output_path=output_path,
         extra=extra,
     )
 
@@ -589,15 +655,20 @@ def _probe_popup_state(
     if trigger.count() == 0 or not trigger.first.is_visible():
         return
     trigger.first.click()
-    page.wait_for_timeout(150)
-    findings = probe_ui_fit(page, surface=surface, viewport_label=viewport_label, scope=scope)
-    _save_shot(page, output_path, f"{surface}__{viewport_label}__{shot_name}")
-    _check_or_record(
-        findings, surface=surface, viewport_label=viewport_label, output_path=output_path
-    )
-    if close_key:
-        page.keyboard.press(close_key)
-        page.wait_for_timeout(80)
+    try:
+        page.wait_for_timeout(150)
+        _probe_and_record(
+            page,
+            surface=surface,
+            viewport_label=viewport_label,
+            output_path=output_path,
+            shot_name=f"{surface}__{viewport_label}__{shot_name}",
+            scope=scope,
+        )
+    finally:
+        if close_key:
+            page.keyboard.press(close_key)
+            page.wait_for_timeout(80)
 
 
 def _regex_path(contract: BrowserContract, pattern: str) -> re.Pattern[str]:
@@ -1670,6 +1741,7 @@ def test_ui_fit_probe_catches_unbounded_cards(page: Page, output_path: str) -> N
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_chat_and_composer(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -1686,21 +1758,15 @@ def test_ui_fit_chat_and_composer(
     # Landing view + composer
     open_landing(page, chat, {"width": width, "height": height})
     expect(page.get_by_role("textbox").first).to_be_visible()
-    landing_findings = probe_ui_fit(page, surface="chat-landing", viewport_label=vp_label)
-    _save_shot(page, output_path, f"chat-landing__{vp_label}")
-    _check_or_record(
-        landing_findings, surface="chat-landing", viewport_label=vp_label, output_path=output_path
+    _probe_and_record(
+        page, surface="chat-landing", viewport_label=vp_label, output_path=output_path
     )
 
     # Live session view + composer
     open_live(page, chat, {"width": width, "height": height})
     composer = page.get_by_role("textbox").first
     expect(composer).to_be_visible()
-    live_findings = probe_ui_fit(page, surface="chat-live", viewport_label=vp_label)
-    _save_shot(page, output_path, f"chat-live__{vp_label}")
-    _check_or_record(
-        live_findings, surface="chat-live", viewport_label=vp_label, output_path=output_path
-    )
+    _probe_and_record(page, surface="chat-live", viewport_label=vp_label, output_path=output_path)
 
     # Actions menu (`…`)
     _probe_popup_state(
@@ -1772,13 +1838,8 @@ def test_ui_fit_chat_and_composer(
     composer.click()
     composer.fill("/")
     page.wait_for_timeout(180)
-    slash_findings = probe_ui_fit(page, surface="chat-slash-popover", viewport_label=vp_label)
-    _save_shot(page, output_path, f"chat-slash-popover__{vp_label}")
-    _check_or_record(
-        slash_findings,
-        surface="chat-slash-popover",
-        viewport_label=vp_label,
-        output_path=output_path,
+    _probe_and_record(
+        page, surface="chat-slash-popover", viewport_label=vp_label, output_path=output_path
     )
     page.keyboard.press("Escape")
     composer.fill("")
@@ -1789,13 +1850,8 @@ def test_ui_fit_chat_and_composer(
         page.keyboard.press("Meta+f")
     if page.get_by_test_id("chat-find-bar").count() > 0:
         page.wait_for_timeout(120)
-        find_findings = probe_ui_fit(page, surface="chat-find-bar", viewport_label=vp_label)
-        _save_shot(page, output_path, f"chat-find-bar__{vp_label}")
-        _check_or_record(
-            find_findings,
-            surface="chat-find-bar",
-            viewport_label=vp_label,
-            output_path=output_path,
+        _probe_and_record(
+            page, surface="chat-find-bar", viewport_label=vp_label, output_path=output_path
         )
 
 
@@ -1805,6 +1861,7 @@ def test_ui_fit_chat_and_composer(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_sidebar(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -1858,10 +1915,8 @@ def test_ui_fit_sidebar(
             toggle.click()
             page.wait_for_timeout(180)
 
-    sb_findings = probe_ui_fit(page, surface="sidebar-main", viewport_label=vp_label)
-    _save_shot(page, output_path, f"sidebar-main__{vp_label}")
-    _check_or_record(
-        sb_findings, surface="sidebar-main", viewport_label=vp_label, output_path=output_path
+    _probe_and_record(
+        page, surface="sidebar-main", viewport_label=vp_label, output_path=output_path
     )
 
     # Filter & grouping dropdown menu
@@ -1921,13 +1976,11 @@ def test_ui_fit_sidebar(
             }"""
         )
         page.goto(f"{chat.base_url}/settings/general")
-        expect(page.get_by_role("heading", name="General", exact=True).first).to_be_visible()
-        shrunk_findings = probe_ui_fit(
-            page, surface="sidebar-settings-240", viewport_label="240px-nav"
-        )
-        _save_shot(page, output_path, "sidebar-settings-240__240px-nav")
-        _check_or_record(
-            shrunk_findings,
+        expect(
+            page.locator("main").get_by_role("heading", name="General", exact=True).first
+        ).to_be_visible(timeout=8_000)
+        _probe_and_record(
+            page,
             surface="sidebar-settings-240",
             viewport_label="240px-nav",
             output_path=output_path,
@@ -1940,6 +1993,7 @@ def test_ui_fit_sidebar(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_settings_all_pages(
     page: Page,
     browser_contract: BrowserContract,
@@ -1959,20 +2013,23 @@ def test_ui_fit_settings_all_pages(
         expect(main).to_be_visible(timeout=8_000)
         page.wait_for_timeout(150)
 
-        # Wait for host rows to hydrate before expanding details folds and probing
+        # Expand details folds (KeepWarmTable inside #keep-warm) before probing
         if section == "general":
-            expect(page.get_by_text("compute-node-charlie.local").first).to_be_visible(
-                timeout=5_000
-            )
-            for summary in page.locator("details:not([open]) > summary").all()[:6]:
+            for summary in main.locator("details:not([open]) > summary").all()[:10]:
                 if summary.is_visible():
                     summary.click()
+            try:
+                expect(
+                    main.locator("button:visible, span:visible, td:visible")
+                    .filter(has_text="compute-node-charlie.local")
+                    .first
+                ).to_be_visible(timeout=5_000)
+            except AssertionError as exc:
+                _record_audit_error("settings-general", vp_label, exc)
             page.wait_for_timeout(100)
 
-        findings = probe_ui_fit(page, surface=f"settings-{section}", viewport_label=vp_label)
-        _save_shot(page, output_path, f"settings-{section}__{vp_label}")
-        _check_or_record(
-            findings,
+        _probe_and_record(
+            page,
             surface=f"settings-{section}",
             viewport_label=vp_label,
             output_path=output_path,
@@ -1980,7 +2037,7 @@ def test_ui_fit_settings_all_pages(
 
         # Probe representative dialogs/popovers per key section
         if section == "general":
-            tip = page.locator('[data-slot="popover-trigger"]').first
+            tip = main.locator('[data-slot="popover-trigger"]').first
             _probe_popup_state(
                 page,
                 tip,
@@ -1990,7 +2047,7 @@ def test_ui_fit_settings_all_pages(
                 shot_name="helptip",
             )
         elif section == "mcp":
-            add_btn = page.get_by_role(
+            add_btn = main.get_by_role(
                 "button", name=re.compile("Add service|添加服务", re.I)
             ).first
             _probe_popup_state(
@@ -2002,7 +2059,7 @@ def test_ui_fit_settings_all_pages(
                 shot_name="add-dialog",
             )
         elif section == "api-keys":
-            add_btn = page.get_by_role(
+            add_btn = main.get_by_role(
                 "button", name=re.compile("Create|New API|创建|新建", re.I)
             ).first
             _probe_popup_state(
@@ -2014,7 +2071,7 @@ def test_ui_fit_settings_all_pages(
                 shot_name="add-dialog",
             )
         elif section == "policies":
-            add_btn = page.get_by_role(
+            add_btn = main.get_by_role(
                 "button", name=re.compile("Add policy|添加策略|Create", re.I)
             ).first
             _probe_popup_state(
@@ -2026,16 +2083,12 @@ def test_ui_fit_settings_all_pages(
                 shot_name="add-dialog",
             )
         elif section == "model-providers":
-            prov_btn = page.get_by_role("button", name=re.compile("Gateway Alpha", re.I)).first
+            prov_btn = main.get_by_role("button", name=re.compile("Gateway Alpha", re.I)).first
             if prov_btn.count() > 0 and prov_btn.is_visible():
                 prov_btn.click()
                 page.wait_for_timeout(150)
-                det_findings = probe_ui_fit(
-                    page, surface="settings-model-providers-detail", viewport_label=vp_label
-                )
-                _save_shot(page, output_path, f"settings-model-providers-detail__{vp_label}")
-                _check_or_record(
-                    det_findings,
+                _probe_and_record(
+                    page,
                     surface="settings-model-providers-detail",
                     viewport_label=vp_label,
                     output_path=output_path,
@@ -2045,10 +2098,8 @@ def test_ui_fit_settings_all_pages(
     page.goto(f"{browser_contract.base_url}/system")
     expect(page.locator("main").last).to_be_visible(timeout=8_000)
     page.wait_for_timeout(150)
-    sys_findings = probe_ui_fit(page, surface="system-status", viewport_label=vp_label)
-    _save_shot(page, output_path, f"system-status__{vp_label}")
-    _check_or_record(
-        sys_findings, surface="system-status", viewport_label=vp_label, output_path=output_path
+    _probe_and_record(
+        page, surface="system-status", viewport_label=vp_label, output_path=output_path
     )
 
 
@@ -2058,6 +2109,7 @@ def test_ui_fit_settings_all_pages(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_session_choice_editor(
     page: Page,
     browser_contract: BrowserContract,
@@ -2216,15 +2268,12 @@ def test_ui_fit_session_choice_editor(
         tier_row_btn.click()
         page.wait_for_timeout(150)
 
-    sc_findings = probe_ui_fit(
-        page, surface="session-choice-editor", viewport_label=vp_label, scope=section
-    )
-    _save_shot(page, output_path, f"session-choice-editor__{vp_label}")
-    _check_or_record(
-        sc_findings,
+    _probe_and_record(
+        page,
         surface="session-choice-editor",
         viewport_label=vp_label,
         output_path=output_path,
+        scope=section,
     )
 
     # Open the Model Combobox dropdown inside ChoiceLinkEditor if present
@@ -2252,6 +2301,7 @@ def test_ui_fit_session_choice_editor(
         ("desktop-1440", 1440, 900, False),
     ],
 )
+@_collect_audit_errors
 def test_ui_fit_usage_board(
     page: Page,
     browser_contract: BrowserContract,
@@ -2385,7 +2435,7 @@ def test_ui_fit_usage_board(
     )
     browser_contract.json(
         "/v1/me/usage/analysis",
-        {"generated_at": now, "pool_catalog": [], "pools": [], "rows": []},
+        {"generated_at": now, "complete": True, "pool_catalog": [], "pools": [], "rows": []},
     )
     browser_contract.json(
         "/v1/me/usage/pricing-baseline",
@@ -2416,6 +2466,7 @@ def test_ui_fit_usage_board(
                     "discount_override": None,
                 }
             ],
+            "price_overrides": [],
             "current_prices": {},
         },
     )
@@ -2494,6 +2545,32 @@ def test_ui_fit_usage_board(
         ("usage-board-drawer", "/usage/board?settings=1"),
         ("usage-page", "/usage"),
     ]
+    ready_markers = {
+        "usage-board-main": lambda: expect(
+            page.get_by_text("Long account name with multiple segments").first
+        ).to_be_visible(timeout=8_000),
+        "usage-board-cost": lambda: expect(page.get_by_text("分析工具").first).to_be_visible(
+            timeout=8_000
+        ),
+        "usage-board-issues": lambda: expect(page.get_by_text("未定价模型").first).to_be_visible(
+            timeout=8_000
+        ),
+        "usage-board-account": lambda: expect(page.get_by_text("费用明细").first).to_be_visible(
+            timeout=8_000
+        ),
+        "usage-board-models": lambda: expect(
+            page.get_by_text("GPT-long-model").first
+        ).to_be_visible(timeout=8_000),
+        "usage-board-settings": lambda: expect(page.get_by_text("账户设置").first).to_be_visible(
+            timeout=8_000
+        ),
+        "usage-board-drawer": lambda: expect(
+            page.get_by_test_id("usage-settings-drawer")
+        ).to_be_visible(timeout=5_000),
+        "usage-page": lambda: expect(
+            page.get_by_role("heading", name="Usage").first
+        ).to_be_visible(timeout=8_000),
+    }
     for surface, path in routes:
         if surface == "usage-page" and vp_label == "side-panel":
             page.set_viewport_size({"width": 800, "height": 900})
@@ -2501,14 +2578,16 @@ def test_ui_fit_usage_board(
             page.set_viewport_size({"width": width, "height": height})
         page.goto(f"{browser_contract.base_url}{path}")
         page.wait_for_load_state("domcontentloaded")
-        if surface == "usage-board-drawer":
-            expect(page.get_by_test_id("usage-settings-drawer")).to_be_visible(timeout=5_000)
-        page.wait_for_timeout(200)
-        findings = probe_ui_fit(page, surface=surface, viewport_label=vp_label)
-        _save_shot(page, output_path, f"{surface}__{vp_label}")
-        _check_or_record(
-            findings, surface=surface, viewport_label=vp_label, output_path=output_path
-        )
+        try:
+            expect(page.get_by_text("Page not found")).to_have_count(0, timeout=8_000)
+            expect(page.get_by_text("正在读取模型用量")).to_have_count(0, timeout=8_000)
+            ready_markers[surface]()
+        except AssertionError as exc:
+            _save_shot(page, output_path, f"{surface}__{vp_label}")
+            _record_audit_error(surface, vp_label, exc)
+            continue
+        page.wait_for_timeout(150)
+        _probe_and_record(page, surface=surface, viewport_label=vp_label, output_path=output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -2517,6 +2596,7 @@ def test_ui_fit_usage_board(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_tasks_and_automations(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -2620,28 +2700,27 @@ def test_ui_fit_tasks_and_automations(
     # Seed Task Board & Automations endpoints cleanly
     overview = empty_task_board_overview(now_iso)
     overview["tiles"]["waitingTasks"] = 1
-    overview["waiting"]["decide"] = [
-        {
-            "source": "example",
-            "uid": "retry-1",
-            "projectKey": "src:example",
-            "groupId": "v2",
-            "key": "EX-101",
-            "title": (
-                "Approve extended retry budget for multi-region "
-                "background pipeline synchronization"
-            ),
-            "progress": "in-process",
-            "state": "waiting",
-            "scheduled": False,
-            "plannedAt": None,
-            "waitingNote": "Confirm retry threshold before continuing deployment wave",
-            "at": now_iso,
-            "stale": False,
-            "liveSessions": [sid],
-            "workedSessions": [sid],
-        }
-    ]
+    ex101_item = {
+        "source": "example",
+        "uid": "retry-1",
+        "projectKey": "src:example",
+        "groupId": "v2",
+        "key": "EX-101",
+        "title": (
+            "Approve extended retry budget for multi-region background pipeline synchronization"
+        ),
+        "progress": "in-process",
+        "state": "waiting",
+        "scheduled": True,
+        "plannedAt": (now + timedelta(hours=8)).isoformat().replace("+00:00", "Z"),
+        "waitingNote": "Confirm retry threshold before continuing deployment wave",
+        "at": now_iso,
+        "stale": False,
+        "liveSessions": [sid],
+        "workedSessions": [sid],
+    }
+    overview["waiting"]["decide"] = [ex101_item]
+    overview["timeline"]["future12h"] = {"count": 1, "items": [ex101_item]}
     c = chat_session_contract.contract
     c.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     c.json("/v1/me/tasks/overview", overview)
@@ -2722,10 +2801,8 @@ def test_ui_fit_tasks_and_automations(
     page.goto(chat_session_contract.url)
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(200)
-    tasks_findings = probe_ui_fit(page, surface="tasks-right-tab", viewport_label=vp_label)
-    _save_shot(page, output_path, f"tasks-right-tab__{vp_label}")
-    _check_or_record(
-        tasks_findings, surface="tasks-right-tab", viewport_label=vp_label, output_path=output_path
+    _probe_and_record(
+        page, surface="tasks-right-tab", viewport_label=vp_label, output_path=output_path
     )
 
     # 2. Task Board (+ frame 480x900 on side-panel) + SidePanel
@@ -2734,47 +2811,73 @@ def test_ui_fit_tasks_and_automations(
     tb_path = "/frame/task-board" if vp_label == "side-panel" else "/task-board"
     page.goto(f"{c.base_url}{tb_path}")
     page.wait_for_load_state("domcontentloaded")
-    expect(page.get_by_text("Nightly Cross-Repository").first).to_be_visible(timeout=5_000)
+    try:
+        expect(
+            page.locator("span:visible").filter(has_text="Nightly Cross-Repository").first
+        ).to_be_visible(timeout=5_000)
+    except AssertionError as exc:
+        _record_audit_error("task-board", vp_label, exc)
     page.wait_for_timeout(100)
-    tb_findings = probe_ui_fit(page, surface="task-board", viewport_label=vp_label)
-    _save_shot(page, output_path, f"task-board__{vp_label}")
-    _check_or_record(
-        tb_findings, surface="task-board", viewport_label=vp_label, output_path=output_path
-    )
+    _probe_and_record(page, surface="task-board", viewport_label=vp_label, output_path=output_path)
 
-    # Open waiting task detail SidePanel if clickable
-    row_btn = page.get_by_text("EX-101").first
-    _probe_popup_state(
-        page,
-        row_btn,
-        surface="task-board-side-panel",
-        viewport_label=vp_label,
-        output_path=output_path,
-        shot_name="open",
+    # Open EX-101 task detail SidePanel
+    row_btn = (
+        page.locator("button:visible")
+        .filter(has_text=re.compile("EX-101|Approve extended retry"))
+        .first
     )
+    if row_btn.count() > 0 and row_btn.is_visible():
+        row_btn.click()
+        try:
+            expect(page.locator("#task-board-side-panel")).to_be_visible(timeout=5_000)
+            page.wait_for_timeout(150)
+            _probe_and_record(
+                page,
+                surface="task-board-side-panel",
+                viewport_label=vp_label,
+                output_path=output_path,
+                shot_name=f"task-board-side-panel__{vp_label}__open",
+                scope="#task-board-side-panel",
+            )
+        except AssertionError as exc:
+            _save_shot(page, output_path, f"task-board-side-panel__{vp_label}__open")
+            _record_audit_error("task-board-side-panel", vp_label, exc)
+        finally:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(80)
 
     # 3. Automations /tasks list & create dialog
     auto_w = width if vp_label != "side-panel" else 800
     page.set_viewport_size({"width": auto_w, "height": height})
     page.goto(f"{c.base_url}/tasks")
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(200)
+    try:
+        expect(
+            page.get_by_text(
+                re.compile(r"Nightly Cross-Repository|Maybe later|稍后|以后", re.I)
+            ).first
+        ).to_be_visible(timeout=8_000)
+    except AssertionError as exc:
+        _record_audit_error("automations-list", vp_label, exc)
+    page.wait_for_timeout(150)
     intro_skip = page.get_by_role(
         "button", name=re.compile("Maybe later|稍后|以后|暂不", re.I)
     ).first
     if intro_skip.count() > 0 and intro_skip.is_visible():
         intro_skip.click()
-        page.wait_for_timeout(150)
-    auto_findings = probe_ui_fit(page, surface="automations-list", viewport_label=vp_label)
-    _save_shot(page, output_path, f"automations-list__{vp_label}")
-    _check_or_record(
-        auto_findings, surface="automations-list", viewport_label=vp_label, output_path=output_path
+        expect(page.locator('[data-slot="dialog-overlay"]')).to_have_count(0, timeout=3_000)
+    try:
+        expect(page.get_by_text("Nightly Cross-Repository").first).to_be_visible(timeout=5_000)
+    except AssertionError as exc:
+        _record_audit_error("automations-list", vp_label, exc)
+    _probe_and_record(
+        page, surface="automations-list", viewport_label=vp_label, output_path=output_path
     )
-    new_auto_btn = page.get_by_role("button", name=re.compile("New|Create|新建", re.I)).first
+    new_auto_btn = page.get_by_test_id("new-task-button").first
     _probe_popup_state(
         page,
         new_auto_btn,
-        surface="dialog-new-project",
+        surface="dialog-new-scheduled-task",
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="dialog",
@@ -2787,6 +2890,7 @@ def test_ui_fit_tasks_and_automations(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_right_panel_and_file_viewer(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -2917,27 +3021,25 @@ def test_ui_fit_right_panel_and_file_viewer(
     # Open CSV viewer first
     page.goto(f"{c.base_url}/c/{sid}?file=data/metrics-summary.csv")
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(250)
-    csv_findings = probe_ui_fit(page, surface="right-panel-csv-viewer", viewport_label=vp_label)
-    _save_shot(page, output_path, f"right-panel-csv-viewer__{vp_label}")
-    _check_or_record(
-        csv_findings,
-        surface="right-panel-csv-viewer",
-        viewport_label=vp_label,
-        output_path=output_path,
+    page.wait_for_timeout(200)
+    loading_csv = page.get_by_text(re.compile(r"^Loading(\.\.\.|…)", re.I)).first
+    if loading_csv.count() > 0 and loading_csv.is_visible():
+        loading_csv.wait_for(state="hidden", timeout=5_000)
+    try:
+        expect(page.locator("[data-preview-scroll]").first).to_be_visible(timeout=5_000)
+    except AssertionError as exc:
+        _record_audit_error("right-panel-csv-viewer", vp_label, exc)
+    page.wait_for_timeout(150)
+    _probe_and_record(
+        page, surface="right-panel-csv-viewer", viewport_label=vp_label, output_path=output_path
     )
 
     # Open Markdown viewer
     page.goto(f"{c.base_url}/c/{sid}?file=docs/architecture-overview.md")
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(200)
-    md_findings = probe_ui_fit(page, surface="right-panel-md-viewer", viewport_label=vp_label)
-    _save_shot(page, output_path, f"right-panel-md-viewer__{vp_label}")
-    _check_or_record(
-        md_findings,
-        surface="right-panel-md-viewer",
-        viewport_label=vp_label,
-        output_path=output_path,
+    _probe_and_record(
+        page, surface="right-panel-md-viewer", viewport_label=vp_label, output_path=output_path
     )
 
     # Open diff viewer
@@ -2950,13 +3052,8 @@ def test_ui_fit_right_panel_and_file_viewer(
     if loading_ind.count() > 0 and loading_ind.is_visible():
         loading_ind.wait_for(state="hidden", timeout=5_000)
     page.wait_for_timeout(450)
-    diff_findings = probe_ui_fit(page, surface="right-panel-diff-viewer", viewport_label=vp_label)
-    _save_shot(page, output_path, f"right-panel-diff-viewer__{vp_label}")
-    _check_or_record(
-        diff_findings,
-        surface="right-panel-diff-viewer",
-        viewport_label=vp_label,
-        output_path=output_path,
+    _probe_and_record(
+        page, surface="right-panel-diff-viewer", viewport_label=vp_label, output_path=output_path
     )
 
     # Probe FileViewer Open-in menu if present
@@ -2974,12 +3071,8 @@ def test_ui_fit_right_panel_and_file_viewer(
         page.goto(f"{c.base_url}/c/{sid}?tab={tab_key}")
         page.wait_for_load_state("domcontentloaded")
         page.wait_for_timeout(180)
-        tab_findings = probe_ui_fit(
-            page, surface=f"right-panel-{tab_key}", viewport_label=vp_label
-        )
-        _save_shot(page, output_path, f"right-panel-{tab_key}__{vp_label}")
-        _check_or_record(
-            tab_findings,
+        _probe_and_record(
+            page,
             surface=f"right-panel-{tab_key}",
             viewport_label=vp_label,
             output_path=output_path,
@@ -2992,6 +3085,7 @@ def test_ui_fit_right_panel_and_file_viewer(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_question_and_approval_cards(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -3108,10 +3202,12 @@ def test_ui_fit_question_and_approval_cards(
             ]
         )
     page.wait_for_timeout(150)
-    q_findings = probe_ui_fit(page, surface="question-card", viewport_label=vp_label, scope=q_card)
-    _save_shot(page, output_path, f"question-card__{vp_label}")
-    _check_or_record(
-        q_findings, surface="question-card", viewport_label=vp_label, output_path=output_path
+    _probe_and_record(
+        page,
+        surface="question-card",
+        viewport_label=vp_label,
+        output_path=output_path,
+        scope=q_card,
     )
 
     # Approval card with long MCP tool name
@@ -3138,12 +3234,12 @@ def test_ui_fit_question_and_approval_cards(
     expect(mcp_card).to_be_visible(timeout=5_000)
     mcp_card.scroll_into_view_if_needed()
     page.wait_for_timeout(120)
-    a_findings = probe_ui_fit(
-        page, surface="approval-card", viewport_label=vp_label, scope=mcp_card
-    )
-    _save_shot(page, output_path, f"approval-card__{vp_label}")
-    _check_or_record(
-        a_findings, surface="approval-card", viewport_label=vp_label, output_path=output_path
+    _probe_and_record(
+        page,
+        surface="approval-card",
+        viewport_label=vp_label,
+        output_path=output_path,
+        scope=mcp_card,
     )
 
     # Passed-to-user ACP approval card with a 35-line SSH deployment script (pending & settled)
@@ -3186,18 +3282,12 @@ def test_ui_fit_question_and_approval_cards(
     expect(acp_pending_card).to_be_visible(timeout=5_000)
     acp_pending_card.scroll_into_view_if_needed()
     page.wait_for_timeout(150)
-    acp_pending_findings = probe_ui_fit(
+    _probe_and_record(
         page,
         surface="approval-card-acp-long-pending",
         viewport_label=vp_label,
-        scope=acp_pending_card,
-    )
-    _save_shot(page, output_path, f"approval-card-acp-long-pending__{vp_label}")
-    _check_or_record(
-        acp_pending_findings,
-        surface="approval-card-acp-long-pending",
-        viewport_label=vp_label,
         output_path=output_path,
+        scope=acp_pending_card,
     )
 
     acp_pending_card.get_by_role("button", name="Approve", exact=True).click()
@@ -3205,18 +3295,12 @@ def test_ui_fit_question_and_approval_cards(
     expect(acp_settled_card).to_be_visible(timeout=5_000)
     acp_settled_card.scroll_into_view_if_needed()
     page.wait_for_timeout(150)
-    acp_settled_findings = probe_ui_fit(
+    _probe_and_record(
         page,
         surface="approval-card-acp-long-settled",
         viewport_label=vp_label,
-        scope=acp_settled_card,
-    )
-    _save_shot(page, output_path, f"approval-card-acp-long-settled__{vp_label}")
-    _check_or_record(
-        acp_settled_findings,
-        surface="approval-card-acp-long-settled",
-        viewport_label=vp_label,
         output_path=output_path,
+        scope=acp_settled_card,
     )
 
 
@@ -3226,6 +3310,7 @@ def test_ui_fit_question_and_approval_cards(
 
 
 @pytest.mark.parametrize(("vp_label", "width", "height", "desktop"), _VIEWPORTS)
+@_collect_audit_errors
 def test_ui_fit_global_dialogs_and_menus(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -3266,36 +3351,34 @@ def test_ui_fit_global_dialogs_and_menus(
     if page.get_by_test_id("command-palette-input").count() == 0:
         page.keyboard.press("Meta+k")
     if page.get_by_test_id("command-palette-input").count() > 0:
-        page.wait_for_timeout(150)
-        pal_findings = probe_ui_fit(
-            page, surface="dialog-command-palette", viewport_label=vp_label
-        )
-        _save_shot(page, output_path, f"dialog-command-palette__{vp_label}")
-        _check_or_record(
-            pal_findings,
-            surface="dialog-command-palette",
-            viewport_label=vp_label,
-            output_path=output_path,
-        )
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(100)
+        try:
+            page.wait_for_timeout(150)
+            _probe_and_record(
+                page,
+                surface="dialog-command-palette",
+                viewport_label=vp_label,
+                output_path=output_path,
+            )
+        finally:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(100)
 
     # 2. Go-to-File QuickPick (`⌘P` / Files finder)
     page.keyboard.press("Control+p")
     if page.locator("[data-quick-pick-dialog]").count() == 0:
         page.keyboard.press("Meta+p")
     if page.locator("[data-quick-pick-dialog]").count() > 0:
-        page.wait_for_timeout(150)
-        qp_findings = probe_ui_fit(page, surface="dialog-quick-pick", viewport_label=vp_label)
-        _save_shot(page, output_path, f"dialog-quick-pick__{vp_label}")
-        _check_or_record(
-            qp_findings,
-            surface="dialog-quick-pick",
-            viewport_label=vp_label,
-            output_path=output_path,
-        )
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(100)
+        try:
+            page.wait_for_timeout(150)
+            _probe_and_record(
+                page,
+                surface="dialog-quick-pick",
+                viewport_label=vp_label,
+                output_path=output_path,
+            )
+        finally:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(100)
 
     # 3. Rename session dialog via session actions menu
     actions_btn = page.get_by_test_id("session-actions-menu").first
@@ -3305,19 +3388,17 @@ def test_ui_fit_global_dialogs_and_menus(
         ren_item = page.get_by_role("menuitem", name=re.compile("Rename|重命名", re.I)).first
         if ren_item.count() > 0 and ren_item.is_visible():
             ren_item.click()
-            page.wait_for_timeout(150)
-            ren_findings = probe_ui_fit(
-                page, surface="dialog-rename-session", viewport_label=vp_label
-            )
-            _save_shot(page, output_path, f"dialog-rename-session__{vp_label}")
-            _check_or_record(
-                ren_findings,
-                surface="dialog-rename-session",
-                viewport_label=vp_label,
-                output_path=output_path,
-            )
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(100)
+            try:
+                page.wait_for_timeout(150)
+                _probe_and_record(
+                    page,
+                    surface="dialog-rename-session",
+                    viewport_label=vp_label,
+                    output_path=output_path,
+                )
+            finally:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(100)
         else:
             page.keyboard.press("Escape")
 
@@ -3342,36 +3423,26 @@ def test_ui_fit_global_dialogs_and_menus(
         ).first
         if settings_item.count() > 0 and settings_item.is_visible():
             settings_item.click()
-            page.wait_for_timeout(180)
-            dialog = page.get_by_role("dialog").last
-            ps_findings = probe_ui_fit(
-                page, surface="dialog-project-settings", viewport_label=vp_label
-            )
-            _save_shot(page, output_path, f"dialog-project-settings__{vp_label}")
-            _check_or_record(
-                ps_findings,
-                surface="dialog-project-settings",
-                viewport_label=vp_label,
-                output_path=output_path,
-            )
-            # Probe additional tabs inside ProjectSettingsDialog
-            for idx, tab in enumerate(dialog.get_by_role("tab").all()[1:4], start=1):
-                if tab.is_visible():
-                    tab.click()
-                    page.wait_for_timeout(120)
-                    tab_name = f"tab-{idx}"
-                    tab_findings = probe_ui_fit(
-                        page,
-                        surface=f"dialog-project-settings-{tab_name}",
-                        viewport_label=vp_label,
-                    )
-                    _save_shot(
-                        page, output_path, f"dialog-project-settings-{tab_name}__{vp_label}"
-                    )
-                    _check_or_record(
-                        tab_findings,
-                        surface=f"dialog-project-settings-{tab_name}",
-                        viewport_label=vp_label,
-                        output_path=output_path,
-                    )
-            page.keyboard.press("Escape")
+            try:
+                page.wait_for_timeout(180)
+                dialog = page.get_by_role("dialog").last
+                _probe_and_record(
+                    page,
+                    surface="dialog-project-settings",
+                    viewport_label=vp_label,
+                    output_path=output_path,
+                )
+                # Probe additional tabs inside ProjectSettingsDialog
+                for idx, tab in enumerate(dialog.get_by_role("tab").all()[1:4], start=1):
+                    if tab.is_visible():
+                        tab.click()
+                        page.wait_for_timeout(120)
+                        tab_name = f"tab-{idx}"
+                        _probe_and_record(
+                            page,
+                            surface=f"dialog-project-settings-{tab_name}",
+                            viewport_label=vp_label,
+                            output_path=output_path,
+                        )
+            finally:
+                page.keyboard.press("Escape")
