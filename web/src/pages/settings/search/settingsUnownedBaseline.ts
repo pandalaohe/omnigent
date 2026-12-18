@@ -1646,19 +1646,15 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › Input": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › a": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › datalist": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › option": {
-    count: 9,
+    count: 8,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › select": {

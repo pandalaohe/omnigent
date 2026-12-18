@@ -124,6 +124,25 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   revealedBy: "child-sessions",
 });
 
+export const QUOTA_RECOVERY_ENTRY = settingsEntry({
+  id: "quota-recovery",
+  section: "general",
+  label: "Quota recovery",
+  description:
+    "Choose whether child sessions wait for a confirmed quota reset or report stops to the parent.",
+  keywords: ["quota", "recovery", "reset", "wait", "child", "parent", "automatic", "continuation"],
+  revealedBy: "child-sessions",
+  parts: {
+    report: "Report quota stops to the parent",
+    maxWait: "Maximum automatic wait",
+    save: "Save quota settings",
+  },
+  nameAlternatives: {
+    save: { busy: "Saving quota settings…" },
+  },
+  focus: "report",
+});
+
 export const OPEN_AT_LATEST_ENTRY = settingsEntry({
   id: "open-session-at-latest",
   section: "general",
@@ -866,6 +885,7 @@ export const GENERAL_SETTINGS = [
   KEEP_WARM_ENTRY,
   CONTEXT_LIMITS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  QUOTA_RECOVERY_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,

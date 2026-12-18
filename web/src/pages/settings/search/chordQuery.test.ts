@@ -354,6 +354,8 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   taskBoardAttention: true,
+  workspaceTabs: true,
+  blindCredentials: true,
 };
 
 describe("chord results in Settings search", () => {

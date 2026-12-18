@@ -1,6 +1,9 @@
 import { CheckIcon } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { BlindSecretManualEntry } from "@/components/blocks/BlindSecretCard";
+import { BLIND_SECRET_SOURCES_ENTRY } from "./search/catalog/mcp";
+import { SettingsItem } from "./search/SettingsItem";
+import { SettingsDataRegion, settingsRowOverlayProps } from "./search/settingsOwnership";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -171,7 +174,7 @@ function SourceRow({
   }
 
   return (
-    <li className="min-w-0 space-y-3 py-3" aria-labelledby={`${id}-name`}>
+    <li data-settings-region-row className="min-w-0 space-y-3 py-3" aria-labelledby={`${id}-name`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <div className="min-w-0">
           <h3 id={`${id}-name`} className="text-ui font-medium">
@@ -188,23 +191,57 @@ function SourceRow({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            ref={editButton}
-            size="sm"
-            variant="outline"
-            aria-expanded={editing}
-            aria-controls={editing ? `${id}-configuration` : undefined}
-            disabled={busy !== null}
-            onClick={() => {
-              setEditing(!editing);
-              setNotice(null);
-            }}
-          >
-            {editing ? t("Cancel", "取消") : source ? t("Replace", "更换") : t("Connect", "连接")}
-          </Button>
+          {editing ? (
+            <Button
+              ref={editButton}
+              data-settings-row-action="cancel"
+              size="sm"
+              variant="outline"
+              aria-expanded
+              aria-controls={`${id}-configuration`}
+              disabled={busy !== null}
+              onClick={() => {
+                setEditing(false);
+                setNotice(null);
+              }}
+            >
+              {t("Cancel", "取消")}
+            </Button>
+          ) : source ? (
+            <Button
+              ref={editButton}
+              data-settings-row-action="replace"
+              size="sm"
+              variant="outline"
+              aria-expanded={false}
+              disabled={busy !== null}
+              onClick={() => {
+                setEditing(true);
+                setNotice(null);
+              }}
+            >
+              {t("Replace", "更换")}
+            </Button>
+          ) : (
+            <Button
+              ref={editButton}
+              data-settings-row-action="connect"
+              size="sm"
+              variant="outline"
+              aria-expanded={false}
+              disabled={busy !== null}
+              onClick={() => {
+                setEditing(true);
+                setNotice(null);
+              }}
+            >
+              {t("Connect", "连接")}
+            </Button>
+          )}
           {source && !editing && (
             <>
               <Button
+                data-settings-row-action="test"
                 size="sm"
                 variant="outline"
                 loading={busy === "test"}
@@ -219,6 +256,7 @@ function SourceRow({
                 {t("Test", "测试")}
               </Button>
               <Button
+                data-settings-row-action="remove"
                 size="sm"
                 variant="destructive"
                 loading={busy === "remove"}
@@ -244,37 +282,52 @@ function SourceRow({
           onSubmit={continueToCredential}
           className="grid grid-cols-1 gap-2.5 rounded-lg border border-border p-3 @md/settings:grid-cols-2"
         >
-          {sourceFields[kind].map(({ name: key, label, placeholder, defaultValue, type }) => (
-            <div key={key} className="flex min-w-0 flex-col gap-1">
-              <label htmlFor={`${id}-${key}`} className="text-sm font-medium">
-                {label}
-              </label>
-              <Input
-                name={key}
-                id={`${id}-${key}`}
-                type={type ?? "text"}
-                required
-                spellCheck={false}
-                placeholder={placeholder}
-                defaultValue={source?.[key] ?? defaultValue}
-              />
-            </div>
-          ))}
+          <SettingsDataRegion
+            entry={BLIND_SECRET_SOURCES_ENTRY}
+            region="fields"
+            className="contents"
+          >
+            {sourceFields[kind].map(({ name: key, label, placeholder, defaultValue, type }) => (
+              <div key={key} className="flex min-w-0 flex-col gap-1">
+                <label htmlFor={`${id}-${key}`} className="text-sm font-medium">
+                  {label}
+                </label>
+                <Input
+                  name={key}
+                  id={`${id}-${key}`}
+                  data-settings-row-field="configuration"
+                  aria-label={t(`Configuration for ${name}: ${label}`, `${name} 配置：${label}`)}
+                  type={type ?? "text"}
+                  required
+                  spellCheck={false}
+                  placeholder={placeholder}
+                  defaultValue={source?.[key] ?? defaultValue}
+                />
+              </div>
+            ))}
+          </SettingsDataRegion>
           <div className="@md/settings:col-span-2">
-            <Button ref={continueButton} type="submit" size="sm">
+            <Button
+              ref={continueButton}
+              data-settings-row-action="continue"
+              type="submit"
+              size="sm"
+            >
               {t("Continue to credential", "继续填写凭据")}
             </Button>
           </div>
         </form>
       )}
-      {notice && (
-        <p
-          role={notice.error ? "alert" : "status"}
-          className={notice.error ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
-        >
-          {notice.text}
-        </p>
-      )}
+      {notice &&
+        (notice.error ? (
+          <p role="alert" className="text-sm text-destructive">
+            {notice.text}
+          </p>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">
+            {notice.text}
+          </p>
+        ))}
       <Dialog
         open={draft !== null}
         onOpenChange={(open) => {
@@ -283,6 +336,7 @@ function SourceRow({
       >
         {draft && (
           <DialogContent
+            {...settingsRowOverlayProps(BLIND_SECRET_SOURCES_ENTRY, "sources", "continue")}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
               (continueButton.current ?? editButton.current)?.focus();
@@ -293,7 +347,7 @@ function SourceRow({
               <DialogDescription>{name}</DialogDescription>
             </DialogHeader>
             <BlindSecretManualEntry
-              label={t("Access token", "访问令牌")}
+              label={t(`Access token for ${name}`, `${name} 访问令牌`)}
               onSave={(value) =>
                 void run("save", async () => {
                   const saved = await saveBlindSecretSource(
@@ -336,31 +390,39 @@ export function BlindSecretSourcesSection() {
   }, []);
 
   return (
-    <section aria-labelledby={id} className="mt-6 border-t border-border pt-4">
-      <h2 id={id} className="text-lg font-medium">
-        {t("Secret sources", "密钥来源")}
-      </h2>
-      {sources ? (
-        <ul className="my-1 divide-y divide-border">
-          {blindSecretKinds.map((kind) => (
-            <SourceRow
-              key={kind}
-              kind={kind}
-              source={sources.find((source) => source.kind === kind && source.configured)}
-              onChange={(source) =>
-                setSources((current) => [
-                  ...(current ?? []).filter((previous) => previous.kind !== kind),
-                  ...(source ? [source] : []),
-                ])
-              }
-            />
-          ))}
-        </ul>
-      ) : (
-        <p role={error ? "alert" : "status"} className="mt-2 text-sm text-muted-foreground">
-          {error || t("Loading secret sources…", "正在加载密钥来源…")}
-        </p>
-      )}
-    </section>
+    <SettingsItem entry={BLIND_SECRET_SOURCES_ENTRY}>
+      <section aria-labelledby={id} className="mt-6 border-t border-border pt-4">
+        <h2 id={id} className="text-lg font-medium">
+          {t("Secret sources", "密钥来源")}
+        </h2>
+        {sources ? (
+          <SettingsDataRegion entry={BLIND_SECRET_SOURCES_ENTRY} region="sources">
+            <ul className="my-1 divide-y divide-border">
+              {blindSecretKinds.map((kind) => (
+                <SourceRow
+                  key={kind}
+                  kind={kind}
+                  source={sources.find((source) => source.kind === kind && source.configured)}
+                  onChange={(source) =>
+                    setSources((current) => [
+                      ...(current ?? []).filter((previous) => previous.kind !== kind),
+                      ...(source ? [source] : []),
+                    ])
+                  }
+                />
+              ))}
+            </ul>
+          </SettingsDataRegion>
+        ) : error ? (
+          <p role="alert" className="mt-2 text-sm text-destructive">
+            {error}
+          </p>
+        ) : (
+          <p role="status" className="mt-2 text-sm text-muted-foreground">
+            {t("Loading secret sources…", "正在加载密钥来源…")}
+          </p>
+        )}
+      </section>
+    </SettingsItem>
   );
 }

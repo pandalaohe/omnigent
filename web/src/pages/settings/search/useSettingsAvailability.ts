@@ -19,6 +19,7 @@ import {
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 
 import type { SettingsAvailability } from "./catalog/types";
 
@@ -57,6 +58,8 @@ export function useSettingsAvailability(): SettingsAvailability {
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const taskBoardAttention = taskBoardAvailable(info) && taskBoardNativeAttentionAvailable(info);
   const floatingPanes = usePaneCorners().available;
+  const workspaceTabs = useTabsSidebar();
+  const blindCredentials = loaded?.features.blind_credentials === true;
   return useMemo(
     () => ({
       globalShortcut,
@@ -75,6 +78,8 @@ export function useSettingsAvailability(): SettingsAvailability {
       proactiveAgent,
       taskBoardAttention,
       floatingPanes,
+      workspaceTabs,
+      blindCredentials,
     }),
     [
       globalShortcut,
@@ -94,6 +99,8 @@ export function useSettingsAvailability(): SettingsAvailability {
       proactiveAgent,
       taskBoardAttention,
       floatingPanes,
+      workspaceTabs,
+      blindCredentials,
     ],
   );
 }

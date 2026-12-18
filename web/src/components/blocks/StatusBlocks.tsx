@@ -40,10 +40,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { shortModelName } from "@/components/CostRoutingControl";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useScopedConversationId } from "@/components/chat/conversationScope";
+import { useQuotaWaitCancelRenderer } from "@/components/chat/quotaWaitCancelContext";
 import { t } from "@/lib/autoRotationText";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
-import { authenticatedFetch } from "@/lib/identity";
 import { requestNativeSendDraft, useChatStore } from "@/store/chatStore";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
@@ -487,23 +487,8 @@ export function ErrorBanner({
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
-  const [quotaAction, setQuotaAction] = useState<"busy" | "cancelled" | "changed" | "error">();
+  const renderQuotaWaitCancel = useQuotaWaitCancelRenderer();
   const quotaWaiting = code === QUOTA_WAITING_CODE;
-  const cancelQuotaWait = async () => {
-    if (!conversationId || !quotaCutId) return;
-    setQuotaAction("busy");
-    try {
-      const result = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(conversationId)}/quota-resume/cancel?${new URLSearchParams({ expected: quotaCutId })}`,
-        { method: "POST" },
-      );
-      if (!result.ok) throw new Error("Cancel failed");
-      const reply = (await result.json()) as { cancelled: boolean };
-      setQuotaAction(reply.cancelled ? "cancelled" : "changed");
-    } catch {
-      setQuotaAction("error");
-    }
-  };
   const copyResetRef = useRef<number>(0);
   const retryInFlightRef = useRef(false);
   const dismissButtonRef = useRef<HTMLButtonElement>(null);
@@ -801,33 +786,10 @@ export function ErrorBanner({
             <ErrorForkAction label="Fork session…" icon={SplitIcon} />
           </div>
         ) : null}
-        {quotaWaiting && conversationId && quotaCutId && (
-          <div
-            className="mx-2 mt-1 flex flex-wrap items-center gap-2"
-            onClick={(event) => event.stopPropagation()}
-          >
-            {(quotaAction === undefined || quotaAction === "busy" || quotaAction === "error") && (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={quotaAction === "busy"}
-                onClick={() => void cancelQuotaWait()}
-              >
-                Cancel automatic continuation
-              </Button>
-            )}
-            {quotaAction === "cancelled" && (
-              <span role="status">Automatic continuation cancelled.</span>
-            )}
-            {quotaAction === "changed" && (
-              <span role="status">This wait is no longer scheduled.</span>
-            )}
-            {quotaAction === "error" && (
-              <span role="alert">Could not cancel the wait. Try again.</span>
-            )}
-          </div>
-        )}
+        {quotaWaiting &&
+          conversationId &&
+          quotaCutId &&
+          renderQuotaWaitCancel?.(conversationId, quotaCutId)}
         {signInComplete && parsed.message ? (
           <p
             data-testid="error-notice-body"

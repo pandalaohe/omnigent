@@ -1,6 +1,6 @@
 // The Keyboard shortcuts page's own controls; its rows come from the shortcut registry.
 
-import { settingsEntry, settingsEntryFamily } from "./types";
+import { settingsEntry, settingsEntryFamily, type SettingsAvailability } from "./types";
 import { SHORTCUT_EDITOR_GROUPS } from "@/pages/settings/mergedShortcuts";
 import { TERMINAL_BINDING_IDS, TERMINAL_BINDINGS } from "@/lib/terminalKeyboardPreferences";
 import { interfaceText } from "@/lib/interfaceText";
@@ -63,6 +63,9 @@ export const SHORTCUT_GROUP_ENTRIES = SHORTCUT_EDITOR_GROUPS.map((group) =>
     section: "shortcuts",
     label: group.label,
     description: group.note ?? "Keyboard shortcuts in this group.",
+    ...(group.id === "files"
+      ? { available: (availability: SettingsAvailability) => availability.workspaceTabs }
+      : {}),
     parts: { disclosure: group.note ? `${group.label}· ${group.note}` : group.label },
   }),
 );

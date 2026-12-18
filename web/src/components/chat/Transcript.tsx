@@ -62,6 +62,7 @@ import { ChatFindBar, useChatFindHighlight } from "./ChatFindBar";
 import { useChatHistory } from "./useChatHistory";
 import { ConversationScopeContext } from "./conversationScope";
 import { HistoryDivider } from "./HistoryDivider";
+import { QuotaWaitCancelProvider } from "./QuotaWaitCancelControl";
 import { SegmentFiles } from "./SegmentFiles";
 import type { Segment } from "@/lib/sessionLineage";
 import {
@@ -1940,14 +1941,16 @@ export function VirtualBubbleList({
     const origin = historyOrigin.get(bubble);
     if (!origin) {
       const current = (
-        <BubbleView
-          bubble={bubble}
-          isLastAssistant={index === lastAssistantIndex}
-          showsWorking={showsWorking && index === lastAssistantIndex}
-          actionsPersistent={
-            index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
-          }
-        />
+        <QuotaWaitCancelProvider>
+          <BubbleView
+            bubble={bubble}
+            isLastAssistant={index === lastAssistantIndex}
+            showsWorking={showsWorking && index === lastAssistantIndex}
+            actionsPersistent={
+              index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
+            }
+          />
+        </QuotaWaitCancelProvider>
       );
       return conversationId ? (
         <SegmentFiles sessionId={conversationId}>{current}</SegmentFiles>

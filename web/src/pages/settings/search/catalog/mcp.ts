@@ -64,4 +64,52 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
   },
 });
 
-export const MCP_SETTINGS = [MCP_SERVICES_ENTRY] as const;
+export const BLIND_SECRET_SOURCES_ENTRY = settingsEntry({
+  id: "blind-secret-sources",
+  available: (availability) => availability.blindCredentials,
+  section: "mcp",
+  label: "Secret sources",
+  description:
+    "Connect external secret stores for blind credential lookup without exposing secret values to agents.",
+  keywords: [
+    "secret",
+    "secrets",
+    "credentials",
+    "blind",
+    "bitwarden",
+    "1password",
+    "vault",
+    "openbao",
+    "password manager",
+    "token",
+  ],
+  regions: {
+    sources: {
+      rowActions: {
+        connect: "Connect",
+        replace: "Replace",
+        cancel: "Cancel",
+        test: "Test",
+        remove: "Remove",
+        continue: "Continue to credential",
+      },
+      rowOverlays: {
+        continue: {
+          rowActions: {
+            save: "Save",
+          },
+          rowFields: {
+            token: { before: "Access token for " },
+          },
+        },
+      },
+    },
+    fields: {
+      rowFields: {
+        configuration: { before: "Configuration for " },
+      },
+    },
+  },
+});
+
+export const MCP_SETTINGS = [MCP_SERVICES_ENTRY, BLIND_SECRET_SOURCES_ENTRY] as const;

@@ -61,11 +61,12 @@ export function BlindSecretManualEntry({
           required
           type="password"
           id={id}
+          data-settings-row-field="token"
           ref={inputRef}
           disabled={disabled || saving}
           aria-describedby={description ? `${id}-help` : undefined}
         />
-        <Button type="submit" loading={saving} disabled={disabled}>
+        <Button type="submit" data-settings-row-action="save" loading={saving} disabled={disabled}>
           {t("Save", "保存")}
         </Button>
       </div>

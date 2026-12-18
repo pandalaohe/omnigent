@@ -1,4 +1,5 @@
 import { SelectionPopup } from "./SelectionPopup";
+import { QuotaWaitCancelProvider } from "./QuotaWaitCancelControl";
 import { EditSentMessageContext, useEditSentMessage, type SentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
 import {
@@ -644,15 +645,29 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                {bubbles.map((bubble, index) => (
-                  <BubbleView
-                    key={bubbleKey(bubble)}
-                    bubble={bubble}
-                    isLastAssistant={index === lastAssistantIndex}
-                    showsWorking={showsWorking}
-                    recoveryDisabled={readOnly}
-                  />
-                ))}
+                {readOnly ? (
+                  bubbles.map((bubble, index) => (
+                    <BubbleView
+                      key={bubbleKey(bubble)}
+                      bubble={bubble}
+                      isLastAssistant={index === lastAssistantIndex}
+                      showsWorking={showsWorking}
+                      recoveryDisabled={readOnly}
+                    />
+                  ))
+                ) : (
+                  <QuotaWaitCancelProvider>
+                    {bubbles.map((bubble, index) => (
+                      <BubbleView
+                        key={bubbleKey(bubble)}
+                        bubble={bubble}
+                        isLastAssistant={index === lastAssistantIndex}
+                        showsWorking={showsWorking}
+                        recoveryDisabled={readOnly}
+                      />
+                    ))}
+                  </QuotaWaitCancelProvider>
+                )}
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (

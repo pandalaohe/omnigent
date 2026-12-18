@@ -174,6 +174,7 @@ import {
   PARENT_SESSIONS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  QUOTA_RECOVERY_ENTRY,
   SEND_VIEWING_MARKER_ENTRY,
   SESSION_CHOICE_ENTRY,
   SOUND_ALERTS_ENTRY,
@@ -2980,6 +2981,11 @@ function GeneralSection() {
               "#child-idle",
               `#${OPEN_SUBAGENTS_IN_PANEL_ENTRY.id}`,
               `#${OPEN_SUBAGENTS_IN_PANEL_ENTRY.id}:`,
+              `#${QUOTA_RECOVERY_ENTRY.id}`,
+              `#${QUOTA_RECOVERY_ENTRY.id}:`,
+              ...Object.keys(QUOTA_RECOVERY_ENTRY.parts).map(
+                (part) => `#${QUOTA_RECOVERY_ENTRY.id}:${part}`,
+              ),
             ]}
             title={CHILD_SESSIONS_ENTRY.label}
             entry={CHILD_SESSIONS_ENTRY}

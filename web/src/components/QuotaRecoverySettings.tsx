@@ -3,6 +3,9 @@ import { SettingRow } from "@/components/SettingsFields";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { QUOTA_RECOVERY_ENTRY } from "@/pages/settings/search/catalog/general";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import {
   CHILD_IDLE_CHANGED_EVENT,
   CHILD_IDLE_STORAGE_KEY,
@@ -59,55 +62,64 @@ export function QuotaRecoverySettings() {
   };
 
   return (
-    <section aria-label="Quota recovery" className="space-y-4 border-t border-border pe-3 pt-4">
-      <h3 className="text-ui font-semibold">Quota recovery</h3>
-      <SettingRow
-        label="Report quota stops to the parent"
-        hint="When off, the child waits for a confirmed reset and continues in the same session. Long or unknown waits still go to the parent, if present."
-      >
-        <Switch
-          aria-label="Report quota stops to the parent"
-          checked={report}
-          disabled={saving}
-          onCheckedChange={(checked) => {
-            setReport(checked);
-            setSaved(false);
-          }}
-        />
-      </SettingRow>
-      <SettingRow
-        label="Maximum automatic wait"
-        hint="Applies whenever a session waits on its own."
-      >
-        <Input
-          aria-label="Maximum automatic wait"
-          className="h-9 w-20"
-          inputMode="numeric"
-          disabled={saving}
-          value={hours}
-          onChange={(event) => {
-            setHours(event.target.value);
-            setError(undefined);
-            setSaved(false);
-          }}
-        />
-        <span className="text-sm text-muted-foreground">hours</span>
-      </SettingRow>
-      <div className="flex flex-wrap items-center gap-3">
-        <Button type="button" disabled={saving} onClick={() => void save()}>
-          {saving ? "Saving quota settings…" : "Save quota settings"}
-        </Button>
-        {saved && (
-          <span role="status" className="text-sm text-muted-foreground">
-            Saved quota preferences.
-          </span>
-        )}
-        {error && (
-          <span role="alert" className="text-sm text-destructive">
-            {error}
-          </span>
-        )}
-      </div>
-    </section>
+    <SettingsItem entry={QUOTA_RECOVERY_ENTRY}>
+      <section aria-label="Quota recovery" className="space-y-4 border-t border-border pe-3 pt-4">
+        <h3 className="text-ui font-semibold">Quota recovery</h3>
+        <SettingRow
+          label="Report quota stops to the parent"
+          hint="When off, the child waits for a confirmed reset and continues in the same session. Long or unknown waits still go to the parent, if present."
+        >
+          <Switch
+            {...settingsControlProps(QUOTA_RECOVERY_ENTRY, "report")}
+            aria-label="Report quota stops to the parent"
+            checked={report}
+            disabled={saving}
+            onCheckedChange={(checked) => {
+              setReport(checked);
+              setSaved(false);
+            }}
+          />
+        </SettingRow>
+        <SettingRow
+          label="Maximum automatic wait"
+          hint="Applies whenever a session waits on its own."
+        >
+          <Input
+            {...settingsControlProps(QUOTA_RECOVERY_ENTRY, "maxWait")}
+            aria-label="Maximum automatic wait"
+            className="h-9 w-20"
+            inputMode="numeric"
+            disabled={saving}
+            value={hours}
+            onChange={(event) => {
+              setHours(event.target.value);
+              setError(undefined);
+              setSaved(false);
+            }}
+          />
+          <span className="text-sm text-muted-foreground">hours</span>
+        </SettingRow>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            {...settingsControlProps(QUOTA_RECOVERY_ENTRY, "save")}
+            type="button"
+            disabled={saving}
+            onClick={() => void save()}
+          >
+            {saving ? "Saving quota settings…" : "Save quota settings"}
+          </Button>
+          {saved && (
+            <span role="status" className="text-sm text-muted-foreground">
+              Saved quota preferences.
+            </span>
+          )}
+          {error && (
+            <span role="alert" className="text-sm text-destructive">
+              {error}
+            </span>
+          )}
+        </div>
+      </section>
+    </SettingsItem>
   );
 }

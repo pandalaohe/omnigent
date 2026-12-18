@@ -26,7 +26,10 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { useShortcutPageGroups } from "@/components/KeyboardShortcutsDialog";
+import {
+  useShortcutPageContext,
+  useShortcutPageGroups,
+} from "@/components/KeyboardShortcutsDialog";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
@@ -55,7 +58,11 @@ import {
 
 import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
 import { ARCHIVE_LIST_DIVIDER_ENTRY, ARCHIVE_TRANSCRIPT_ENTRY } from "./catalog/archived";
-import { OPEN_SUBAGENTS_IN_PANEL_ENTRY, SESSION_CHOICE_ENTRY } from "./catalog/general";
+import {
+  OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  QUOTA_RECOVERY_ENTRY,
+  SESSION_CHOICE_ENTRY,
+} from "./catalog/general";
 import type { SettingsEntry } from "./catalog/types";
 import { editableShortcutSettingsEntry, shortcutSettingsEntry } from "./shortcutEntries";
 import { EMPTY_CHOICE } from "../sessionChoice/sessionChoiceData";
@@ -1141,6 +1148,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "mcp",
     scenario: "web",
     ready: ["Tracker"],
+    hides: { "blind-secret-sources": "Shows only when blind credentials are enabled." },
     states: { "mcp-services": ["admin"] },
   },
   {
@@ -1149,6 +1157,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     setup: () => setOmnigentHostConfig({ serverIdentity: "member-audit" }),
     routes: [{ url: "/v1/me", body: { user_id: "bob", is_admin: false } }],
     ready: ["Tracker"],
+    hides: { "blind-secret-sources": "Shows only when blind credentials are enabled." },
   },
   {
     section: "mcp",
@@ -1176,6 +1185,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       },
     ],
     ready: ["Tracker", "Notes"],
+    hides: { "blind-secret-sources": "Shows only when blind credentials are enabled." },
     states: { "mcp-services": ["admin"] },
   },
   {
@@ -1210,6 +1220,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       },
     ],
     ready: ["Notes", "Uses your shared GitHub connection.", "Docs"],
+    hides: { "blind-secret-sources": "Shows only when blind credentials are enabled." },
     states: { "mcp-services": ["admin"] },
     inlineActions: [
       {
@@ -1228,9 +1239,52 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
   },
   {
+    section: "mcp",
+    scenario: "web › blind secret sources",
+    info: { features: { ...SERVER_INFO.features, blind_credentials: true } },
+    routes: [
+      {
+        url: "/v1/me/blind-secret-sources",
+        body: {
+          sources: [
+            {
+              kind: "bitwarden",
+              configured: true,
+              revision: "rev-1",
+              base_url: "https://bitwarden.example.com",
+              scope: "proj-1",
+              organization_id: "org-1",
+            },
+          ],
+        },
+      },
+    ],
+    ready: ["Tracker", "Bitwarden Secrets Manager"],
+    states: { "mcp-services": ["admin"] },
+    inlineActions: [
+      {
+        name: "Bitwarden source configuration form",
+        open: () => userEvent.click(screen.getByRole("button", { name: "Replace" })),
+        witness: { label: "Continue to credential" },
+        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
+      },
+    ],
+    actions: [
+      {
+        name: "save source credential dialog",
+        open: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Replace" }));
+          await userEvent.click(screen.getByRole("button", { name: "Continue to credential" }));
+        },
+        witness: "Save source credential",
+      },
+    ],
+  },
+  {
     section: "shortcuts",
     scenario: "web › macOS editor",
     setup: () => vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel"),
+    hides: { "shortcut-group.files": "Shows only when workspace tabs are enabled." },
     ready: [{ label: "Changed only" }, { label: "Use Windows key positions" }],
     actions: [
       {
@@ -1267,8 +1321,19 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       await userEvent.selectOptions(mapping, "custom");
       await screen.findByRole("combobox", { name: "Physical Ctrl" });
     },
-    hides: { "shortcuts-mac-key-positions": "This scenario is on Windows." },
+    hides: {
+      "shortcuts-mac-key-positions": "This scenario is on Windows.",
+      "shortcut-group.files": "Shows only when workspace tabs are enabled.",
+    },
     states: { "terminal-shortcuts": ["custom"], "mobile-key-bar": ["preset"] },
+  },
+  {
+    section: "shortcuts",
+    scenario: "web › sidebar v2 files group",
+    path: "/settings/shortcuts?tab=menus",
+    info: { features: { ...SERVER_INFO.features, workspace_sidebar_v2: true } },
+    setup: () => vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel"),
+    ready: [{ label: "Changed only" }, "In files"],
   },
   {
     section: "account",
@@ -1639,7 +1704,7 @@ function withoutBaselineControls(
 }
 
 function CaptureShortcutEntries({ entries }: { entries: Map<string, SettingsEntry> }) {
-  const groups = buildMergedShortcutGroups(useShortcutPageGroups());
+  const groups = buildMergedShortcutGroups(useShortcutPageGroups(), useShortcutPageContext());
   for (const group of groups) {
     for (const item of group.items) {
       const entry =
@@ -2185,6 +2250,30 @@ describe("every Settings section, rendered by the real page", () => {
     expect(toggle).toHaveAttribute("data-settings-control", `${entry.id}:`);
     const row = toggle.closest(rowSelector(entry.id));
     expect(row).not.toBeNull();
+    const entries = new Map([[entry.id, entry]]);
+    expect(auditSettingsDomFindings({ roots: [row!], entries })).toEqual([]);
+    observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+  });
+
+  it("reveals the quota recovery settings inside the Child sessions disclosure", async () => {
+    resetScenario();
+    const routes = settingsRouteTable([
+      ...ROUTES,
+      { url: "/v1/child-checkin/defaults", body: { instructions: "Check on the child." } },
+    ]);
+    vi.stubGlobal("fetch", routes.fetch);
+    const entry = QUOTA_RECOVERY_ENTRY;
+    renderSettingsPage(`/settings/general#${entry.id}`);
+    const toggle = await screen.findByRole("switch", { name: entry.parts.report });
+    expect(toggle).toHaveAttribute("data-settings-control", `${entry.id}:report`);
+    const row = toggle.closest(rowSelector(entry.id));
+    expect(row).not.toBeNull();
+    expect(
+      within(row as HTMLElement).getByRole("textbox", { name: entry.parts.maxWait }),
+    ).toHaveAttribute("data-settings-control", `${entry.id}:maxWait`);
+    expect(
+      within(row as HTMLElement).getByRole("button", { name: entry.parts.save }),
+    ).toHaveAttribute("data-settings-control", `${entry.id}:save`);
     const entries = new Map([[entry.id, entry]]);
     expect(auditSettingsDomFindings({ roots: [row!], entries })).toEqual([]);
     observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);

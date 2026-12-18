@@ -200,6 +200,10 @@ export interface SettingsAvailability {
   proactiveAgent: boolean;
   /** The server offers task board native attention settings. */
   taskBoardAttention: boolean;
+  /** Workspace tabs sidebar is enabled (`workspace_sidebar_v2` without `spaces` on non-touch). */
+  workspaceTabs: boolean;
+  /** The server enables external blind credential sources. */
+  blindCredentials: boolean;
 }
 
 export interface SettingsEntry {
