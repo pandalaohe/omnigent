@@ -16525,14 +16525,6 @@ def create_runner_app(
                                     "reason": "result_not_persisted",
                                 },
                             )
-                    if delivery_ack.reason == "held":
-                        return JSONResponse(
-                            status_code=200,
-                            content={
-                                "disposition": "held",
-                                "chain_id": delivery_ack.chain_id,
-                            },
-                        )
                     if (
                         delivery_ack.entry is not None
                         and delivery_ack.reason == _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX

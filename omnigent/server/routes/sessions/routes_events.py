@@ -5757,20 +5757,6 @@ def register_events_routes(
                     status,
                     runner_result,
                 )
-                if runner_result is not None and runner_result.status_code == 200:
-                    try:
-                        acknowledgement = json.loads(runner_result.body)
-                    except ValueError:
-                        acknowledgement = None
-                    if (
-                        isinstance(acknowledgement, dict)
-                        and acknowledgement.get("disposition") == "held"
-                    ):
-                        return {
-                            "queued": False,
-                            "disposition": "held",
-                            "chain_id": acknowledgement.get("chain_id"),
-                        }
             return {"queued": False}
         if body.type == _PENDING_WORK_TYPE:
             try:
