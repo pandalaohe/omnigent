@@ -177,6 +177,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
     COMPACTION_COUNT_CAP,
     CREATED_BY_SESSION_LABEL_KEY,
+    DISCUSSION_SEAT_LABEL_KEY,
     EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     FORK_CARRY_HISTORY_LABEL_KEY,
@@ -2946,7 +2947,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         return result
 
     def count_counted_children(self, parent_conversation_id: str) -> int:
-        """Count unarchived, unnamed direct children outside scheduled extra slots."""
+        """Count unarchived, unnamed direct children outside scheduled/discussion extra slots."""
         with self._conv_session("count_counted_children") as ap_sess:
             ids = (
                 ap_sess.execute(
@@ -2958,8 +2959,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .where(
                             SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
                             SqlConversationLabel.conversation_id == SqlConversation.id,
-                            SqlConversationLabel.key == SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
-                            SqlConversationLabel.value == "under_lead",
+                            or_(
+                                and_(
+                                    SqlConversationLabel.key == SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
+                                    SqlConversationLabel.value == "under_lead",
+                                ),
+                                SqlConversationLabel.key == DISCUSSION_SEAT_LABEL_KEY,
+                            ),
                         )
                         .exists(),
                     )
@@ -3629,6 +3635,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "fence_mismatch" if still_expired else "tree_no_longer_expired"
                 )
             return "busy"
+
+    def has_active_deletion_claim(self, conversation_id: str, *, stale_before: int) -> bool:
+        """Return whether *conversation_id* holds an unexpired deletion claim."""
+        workspace_id = current_workspace_id()
+        with self._conv_session("has_active_deletion_claim") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.deletion_claim_token,
+                    SqlConversation.deletion_claimed_at,
+                ).where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.id == conversation_id,
+                )
+            ).first()
+        if row is None or row[0] is None or row[1] is None:
+            return False
+        return int(row[1]) >= stale_before
 
     def list_pending_archive_closes(self, *, limit: int = 200) -> list[Conversation]:
         """Return bounded durable archive teardown work in stable order."""

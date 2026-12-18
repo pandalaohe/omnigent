@@ -32,8 +32,14 @@ from omnigent.server.discussions.types import (
     WakeState,
     WakeTurnPhase,
 )
+from omnigent.stores.conversation_store import (
+    DISCUSSION_FOCUS_LABEL_KEY,
+    DISCUSSION_SEAT_LABEL_KEY,
+)
 
 __all__ = [
+    "DISCUSSION_FOCUS_LABEL_KEY",
+    "DISCUSSION_SEAT_LABEL_KEY",
     "HIT_LIMIT_ROUNDS",
     "HIT_LIMIT_TIME",
     "ArtifactState",

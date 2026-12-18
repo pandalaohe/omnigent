@@ -915,3 +915,41 @@ def test_db_store_ask_card_cas_and_supersede(db_uri: str, tmp_path: Path) -> Non
         )
         assert store.get_discussion(did) is not None
         assert s_a  # keep fixture session ID referenced cleanly
+
+
+def test_db_store_batched_starters_and_fence_skips_active(db_uri: str, tmp_path: Path) -> None:
+    store = _make_store(db_uri, tmp_path)
+    did_active, s_active, _ = _create_basic(store, now_ms=100)
+    did_adj, s_adj, s_adj_b = _create_basic(store, now_ms=100)
+    gen = store.claim_or_renew_lease(did_adj, owner="coord", ttl_s=30, now_ms=105)
+    assert gen is not None
+    assert (
+        store.apply_coordinator_transition(
+            did_adj,
+            expected_lease_generation=gen,
+            now_ms=106,
+            discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 106},
+            release_active_guards=True,
+        )
+        is not None
+    )
+
+    assert store.list_active_starters_for_sessions([s_active, s_adj, _uid()]) == [s_active]
+    fenced_dids, still_active = store.fence_discussions_for_starters(
+        [s_active, s_adj, s_adj_b], now_ms=200
+    )
+    assert fenced_dids == [did_adj]
+    assert still_active == [s_active]
+    # Non-adjourned active discussion stays unfenced so lifecycle adjourn can claim its lease.
+    active_row = store.get_discussion(did_active)
+    assert active_row is not None
+    assert active_row.delete_fenced_at is None
+    assert store.claim_or_renew_lease(did_active, owner="coord", ttl_s=30, now_ms=201, force=True)
+    # Adjourned discussion is fenced and cannot be leased.
+    adj_row = store.get_discussion(did_adj)
+    assert adj_row is not None
+    assert adj_row.delete_fenced_at == 200
+    assert (
+        store.claim_or_renew_lease(did_adj, owner="coord", ttl_s=30, now_ms=201, force=True)
+        is None
+    )

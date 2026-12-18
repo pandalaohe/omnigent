@@ -1498,6 +1498,8 @@ def test_deletion_claim_and_archive_lock_are_mutually_exclusive(
         )
         == "claimed"
     )
+    assert conversation_store.has_active_deletion_claim(conv.id, stale_before=100) is True
+    assert conversation_store.has_active_deletion_claim(conv.id, stale_before=1_004) is False
     assert (
         conversation_store.set_archive_lock(conv.id, True, updated_at=1_004, stale_before=100)
         == "busy"
@@ -1510,12 +1512,14 @@ def test_deletion_claim_and_archive_lock_are_mutually_exclusive(
         conversation_store.renew_conversation_deletion(conv.id, "delete-a", claimed_at=2_000)
         is True
     )
+    assert conversation_store.has_active_deletion_claim(conv.id, stale_before=1_500) is True
     assert (
         conversation_store.set_archive_lock(conv.id, True, updated_at=2_001, stale_before=1_500)
         == "busy"
     )
     assert conversation_store.release_conversation_deletion(conv.id, "wrong-token") is False
     assert conversation_store.release_conversation_deletion(conv.id, "delete-a") is True
+    assert conversation_store.has_active_deletion_claim(conv.id, stale_before=100) is False
     assert (
         conversation_store.set_archive_lock(conv.id, True, updated_at=1_005, stale_before=100)
         == "updated"
