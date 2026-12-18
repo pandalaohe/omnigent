@@ -85,6 +85,12 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "task-row-open:Nightly Cross-Repository Layout Regr",
     ): ("ScheduledTaskRow title truncates without title or tooltip"),
     (
+        "chat-actions-menu",
+        "phone-390",
+        "blind-truncation",
+        "span:Investigate responsive layout behavi",
+    ): ("chat actions menu header title span truncates long session name without title"),
+    (
         "chat-plus-menu",
         "phone-390",
         "blind-truncation",
@@ -479,6 +485,19 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("TaskBoardTimeline schedule pill truncates title without title or tooltip"),
 }
 
+# Context limits host column headers truncate the full hostname while their title
+# falls back to the short host id; repeated in the general page and its helptip snapshot.
+for _surface in ("settings-general", "settings-general-helptip"):
+    for _viewport in ("desktop-1440", "phone-390", "side-panel"):
+        for _host in (
+            "compute-node-charlie.local",
+            "example-workstation-alpha-with-exten",
+            "workstation-bravo-linux-runner.local",
+        ):
+            KNOWN_UI_FIT_DEBT[(_surface, _viewport, "blind-truncation", f"span:{_host}")] = (
+                "ContextUsageSettings host column header title shows host id instead of full name"
+            )
+
 _VIEWPORTS: list[tuple[str, int, int, bool]] = [
     ("phone-390", 390, 844, False),
     ("side-panel", 800, 900, True),
@@ -631,6 +650,34 @@ def _write_error_record(
     )
 
 
+def _write_skip_record(
+    surface: str,
+    viewport_label: str,
+    output_path: str,
+    reason: str,
+) -> None:
+    records_dir = Path(output_path) / "ui-fit-records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", f"{surface}__{viewport_label}")
+    (records_dir / f"{safe}.json").write_text(
+        json.dumps(
+            {
+                "surface": surface,
+                "viewport": viewport_label,
+                "count": 0,
+                "crashed": False,
+                "skipped": reason,
+                "findings": [],
+                "extra": {},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
 def _probe_and_record(
     page: Page,
     *,
@@ -668,11 +715,16 @@ def _probe_popup_state(
     shot_name: str,
     close_key: str = "Escape",
     scope: Locator | str | None = None,
-    required: bool = True,
+    optional_reason: str | None = None,
 ) -> None:
-    """Click ``trigger`` when visible, probe popups/content, screenshot, then close."""
+    """Click ``trigger`` when visible, probe popups/content, screenshot, then close.
+
+    A missing trigger fails the audit unless ``optional_reason`` records why the
+    control is legitimately absent in this fixture or product state.
+    """
     if trigger.count() == 0 or not trigger.first.is_visible():
-        if not required:
+        if optional_reason is not None:
+            _write_skip_record(surface, viewport_label, output_path, optional_reason)
             return
         exc = AssertionError(
             f"Expected popup trigger missing or hidden for {surface} ({viewport_label})"
@@ -1443,10 +1495,15 @@ def _seed_live_chat_extras(chat: ChatSessionContract) -> None:
     """Extend a ChatSessionContract with full UI routes and neutral long names."""
     sid = chat.session_id
     api = f"/v1/sessions/{sid}"
+    long_model = model_option(_LONG_MODEL, display_name="Astra 6.3 Extended Thinking Preview")
+    long_model["serviceTiers"] = [
+        {"id": "priority", "name": "Fast"},
+        {"id": "ultrafast", "name": "Ultrafast"},
+    ]
     chat.set_catalog(
         harness="codex-native",
         models=[
-            model_option(_LONG_MODEL, display_name="Astra 6.3 Extended Thinking Preview"),
+            long_model,
             model_option(
                 "anthropic/claude-opus-4-6-extended", display_name="Claude Opus 4.6 Extended"
             ),
@@ -1459,6 +1516,7 @@ def _seed_live_chat_extras(chat: ChatSessionContract) -> None:
         workspace=_LONG_PATH,
         git_branch="feature/extended-responsive-layout-verification-branch",
         worktree=_LONG_PATH,
+        labels={"omnigent.wrapper": "codex-native-ui"},
     )
     chat.seed_transcript(4)
     chat.contract.json(
@@ -1615,7 +1673,9 @@ def test_ui_fit_probe_catches_squeezed_inputs(page: Page, output_path: str) -> N
     assert good == []
 
 
-def test_ui_fit_probe_catches_clipped_and_occluded_popups(page: Page, output_path: str) -> None:
+def test_ui_fit_probe_catches_clipped_and_occluded_popups(
+    page: Page, output_path: str, tmp_path: Path
+) -> None:
     """Verify probe catches off-screen, ancestor-clipped, and occluded popups."""
     page.set_viewport_size({"width": 390, "height": 844})
     page.set_content(
@@ -1659,6 +1719,46 @@ def test_ui_fit_probe_catches_clipped_and_occluded_popups(page: Page, output_pat
     )
     good = probe_ui_fit(page, surface="synthetic-popup", viewport_label="390")
     assert good == []
+
+    # Missing required popup trigger fails explicitly and writes an error record.
+    page.set_content("<button id='other'>Other</button>")
+    with pytest.raises(AssertionError, match="Expected popup trigger missing"):
+        with _audit_scope():
+            _probe_popup_state(
+                page,
+                page.locator("#missing-trigger"),
+                surface="synthetic-popup-missing",
+                viewport_label="390",
+                output_path=str(tmp_path),
+                shot_name="open",
+            )
+    error_record = json.loads(
+        (tmp_path / "ui-fit-records" / "synthetic-popup-missing__390.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert error_record["crashed"] is True
+    assert error_record["count"] == 0
+    assert "Expected popup trigger missing" in error_record["error"]
+
+    # Explicitly optional missing trigger writes a skip record instead of failing.
+    with _audit_scope():
+        _probe_popup_state(
+            page,
+            page.locator("#missing-trigger"),
+            surface="synthetic-popup-skipped",
+            viewport_label="390",
+            output_path=str(tmp_path),
+            shot_name="open",
+            optional_reason="fixture-conditional",
+        )
+    skip_record = json.loads(
+        (tmp_path / "ui-fit-records" / "synthetic-popup-skipped__390.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert skip_record["skipped"] == "fixture-conditional"
+    assert skip_record["crashed"] is False
 
 
 def test_ui_fit_probe_catches_blind_truncation(page: Page, output_path: str) -> None:
@@ -1821,12 +1921,13 @@ def test_ui_fit_chat_and_composer(
     # Actions menu (`…`)
     _probe_popup_state(
         page,
-        page.get_by_test_id("session-actions-menu"),
+        page.get_by_test_id("header-conversation-actions").or_(
+            page.get_by_test_id("session-actions-menu")
+        ),
         surface="chat-actions-menu",
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
-        required=False,
     )
 
     # Agent/Model config gear & model picker
@@ -1841,7 +1942,14 @@ def test_ui_fit_chat_and_composer(
         shot_name="open",
     )
 
+    # Phone composer hides permission and speed controls while collapsed; focus expands it.
+    def _expand_phone_composer() -> None:
+        if vp_label == "phone-390":
+            composer.focus()
+            page.wait_for_timeout(120)
+
     # Permission tier chip menu
+    _expand_phone_composer()
     _probe_popup_state(
         page,
         page.get_by_test_id("composer-permission-chip"),
@@ -1849,10 +1957,10 @@ def test_ui_fit_chat_and_composer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
-        required=False,
     )
 
-    # Speed menu (if shown) and Composer `+` add/attach menu
+    # Speed menu and Composer `+` add/attach menu
+    _expand_phone_composer()
     _probe_popup_state(
         page,
         page.get_by_test_id("composer-speed-trigger"),
@@ -1860,7 +1968,6 @@ def test_ui_fit_chat_and_composer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
-        required=False,
     )
     add_btn = (
         page.get_by_role("button", name=re.compile("Add to message|Attach|添加|附件", re.I))
@@ -1876,16 +1983,18 @@ def test_ui_fit_chat_and_composer(
         shot_name="open",
     )
 
-    # Workspace popover / picker (phone chip trigger)
+    # Standing approval chip popover (phone composer bar)
     ws_btn = page.get_by_test_id("composer-workspace-controls").locator("button").first
     _probe_popup_state(
         page,
         ws_btn,
-        surface="chat-workspace-popover",
+        surface="chat-standing-approval-popover",
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
-        required=(vp_label == "phone-390"),
+        optional_reason=(
+            None if vp_label == "phone-390" else "Standing approval chip is phone-only"
+        ),
     )
 
     # Slash command popover
@@ -1996,12 +2105,11 @@ def test_ui_fit_sidebar(
     # Primary nav More menu (`…` / 更多菜单)
     _probe_popup_state(
         page,
-        page.get_by_role("button", name=re.compile("更多菜单|More menu|More", re.I)).first,
+        page.get_by_test_id("sidebar-primary-nav").locator("button[aria-expanded]"),
         surface="sidebar-primary-more-menu",
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
-        required=False,
     )
 
     # First session row `…` actions menu (reveal via hover first)
@@ -2067,12 +2175,18 @@ def test_ui_fit_settings_all_pages(
         expect(main).to_be_visible(timeout=8_000)
         page.wait_for_timeout(150)
 
-        # Expand details folds (KeepWarmTable inside #keep-warm) before probing
+        # Expand details folds (Session routing, KeepWarm etc.) before probing. Re-query each
+        # iteration so opening a fold cannot shift the next summary out of order.
         if section == "general":
-            for summary in main.locator("details:not([open]) > summary").all()[:10]:
-                if summary.is_visible():
-                    summary.click()
+            expect(main.locator("#session-choice > summary")).to_be_visible(timeout=8_000)
+            for _ in range(12):
+                closed_summaries = main.locator("details:not([open]) > summary:visible")
+                if closed_summaries.count() == 0:
+                    break
+                closed_summaries.first.click()
+                page.wait_for_timeout(20)
             try:
+                expect(main.locator("#session-choice select").first).to_be_visible(timeout=5_000)
                 expect(
                     main.locator("button:visible, span:visible, td:visible")
                     .filter(has_text="compute-node-charlie.local")
@@ -2339,7 +2453,7 @@ def test_ui_fit_session_choice_editor(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="dropdown",
-        required=False,
+        optional_reason="deferred to 26SCH-007",
     )
 
 
@@ -3120,7 +3234,7 @@ def test_ui_fit_right_panel_and_file_viewer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
-        required=False,
+        optional_reason="fixture has no host editor target for Open in",
     )
 
     # Probe Changes / Terminals / Agents tabs in RightPanel
@@ -3438,7 +3552,11 @@ def test_ui_fit_global_dialogs_and_menus(
             page.wait_for_timeout(100)
 
     # 3. Rename session dialog via session actions menu
-    actions_btn = page.get_by_test_id("session-actions-menu").first
+    actions_btn = (
+        page.get_by_test_id("header-conversation-actions")
+        .or_(page.get_by_test_id("session-actions-menu"))
+        .first
+    )
     if actions_btn.count() > 0 and actions_btn.is_visible():
         actions_btn.click()
         page.wait_for_timeout(120)
