@@ -2,11 +2,13 @@
 // can reveal it without ever re-rooting to reach it.
 
 import { relativizeToWorkspace } from "@/hooks/useWorkspaceChangedFiles";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 
 /**
  * `file`'s path relative to the browsed `location`, or null when the tree can't
  * show it. `file` is workspace-relative or absolute; `location` is the panel's
- * wire form: `""` for the workspace root, relative inside it, absolute outside.
+ * wire form: `""` for the workspace root, relative inside it, absolute outside,
+ * or `server:<id>[/<rel>]` for a shared folder.
  */
 export function activeFileTreePath(
   file: string | null | undefined,
@@ -14,6 +16,13 @@ export function activeFileTreePath(
   workspaceRoot: string | null,
 ): string | null {
   if (!file) return null;
+  if (isServerFolderPath(file) || isServerFolderPath(location)) {
+    if (!isServerFolderPath(file) || !isServerFolderPath(location)) return null;
+    const prefix = location.endsWith("/") ? location : `${location}/`;
+    if (!file.startsWith(prefix)) return null;
+    const within = file.slice(prefix.length);
+    return within === "" ? null : within;
+  }
   // Compare in the location's terms: absolute paths for a folder outside the
   // workspace (which may hold it), workspace-relative ones inside it.
   const scoped = location.startsWith("/")

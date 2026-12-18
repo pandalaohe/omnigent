@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,6 +130,51 @@ async def test_unconfigured_shared_folders_returns_404_everywhere(
         for method, path in routes:
             resp = await admin.request(method, path)
             assert resp.status_code == 404, (method, path, resp.text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="shared folders require directory descriptors")
+async def test_session_transfer_requires_admin_and_session_edit(
+    db_uri: str, tmp_path: Path
+) -> None:
+    root = tmp_path / "shared"
+    root.mkdir()
+    (root / "original.bin").write_bytes(b"\xff\0")
+    app, conversations, _, _, permissions = _build_test_app(
+        db_uri,
+        tmp_path,
+        shared_folders=[str(root)],
+        admins=[_LISTED_ADMIN],
+    )
+    assert permissions is not None
+    member_session = conversations.create_conversation(title="Member session")
+    listed_session = conversations.create_conversation(title="Listed admin session")
+    permissions.grant(_USER, member_session.id, LEVEL_OWNER)
+    permissions.grant(_LISTED_ADMIN, listed_session.id, LEVEL_EDIT)
+    folder_id = folder_id_for_root(root.resolve())
+    body = {
+        "source": {"folder_id": folder_id, "path": "original.bin"},
+        "destination": {"folder_id": folder_id, "path": "copied.bin"},
+        "operation": "copy",
+    }
+    async with _client(app, _USER) as member:
+        denied = await member.post(
+            f"/v1/sessions/{member_session.id}/resources/files:transfer", json=body
+        )
+    assert denied.status_code == 403, denied.text
+    assert not (root / "copied.bin").exists()
+    async with _client(app, _LISTED_ADMIN) as listed_admin:
+        denied = await listed_admin.post(
+            f"/v1/sessions/{member_session.id}/resources/files:transfer", json=body
+        )
+        assert denied.status_code in (403, 404), denied.text
+        allowed = await listed_admin.post(
+            f"/v1/sessions/{listed_session.id}/resources/files:transfer", json=body
+        )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json() == {"status": "done", "path": "copied.bin"}
+    assert (root / "copied.bin").read_bytes() == b"\xff\0"
+    assert (root / "original.bin").read_bytes() == b"\xff\0"
 
 
 @pytest.mark.asyncio

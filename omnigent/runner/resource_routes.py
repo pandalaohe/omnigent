@@ -39,6 +39,14 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
+from omnigent.inner.file_mutations import conflict_choice, invalid
+from omnigent.inner.file_transfer import (
+    MkdirRequest,
+    MoveCopyRequest,
+    mutation_body,
+    stream_upload,
+    upload_size,
+)
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_harness,
@@ -2388,6 +2396,73 @@ def register_resource_routes(
         await filesystem_registry.record_tracked_change(
             relative_path, operation, session_id, lambda: _read_editor_text(fs, relative_path)
         )
+
+    async def _mutation_filesystem(
+        session_id: str, environment_id: str
+    ) -> CallerProcessFilesystem:
+        from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+
+        agent_spec = await _require_os_env(session_id)
+        try:
+            env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
+        except ValueError as exc:
+            raise OmnigentError("Environment not found", code=ErrorCode.NOT_FOUND) from exc
+        return CallerProcessFilesystem(env)
+
+    @app.post(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem:{operation}"
+    )
+    async def mutate_environment_path(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        operation: Literal["mkdir", "move", "copy"],
+    ) -> dict[str, Any]:
+        if operation == "mkdir":
+            body = await mutation_body(request, MkdirRequest)
+        else:
+            body = await mutation_body(request, MoveCopyRequest)
+        fs = await _mutation_filesystem(session_id, environment_id)
+        return await fs.mutate(
+            {**body.model_dump(), "action": "rename" if operation == "move" else operation}
+        )
+
+    @app.post(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path:path}"
+    )
+    async def upload_environment_file(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        on_conflict: str = "skip",
+    ) -> dict[str, Any]:
+        from omnigent.server.server_config import filesystem_attachment_upload_limit
+
+        limit = filesystem_attachment_upload_limit()
+        expected_size = upload_size(request, limit)
+        fs = await _mutation_filesystem(session_id, environment_id)
+        return await stream_upload(
+            request,
+            fs.mutate,
+            relative_path,
+            on_conflict=conflict_choice(on_conflict),
+            limit=limit,
+            expected_size=expected_size,
+        )
+
+    @app.post(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem-transfer"
+    )
+    async def environment_transfer_step(
+        request: Request, session_id: str, environment_id: str
+    ) -> dict[str, Any]:
+        """Internal runner relay for uploads and transfers over the buffered tunnel."""
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise invalid("Invalid transfer request")
+        fs = await _mutation_filesystem(session_id, environment_id)
+        return await fs.mutate(body)
 
     @app.put(
         "/v1/sessions/{session_id}/resources/environments"

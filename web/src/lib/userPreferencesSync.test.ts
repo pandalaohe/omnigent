@@ -33,6 +33,12 @@ import {
   readApprovalTimeoutPreferences,
   writeApprovalTimeoutPreferences,
 } from "./approvalTimeoutPreferences";
+import {
+  addFavorite,
+  readFileBrowserPreferences,
+  writeViewingMarkerMode,
+} from "./fileBrowserPreferences";
+import { patchHostBadge, readHostBadgePreferences } from "./hostBadgePreferences";
 import { patchHostColor, readHostColorPreferences } from "./hostColorPreferences";
 import {
   KEEP_WARM_DEFAULTS,
@@ -2039,7 +2045,7 @@ describe("user preference synchronization", () => {
     );
   });
 
-  it("coalesces host colour picks into one full-map patch with an auto reset", async () => {
+  it("coalesces host colour picks into a per-host delta patch with an auto reset", async () => {
     vi.useFakeTimers();
     const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
     await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
@@ -2060,26 +2066,27 @@ describe("user preference synchronization", () => {
       }),
     );
 
-    // A pick then a reset of the same host keeps every key in the map, with
-    // the reset as the "auto" tombstone (a shallow merge cannot delete).
+    // A pick then a reset of the same host sends only that host's delta
+    // ("auto" tombstone), leaving sibling keys in local storage untouched.
     patchHostColor("h3", "red");
     patchHostColor("h3", null);
     await vi.advanceTimersByTimeAsync(251);
 
     expect(fetcher.mock.calls.at(-1)?.[1]).toEqual(
       expect.objectContaining({
-        body: JSON.stringify({ value: { h1: "blue", h2: "green", h3: "auto" } }),
+        body: JSON.stringify({ value: { h3: "auto" } }),
       }),
     );
+    expect(readHostColorPreferences()).toEqual({ h1: "blue", h2: "green", h3: "auto" });
   });
 
-  it("never replays an acknowledged host colour after hydration or an account switch", async () => {
+  it("preserves concurrent different-host edits across devices and isolates accounts", async () => {
     vi.useFakeTimers();
     let server: Record<string, string> = {};
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "PATCH") {
         server = { ...server, ...(JSON.parse(String(init.body)).value as Record<string, string>) };
-        return new Response(null, { status: 200 });
+        return Response.json({ version: 1, settings: { host_colors: { ...server } } });
       }
       return Response.json({
         user_id: "alice",
@@ -2097,21 +2104,21 @@ describe("user preference synchronization", () => {
       }),
     );
 
-    // Another client changes h1; the next refresh hydrates the new value.
+    // Another device edits h1 concurrently without this device refreshing first;
+    // editing h2 here sends only h2 and hydrates h1: "red" from the PATCH envelope.
     server = { ...server, h1: "red" };
-    await refreshUserPreferencesFromServer();
-    expect(readHostColorPreferences()).toEqual({ h1: "red", h2: "green" });
-
     patchHostColor("h2", "purple");
     await vi.advanceTimersByTimeAsync(251);
     expect(fetcher.mock.calls.at(-1)?.[1]).toEqual(
       expect.objectContaining({
-        body: JSON.stringify({ value: { h1: "red", h2: "purple" } }),
+        body: JSON.stringify({ value: { h2: "purple" } }),
       }),
     );
+    expect(readHostColorPreferences()).toEqual({ h1: "red", h2: "purple" });
 
     // A different account's scope has no colours; the previous account's
     // keys must not ride along with the next edit.
+    server = {};
     await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "bob");
     patchHostColor("h3", "orange");
     await vi.advanceTimersByTimeAsync(251);
@@ -3078,5 +3085,78 @@ describe("phone session menu pins", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it("merges host_badges per host and file_browser top-level keys without overwriting concurrent edits", async () => {
+    vi.useFakeTimers();
+    let serverBadges: Record<string, unknown> = {
+      "host-remote": { pattern: "dotted", label: "RM" },
+    };
+    let serverFileBrowser: Record<string, unknown> = {
+      aliases: { "host:host-remote:/data/shared": "Remote Shared" },
+    };
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : String(input);
+      if (url === "/v1/me/preferences/host_badges" && init?.method === "PATCH") {
+        const val = JSON.parse(String(init.body)).value as Record<string, unknown>;
+        serverBadges = { ...serverBadges, ...val };
+        return Response.json({ version: 1, settings: { host_badges: { ...serverBadges } } });
+      }
+      if (url === "/v1/me/preferences/file_browser" && init?.method === "PATCH") {
+        const val = JSON.parse(String(init.body)).value as Record<string, unknown>;
+        serverFileBrowser = { ...serverFileBrowser, ...val };
+        return Response.json({
+          version: 1,
+          settings: { file_browser: { ...serverFileBrowser } },
+        });
+      }
+      return Response.json({
+        user_id: "alice",
+        preferences: {
+          version: 1,
+          settings: { host_badges: serverBadges, file_browser: serverFileBrowser },
+        },
+      });
+    });
+
+    await initializeUserPreferencesSync(
+      {
+        version: 1,
+        settings: { host_badges: serverBadges, file_browser: serverFileBrowser },
+      },
+      fetcher,
+      "alice",
+    );
+
+    // Another device edits host-other concurrently before this device edits host-local.
+    serverBadges = {
+      ...serverBadges,
+      "host-other": { pattern: "dashed", label: "OT" },
+    };
+    patchHostBadge("host-local", { pattern: "double", label: "LC" });
+    addFavorite("host-local", "/opt/work/project");
+    writeViewingMarkerMode("checked");
+    await vi.advanceTimersByTimeAsync(251);
+
+    const badgePatch = fetcher.mock.calls.find(([url]) => url === "/v1/me/preferences/host_badges");
+    expect(JSON.parse(String(badgePatch?.[1]?.body)).value).toEqual({
+      "host-local": { pattern: "double", label: "LC" },
+    });
+    expect(readHostBadgePreferences()).toEqual({
+      "host-remote": { pattern: "dotted", label: "RM" },
+      "host-other": { pattern: "dashed", label: "OT" },
+      "host-local": { pattern: "double", label: "LC" },
+    });
+
+    const fbPatch = fetcher.mock.calls.find(([url]) => url === "/v1/me/preferences/file_browser");
+    expect(JSON.parse(String(fbPatch?.[1]?.body)).value).toMatchObject({
+      sendViewingMarker: "checked",
+      favorites: [{ hostId: "host-local", path: "/opt/work/project" }],
+    });
+    expect(readFileBrowserPreferences()).toMatchObject({
+      sendViewingMarker: "checked",
+      favorites: [{ hostId: "host-local", path: "/opt/work/project" }],
+      aliases: { "host:host-remote:/data/shared": "Remote Shared" },
+    });
   });
 });

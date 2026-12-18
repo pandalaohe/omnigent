@@ -6863,6 +6863,7 @@ def create_app(
         create_sessions_router(
             conversation_store,
             agent_store,
+            admin_list=admin_list,
             read_only_code_hosts=read_only_hosts,
             file_store=file_store,
             artifact_store=artifact_store,

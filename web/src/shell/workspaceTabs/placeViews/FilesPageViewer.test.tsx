@@ -38,8 +38,8 @@ vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
 vi.mock("@/hooks/useComments", () => ({
-  useComments: (_sessionId: string, path?: string) => ({
-    data: sessionComments.data?.filter((comment) => comment.path === path),
+  useComments: (sessionId: string | undefined, path?: string) => ({
+    data: sessionId ? sessionComments.data?.filter((comment) => comment.path === path) : undefined,
   }),
 }));
 const comparison = vi.hoisted(() => ({
@@ -717,6 +717,29 @@ describe("FilesPageViewer", () => {
       expect(banner).toHaveTextContent(/Showing the last loaded version/i);
       await userEvent.click(within(banner).getByRole("button", { name: "Retry" }));
       expect(refetchRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("renders server shared folder files read-only without SaveStatusChip or Show changes", async () => {
+      renderViewer("server:sf_shared/docs/notes.txt", {
+        data: file("docs/notes.txt", "Shared notes\n", {
+          object: "server_folder.file_content",
+          content_type: "text/plain",
+        }),
+      });
+      expect(screen.getByTestId("editor")).toHaveTextContent("Shared notes");
+      expect(screen.queryByRole("button", { name: "Show changes" })).toBeNull();
+      expect(screen.queryByText(/Saved|Saving/)).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "File actions" }));
+      expect(screen.getByRole("menuitem", { name: "Download file" })).toBeInTheDocument();
+
+      cleanup();
+      renderViewer("server:sf_shared/docs/guide.md", {
+        data: file("docs/guide.md", "# Shared Notes\n", {
+          object: "server_folder.file_content",
+          content_type: "text/markdown",
+        }),
+      });
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent("server:sf_shared/docs/guide.md");
     });
   });
 });

@@ -21,13 +21,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.resource_routes import _download_byte_range
 from omnigent.server.admin_list import AdminList
 from omnigent.server.auth import (
-    ADMIN_VIEW_COOKIE,
     LEVEL_EDIT,
     AuthProvider,
     authentication_requires_identity,
-    effective_admin,
 )
-from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level
+from omnigent.server.file_transfer import require_server_folder_admin
+from omnigent.server.routes._auth_helpers import require_access_and_level
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.helpers import _attachment_disposition
 from omnigent.server.routes.sessions.routes_resources import (
@@ -223,33 +222,10 @@ def create_server_folders_router(
 ) -> APIRouter:
     """Build the ``/v1/server-folders`` router (mounted only when configured)."""
 
-    def _require_configured() -> None:
-        if not shared_folders.is_configured:
-            raise OmnigentError("Not found", code=ErrorCode.NOT_FOUND)
-
     async def _require_admin(request: Request) -> str | None:
-        _require_configured()
-        user_id = get_user_id(request, auth_provider)
-        requires_identity = authentication_requires_identity(auth_provider)
-        if requires_identity and request.cookies.get(ADMIN_VIEW_COOKIE) == "off":
-            raise OmnigentError("Admin privileges required", code=ErrorCode.FORBIDDEN)
-        if permission_store is None:
-            if requires_identity:
-                if user_id is None:
-                    raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
-                listed = admin_list.is_admin(user_id) if admin_list is not None else False
-                if effective_admin(listed):
-                    return user_id
-                raise OmnigentError("Admin privileges required", code=ErrorCode.FORBIDDEN)
-            return user_id
-        if user_id is None:
-            raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
-        is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
-        if not is_admin and admin_list is not None:
-            is_admin = admin_list.is_admin(user_id)
-        if not effective_admin(is_admin):
-            raise OmnigentError("Admin privileges required", code=ErrorCode.FORBIDDEN)
-        return user_id
+        return await require_server_folder_admin(
+            request, shared_folders, auth_provider, permission_store, admin_list
+        )
 
     class _AuthorizedUploadRoute(_UploadBodyLimitRoute):
         """Enforce origin and admin checks before FastAPI parses multipart data."""

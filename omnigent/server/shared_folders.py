@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import codecs
 import contextlib
-import ctypes
 import errno
 import hashlib
 import json
@@ -32,6 +31,9 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner.file_mutations import FileRoot, MutationSession, filesystem_identity_domain
+from omnigent.inner.file_mutations import fd_mount_key as _fd_mount_key
+from omnigent.inner.file_mutations import rename_no_replace as _rename_no_replace
 from omnigent.runner.environment_filesystem import (
     _DEFAULT_DEPRIORITIZED_DIRS,
     _MAX_READ_BYTES,
@@ -75,29 +77,10 @@ def _stat_is_forbidden(
     )
 
 
-def _fd_mount_key(fd: int) -> tuple[int, int | None]:
-    """Return ``(st_dev, linux_mnt_id)`` so bind mounts on the same device are distinct."""
-    st = os.fstat(fd)
-    mnt_id: int | None = None
-    if sys.platform.startswith("linux"):
-        try:
-            with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("mnt_id:"):
-                        mnt_id = int(line.split(":", 1)[1].strip())
-                        break
-        except (OSError, ValueError):
-            mnt_id = None
-    return st.st_dev, mnt_id
-
-
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-
-_MACOS_RENAME_EXCL = 0x00000004
-_LINUX_RENAME_NOREPLACE = 1
 
 _logger = logging.getLogger(__name__)
 
@@ -234,54 +217,6 @@ def _create_temp_file_at(
         except FileExistsError:
             continue
     raise OSError(errno.EEXIST, "Failed to allocate unique staging filename")
-
-
-def _rename_no_replace(
-    src_dir_fd: int,
-    src_name: str,
-    dst_dir_fd: int,
-    dst_name: str,
-) -> None:
-    """Atomically rename *src_name* to *dst_name*, failing with EEXIST if target exists."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    src_b = os.fsencode(src_name)
-    dst_b = os.fsencode(dst_name)
-    if sys.platform == "darwin":
-        fn = getattr(libc, "renameatx_np", None)
-        if fn is not None:
-            fn.argtypes = [
-                ctypes.c_int,
-                ctypes.c_char_p,
-                ctypes.c_int,
-                ctypes.c_char_p,
-                ctypes.c_uint,
-            ]
-            fn.restype = ctypes.c_int
-            ctypes.set_errno(0)
-            rc = fn(src_dir_fd, src_b, dst_dir_fd, dst_b, _MACOS_RENAME_EXCL)
-            if rc == 0:
-                return
-            err = ctypes.get_errno()
-            raise OSError(err, os.strerror(err), src_name, None, dst_name)
-    elif sys.platform.startswith("linux"):
-        fn = getattr(libc, "renameat2", None)
-        if fn is not None:
-            fn.argtypes = [
-                ctypes.c_int,
-                ctypes.c_char_p,
-                ctypes.c_int,
-                ctypes.c_char_p,
-                ctypes.c_uint,
-            ]
-            fn.restype = ctypes.c_int
-            ctypes.set_errno(0)
-            rc = fn(src_dir_fd, src_b, dst_dir_fd, dst_b, _LINUX_RENAME_NOREPLACE)
-            if rc == 0:
-                return
-            err = ctypes.get_errno()
-            if err != errno.ENOSYS:
-                raise OSError(err, os.strerror(err), src_name, None, dst_name)
-    raise RuntimeError("Atomic no-clobber directory rename is unsupported on this platform")
 
 
 def _publish_file_atomic(
@@ -1819,6 +1754,38 @@ class SharedFoldersService:
 
     def _folder_tree_lock(self, folder_id: str) -> threading.RLock:
         return self._tree_locks[folder_id]
+
+    def transfer_session(self, folder_id: str) -> MutationSession:
+        """Open a transfer lane using the folder's configured descriptor and ownership."""
+        folder = self.get_folder(folder_id)
+        uid, gid = self._root_uid_gid(folder)
+
+        @contextlib.contextmanager
+        def stage(root_fd: int, parent: int, path: Path) -> Iterator[tuple[int, Path]]:
+            with self._folder_tree_lock(folder_id):
+                fd, staging_path, anchor, identity = self._open_staging_dir_for_parent(
+                    root_fd, parent, folder, path
+                )
+            try:
+                yield fd, staging_path
+            finally:
+                self._retire_nonroot_staging(folder, anchor, fd, identity)
+
+        def chown(fd: int, path: Path) -> None:
+            self._apply_ownership_fd(fd=fd, seam_path=path, uid=uid, gid=gid)
+
+        return MutationSession(
+            FileRoot(
+                path=folder.root,
+                open_root=lambda: self._borrow_root_fd(folder),
+                authorize=lambda _path, _write: None,
+                stage=stage,
+                chown=chown,
+                forbidden=lambda st: _stat_is_forbidden(st, self._staging_ids()),
+            ),
+            lock=self._folder_tree_lock(folder_id),
+            identity_domain=filesystem_identity_domain(),
+        )
 
     def _copy_regular_fd_staged(
         self,

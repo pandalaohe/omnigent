@@ -363,6 +363,7 @@ def browser_contract(
             ),
             {"rate_limits": None},
         ),
+        ("/v1/server-folders", {"object": "list", "data": []}),
     ):
         contract.json(path, body)
     try:

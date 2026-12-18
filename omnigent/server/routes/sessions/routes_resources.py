@@ -50,6 +50,17 @@ from omnigent.entities.session_resources import (
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.inner.file_mutations import conflict_choice, file_parts
+from omnigent.inner.file_transfer import (
+    MkdirRequest,
+    MoveCopyRequest,
+    MutationCall,
+    TransferLocation,
+    TransferRequest,
+    mutation_body,
+    stream_upload,
+    upload_size,
+)
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
@@ -64,6 +75,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.admin_list import AdminList
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -73,6 +85,12 @@ from omnigent.server.auth import (
     effective_admin,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.file_transfer import (
+    failed_transfer,
+    require_server_folder_admin,
+    server_folder_endpoint,
+    transfer_files,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -159,6 +177,7 @@ from omnigent.server.session_succession import (
     is_requested_claude_transfer,
     transfer_requested_claude_terminal,
 )
+from omnigent.server.shared_folders import SharedFoldersService
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -985,6 +1004,7 @@ def register_resources_routes(
     register_initial_file_upload: Callable[..., None] | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     read_only_code_hosts: Sequence[str] = (),
+    admin_list: AdminList | None = None,
 ) -> None:
     """Register the resources routes on router.
 
@@ -3692,6 +3712,21 @@ def register_resources_routes(
 
     # ── Phase 3: environment filesystem proxy endpoints ──────────
 
+    async def _ensure_filesystem_runner(
+        session_id: str, request: Request, conv: Conversation
+    ) -> Conversation:
+        # A runner is required even when the host can serve offline reads.
+        _, conv = await ensure_runner_connected(
+            session_id=session_id,
+            conv=conv,
+            app_state=request.app.state,
+            request=request,
+            conversation_store=conversation_store,
+            runner_router=runner_router or get_server_runner_router(),
+            raise_host_refusal=True,
+        )
+        return conv
+
     async def _proxy_fs_response(
         session_id: str,
         method: str,
@@ -3731,15 +3766,7 @@ def register_resources_routes(
             # enforce the environment's write policy. Reconnect before saving
             # and use the refreshed binding if recovery launched a new runner.
             if request is not None:
-                _, conv = await ensure_runner_connected(
-                    session_id=session_id,
-                    conv=conv,
-                    app_state=request.app.state,
-                    request=request,
-                    conversation_store=conversation_store,
-                    runner_router=runner_router or get_server_runner_router(),
-                    raise_host_refusal=True,
-                )
+                conv = await _ensure_filesystem_runner(session_id, request, conv)
             status, payload = await _proxy_put_to_runner(
                 session_id,
                 path,
@@ -4689,6 +4716,166 @@ def register_resources_routes(
                 headers=headers,
             )
         return payload
+
+    async def _mutation_client(
+        session_id: str, request: Request, conv: Conversation
+    ) -> httpx.AsyncClient:
+        conv = await _ensure_filesystem_runner(session_id, request, conv)
+        client = await _get_runner_client_for_resource_access(session_id, conversation=conv)
+        if client is None:
+            raise HTTPException(status_code=502, detail="no runner available for resource access")
+        return client
+
+    def _workspace_mutation_endpoint(
+        client: httpx.AsyncClient, session_id: str, environment_id: str, suffix: str
+    ) -> MutationCall:
+        path = (
+            f"/v1/sessions/{session_id}/resources/environments/"
+            f"{_runner_environment_segment(environment_id)}/{suffix}"
+        )
+
+        async def call(payload: dict[str, Any]) -> dict[str, Any]:
+            try:
+                response = await client.post(path, json=payload, timeout=_download_timeout)
+            except (httpx.HTTPError, ConnectionError) as exc:
+                raise HTTPException(
+                    status_code=502, detail="runner resource endpoint unavailable"
+                ) from exc
+            result = _runner_resource_write_payload(response, session_id=session_id, method="POST")
+            if response.is_error:
+                _raise_if_session_agent_missing_payload(result)
+                error = result.get("error")
+                message = error.get("message") if isinstance(error, dict) else result.get("detail")
+                if response.status_code == 404:
+                    raise OmnigentError(message or "Path not found", code=ErrorCode.NOT_FOUND)
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=message or "filesystem operation failed",
+                )
+            return result
+
+        return call
+
+    @router.post(
+        "/sessions/{session_id}/resources/environments/{environment_id}/filesystem:{operation}",
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def mutate_environment_path(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        operation: Literal["mkdir", "move", "copy"],
+    ) -> dict[str, Any]:
+        require_trusted_origin(request)
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        if operation == "mkdir":
+            body = (await mutation_body(request, MkdirRequest)).model_dump()
+            file_parts(body["path"])
+        else:
+            body = (await mutation_body(request, MoveCopyRequest)).model_dump()
+            file_parts(body["source"])
+            file_parts(body["destination"])
+        client = await _mutation_client(session_id, request, conv)
+        endpoint = _workspace_mutation_endpoint(
+            client, session_id, environment_id, f"filesystem:{operation}"
+        )
+        result = await endpoint(body)
+        _publish_changed_files_invalidated(session_id, environment_id)
+        return result
+
+    @router.post(
+        "/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path:path}"
+    )
+    async def upload_environment_file(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        on_conflict: str = "skip",
+    ) -> dict[str, Any]:
+        from omnigent.server.server_config import filesystem_attachment_upload_limit
+
+        require_trusted_origin(request)
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        file_parts(relative_path)
+        choice = conflict_choice(on_conflict)
+        limit = filesystem_attachment_upload_limit()
+        expected_size = upload_size(request, limit)
+        client = await _mutation_client(session_id, request, conv)
+        endpoint = _workspace_mutation_endpoint(
+            client, session_id, environment_id, "filesystem-transfer"
+        )
+        result = await stream_upload(
+            request,
+            endpoint,
+            relative_path,
+            on_conflict=choice,
+            limit=limit,
+            expected_size=expected_size,
+        )
+        _publish_changed_files_invalidated(session_id, environment_id)
+        return result
+
+    @router.post(
+        "/sessions/{session_id}/resources/files:transfer",
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def transfer_environment_files(request: Request, session_id: str) -> dict[str, str]:
+        require_trusted_origin(request)
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        body = await mutation_body(request, TransferRequest)
+        file_parts(body.source.path)
+        file_parts(body.destination.path)
+        folders: SharedFoldersService | None = getattr(request.app.state, "shared_folders", None)
+        if body.source.folder_id is not None or body.destination.folder_id is not None:
+            await require_server_folder_admin(
+                request, folders, auth_provider, permission_store, admin_list
+            )
+
+        client: httpx.AsyncClient | None = None
+
+        async def endpoint(location: TransferLocation) -> MutationCall:
+            nonlocal client
+            if location.folder_id is not None:
+                assert folders is not None  # Admin check also requires configured folders.
+                return await server_folder_endpoint(folders, location.folder_id)
+            assert (
+                location.environment_id is not None
+            )  # TransferLocation enforces the alternatives.
+            if client is None:
+                client = await _mutation_client(session_id, request, conv)
+            return _workspace_mutation_endpoint(
+                client, session_id, location.environment_id, "filesystem-transfer"
+            )
+
+        try:
+            source = await endpoint(body.source)
+        except (OmnigentError, HTTPException) as exc:
+            return failed_transfer(exc, "source")
+        try:
+            destination = await endpoint(body.destination)
+        except (OmnigentError, HTTPException) as exc:
+            return failed_transfer(exc, "destination")
+        result = await transfer_files(
+            source,
+            destination,
+            body.source.path,
+            body.destination.path,
+            operation=body.operation,
+            on_conflict=body.on_conflict,
+        )
+        destination_published = "path" in result
+        if body.destination.environment_id is not None and destination_published:
+            _publish_changed_files_invalidated(session_id, body.destination.environment_id)
+        if (
+            body.source.environment_id is not None
+            and body.operation == "move"
+            and result["status"] in ("done", "failed")
+            and destination_published
+        ):
+            if body.source.environment_id != body.destination.environment_id:
+                _publish_changed_files_invalidated(session_id, body.source.environment_id)
+        return result
 
     @router.put(
         "/sessions/{session_id}/resources/environments"

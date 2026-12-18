@@ -19,6 +19,7 @@ import {
   joinBrowseLocation,
   useWorkspaceDirectories,
 } from "@/hooks/useWorkspaceChangedFiles";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { cn } from "@/lib/utils";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { RunnerAsleepHint } from "./RunnerAsleepHint";
@@ -508,7 +509,7 @@ function FolderTreeInner({
   const scopedChangedFiles = useMemo(() => {
     if (!changedFiles) return [];
     if (!browseLocation) return changedFiles;
-    if (browseLocation.startsWith("/")) return [];
+    if (browseLocation.startsWith("/") || isServerFolderPath(browseLocation)) return [];
     const prefix = `${browseLocation.replace(/\/$/, "")}/`;
     return changedFiles
       .filter((file) => file.path.startsWith(prefix))

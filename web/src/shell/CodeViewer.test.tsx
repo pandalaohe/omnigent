@@ -18,6 +18,7 @@ import { ImageLightboxProvider } from "@/components/ImageLightbox";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { HTML_PANEL_SANDBOX, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
 import { BRIDGE_MSG } from "./htmlCommentBridge";
+import { ANNOTATE_SOURCE } from "./htmlAnnotateBridge";
 import { connectHtmlPreviewBridge } from "@/test/htmlPreviewBridge";
 import { highlightCode } from "@/components/ai-elements/code-block";
 import * as host from "@/lib/host";
@@ -85,12 +86,14 @@ vi.mock("./PdfViewer", () => ({
     pdfRange,
     searchOpen,
     searchFocusNonce,
+    canEdit,
   }: {
     comments: Comment[];
     blob?: Blob;
     pdfRange?: unknown;
     searchOpen?: boolean;
     searchFocusNonce?: number;
+    canEdit?: boolean;
   }) => (
     <div
       data-testid="pdf-viewer-stub"
@@ -99,6 +102,7 @@ vi.mock("./PdfViewer", () => ({
       data-has-pdf-range={String(Boolean(pdfRange))}
       data-search-open={String(Boolean(searchOpen))}
       data-search-focus-nonce={String(searchFocusNonce ?? 0)}
+      data-can-edit={String(canEdit)}
     />
   ),
 }));
@@ -213,6 +217,7 @@ interface RenderViewerOpts {
   setSearchOpen?: (open: boolean) => void;
   ownsFindShortcut?: () => boolean;
   tocOpen?: boolean;
+  onAnnotateControlChange?: React.ComponentProps<typeof CodeViewer>["onAnnotateControlChange"];
 }
 
 const MINIMAL_NB = JSON.stringify({
@@ -250,6 +255,7 @@ function viewerElement(
         viewMode={opts.viewMode ?? "source"}
         tocOpen={opts.tocOpen}
         onRequestEditMode={opts.onRequestEditMode}
+        onAnnotateControlChange={opts.onAnnotateControlChange}
         previewKey={opts.previewKey}
       />
     </Providers>
@@ -1096,6 +1102,57 @@ describe("CodeViewer HTML preview sandbox", () => {
       restored.port.close();
     },
   );
+
+  it("withholds annotation and Add comment controls on server shared folder HTML previews", async () => {
+    vi.mocked(host.hasOmnigentHostFetcher).mockReturnValue(true);
+    const onAnnotateControlChange = vi.fn();
+    try {
+      renderViewer(
+        "<html><body><p>shared doc</p></body></html>",
+        true,
+        "server:sf_shared/page.html",
+        {
+          viewMode: "preview",
+          onAnnotateControlChange,
+        },
+      );
+      const iframe = await screen.findByTitle<HTMLIFrameElement>("HTML preview");
+      const { port, send } = await connectHtmlPreviewBridge(iframe);
+      const annotateInit = (
+        vi.mocked(iframe.contentWindow!.postMessage).mock.calls as unknown as [
+          { type?: string; nonce?: string },
+          string?,
+          MessagePort[]?,
+        ][]
+      ).find(([message]) => message.type === "annotate:init");
+      if (annotateInit) {
+        const annotatePort = annotateInit[2]?.[0];
+        annotatePort?.postMessage({
+          source: ANNOTATE_SOURCE,
+          nonce: annotateInit[0].nonce,
+          type: "annotate:ready",
+        });
+      }
+      send({
+        type: BRIDGE_MSG.selection,
+        text: "shared doc",
+        occ: 0,
+        prefix: "",
+        suffix: "",
+        rect: { left: 0, top: 0, right: 10, bottom: 10 },
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(onAnnotateControlChange.mock.calls.filter(([control]) => control !== null)).toEqual(
+        [],
+      );
+      expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+      port.close();
+    } finally {
+      vi.mocked(host.hasOmnigentHostFetcher).mockReturnValue(false);
+    }
+  });
 });
 
 describe("CodeViewer rendered previews skip Shiki highlighting", () => {
@@ -1460,6 +1517,50 @@ describe("CodeViewer PDF routing", () => {
       "data-comment-ids",
       "open,addressed",
     );
+  });
+
+  it("passes canEdit=false to PdfViewer for server shared folders and true for workspace files", async () => {
+    renderPdf("application/pdf", "docs/report.pdf");
+    expect(await screen.findByTestId("pdf-viewer-stub")).toHaveAttribute("data-can-edit", "true");
+
+    cleanup();
+    renderPdf("application/pdf", "server:sf_shared/guide.pdf");
+    expect(await screen.findByTestId("pdf-viewer-stub")).toHaveAttribute("data-can-edit", "false");
+
+    cleanup();
+    render(
+      <CodeViewer
+        conversationId="conv_1"
+        path="server:sf_shared/guide.pdf"
+        fileQuery={makeFileQuery("")}
+        binaryQuery={
+          {
+            data: {
+              blob: new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+                type: "application/pdf",
+              }),
+              contentType: "application/pdf",
+              bytes: 4,
+              fingerprint: "4:application/pdf:1:2",
+            },
+            isLoading: false,
+            isLoadingError: false,
+            error: null,
+            refetch: vi.fn(),
+          } as unknown as NonNullable<React.ComponentProps<typeof CodeViewer>["binaryQuery"]>
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen={true}
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="source"
+        markdownSourceFallback={false}
+      />,
+    );
+    expect(await screen.findByTestId("pdf-viewer-stub")).toHaveAttribute("data-can-edit", "false");
   });
 });
 

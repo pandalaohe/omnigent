@@ -34,6 +34,7 @@ import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
@@ -216,14 +217,15 @@ export function FilesPageViewer({
       />
     );
   }
+  const isServerFile = isServerFolderPath(path);
   return (
     <FilesPage
       breadcrumbs={breadcrumbs}
       toggle={toolbarTrailing}
       trailing={
         <>
-          {text !== null ? <SaveStatusChip status={saveStatus} /> : null}
-          {onShowChanges && (
+          {text !== null && !isServerFile ? <SaveStatusChip status={saveStatus} /> : null}
+          {onShowChanges && !isServerFile && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -264,7 +266,7 @@ export function FilesPageViewer({
         <LargeTextViewer
           path={path}
           source={largeTextSource}
-          canEdit={permissionLevel == null || permissionLevel >= 2}
+          canEdit={!isServerFile && (permissionLevel == null || permissionLevel >= 2)}
           wrapLines={largeWrapLines}
           onToggleWrap={() => setLargeWrapLines((prev) => !prev)}
           panelOpen={active}
@@ -486,7 +488,7 @@ const NO_COMMENTS: readonly Comment[] = [];
 
 /** The file's open comments, anchored in `content` as the Diffs review anchors them. */
 function useOpenFileComments(conversationId: string, path: string, content: string) {
-  const commentsQuery = useComments(conversationId, path);
+  const commentsQuery = useComments(isServerFolderPath(path) ? undefined : conversationId, path);
   const fileComments = useMemo(
     () => (commentsQuery.data ?? []).filter(isFileComment),
     [commentsQuery.data],

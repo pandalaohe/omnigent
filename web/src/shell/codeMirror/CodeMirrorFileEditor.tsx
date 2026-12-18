@@ -5,6 +5,7 @@
 import type { Text } from "@codemirror/state";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useCanEdit } from "@/hooks/usePermissions";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import type { SaveStatus } from "../codeViewerHelpers";
 import { EditorSyncBanner } from "../EditorSyncBanner";
 import { useEditorAutoSave } from "../useEditorAutoSave";
@@ -66,6 +67,8 @@ interface SessionProps extends Omit<CodeMirrorFileEditorProps, "isSettled" | "on
 export const TRUNCATED_READ_ONLY_REASON =
   "Only part of this large file is loaded, so it can't be edited here.";
 export const NO_EDIT_ACCESS_REASON = "You can view this session, but not edit its files.";
+export const SERVER_FOLDER_READ_ONLY_REASON =
+  "Server shared folder files are read-only in the viewer.";
 
 /** One editing session over one copy of the file; remounted when the file is switched. */
 function CodeMirrorFileEditorSession({
@@ -80,14 +83,17 @@ function CodeMirrorFileEditorSession({
   ...props
 }: SessionProps) {
   const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck } = sync;
+  const serverReadOnly = isServerFolderPath(path);
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
-  const canEdit = hasEditAccess && !truncated;
-  const readOnlyReason = truncated
-    ? TRUNCATED_READ_ONLY_REASON
-    : hasEditAccess
-      ? undefined
-      : NO_EDIT_ACCESS_REASON;
+  const canEdit = hasEditAccess && !truncated && !serverReadOnly;
+  const readOnlyReason = serverReadOnly
+    ? SERVER_FOLDER_READ_ONLY_REASON
+    : truncated
+      ? TRUNCATED_READ_ONLY_REASON
+      : hasEditAccess
+        ? undefined
+        : NO_EDIT_ACCESS_REASON;
   const editorRef = useRef<CodeMirrorEditorHandle | null>(null);
   // Saves keep the file's usual line break, so an unedited CRLF file writes back unchanged.
   const lineBreak = useMemo(() => preferredLineBreak(content), [content]);

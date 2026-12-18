@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as WorkspaceApiModule from "@/lib/workspaceApi";
+import * as runnerHealth from "@/hooks/RunnerHealthProvider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   FOLDER_PICKER_ENTRY_LIMIT,
@@ -86,6 +87,10 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
 vi.mock("@/lib/workspaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof WorkspaceApiModule>()),
   listDirectoryViaWorkspaceApi: vi.fn(async () => null),
+}));
+vi.mock("@/hooks/RunnerHealthProvider", () => ({
+  useSessionRunnerOnline: vi.fn(),
+  useSessionHostOnline: vi.fn(),
 }));
 
 type Listings = Record<
@@ -191,6 +196,8 @@ beforeEach(() => {
   vi.mocked(tree.model.scrollToPath as () => void).mockClear();
   vi.mocked(tree.model.focusPath as () => void).mockClear();
   vi.mocked(authenticatedFetch).mockReset();
+  vi.mocked(runnerHealth.useSessionRunnerOnline).mockReturnValue(undefined);
+  vi.mocked(runnerHealth.useSessionHostOnline).mockReturnValue(undefined);
 });
 afterEach(cleanup);
 
@@ -559,5 +566,50 @@ describe("WorkspaceFolderTree in the breadcrumb popover", () => {
     );
     expect(tree.options?.paths).toEqual(["shell/", "lib/", "app.ts"]);
     expect(tree.options?.initialSelectedPaths).toEqual(["shell/"]);
+  });
+
+  it("still lists server shared folders when the workspace runner and host are offline", async () => {
+    vi.mocked(runnerHealth.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHealth.useSessionHostOnline).mockReturnValue(false);
+    vi.mocked(authenticatedFetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/v1/server-folders/sf_shared/entries")) {
+        return Response.json({
+          object: "list",
+          folder_id: "sf_shared",
+          path: "",
+          data: [
+            {
+              id: "docs",
+              name: "docs",
+              path: "docs",
+              type: "directory",
+              bytes: null,
+              modified_at: null,
+            },
+            {
+              id: "guide.txt",
+              name: "guide.txt",
+              path: "guide.txt",
+              type: "file",
+              bytes: 12,
+              modified_at: null,
+            },
+          ],
+          has_more: false,
+          last_id: "guide.txt",
+        });
+      }
+      return new Response("unavailable", { status: 503 });
+    });
+
+    renderTree("server:sf_shared", "guide.txt");
+
+    expect(await screen.findByTestId("file-tree")).toHaveAttribute(
+      "aria-label",
+      "Files in server:sf_shared",
+    );
+    expect(tree.options?.paths).toEqual(["docs/", "guide.txt"]);
+    expect(screen.queryByText(/The workspace is offline/)).toBeNull();
   });
 });

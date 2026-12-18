@@ -39,21 +39,20 @@ export function readHostColorPreferences(): HostColorPreferences {
 /**
  * Set or clear one host's colour.
  *
- * The Server sync patch carries the full local map — the localStorage
- * mirror, which server hydration replaces. Acknowledged edits another
- * client has since changed are therefore never replayed, and an account
- * switch cannot leak the previous account's keys. A reset travels as the
- * ``"auto"`` tombstone because ``patch_namespace`` shallow-merges and
- * cannot delete a key.
+ * The Server sync patch sends only the edited host key (`{ [hostId]: key }`
+ * or `{ [hostId]: "auto" }`) because ``host_colors`` shallow-merges per host
+ * server-side; sending the whole local map would overwrite concurrent edits
+ * made on another device to sibling hosts.
  */
 export function patchHostColor(hostId: string, key: HostColorKey | null): void {
   if (typeof window === "undefined") return;
-  const next = { ...readHostColorPreferences(), [hostId]: key ?? AUTO_HOST_COLOR };
+  const delta = { [hostId]: key ?? AUTO_HOST_COLOR };
+  const next = { ...readHostColorPreferences(), ...delta };
   try {
     window.localStorage.setItem(HOST_COLORS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // Storage denial or quota exhaustion must not break the settings page.
   }
   window.dispatchEvent(new Event(HOST_COLORS_CHANGED_EVENT));
-  queueUserPreferencePatch("host_colors", next);
+  queueUserPreferencePatch("host_colors", delta);
 }

@@ -13,6 +13,11 @@ import {
 } from "@/store/paletteCommands";
 import { relativizeToWorkspace } from "@/hooks/useWorkspaceChangedFiles";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
+import {
+  formatServerFolderPath,
+  isServerFolderPath,
+  parseServerFolderPath,
+} from "@/lib/serverFolderPaths";
 import { parentFolder } from "../breadcrumbPaths";
 import { rememberBrowseLocation } from "../filesPane/browseLocations";
 
@@ -56,6 +61,18 @@ export function planFolderAsTreeRoot({
   workspaceRoot: string | null;
   canBrowseOutside: boolean;
 }): TreeRootPlan {
+  const serverFolder = parseServerFolderPath(folder);
+  if (serverFolder) {
+    const canonicalRoot = formatServerFolderPath(serverFolder.folderId, serverFolder.relativePath);
+    const currentServer = parseServerFolderPath(browsed);
+    const currentCanonical = currentServer
+      ? formatServerFolderPath(currentServer.folderId, currentServer.relativePath)
+      : null;
+    if (currentCanonical === canonicalRoot) {
+      return { availability: unavailableBecause(ALREADY_ROOT_REASON), root: canonicalRoot };
+    }
+    return { availability: AVAILABLE, root: canonicalRoot };
+  }
   if (!workspaceRoot) return { availability: HIDDEN, root: null };
   const absolute =
     folder === "" ? workspaceRoot : absoluteWorkspacePath(trimSlash(folder), workspaceRoot);
@@ -94,7 +111,9 @@ export function planWorkingFolderReturn({
   browsed: string | null;
   workspaceRoot: string | null;
 }): TreeRootPlan {
-  const away = workspaceRoot !== null && locationOf(browsed, workspaceRoot) !== "";
+  const away =
+    isServerFolderPath(browsed) ||
+    (workspaceRoot !== null && locationOf(browsed, workspaceRoot) !== "");
   return {
     availability: away ? AVAILABLE : unavailableBecause(AT_WORKING_FOLDER_REASON),
     root: null,
