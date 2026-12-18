@@ -35,6 +35,7 @@ from omnigent.entities.environment_filesystem import (
     WriteFileResult,
 )
 from omnigent.entities.pagination import PagedList
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._cwd_scan import _DEFAULT_DEPRIORITIZED_DIRS
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.inner.os_env import (
@@ -1435,6 +1436,13 @@ print(json.dumps({'r': results, 't': truncated}))
             bytes_written=bytes_written,
             entry=entry,
         )
+
+    async def mutate(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Pass the checked mutation or transfer step through the actual OS sandbox."""
+        result = await _run_os_env_async(self._os_env.file_mutation, request)
+        if "error" in result:
+            raise OmnigentError(result["error"], code=result.get("code", ErrorCode.INTERNAL_ERROR))
+        return result
 
     async def _helper_stat(
         self, target: str, *, probe_read: bool = False

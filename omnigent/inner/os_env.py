@@ -36,6 +36,7 @@ from omnigent._platform import (
     posix_shell_path,
     windows_os_env_shell_path,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.git_commands import run_git
 from omnigent.permission_tiers import PERMISSION_TIERS, PermissionTier
 from omnigent.runner.identity import (
@@ -59,6 +60,7 @@ from .credential_proxy import (
     prepare_credential_proxy_runtime,
 )
 from .datamodel import CredentialProxySpec, OSEnvSpec
+from .file_mutations import FileRoot, MutationSession, filesystem_identity_domain, mutation_error
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
     HOST_SANDBOX_BACKEND_ENV,
@@ -463,6 +465,14 @@ class OSEnvironment(ABC):
         """
         del path, recursive
         return {"error": "This environment does not support delete", "code": "unsupported"}
+
+    async def file_mutation(self, request: OpRequest) -> OpResult:
+        """Execute a mutation or bounded transfer step inside the sandbox."""
+        del request
+        return {
+            "error": "This environment does not support file mutations",
+            "code": ErrorCode.FORBIDDEN,
+        }
 
     def prepare_sandbox(self, policy: SandboxPolicy) -> None:
         """Attach environment-owned resources before launching a consumer."""
@@ -1044,6 +1054,7 @@ class _HelperProcessClient:
             "cwd": str(helper_cwd),
             "shell_path": self.shell_path,
             "sandbox": sandbox.to_jsonable(),
+            "filesystem_identity_domain": filesystem_identity_domain(),
         }
         if self.permission_tier is not None:
             config["permission_tier"] = self.permission_tier
@@ -1652,6 +1663,14 @@ class CallerProcessOSEnvironment(OSEnvironment):
         )
         return cast(OpResult, result)
 
+    async def file_mutation(self, request: OpRequest) -> OpResult:
+        # Drain a step before its caller attempts cleanup. Mutations and stream
+        # steps are intentionally outside the helper's replay-safe allowlist.
+        result = await run_sync_cleanup(
+            self._helper.request, {**request, "op": "file_mutation"}, component="file_mutation"
+        )
+        return cast(OpResult, result)
+
     def close(self) -> None:
         self._helper.close()
         if self._owns_copy_on_write and self._copy_on_write_environment is not None:
@@ -1757,8 +1776,26 @@ def _handle_helper_request(
     shell_path: str,
     sandbox: SandboxPolicy,
     permission_tier: PermissionTier | None = None,
+    mutations: MutationSession | None = None,
 ) -> OpResult:
     op = request.get("op")
+    if op == "file_mutation":
+        owned = mutations is None
+        session = (
+            mutations
+            if mutations is not None
+            else _workspace_mutations(cwd, sandbox, permission_tier)
+        )
+        try:
+            return session.execute(request)
+        except OmnigentError as exc:
+            return {"error": str(exc), "code": exc.code}
+        except OSError as exc:
+            error = mutation_error(exc)
+            return {"error": str(error), "code": error.code}
+        finally:
+            if owned:
+                session.close()
     if op == "shell_encoding":
         return {
             "encoding": "utf-8" if sys.flags.utf8_mode else locale.getencoding(),
@@ -2108,6 +2145,27 @@ def _assert_write_allowed(policy: SandboxPolicy, path: Path) -> None:
     if any(_is_within(path, root) for root in policy.write_roots):
         return
     raise PermissionError(f"Write access to '{path}' is blocked by sandbox.")
+
+
+def _workspace_mutations(
+    cwd: Path,
+    sandbox: SandboxPolicy,
+    permission_tier: PermissionTier | None,
+    identity_domain: str | None = None,
+) -> MutationSession:
+    def authorize(path: Path, write: bool) -> None:
+        _assert_within_reach(cwd, sandbox, path, need_write=write, permission_tier=permission_tier)
+        if write:
+            _assert_write_allowed(sandbox, path)
+        else:
+            _assert_read_allowed(sandbox, path, cwd)
+
+    def open_root() -> int:
+        return os.open(
+            cwd, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+
+    return MutationSession(FileRoot(cwd, open_root, authorize), identity_domain=identity_domain)
 
 
 _NOFOLLOW_DELETE_SUPPORTED = (
@@ -2979,25 +3037,35 @@ def _run_helper(config: JsonValue) -> int:
     sandbox = SandboxPolicy.from_jsonable(sandbox_value)
     activate_sandbox(sandbox)
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-            if not isinstance(request, dict):
-                raise ValueError("helper requests must be JSON objects")
-            response = _handle_helper_request(
-                request=request,
-                cwd=cwd,
-                shell_path=shell_path_value,
-                sandbox=sandbox,
-                permission_tier=permission_tier,
-            )
-        except Exception as exc:  # noqa: BLE001 — helper loop surfaces any error through the JSON response envelope
-            response = {"error": f"os_env helper exception: {exc}"}
-        sys.stdout.write(json.dumps(response) + "\n")
-        sys.stdout.flush()
+    identity_domain = config.get("filesystem_identity_domain")
+    with contextlib.closing(
+        _workspace_mutations(
+            cwd,
+            sandbox,
+            permission_tier,
+            identity_domain if isinstance(identity_domain, str) else None,
+        )
+    ) as mutations:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict):
+                    raise ValueError("helper requests must be JSON objects")
+                response = _handle_helper_request(
+                    request=request,
+                    cwd=cwd,
+                    shell_path=shell_path_value,
+                    sandbox=sandbox,
+                    permission_tier=permission_tier,
+                    mutations=mutations,
+                )
+            except Exception as exc:  # noqa: BLE001 — helper loop surfaces any error through the JSON response envelope
+                response = {"error": f"os_env helper exception: {exc}"}
+            sys.stdout.write(json.dumps(response) + "\n")
+            sys.stdout.flush()
     return 0
 
 

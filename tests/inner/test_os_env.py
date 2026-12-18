@@ -25,6 +25,7 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
+from omnigent.inner import file_mutations
 from omnigent.inner._proc import process_alive
 from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
@@ -1457,6 +1458,18 @@ class _UnreadReply:
             id="edit",
         ),
         pytest.param({"op": "delete", "path": "notes.txt"}, id="delete"),
+        pytest.param(
+            {"op": "file_mutation", "action": "rename", "source": "old", "destination": "new"},
+            id="file-rename",
+        ),
+        pytest.param(
+            {"op": "file_mutation", "action": "publish", "handle": "a" * 32},
+            id="file-publish",
+        ),
+        pytest.param(
+            {"op": "file_mutation", "action": "remove_copied", "path": "old", "version": "a" * 64},
+            id="conditional-source-remove",
+        ),
         pytest.param({"op": "shell", "command": "true", "timeout": 1}, id="shell"),
     ],
 )
@@ -1511,6 +1524,57 @@ def test_helper_send_failure_does_not_prove_the_request_was_undelivered(
             assert delivered == [payload, {"op": "read", "path": "notes.txt"}]
     finally:
         helper.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+def test_failed_directory_publication_restores_modes_with_bounded_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import resource
+
+    session = file_mutations.MutationSession(
+        file_mutations.FileRoot(
+            tmp_path,
+            lambda: os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY),
+            lambda path, write: None,
+        )
+    )
+    handle = "a" * 32
+    session.execute(
+        {"action": "begin_write", "handle": handle, "path": "destination", "kind": "directory"}
+    )
+    published = False
+
+    def fail_publish(*args: object) -> None:
+        nonlocal published
+        published = True
+        raise file_mutations.conflict("destination became occupied")
+
+    monkeypatch.setattr(file_mutations, "_replace_or_publish", fail_publish)
+    descriptors = "/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd"
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = len(os.listdir(descriptors)) + 24
+    if soft != resource.RLIM_INFINITY:
+        limit = min(limit, soft)
+    try:
+        for name in ["", *(f"sibling-{index}" for index in range(96)), "sibling-0/child"]:
+            session.execute(
+                {
+                    "action": "write",
+                    "handle": handle,
+                    "frame": {"entry": name, "kind": "directory", "mode": 0},
+                }
+            )
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+            with pytest.raises(file_mutations.OmnigentError, match="destination became occupied"):
+                session.execute({"action": "publish", "handle": handle})
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        assert published
+        assert not list(tmp_path.iterdir())
+    finally:
+        session.close()
 
 
 def _fail_next_request(
