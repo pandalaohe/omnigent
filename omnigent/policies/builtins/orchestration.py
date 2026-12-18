@@ -207,11 +207,13 @@ def _shell_statements(command: str) -> list[list[str]]:
     statements: list[list[str]] = []
     # A heredoc can make the whole script inexact. Preserve quoted separators
     # within each line so a push option like -o "a;b" cannot hide later flags.
-    for line in command.split("\n"):
+    lines = command.replace("\r\n", "\n").split("\n")
+    fragments: list[str] = []
+    quote = ""
+    at_word_start = True
+    for line_number, line in enumerate(lines):
         start = 0
-        quote = ""
         escaped = False
-        at_word_start = True
         for index, char in enumerate(line + "\n"):
             # Keep a malformed quote local to its line in a heredoc.
             if char != "\n":
@@ -219,6 +221,11 @@ def _shell_statements(command: str) -> list[list[str]]:
                     escaped = False
                     continue
                 if char == "\\" and quote != "'":
+                    # Only join a real continuation. A comment ends at the
+                    # physical newline, even when it ends in a backslash.
+                    if index == len(line) - 1 and line_number + 1 < len(lines):
+                        fragments.append(line[start:index])
+                        break
                     at_word_start = False
                     escaped = True
                     continue
@@ -233,8 +240,11 @@ def _shell_statements(command: str) -> list[list[str]]:
                 if char not in ";&|" and not (char == "#" and at_word_start):
                     at_word_start = char in " \t"
                     continue
-            piece = line[start:index]
+            fragments.append(line[start:index])
+            piece = "".join(fragments)
+            fragments.clear()
             start = index + 1
+            quote = ""
             at_word_start = True
             try:
                 argv = shlex.split(piece)
@@ -266,7 +276,7 @@ def _parse_shell_statements(command: str) -> tuple[list[list[str]], bool]:
         statements = [shlex.split(seg) for seg in segments]
         return [argv for argv in statements if argv], True
     except (UnsupportedShellSyntax, ValueError):
-        return _shell_statements(re.sub(r"\\\r?\n", "", command)), False
+        return _shell_statements(command), False
 
 
 def _rm_target_is_catastrophic(target: str) -> bool:

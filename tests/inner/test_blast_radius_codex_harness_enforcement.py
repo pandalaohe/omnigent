@@ -239,6 +239,15 @@ def test_heredoc_push_force_is_statement_local(push: str, other: str, expected: 
     assert action.action == ("deny" if expected == "DENY" else "allow")
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("prefix", ["# note", "echo ready # note", "git pu"])
+def test_fallback_continuations_respect_comment_boundaries(prefix: str, newline: str) -> None:
+    following = "sh origin main" if prefix == "git pu" else "git push origin main"
+    command = f"{prefix}\\{newline}{following}"
+    event = {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}
+    assert blast_radius()(event, {})["result"] == "ASK"
+
+
 _CREATE_ONLY_LEASE_ALLOWED = [
     (
         "git push --porcelain --force-with-lease=refs/heads/fix/new-branch: "
