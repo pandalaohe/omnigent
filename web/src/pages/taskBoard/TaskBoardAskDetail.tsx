@@ -4,7 +4,6 @@ import { ExternalLinkIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { boardExitProps } from "@/lib/boardFrame";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
@@ -232,11 +231,7 @@ export function TaskBoardAskDetail({
         )}
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           {originMessageHref && (
-            <a
-              {...boardExitProps()}
-              href={originMessageHref}
-              className="tb-ov-link inline-flex items-center gap-1 p-0"
-            >
+            <a href={originMessageHref} className="tb-ov-link inline-flex items-center gap-1 p-0">
               <span>{t("digest.ask.openOrigin")}</span>
               <ExternalLinkIcon className="size-3" aria-hidden="true" />
             </a>

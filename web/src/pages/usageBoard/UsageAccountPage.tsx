@@ -1,4 +1,4 @@
-import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountSubpagePath, useBoardPath } from "./usageBoardLinks";
 // One account in detail: every window the last read returned, in its group,
 // with the countdown and the reset written out, and the hosts that reported.
 

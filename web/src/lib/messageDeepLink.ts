@@ -29,7 +29,7 @@ export function buildMessageDeepLink(
 
 /**
  * Build a canonical deep link to a specific session transcript message even when
- * triggered from a non-session surface (for example `/frame/task-board#tab=routes`).
+ * triggered from a non-session surface (for example `/task-board#tab=routes`).
  */
 export function buildSessionMessageDeepLink(
   sessionId: string,

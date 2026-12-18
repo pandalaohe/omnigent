@@ -1,6 +1,6 @@
 import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
-import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
+import { clearUsagePool, usageBoardTheme } from "./usageBoardLinks";
 
 import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";

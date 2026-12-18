@@ -1,4 +1,4 @@
-import { usageBoardTheme } from "@/lib/boardFrame";
+import { usageBoardTheme } from "./usageBoardLinks";
 import { toDateInput } from "./usageBoardSelect";
 import type { AnalysisFilter } from "./usageAnalysisData";
 

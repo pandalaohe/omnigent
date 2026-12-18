@@ -19,7 +19,6 @@ import {
   WifiOffIcon,
   XIcon,
 } from "lucide-react";
-import { boardExitProps } from "@/lib/boardFrame";
 import { Link, useNavigate } from "@/lib/routing";
 import { toast } from "sonner";
 import { continueArchivedSession } from "@/lib/sessionsApi";
@@ -625,7 +624,6 @@ export function TaskBoardSessionDetail({
       <div className="tb-sd-actions">
         {row.native && (
           <Link
-            {...boardExitProps()}
             to={
               archived && sessionActions
                 ? `/archive/${encodeURIComponent(sessionId)}`
@@ -802,7 +800,6 @@ export function TaskBoardSessionDetail({
             {row.native && (
               <div className="tb-sd-actions">
                 <Link
-                  {...boardExitProps()}
                   to={boardSessionLink(sessionId, waiting.elicitationId)}
                   className="tb-sd-btn-warn"
                 >

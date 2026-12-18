@@ -2,7 +2,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronDownIcon, HistoryIcon, SearchIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Segmented } from "@/components/ui/segmented";
-import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import { useProjects } from "@/hooks/useConversations";
 import { BoardAgentLogo, BoardIdentityMark, boardIdentityColor } from "./BoardIdentityMark";
@@ -720,7 +719,7 @@ function TaskSessions({ source, uid }: { source: string; uid: string }) {
                 ? "—"
                 : activityMoney(known.total_cost_usd)}
             </span>
-            <Link {...boardExitProps()} to={`/c/${encodeURIComponent(session.session)}`}>
+            <Link to={`/c/${encodeURIComponent(session.session)}`}>
               <ArrowUpRight size={14} />
             </Link>
           </div>

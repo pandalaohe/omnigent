@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useSearchParams } from "@/lib/routing";
-import { useBoardPath } from "@/lib/boardFrame";
+import { useBoardPath } from "./usageBoardLinks";
 import { useQuery } from "@tanstack/react-query";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import {

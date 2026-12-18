@@ -6,7 +6,6 @@ import { TaskBoardRouteMap } from "./TaskBoardRouteMap";
 import type { BoardSession } from "./taskBoardNative";
 import type { TaskSource } from "./taskBoardData";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import {
   buildNarrowTimelineModel,
@@ -92,7 +91,6 @@ function BucketPopoverList({
               <li key={`${item.source}:${item.uid}`}>
                 {item.scheduleId ? (
                   <Link
-                    {...boardExitProps()}
                     to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
                     className="tb-tl-pop-link"
                   >
@@ -284,7 +282,6 @@ function LaterChip({
   if (item.scheduleId) {
     return (
       <Link
-        {...boardExitProps()}
         to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
         className="tb-tl-later-chip"
         title={item.title}
@@ -333,7 +330,6 @@ export function TaskBoardTimeline({
   const renderFutureItemTrigger = (item: OverviewTaskItem, text: string) =>
     item.scheduleId ? (
       <Link
-        {...boardExitProps()}
         to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
         className="tb-tl-node-inner"
         title={item.title}
@@ -733,10 +729,7 @@ export function TaskBoardTimeline({
                     return (
                       <li key={`m-f-${entry.source}:${entry.uid}`}>
                         {entry.scheduleId ? (
-                          <Link
-                            {...boardExitProps()}
-                            to={`/tasks/${encodeURIComponent(entry.scheduleId)}`}
-                          >
+                          <Link to={`/tasks/${encodeURIComponent(entry.scheduleId)}`}>
                             <span className="tb-tl-list-tm">{shortClock(entryAt)}</span>
                             <span className="tb-tl-list-txt">{entry.title}</span>
                           </Link>

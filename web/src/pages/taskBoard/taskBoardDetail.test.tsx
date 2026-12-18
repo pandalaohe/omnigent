@@ -317,16 +317,6 @@ it("keeps missing cost absent and known zero visible without empty footer scaffo
   expect(document.querySelector(".tb-dc-segment.live")).toBeNull();
 });
 
-it("opens a real session outside the board frame in a new tab", () => {
-  window.history.replaceState({}, "", "/frame/task-board");
-  const { container } = mount(task, "session-0", true);
-  const link = container.querySelector(".tb-card-sessions a");
-  expect(link?.getAttribute("href")).toBe("/c/session-1");
-  expect(link?.getAttribute("target")).toBe("_blank");
-  expect(link?.getAttribute("rel")).toContain("noopener");
-  window.history.replaceState({}, "", "/");
-});
-
 it("does not charge a session whose explicit task reference belongs to another source", () => {
   const foreign = {
     ...sessions[0],
@@ -338,33 +328,30 @@ it("does not charge a session whose explicit task reference belongs to another s
   expect(screen.queryByText("Cost")).toBeNull();
 });
 
-it.each(["next", "first"])(
-  "retains %s ordering and a dependency on both ends in frame mode",
-  (relation) => {
-    window.history.replaceState({}, "", "/frame/task-board");
-    const left: BoardTask = {
-      uid: "left",
-      title: "Left",
-      "omnigent.ai:source": "example",
-      relatedTo: { right: { relation: { [relation]: true, "omnigent.ai:depends-on": true } } },
-    };
-    const right: BoardTask = { uid: "right", title: "Right", "omnigent.ai:source": "example" };
-    const kinds = (root: HTMLElement) =>
-      [...root.querySelectorAll(".tb-card-rel-kind")].map((node) => node.textContent);
-    const view = mount(left, undefined, false, [left, right]);
-    const forward = relation === "next";
-    expect(kinds(view.container)).toEqual(
-      forward ? ["Depends on 1", "Next 1"] : ["Previous 1", "Depends on 1"],
-    );
-    expect(view.container.querySelectorAll(".tb-card-rel")).toHaveLength(2);
-    view.unmount();
-    const back = mount(right, undefined, false, [left, right]);
-    expect(kinds(back.container)).toEqual(
-      forward ? ["Previous 1", "Blocks 1"] : ["Next 1", "Blocks 1"],
-    );
-    window.history.replaceState({}, "", "/");
-  },
-);
+it.each(["next", "first"])("retains %s ordering and a dependency on both ends", (relation) => {
+  window.history.replaceState({}, "", "/task-board");
+  const left: BoardTask = {
+    uid: "left",
+    title: "Left",
+    "omnigent.ai:source": "example",
+    relatedTo: { right: { relation: { [relation]: true, "omnigent.ai:depends-on": true } } },
+  };
+  const right: BoardTask = { uid: "right", title: "Right", "omnigent.ai:source": "example" };
+  const kinds = (root: HTMLElement) =>
+    [...root.querySelectorAll(".tb-card-rel-kind")].map((node) => node.textContent);
+  const view = mount(left, undefined, false, [left, right]);
+  const forward = relation === "next";
+  expect(kinds(view.container)).toEqual(
+    forward ? ["Depends on 1", "Next 1"] : ["Previous 1", "Depends on 1"],
+  );
+  expect(view.container.querySelectorAll(".tb-card-rel")).toHaveLength(2);
+  view.unmount();
+  const back = mount(right, undefined, false, [left, right]);
+  expect(kinds(back.container)).toEqual(
+    forward ? ["Previous 1", "Blocks 1"] : ["Next 1", "Blocks 1"],
+  );
+  window.history.replaceState({}, "", "/");
+});
 it.each([0, 1.25])("always marks actual cost %s and explains pricing", (amount) => {
   const { container } = mount({
     ...task,

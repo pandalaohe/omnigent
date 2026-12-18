@@ -788,7 +788,7 @@ def test_task_board_display_switch_and_source_list(
         path=str(output / f"task-board-settings-{width}-{theme}.png")
     )
     detail_query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
-    page.goto(f"{appearance_url}/frame/task-board?{detail_query}")
+    page.goto(f"{appearance_url}/task-board?{detail_query}")
     expect(linked_session).to_be_visible()
     linked_session.click()
     frame_overlay = panel.get_by_role(
@@ -796,7 +796,6 @@ def test_task_board_display_switch_and_source_list(
     )
     frame_open = frame_overlay.get_by_role("link", name="Open session")
     expect(frame_open).to_have_attribute("href", "/c/parent")
-    expect(frame_open).to_have_attribute("target", "_blank")
     if width == 390:
         browser_contract.json(
             "/v1/me/tasks",
@@ -831,7 +830,7 @@ def test_task_board_display_switch_and_source_list(
             },
         )
         board_settings.update(theme="dark", defaultView="log")
-        for route in ("/task-board", "/frame/task-board"):
+        for route in ("/task-board",):
             page.goto(appearance_url + route)
             expect(
                 page.get_by_role("region", name="History", exact=True).get_by_role(
@@ -2049,7 +2048,7 @@ def test_task_board_attention_ui_layout(
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
 
     header = page.locator(".tb-page-header")
     expect(header.get_by_role("button", name="1 Waiting on me", exact=True)).to_be_visible()
@@ -2790,7 +2789,7 @@ def test_task_board_ws_session_delta_network_log(
     )
 
     page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     # Both sessions are idle: the Sessions view lists them under Online, not Running.
     with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
         with page.expect_response(lambda res: "/v1/sessions/beta?" in res.url):
@@ -3224,7 +3223,7 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     page.set_viewport_size({"width": width, "height": height})
 
     # 1. Tasks tree with Stopped sessions pane + paused count.
-    page.goto(appearance_url + "/frame/task-board#tab=routes")
+    page.goto(appearance_url + "/task-board#tab=routes")
     tasks_region = page.get_by_role("region", name="Tasks", exact=True)
     expect(
         tasks_region.get_by_role("heading", name="Stopped sessions", exact=True)

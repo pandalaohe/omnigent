@@ -39,7 +39,6 @@ import {
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/routing";
-import { boardExitProps } from "@/lib/boardFrame";
 import {
   isOpenTask,
   readTaskBoard,
@@ -2708,10 +2707,7 @@ export function RouteMap({
                           {items.map((item) => (
                             <li key={item.id}>
                               {item.native ? (
-                                <Link
-                                  {...boardExitProps()}
-                                  to={`/tasks/${encodeURIComponent(item.id)}`}
-                                >
+                                <Link to={`/tasks/${encodeURIComponent(item.id)}`}>
                                   {item.label}
                                 </Link>
                               ) : item.task ? (
@@ -2826,9 +2822,7 @@ export function RouteMap({
             ) : (
               <>
                 <h2>{t("board.empty")}</h2>
-                <Link {...boardExitProps()} to="/settings/general#task-board-settings">
-                  {t("sources.openSettings")}
-                </Link>
+                <Link to="/settings/general#task-board-settings">{t("sources.openSettings")}</Link>
               </>
             )}
           </div>

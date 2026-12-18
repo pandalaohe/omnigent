@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRightIcon, CircleHelpIcon } from "lucide-react";
-import { useBoardPath } from "@/lib/boardFrame";
+import { useBoardPath } from "./usageBoardLinks";
 import { Link, useSearchParams } from "@/lib/routing";
 import { UsageTipButton } from "./UsageTip";
 import { analysisValueText, type AnalysisValue } from "./usageAnalysisData";

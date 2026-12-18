@@ -39,7 +39,7 @@ describe("buildMessageDeepLink", () => {
 
 describe("buildSessionMessageDeepLink", () => {
   it("always points at the target session path even when called from task board", () => {
-    window.history.replaceState({}, "", "/frame/task-board#tab=routes");
+    window.history.replaceState({}, "", "/task-board#tab=routes");
     const link = buildSessionMessageDeepLink("conv 1", "msg_42", "https://app.example");
     const url = new URL(link);
     expect(url.origin).toBe("https://app.example");
@@ -48,7 +48,7 @@ describe("buildSessionMessageDeepLink", () => {
     expect(url.hash).toBe("");
   });
   it("rebased mount prefix is preserved when rebasePath is supplied", () => {
-    window.history.replaceState({}, "", "/mount/frame/task-board#tab=routes");
+    window.history.replaceState({}, "", "/mount/task-board#tab=routes");
     const link = buildSessionMessageDeepLink("conv 1", "msg_42", {
       origin: "https://app.example",
       rebasePath: (path) => `/mount${path}`,

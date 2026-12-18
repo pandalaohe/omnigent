@@ -5,7 +5,6 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { Link } from "@/lib/routing";
-import { boardExitProps } from "@/lib/boardFrame";
 import { formatAgeChip, patchAttentionItem, patchNativeTask, taskRef } from "./taskAttentionApi";
 import { boardSessionLink } from "./TaskBoardActions";
 import type { BoardTask } from "./taskBoardData";
@@ -722,7 +721,6 @@ export function TaskBoardOverviewProgress({
                         )}
                         {row.actions.includes("handle") && row.current_sessions[0] && (
                           <Link
-                            {...boardExitProps()}
                             className="tb-ov-btn"
                             to={boardSessionLink(row.current_sessions[0])}
                           >
@@ -740,7 +738,6 @@ export function TaskBoardOverviewProgress({
                         )}
                         {row.actions.includes("resume_new_session") && (
                           <Link
-                            {...boardExitProps()}
                             className="tb-ov-btn"
                             to={`/?${new URLSearchParams({
                               prompt: row.title,
@@ -801,11 +798,7 @@ export function TaskBoardOverviewProgress({
                       </div>
                       <div className="tb-dg-ov-row-actions">
                         {row.actions.includes("view_failed_session") && (
-                          <Link
-                            {...boardExitProps()}
-                            className="tb-ov-btn"
-                            to={boardSessionLink(row.session_id)}
-                          >
+                          <Link className="tb-ov-btn" to={boardSessionLink(row.session_id)}>
                             {t("digest.actions.viewFailedSession")}
                           </Link>
                         )}

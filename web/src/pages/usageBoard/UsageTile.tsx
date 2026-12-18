@@ -12,7 +12,7 @@ import {
   ReceiptIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { usageAccountDetailPath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, useBoardPath } from "./usageBoardLinks";
 import { Link } from "@/lib/routing";
 import type { ReactNode } from "react";
 

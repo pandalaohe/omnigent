@@ -821,7 +821,7 @@ it("ignores archived session questions and shows recent near-context facts", () 
   const { rerender } = render(mountRows(boardAttention([task], [], new Set()).waiting));
   expect(screen.queryByRole("link")).toBeNull();
   const oldPath = window.location.pathname;
-  window.history.replaceState({}, "", "/frame/task-board");
+  window.history.replaceState({}, "", "/task-board");
   try {
     rerender(
       mountRows(

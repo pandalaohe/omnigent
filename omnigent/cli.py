@@ -5112,7 +5112,7 @@ def server(
         if title_instructions is not None:
             server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)
         if resolve_config_path() is None:
-            for key in ("api_keys", "frame_ancestors", "telemetry"):
+            for key in ("api_keys", "telemetry"):
                 if key in global_cfg:
                     server_config.setdefault(key, global_cfg[key])
 

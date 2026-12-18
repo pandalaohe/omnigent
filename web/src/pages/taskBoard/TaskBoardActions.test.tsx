@@ -1,4 +1,3 @@
-import { MemoryRouter } from "react-router-dom";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TaskBoardActions, taskActions } from "./TaskBoardActions";
@@ -98,24 +97,3 @@ it.each([
     expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
   },
 );
-
-it("opens the app instead of a composer inside a frame", () => {
-  window.history.replaceState({}, "", "/frame/task-board");
-  try {
-    render(
-      <MemoryRouter>
-        <TaskBoardActions
-          actions={taskActions([
-            { kind: "new-session", label: "Continue", prompt: "Review", project: "project-id" },
-          ])}
-        />
-      </MemoryRouter>,
-    );
-    const action = screen.getByRole("link", { name: "Continue" });
-    expect(action).toHaveAttribute("target", "_blank");
-    expect(action).toHaveAttribute("href", "/?prompt=Review&project=Example");
-    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
-  } finally {
-    window.history.replaceState({}, "", "/");
-  }
-});

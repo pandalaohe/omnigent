@@ -36,4 +36,3 @@ temporary directories the run created.
 - [Agent file opening](features/open-in-panel.md): deferred workspace requests and unconfirmed delivery reporting.
 - [Task source snapshots](features/task-source-snapshots.md): staged publication, pinned reads,
   source details and warm/cold client behavior.
-- [Board frames](features/board-frames.md): mount URLs, same-site authentication and ancestor policy.

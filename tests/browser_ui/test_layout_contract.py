@@ -1199,7 +1199,7 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     page.clock.install()
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
     progress_panel = overview_region.get_by_test_id("overview-project-progress")
@@ -1868,7 +1868,7 @@ def test_task_board_sessions_and_hosts_layout(
     browser_contract.json("/v1/me", preferences)
     browser_contract.json("/v1/me/preferences", preferences)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     region = page.get_by_role("region", name="Sessions", exact=True)
     expect(
         region.get_by_role("button", name="Session details: Sessions page worker")
@@ -2147,7 +2147,7 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     browser_contract.json("/v1/me/preferences/task_board", save, method="PATCH")
 
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     rail = page.get_by_role("complementary", name="Hosts and usage", exact=True)
     hosts = rail.get_by_role("region", name="Hosts", exact=True)
     usage = rail.get_by_role("region", name="Usage", exact=True)
@@ -2394,7 +2394,7 @@ def test_task_board_quota_drag_reorder_desktop_and_phone(
 
     shots = Path(output_path)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
 
     def shoot(target: Any, filename: str) -> None:
         page.set_viewport_size({"width": width, "height": 2400})
@@ -2453,7 +2453,7 @@ def test_task_board_quota_drag_reorder_desktop_and_phone(
     assert stored.get("quotaOrder", [None])[0] == "account-2", stored
     page.reload()
     expect(order_list.get_by_role("listitem").first).to_contain_text("Gemini")
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     expect(usage.get_by_role("listitem").first).to_contain_text("Gemini")
 
 
@@ -5521,7 +5521,7 @@ def test_task_board_documents_layout(
     _setup_documents_contract(browser_contract)
     shots = Path(output_path)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board#tab=documents")
+    page.goto(appearance_url + "/task-board#tab=documents")
 
     docs_root = page.get_by_test_id("task-board-documents")
     expect(docs_root).to_be_visible()
@@ -6806,7 +6806,7 @@ def test_task_board_side_panel_opaque_across_themes(
     page.set_viewport_size({"width": width, "height": height})
 
     # 1) Overview: verify dark/light theme application + clearance above `2 hosts` rail heading
-    page.goto(appearance_url + "/frame/task-board#tab=overview")
+    page.goto(appearance_url + "/task-board#tab=overview")
     layout = page.locator(".tb-side-panel-layout")
     if theme == "dark":
         expect(layout).to_have_class(re.compile(r"\bdark\b"))
@@ -6826,7 +6826,7 @@ def test_task_board_side_panel_opaque_across_themes(
     page.screenshot(path=str(shots / f"tb_overview_{theme}_{width}.png"), full_page=True)
 
     # 2) Sessions: open side panel over table header (`Agent · Host`) and verify opacity
-    page.goto(appearance_url + "/frame/task-board#tab=sessions")
+    page.goto(appearance_url + "/task-board#tab=sessions")
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     if width >= 1101:
         expect(sessions_region.get_by_text("Agent · Host")).to_be_visible()
@@ -6850,7 +6850,7 @@ def test_task_board_side_panel_opaque_across_themes(
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
     # 3) Routes (Tasks): open side panel over tasks tree and verify opacity + spacing
-    page.goto(appearance_url + "/frame/task-board#tab=routes")
+    page.goto(appearance_url + "/task-board#tab=routes")
     routes_region = page.get_by_role("region", name="Tasks", exact=True)
     task_trigger = routes_region.get_by_role(
         "button", name=re.compile("Opaque panel waiting approval details")
@@ -6872,7 +6872,7 @@ def test_task_board_side_panel_opaque_across_themes(
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
     # 4) Timeline (#tab=tl): open side panel over timeline rows and verify opacity
-    page.goto(appearance_url + "/frame/task-board#tab=tl")
+    page.goto(appearance_url + "/task-board#tab=tl")
     tl_region = page.get_by_role("region", name=re.compile("Timeline", re.I))
     expect(tl_region).to_be_visible()
     header_box_t = page.locator(".tb-page-header").bounding_box()
@@ -7012,7 +7012,7 @@ def test_usage_board_vertical_spacing_layout(
     shots.mkdir(parents=True, exist_ok=True)
     page.set_viewport_size({"width": width, "height": height})
 
-    page.goto(appearance_url + "/frame/usage/board?theme=dark")
+    page.goto(appearance_url + "/usage/board?theme=dark")
     top_box = page.locator(".usage-top").bounding_box()
     pools_box = page.locator(".usage-pools").bounding_box()
     assert top_box and pools_box
@@ -7035,7 +7035,7 @@ def test_usage_board_vertical_spacing_layout(
     expect(page.locator("#usage-pricing")).to_be_visible()
     assert _computed_bg_alpha(page.locator(".usage-drawer")) == pytest.approx(1.0)
 
-    page.goto(appearance_url + "/frame/usage/board/issues?theme=dark")
+    page.goto(appearance_url + "/usage/board/issues?theme=dark")
     back_link = page.locator(".usage-surface a").filter(has_text="Back").first
     expect(back_link).to_be_visible()
     search_input = page.get_by_role("textbox").first

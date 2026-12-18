@@ -1573,7 +1573,7 @@ it("offers new continuation unless a linked reply session is confirmed live", as
     },
   ]);
   const oldPath = window.location.pathname;
-  window.history.replaceState({}, "", "/frame/task-board");
+  window.history.replaceState({}, "", "/task-board");
   try {
     renderBoard();
     fireEvent.click(await screen.findByRole("button", { name: "1 Waiting on me" }));

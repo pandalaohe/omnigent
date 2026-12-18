@@ -1,7 +1,7 @@
 import { StatusBlock, StatusDetails, type StatusMetric } from "@/components/StatusBlock";
 import { statusText as text } from "@/lib/statusFormat";
 import { PriceFailure } from "./UsageStatus";
-import { usageAccountDetailPath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, useBoardPath } from "./usageBoardLinks";
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
