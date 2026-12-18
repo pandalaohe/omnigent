@@ -12044,7 +12044,9 @@ async def _auto_create_claude_terminal(
             # background re-probe, which could land between the two reads and
             # make a same-launch check call yesterday's rows fresh.
             launch_catalog_was_stale = claude_launch_catalog_is_stale(claude_config)
-            launch_catalog = await claude_launch_catalog(claude_config)
+            # Launch gate consumes row identities only; skip off-thread effort
+            # I/O so an immediate reprobe_catalog joins the background refresh.
+            launch_catalog = await claude_launch_catalog(claude_config, include_efforts=False)
         except Exception:
             _logger.warning(
                 "claude launch catalog unavailable for session=%s",

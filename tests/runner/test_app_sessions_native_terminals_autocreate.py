@@ -8992,8 +8992,8 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
         },
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9095,8 +9095,8 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
         },
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9165,8 +9165,8 @@ async def test_auto_create_claude_terminal_keeps_the_pick_when_the_terminal_fail
         {"id": "opus", "model": "claude-opus-5", "displayName": "Opus 5", "isDefault": True}
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9391,8 +9391,8 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
         {"id": "sonnet", "model": "claude-sonnet-5", "displayName": "Sonnet 5", "isDefault": True},
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9475,8 +9475,9 @@ async def test_auto_create_claude_terminal_validates_managed_gateway_pick(
         {"id": "sonnet", "model": "system.ai.claude-sonnet-5-5[1m]"},
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
         assert config is None
+        del include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)

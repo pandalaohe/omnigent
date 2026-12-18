@@ -1733,6 +1733,8 @@ def stored_claude_picker_values(
 
 async def claude_launch_catalog(
     claude_config: ClaudeNativeUcodeConfig | None,
+    *,
+    include_efforts: bool = True,
 ) -> list[dict[str, object]] | None:
     """
     The shared catalog for this launch config: read the store, probe on miss.
@@ -1742,18 +1744,20 @@ async def claude_launch_catalog(
     the answer for every later consumer.
 
     :param claude_config: The resolved launch config, or ``None``.
+    :param include_efforts: Whether to enrich non-empty rows with local effort
+        defaults off-thread. Callers that need only row identities and must
+        join an immediately following re-probe without yielding pass ``False``.
     :returns: Catalog rows, or ``None`` when no catalog could be obtained.
     """
     from omnigent.models import model_catalog_store
 
-    # Read user effort settings off-thread before ensure_catalog, then apply
-    # synchronously so an immediate reprobe_catalog call still joins the probe.
-    saved = await asyncio.to_thread(_read_claude_effort_settings, claude_config)
     fingerprint = claude_catalog_fingerprint(claude_config)
     rows = await model_catalog_store.ensure_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
-    return _apply_claude_catalog_efforts(rows, saved) if rows else rows
+    if not rows or not include_efforts:
+        return rows
+    return await asyncio.to_thread(_claude_catalog_efforts, rows, claude_config)
 
 
 async def claude_reprobed_launch_catalog(
