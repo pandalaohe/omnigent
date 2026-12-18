@@ -78,7 +78,7 @@ async def test_ordinary_session_failure_and_recovery_are_scoped_to_its_route(
     identity = RunningIdentity(session.id, "codex", "example-host", None, product="codex")
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda app, session: identity,
+        lambda app, session, **_kwargs: identity,
     )
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
     route = provider_route("example-host", "codex", None, product="codex", host_routes=reports)
@@ -263,7 +263,7 @@ async def test_old_host_routed_model_with_new_runner_shares_legacy_route(
     )
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda _app, _sess: RunningIdentity(
+        lambda _app, _sess, **_kwargs: RunningIdentity(
             session.id, "codex", "example-host", "cxrouter/gpt-5", product="codex"
         ),
     )
@@ -348,7 +348,7 @@ async def test_overlapping_success_keeps_late_older_failure_from_restoring_hold(
     )
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda app, session: RunningIdentity(session.id, agent, host, None),
+        lambda app, session, **_kwargs: RunningIdentity(session.id, agent, host, None),
     )
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
     sessions = [
@@ -445,7 +445,9 @@ async def test_owner_events_quota_isolates_routes_and_persists_across_restart(
     )
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda _app, sess: RunningIdentity(sess.id, "codex", sess.host_id, None, product="codex"),
+        lambda _app, sess, **_kwargs: RunningIdentity(
+            sess.id, "codex", sess.host_id, None, product="codex"
+        ),
     )
 
     await record_quota_exhaustion(
@@ -533,7 +535,9 @@ async def test_owner_event_applies_with_active_attempt_and_keeps_bound_endpoint(
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda _app, sess: RunningIdentity(sess.id, "codex", sess.host_id, None, product="codex"),
+        lambda _app, sess, **_kwargs: RunningIdentity(
+            sess.id, "codex", sess.host_id, None, product="codex"
+        ),
     )
     session = Conversation(
         id="conv_bound_ep_a",
@@ -599,7 +603,9 @@ async def test_generation_matched_router_refusal_and_replica_billing_recovery(
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda _app, sess: RunningIdentity(sess.id, "codex", sess.host_id, None, product="codex"),
+        lambda _app, sess, **_kwargs: RunningIdentity(
+            sess.id, "codex", sess.host_id, None, product="codex"
+        ),
     )
 
     def make_app(store: UsageSnapshotStore) -> SimpleNamespace:

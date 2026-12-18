@@ -37,7 +37,7 @@ async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch,
     )
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda app, session: RunningIdentity(session.id, agent, host, None),
+        lambda app, session, **_kwargs: RunningIdentity(session.id, agent, host, None),
     )
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
 
@@ -114,7 +114,7 @@ async def test_multi_replica_hold_and_recovery_prevent_stale_overwrite(
     )
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda app, session: RunningIdentity(session.id, agent, host, None),
+        lambda app, session, **_kwargs: RunningIdentity(session.id, agent, host, None),
     )
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
 
@@ -186,7 +186,7 @@ async def test_cold_relaunch_and_launched_endpoint_override_enforce_holds(
     )
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
-        lambda _app, sess: RunningIdentity(sess.id, agent, host, None, product="codex"),
+        lambda _app, sess, **_kwargs: RunningIdentity(sess.id, agent, host, None, product="codex"),
     )
 
     conv_choice = Conversation(

@@ -517,8 +517,8 @@ def session_products(app, settings, *, host: str | None = None, owner: str | Non
                     updated_at=0,
                     agent_id=link.agent_id,
                 ),
-                agent_store=app.state.agent_store,
-                agent_cache=app.state.agent_cache,
+                agent_store=getattr(app.state, "agent_store", None),
+                agent_cache=getattr(app.state, "agent_cache", None),
                 preserve_acp_namespace=True,
             ),
             host_capabilities=host_capabilities,
@@ -603,6 +603,7 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
 
     store = app.state.conversation_store
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    owner_caps = _host_capabilities_for(app, owner=owner, hosts=settings.hosts)
     result = {tile: [] for tile in tiles}
     products_by_host: dict[str | None, dict[str, str | None]] = {}
     after = None
@@ -626,10 +627,19 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
             session_host = routing_host_id(session, store)
             session_prods = products_by_host.get(session_host)
             if session_prods is None:
-                session_prods = {
-                    **(products or {}),
-                    **session_products(app, settings, host=session_host, owner=owner),
-                }
+                # Skip re-resolving when this session's host matches owner-wide capabilities.
+                session_prods = (
+                    products
+                    if products is not None
+                    and _host_capabilities_for(
+                        app, host_id=session_host, owner=owner, hosts=settings.hosts
+                    )
+                    == owner_caps
+                    else {
+                        **(products or {}),
+                        **session_products(app, settings, host=session_host, owner=owner),
+                    }
+                )
                 products_by_host[session_host] = session_prods
             if stopping and settings.schema_version == 2:
                 tile, lines = session_lines(
@@ -673,18 +683,30 @@ def _stopped_tile(app, conv, resolved=None):
         readings = app.state.agent_quota_service.pool_readings(QuotaContext(owner, None), now=now)
         floors = app.state.user_preferences_store.choice_floor_off(owner)
         session_host = routing_host_id(conv, app.state.conversation_store)
+        owner_caps = _host_capabilities_for(app, owner=owner, hosts=settings.hosts)
+        # Re-resolve when settings or host capabilities changed, to avoid stale pool mappings.
+        host_prods = (
+            resolved[1]
+            if resolved is not None
+            and resolved[0] == settings
+            and (
+                (len(resolved) > 2 and resolved[2] == session_host)
+                or (
+                    len(resolved) == 2
+                    and _host_capabilities_for(
+                        app, host_id=session_host, owner=owner, hosts=settings.hosts
+                    )
+                    == owner_caps
+                )
+            )
+            else session_products(app, settings, host=session_host, owner=owner)
+        )
         tile, lines = session_lines(
             app,
             conv,
             settings,
             readings,
-            # Products resolved for other settings or hosts would map the session to a stale pool.
-            resolved[1]
-            if resolved is not None
-            and resolved[0] == settings
-            and len(resolved) > 2
-            and resolved[2] == session_host
-            else session_products(app, settings, host=session_host, owner=owner),
+            host_prods,
             floors,
             now,
         )

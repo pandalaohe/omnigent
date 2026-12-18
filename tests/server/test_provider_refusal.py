@@ -96,7 +96,7 @@ async def test_record_and_recover_requires_owner_route_account_and_new_turn(
         "omnigent.server.session_collab.collab_owner_for", Mock(return_value="owner")
     )
     monkeypatch.setattr(
-        "omnigent.server.session_choice_runtime.session_identity", lambda *_: identity
+        "omnigent.server.session_choice_runtime.session_identity", lambda *_, **__: identity
     )
     state = state_for(app)
     await record_provider_recovery(
