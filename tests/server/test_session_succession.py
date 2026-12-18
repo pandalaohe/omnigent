@@ -351,6 +351,7 @@ def _question_event() -> dict[str, Any]:
     return {
         "type": "response.elicitation_request",
         "elicitation_id": QUESTION_ID,
+        "created_at": 1_700_000_000,
         "params": {
             "async_kind": "question",
             "message": "Which database?",
