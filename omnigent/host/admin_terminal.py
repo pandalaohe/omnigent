@@ -165,6 +165,17 @@ def _check_launcher(launcher: WindowsSshLauncher) -> None:
             raise RuntimeError("wrong-key SSH authentication was not refused")
 
 
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".known-hosts-restore-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def install_windows_admin_terminal() -> None:
     _read_host_config(host_config_path())
     launcher = windows_ssh_launcher()
@@ -173,7 +184,8 @@ def install_windows_admin_terminal() -> None:
         raise ValueError(
             "admin key already exists; preserve it and resolve enrollment before retrying"
         )
-    known_hosts_preexisted = (launcher.key.parent / "known_hosts").exists()
+    known_hosts_path = launcher.key.parent / "known_hosts"
+    prior_known_hosts = known_hosts_path.read_bytes() if known_hosts_path.exists() else None
     launcher.key.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -211,10 +223,15 @@ def install_windows_admin_terminal() -> None:
                 _service("Remove", launcher, enrollment_id=enrollment_id)
             except (OSError, RuntimeError) as cleanup_error:
                 incomplete.append(f"SSH service ({cleanup_error})")
+        if probe_started and prior_known_hosts is not None:
+            try:
+                _write_bytes_atomic(known_hosts_path, prior_known_hosts)
+            except OSError as cleanup_error:
+                incomplete.append(f"known_hosts ({cleanup_error})")
         try:
             _remove_key_files(
                 launcher,
-                remove_known_hosts=probe_started and not known_hosts_preexisted,
+                remove_known_hosts=probe_started and prior_known_hosts is None,
             )
         except OSError as cleanup_error:
             incomplete.append(f"key files ({cleanup_error})")

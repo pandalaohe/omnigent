@@ -74,32 +74,42 @@ function Get-SshdServiceSpec {
             "repair the Windows OpenSSH Server installation (or remove it with " +
             "Remove-WindowsCapability -Online -Name $capability) and retry.")
     }
-    $configPath = Join-Path $sshDirectory 'sshd_config'
-    $seenConfigFlag = $false
-    for ($idx = 1; $idx -lt $tokens.Count; $idx++) {
-        $arg = $tokens[$idx]
-        if ($arg -ceq '-f') {
-            if ($seenConfigFlag -or ($idx + 1) -ge $tokens.Count -or -not $tokens[$idx + 1].Trim()) {
-                throw "Existing sshd service command line has an invalid -f argument ('$pathName'); fix the sshd service path and retry."
-            }
-            $configPath = $tokens[$idx + 1].Trim()
-            $seenConfigFlag = $true
-            $idx++
-        } elseif ($arg.Length -gt 2 -and $arg.StartsWith('-f', [StringComparison]::Ordinal)) {
-            if ($seenConfigFlag) {
-                throw "Existing sshd service command line specifies multiple -f arguments ('$pathName'); fix the sshd service path and retry."
-            }
-            $configPath = $arg.Substring(2).Trim()
-            $seenConfigFlag = $true
-        } else {
-            throw ("Existing sshd service command line uses unsupported argument '$arg' ('$pathName'); " +
-                "remove command-line overrides from the sshd service and put settings in $sshDirectory\sshd_config instead, then retry.")
-        }
-    }
+    $defaultConfig = Join-Path $sshDirectory 'sshd_config'
     return @{
         Executable = $candidate
-        ConfigPath = $configPath
+        ConfigPath = (Resolve-SshdServiceConfigPath -PathName $pathName -Tokens $tokens -DefaultConfigPath $defaultConfig)
     }
+}
+
+function Resolve-SshdServiceConfigPath([string]$PathName, [string[]]$Tokens, [string]$DefaultConfigPath) {
+    $configPath = $DefaultConfigPath
+    $seenConfigFlag = $false
+    for ($idx = 1; $idx -lt $Tokens.Count; $idx++) {
+        $arg = $Tokens[$idx]
+        if ($arg -ceq '-f') {
+            if ($seenConfigFlag -or ($idx + 1) -ge $Tokens.Count -or -not $Tokens[$idx + 1].Trim()) {
+                throw "Existing sshd service command line has an invalid -f argument ('$PathName'); fix the sshd service path and retry."
+            }
+            $configPath = $Tokens[$idx + 1].Trim()
+            $seenConfigFlag = $true
+            $idx++
+        } elseif ($arg.StartsWith('-f', [StringComparison]::Ordinal)) {
+            $gluedConfig = $arg.Substring(2).Trim()
+            if ($seenConfigFlag -or -not $gluedConfig) {
+                throw "Existing sshd service command line has an invalid -f argument ('$PathName'); fix the sshd service path and retry."
+            }
+            $configPath = $gluedConfig
+            $seenConfigFlag = $true
+        } else {
+            throw ("Existing sshd service command line uses unsupported argument '$arg' ('$PathName'); " +
+                "remove command-line overrides from the sshd service and put settings in $DefaultConfigPath instead, then retry.")
+        }
+    }
+    if ($seenConfigFlag -and $configPath -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)') {
+        throw ("Existing sshd service command line uses a relative -f config path '$configPath' ('$PathName'); " +
+            "configure an absolute config path in the sshd service (or use default $DefaultConfigPath) and retry.")
+    }
+    return $configPath
 }
 
 function Assert-SupportedDefaultShell([bool]$RequireCmdOnly) {
@@ -431,16 +441,19 @@ function Assert-Owned {
     } catch {
         throw "Omnigent enrollment marker at $marker is not readable; refusing removal. $($_.Exception.Message)"
     }
+    $trimmedMarker = ([string]$markerText).TrimStart([char]0xFEFF).Trim()
     try {
-        $record = ConvertFrom-Json -InputObject $markerText
+        $record = ConvertFrom-Json -InputObject $trimmedMarker
     } catch {
         throw 'Omnigent enrollment marker is not valid JSON; refusing removal.'
     }
-    if ($null -eq $record -or $record -is [System.Array] -or $record -is [string] -or $record -is [ValueType]) {
+    if (-not ($trimmedMarker.StartsWith('{') -and $trimmedMarker.EndsWith('}')) -or
+        $null -eq $record -or $record -is [System.Array] -or
+        $record -isnot [System.Management.Automation.PSCustomObject]) {
         throw 'Omnigent enrollment marker must be a JSON object; refusing removal.'
     }
     $idProp = $record.PSObject.Properties['id']
-    if (-not $idProp -or $idProp.Value -isnot [string] -or $idProp.Value -notmatch '^[a-f0-9]{32}$') {
+    if (-not $idProp -or $idProp.Value -isnot [string] -or $idProp.Value -cnotmatch '\A[a-f0-9]{32}\z') {
         throw 'Enrollment marker id is missing or invalid; refusing removal.'
     }
     $propNames = @($record.PSObject.Properties | ForEach-Object { $_.Name })
@@ -496,24 +509,34 @@ function Write-EnrollmentMarker([string]$Mode, [int]$Port = 22, [int]$LeadingSep
     New-Item -ItemType Directory -Path (Split-Path $marker) -Force | Out-Null
     $handle = [IO.File]::Open($marker, [IO.FileMode]::CreateNew)
     $handle.Dispose()
-    Protect-File $marker
-    & icacls.exe $marker /grant '*S-1-5-32-545:R' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not make enrollment marker readable.' }
-    $payload = if ($Mode -ceq 'attached') {
-        @{
-            kind = 'omnigent-admin-terminal-attached-v1'
-            id = $EnrollmentId
-            mode = 'attached'
-            port = $Port
-            leading_separator_length = $LeadingSeparatorLength
+    try {
+        Protect-File $marker
+        & icacls.exe $marker /grant '*S-1-5-32-545:R' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not make enrollment marker readable.' }
+        $payload = if ($Mode -ceq 'attached') {
+            @{
+                kind = 'omnigent-admin-terminal-attached-v1'
+                id = $EnrollmentId
+                mode = 'attached'
+                port = $Port
+                leading_separator_length = $LeadingSeparatorLength
+            }
+        } else {
+            @{ kind = 'omnigent-admin-terminal-v1'; id = $EnrollmentId }
         }
-    } else {
-        @{ kind = 'omnigent-admin-terminal-v1'; id = $EnrollmentId }
+        $payload | ConvertTo-Json | Set-Content -LiteralPath $marker -Encoding ascii
+    } catch {
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        throw
     }
-    $payload | ConvertTo-Json | Set-Content -LiteralPath $marker -Encoding ascii
 }
 
-function Add-AttachedAuthorizedKey([string]$Path, [string]$PublicBlob, [string]$EnrollmentId) {
+function Add-AttachedAuthorizedKey(
+    [string]$Path,
+    [string]$PublicBlob,
+    [string]$EnrollmentId,
+    [scriptblock]$BeforeWrite = $null
+) {
     $tag = 'omnigent-admin-terminal:' + $EnrollmentId
     $entry = 'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ' +
         $PublicBlob + ' ' + $tag
@@ -552,6 +575,9 @@ function Add-AttachedAuthorizedKey([string]$Path, [string]$PublicBlob, [string]$
         $leadingSeparator = if ($existing.Length -gt 0 -and $existing[$existing.Length - 1] -ne 0x0A) { $eol } else { '' }
         $prefixBytes = $utf8.GetBytes($leadingSeparator)
         $entryBytes = $utf8.GetBytes($entry + $eol)
+        if ($null -ne $BeforeWrite) {
+            & $BeforeWrite ([int]$prefixBytes.Length)
+        }
         $file.Position = $file.Length
         if ($prefixBytes.Length -gt 0) {
             $file.Write($prefixBytes, 0, $prefixBytes.Length)
@@ -711,7 +737,7 @@ try {
     if ($Action -eq 'Install') {
         $step = 'preflight'
         $mode = Resolve-InstallMode
-        if ($EnrollmentId -notmatch '^[a-f0-9]{32}$') { throw 'Invalid enrollment id.' }
+        if ($EnrollmentId -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Invalid enrollment id.' }
         if ($Username -notmatch '^[\w .-]+$' -or $Username.StartsWith('-')) { throw 'Invalid local username.' }
         $public = (Get-Content -LiteralPath $PublicKeyPath -Raw).Trim()
         if ($public -notmatch '^(ssh-ed25519 [A-Za-z0-9+/=]+)(?: [^\r\n]*)?$') { throw 'Invalid enrollment public key.' }
@@ -720,31 +746,11 @@ try {
             $step = 'attach preflight'
             $attachPort = Assert-Attachable -RunSshdConfigCheck:$true
             $authorization = Join-Path $sshDirectory 'administrators_authorized_keys'
-            $expectedSepLen = 0
-            [byte[]]$preBytes = [IO.File]::ReadAllBytes($authorization)
-            if ($preBytes.Length -gt 0 -and $preBytes[$preBytes.Length - 1] -ne 0x0A) {
-                $usesCrlf = $false
-                for ($i = 0; $i -lt ($preBytes.Length - 1); $i++) {
-                    if ($preBytes[$i] -eq 0x0D -and $preBytes[$i + 1] -eq 0x0A) {
-                        $usesCrlf = $true
-                        break
-                    }
-                }
-                $expectedSepLen = if ($usesCrlf) { 2 } else { 1 }
-            }
-            $step = 'enrollment marker'
-            Write-EnrollmentMarker -Mode 'attached' -Port $attachPort -LeadingSeparatorLength $expectedSepLen
-            $step = 'authorized keys'
-            $actualSepLen = Add-AttachedAuthorizedKey -Path $authorization -PublicBlob $publicBlob -EnrollmentId $EnrollmentId
-            if ($actualSepLen -ne $expectedSepLen) {
-                @{
-                    kind = 'omnigent-admin-terminal-attached-v1'
-                    id = $EnrollmentId
-                    mode = 'attached'
-                    port = $attachPort
-                    leading_separator_length = $actualSepLen
-                } | ConvertTo-Json | Set-Content -LiteralPath $marker -Encoding ascii
-            }
+            Add-AttachedAuthorizedKey -Path $authorization -PublicBlob $publicBlob -EnrollmentId $EnrollmentId -BeforeWrite {
+                param([int]$LeadingSeparatorLength)
+                Write-EnrollmentMarker -Mode 'attached' -Port $attachPort -LeadingSeparatorLength $LeadingSeparatorLength
+                $script:step = 'authorized keys'
+            } | Out-Null
             exit 0
         }
         $step = 'enrollment marker'

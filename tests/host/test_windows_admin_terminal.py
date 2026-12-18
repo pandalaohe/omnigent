@@ -420,6 +420,11 @@ def test_check_owned_distinguishes_marker_refusals():
     assert "Fresh enrollment marker contains unexpected fields" in check_owned
     assert "Attached enrollment marker contains unexpected fields" in check_owned
     assert "Enrollment marker id does not match this installation" in check_owned
+    assert "$trimmedMarker.StartsWith('{') -and $trimmedMarker.EndsWith('}')" in check_owned
+    assert "[System.Management.Automation.PSCustomObject]" in check_owned
+    assert r"-cnotmatch '\A[a-f0-9]{32}\z'" in check_owned
+    assert "-notmatch '^[a-f0-9]{32}$'" not in script
+    assert r"-cnotmatch '\A[a-f0-9]{32}\z'" in script.split("if ($Action -eq 'Install') {", 1)[1]
 
 
 def test_install_preserves_service_diagnostic_with_locked_result(enrolled, monkeypatch):
@@ -862,6 +867,9 @@ def test_read_enrollment_marker_and_attached_port_handling(enrolled, monkeypatch
                 "leading_separator_length": 3,
             }
         ),
+        json.dumps([{"kind": "omnigent-admin-terminal-v1", "id": enrollment_id}]),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": "A" * 32}),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": enrollment_id + "\n"}),
         json.dumps(
             {
                 "kind": "omnigent-admin-terminal-attached-v1",
@@ -931,6 +939,7 @@ def test_attach_install_reloads_port_and_default_shell_for_probe(enrolled, monke
     [
         "elevation: The operation was canceled by the user.",
         "attach preflight: Existing sshd config has PubkeyAuthentication 'no' (must be 'yes').",
+        "attach preflight: Enrollment tag 'omnigent-admin-terminal:aaaa' already exists",
         "preflight: Existing ProgramData\\ssh entries without an sshd service",
     ],
 )
@@ -969,6 +978,8 @@ def test_attach_probe_failure_rolls_back_via_remove_with_enrollment_id(enrolled,
     monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
     enrolled.key.unlink()
     enrolled.key.with_suffix(".pub").unlink()
+    known_hosts = enrolled.key.parent / "known_hosts"
+    known_hosts.write_text("prior-known-host\n")
     calls = _process_boundary(monkeypatch, enrolled, token_ok=False)
 
     result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
@@ -982,6 +993,7 @@ def test_attach_probe_failure_rolls_back_via_remove_with_enrollment_id(enrolled,
     assert [action for action, _ in action_calls] == ["Preflight", "Install", "Remove"]
     assert action_calls[1][1] == action_calls[2][1] and len(action_calls[1][1]) == 32
     assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
+    assert known_hosts.read_text() == "prior-known-host\n"
 
 
 def test_failed_rollback_remove_still_cleans_local_keys(enrolled, monkeypatch):
@@ -1057,6 +1069,11 @@ def test_ps1_attach_checks_refusal_messages_and_elevation_gate():
     )[0]
 
     assert "unsupported argument" in spec_fn
+    assert "Resolve-SshdServiceConfigPath" in spec_fn
+    assert "relative -f config path" in spec_fn
+    assert "IsPathFullyQualified" not in spec_fn
+    assert r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)" in spec_fn
+    assert "invalid -f argument" in spec_fn
     assert "-T -f $ConfigPath -C $context" in dump_fn
     assert "lport=$LocalPort" in dump_fn
     assert "return $stdoutLines" in dump_fn and "return ,$stdoutLines" not in dump_fn
@@ -1078,6 +1095,9 @@ def test_ps1_attach_checks_refusal_messages_and_elevation_gate():
 
 def test_ps1_attach_install_and_remove_preserve_existing_ssh_setup():
     script = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1").read_text()
+    write_marker_fn = script.split("function Write-EnrollmentMarker", 1)[1].split(
+        "function Add-AttachedAuthorizedKey", 1
+    )[0]
     add_fn = script.split("function Add-AttachedAuthorizedKey", 1)[1].split(
         "function Remove-AttachedAuthorizedKey", 1
     )[0]
@@ -1094,13 +1114,25 @@ def test_ps1_attach_install_and_remove_preserve_existing_ssh_setup():
         "$step = 'service removal'", 1
     )[0]
 
+    assert "Remove-Item -LiteralPath $marker -Force" in write_marker_fn
     assert 'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ' in add_fn
     assert "CreateNew" not in add_fn and "Protect-File" not in add_fn
     assert "Assert-AdminKeysAcl $Path" in add_fn
+    assert "[scriptblock]$BeforeWrite = $null" in add_fn
+    assert (
+        add_fn.index("refusing duplicate entry.")
+        < add_fn.index("& $BeforeWrite")
+        < add_fn.index("$file.Write(")
+    )
     assert "Assert-AdminKeysAcl $Path" in remove_fn
     assert "$matchesFound.Count -gt 1" in remove_fn
 
-    assert "Write-EnrollmentMarker -Mode 'attached' -Port $attachPort" in attach_install
+    assert "Add-AttachedAuthorizedKey" in attach_install
+    assert "-BeforeWrite" in attach_install
+    assert attach_install.index("Add-AttachedAuthorizedKey") < attach_install.index(
+        "Write-EnrollmentMarker -Mode 'attached' -Port $attachPort"
+    )
+    assert "$script:step = 'authorized keys'" in attach_install
     assert "omnigent-admin-terminal-attached-v1" in script
     for forbidden in (
         "Add-WindowsCapability",
@@ -1125,32 +1157,109 @@ def test_ps1_native_parser_and_attached_key_byte_roundtrip(tmp_path):
     assert _PS_RUNTIME is not None
     ps1_path = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1")
     ps1_text = ps1_path.read_text(encoding="utf-8")
-    defs = ps1_text.split("$step = $Action", 1)[0]
+    defs = ps1_text[
+        ps1_text.index("function Test-IsAdministrator") : ps1_text.index("$step = $Action")
+    ]
     eid = "c" * 32
     pub = "ssh-ed25519 " + base64.b64encode(b"x" * 32).decode("ascii")
+    expected_line = (
+        'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding '
+        f"{pub} omnigent-admin-terminal:{eid}"
+    )
+    fresh_marker_json = json.dumps({"kind": "omnigent-admin-terminal-v1", "id": eid})
+    attached_marker_json = json.dumps(
+        {
+            "kind": "omnigent-admin-terminal-attached-v1",
+            "id": eid,
+            "mode": "attached",
+            "port": 2222,
+            "leading_separator_length": 1,
+        }
+    )
     harness = tmp_path / "harness.ps1"
     harness.write_text(
         "\n".join(
             [
                 "param([string]$ScriptPath, [string]$DefsPath, [string]$WorkDir)",
+                "$ErrorActionPreference = 'Stop'",
+                "$env:ProgramData = $WorkDir",
+                "$sshDirectory = Join-Path $WorkDir 'ssh'",
+                "$marker = Join-Path $WorkDir 'marker'",
+                "$EnrollmentId = ''",
+                "$capability = 'OpenSSH.Server~~~~0.0.1.0'",
+                "$systemSsh = Join-Path $WorkDir 'OpenSSH'",
+                "$hostKeyNames = @('ssh_host_ed25519_key')",
+                "$utf8NoBom = [Text.UTF8Encoding]::new($false)",
                 "$p = [System.Management.Automation.Language.Parser]",
                 "$toks = $null; $errs = $null",
                 "[void]$p::ParseFile($ScriptPath, [ref]$toks, [ref]$errs)",
                 "if ($errs.Count -ne 0) { throw $errs[0].Message }",
                 ". $DefsPath",
                 "function Assert-AdminKeysAcl([string]$Path) {}",
-                "$d = @('port 2222', 'pubkeyauthentication yes', 'listenaddress 127.0.0.1:2222')",
+                "$d = @(",
+                "  'port 2222',",
+                "  'pubkeyauthentication yes',",
+                "  'listenaddress 127.0.0.1:2222',",
+                "  'listenaddress 0.0.0.0:2222',",
+                "  'hostkey __PROGRAMDATA__/ssh/ssh_host_ed25519_key'",
+                ")",
                 "$parsed = ConvertFrom-SshdConfigDump $d",
                 "if ($parsed.Single['pubkeyauthentication'] -ne 'yes') { throw 'parse single' }",
-                "if ($parsed.ListenAddresses.Count -ne 1) { throw 'parse listen' }",
+                "if ($parsed.ListenAddresses.Count -ne 2) { throw 'parse listen' }",
+                "if ($parsed.HostKeys.Count -ne 1) { throw 'parse hostkey' }",
+                "$defCfg = 'C:\\ProgramData\\ssh\\sshd_config'",
+                "$customCfg = 'C:\\custom\\sshd_config'",
+                "$cfgOk1 = Resolve-SshdServiceConfigPath `",
+                '  -PathName "sshd.exe -f $customCfg" `',
+                "  -Tokens @('sshd.exe', '-f', $customCfg) -DefaultConfigPath $defCfg",
+                "if ($cfgOk1 -cne $customCfg) { throw 'cfgOk1' }",
+                "$cfgOk2 = Resolve-SshdServiceConfigPath `",
+                '  -PathName "sshd.exe -f$customCfg" `',
+                "  -Tokens @('sshd.exe', \"-f$customCfg\") -DefaultConfigPath $defCfg",
+                "if ($cfgOk2 -cne $customCfg) { throw 'cfgOk2' }",
+                "foreach ($badTokens in @(",
+                "  @('sshd.exe', '-f', 'sshd_config'),",
+                "  @('sshd.exe', '-f', '.\\sshd_config'),",
+                "  @('sshd.exe', '-fsshd_config'),",
+                "  @('sshd.exe', '-f', '\\sshd_config'),",
+                "  @('sshd.exe', '-f', 'C:sshd_config'),",
+                "  @('sshd.exe', '-f   '),",
+                "  @('sshd.exe', '-p', '2222')",
+                ")) {",
+                "  $threwCfg = $false",
+                "  try {",
+                "    [void](Resolve-SshdServiceConfigPath `",
+                "      -PathName ($badTokens -join ' ') `",
+                "      -Tokens $badTokens -DefaultConfigPath $defCfg)",
+                "  } catch { $threwCfg = $true }",
+                "  if (-not $threwCfg) {",
+                "    throw \"expected service arg refusal: $($badTokens -join ' ')\"",
+                "  }",
+                "}",
+                "foreach ($badMarker in @(",
+                f'  \'[{{"kind":"omnigent-admin-terminal-v1","id":"{eid}"}}]\',',
+                f'  \'{{"kind":"omnigent-admin-terminal-v1","id":"{eid.upper()}"}}\',',
+                f'  \'{{"kind":"omnigent-admin-terminal-v1","id":"{eid}\\n"}}\'',
+                ")) {",
+                "  [IO.File]::WriteAllText($marker, $badMarker, $utf8NoBom)",
+                "  $threwMarker = $false",
+                "  try { [void](Assert-Owned) } catch { $threwMarker = $true }",
+                '  if (-not $threwMarker) { throw "expected marker refusal: $badMarker" }',
+                "}",
+                f"[IO.File]::WriteAllText($marker, '{fresh_marker_json}', $utf8NoBom)",
+                "if ((Assert-Owned).id -cne '" + eid + "') { throw 'fresh marker valid' }",
+                f"[IO.File]::WriteAllText($marker, '{attached_marker_json}', $utf8NoBom)",
+                "if ((Assert-Owned).mode -cne 'attached') { throw 'attached marker valid' }",
                 "$missing = Join-Path $WorkDir 'missing_keys'",
                 "$threw = $false",
                 f"try {{ Add-AttachedAuthorizedKey -Path $missing -PublicBlob '{pub}' "
                 + f"-EnrollmentId '{eid}' }} catch {{ $threw = $true }}",
                 "if (-not $threw) { throw 'expected missing-file refusal' }",
                 "foreach ($c in @(",
-                "  @{ N='cr'; B=\"ssh-ed25519 AAA a`r\"; S=1 },",
-                "  @{ N='crlf'; B=\"ssh-ed25519 AAA a`r`nssh-ed25519 BBB b\"; S=2 }",
+                "  @{ N='empty'; B=''; S=0; Eol=\"`n\" },",
+                '  @{ N=\'lf\'; B="ssh-ed25519 AAA a`n"; S=0; Eol="`n" },',
+                '  @{ N=\'cr\'; B="ssh-ed25519 AAA a`r"; S=1; Eol="`n" },',
+                '  @{ N=\'crlf\'; B="ssh-ed25519 AAA a`r`nssh-ed25519 BBB b"; S=2; Eol="`r`n" }',
                 ")) {",
                 "  $fp = Join-Path $WorkDir $c.N",
                 "  $raw = [byte[]][Text.Encoding]::ASCII.GetBytes($c.B)",
@@ -1158,15 +1267,31 @@ def test_ps1_native_parser_and_attached_key_byte_roundtrip(tmp_path):
                 f"  $s = Add-AttachedAuthorizedKey -Path $fp -PublicBlob '{pub}' "
                 + f"-EnrollmentId '{eid}'",
                 '  if ($s -ne $c.S) { throw "Bad sep $s" }',
+                "  $midText = [IO.File]::ReadAllText($fp, $utf8NoBom)",
+                f"  $expectedTail = '{expected_line}' + $c.Eol",
+                "  $okTail = $midText.EndsWith($expectedTail, [StringComparison]::Ordinal)",
+                "  if (-not $okTail) { throw 'bad appended line' }",
                 "  Remove-AttachedAuthorizedKey -Path $fp "
                 + f"-EnrollmentId '{eid}' -LeadingSeparatorLength $s",
                 "  $after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($fp))",
                 "  if ($after -cne [Convert]::ToBase64String($raw)) { throw 'byte drift' }",
                 "}",
+                "$dupOne = Join-Path $WorkDir 'dup_one'",
+                f'$dupOneText = "ssh-ed25519 AAA k1 omnigent-admin-terminal:{eid}`n"',
+                "[IO.File]::WriteAllText($dupOne, $dupOneText, $utf8NoBom)",
+                "$dupErr = ''",
+                "try {",
+                f"  [void](Add-AttachedAuthorizedKey -Path $dupOne -PublicBlob '{pub}' `",
+                f"    -EnrollmentId '{eid}' -BeforeWrite {{ throw 'marker must not run' }})",
+                "} catch { $dupErr = $_.Exception.Message }",
+                "if ($dupErr -notmatch 'already exists') {",
+                '  throw "unexpected dupOne error: $dupErr"',
+                "}",
+                "if ([IO.File]::ReadAllText($dupOne) -cne $dupOneText) { throw 'dupOne mutated' }",
                 "$dup = Join-Path $WorkDir 'dup'",
                 f'$dupText = "ssh-ed25519 AAA k1 omnigent-admin-terminal:{eid}`n'
                 + f'ssh-ed25519 BBB k2 omnigent-admin-terminal:{eid}`n"',
-                "[IO.File]::WriteAllText($dup, $dupText, [Text.UTF8Encoding]::new($false))",
+                "[IO.File]::WriteAllText($dup, $dupText, $utf8NoBom)",
                 "$threwDup = $false",
                 f"try {{ Remove-AttachedAuthorizedKey -Path $dup -EnrollmentId '{eid}' "
                 + "-LeadingSeparatorLength 0 } catch { $threwDup = $true }",
@@ -1181,6 +1306,7 @@ def test_ps1_native_parser_and_attached_key_byte_roundtrip(tmp_path):
     proc = subprocess.run(
         [
             _PS_RUNTIME,
+            "-NonInteractive",
             "-NoLogo",
             "-NoProfile",
             "-File",
@@ -1192,6 +1318,7 @@ def test_ps1_native_parser_and_attached_key_byte_roundtrip(tmp_path):
             "-WorkDir",
             str(tmp_path),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
