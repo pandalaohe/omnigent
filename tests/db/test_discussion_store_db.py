@@ -829,3 +829,89 @@ def test_enqueue_held_input_idempotent_across_open_and_purge_index_seek(
     assert store.purge_settled_held_inputs(settled_before_ms=200, batch_limit=1) == 1
     assert store.list_held_inputs(s_a).items == ()
     assert len(store.list_held_inputs(s_b).items) == 1
+
+
+def test_db_store_ask_card_cas_and_supersede(db_uri: str, tmp_path: Path) -> None:
+    """Ask card CAS attach/dismiss/renew/supersede works across workspaces and backends."""
+    store = _make_store(db_uri, tmp_path)
+    with workspace_scope(1):
+        did, s_a, _ = _create_basic(store)
+        gen = store.claim_or_renew_lease(did, owner="coord", ttl_s=60, now_ms=1_000)
+        assert gen is not None
+        asking = store.apply_coordinator_transition(
+            did,
+            expected_lease_generation=gen,
+            now_ms=2_000,
+            discussion_updates={"status": DiscussionStatus.ASKING},
+            open_ask_hit_limits=["rounds"],
+        )
+        assert asking is not None and asking.open_ask_id is not None
+        ask_id = asking.open_ask_id
+
+        # Initial CAS attach (expected None) succeeds once; competing claim fails.
+        attached = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id="elicit_card_1",
+            card_expires_at=86_402_000,
+            expected_card_elicitation_id=None,
+        )
+        assert attached is not None
+        assert attached.card_elicitation_id == "elicit_card_1"
+        assert attached.card_expires_at == 86_402_000
+
+        raced = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id="elicit_card_race",
+            card_expires_at=86_403_000,
+            expected_card_elicitation_id=None,
+        )
+        assert raced is None
+
+        # Dismiss keeps card_expires_at while clearing card_elicitation_id.
+        dismissed = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id=None,
+            card_expires_at=86_402_000,
+            expected_card_elicitation_id="elicit_card_1",
+        )
+        assert dismissed is not None
+        assert dismissed.card_elicitation_id is None
+        assert dismissed.card_expires_at == 86_402_000
+
+        # Renewal from dismissed (expected None) succeeds with new expiry.
+        renewed = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id="elicit_card_2",
+            card_expires_at=172_802_000,
+            expected_card_elicitation_id=None,
+        )
+        assert renewed is not None
+        assert renewed.card_elicitation_id == "elicit_card_2"
+
+        # Supersede closes the open ask atomically and blocks further card updates.
+        closing = store.apply_coordinator_transition(
+            did,
+            expected_lease_generation=gen,
+            now_ms=3_000,
+            discussion_updates={"status": DiscussionStatus.CLOSING, "stop_reason": "user_ended"},
+            supersede_open_ask=True,
+        )
+        assert closing is not None and closing.open_ask_id is None
+        final_ask = store.get_ask(did, ask_id)
+        assert final_ask is not None and final_ask.status.wire == "superseded"
+        assert (
+            store.update_ask_card(
+                discussion_id=did,
+                ask_id=ask_id,
+                card_elicitation_id="elicit_card_3",
+                card_expires_at=200_000_000,
+                expected_card_elicitation_id="elicit_card_2",
+            )
+            is None
+        )
+        assert store.get_discussion(did) is not None
+        assert s_a  # keep fixture session ID referenced cleanly

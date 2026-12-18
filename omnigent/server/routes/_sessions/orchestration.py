@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import hashlib
 import json
@@ -5626,6 +5627,8 @@ async def _persist_elicitation_answer(
 ) -> None:
     """Save the user's complete answer before resolving or delivering the card."""
     content = result.content or {}
+    if params.get("phase") == "discussion_ask":
+        return
     if not content and not _question_card_image_ids(result):
         return
     from omnigent.runtime.pending_elicitations import redact_for_c4_text
@@ -5827,6 +5830,43 @@ async def _resolve_native_delivery(
     return True
 
 
+def _is_pending_discussion_ask_card(session_id: str, elicitation_id: str) -> bool:
+    if not elicitation_id:
+        return False
+    entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    if entry is None:
+        return False
+    params = entry[1].get("params")
+    return (
+        isinstance(params, dict)
+        and params.get("phase") == "discussion_ask"
+        and _harness_elicitation_registry.get(elicitation_id) is not None
+        and _harness_elicitation_owners.get(elicitation_id) == session_id
+    )
+
+
+_elicitation_resolve_app_state_var: contextvars.ContextVar[State | None] = contextvars.ContextVar(
+    "_elicitation_resolve_app_state_var", default=None
+)
+_elicitation_resolve_actor_user_id_var: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("_elicitation_resolve_actor_user_id_var", default=None)
+)
+
+
+@contextlib.contextmanager
+def _elicitation_resolve_scope(
+    *, app_state: State | None = None, actor_user_id: str | None = None
+) -> Iterator[None]:
+    """Bind HTTP route state and actor user without changing ``_resolve_elicitation`` args."""
+    t_state = _elicitation_resolve_app_state_var.set(app_state)
+    t_actor = _elicitation_resolve_actor_user_id_var.set(actor_user_id)
+    try:
+        yield
+    finally:
+        _elicitation_resolve_actor_user_id_var.reset(t_actor)
+        _elicitation_resolve_app_state_var.reset(t_state)
+
+
 async def _resolve_elicitation_with_outcome(
     session_id: str,
     data: dict[str, Any],
@@ -5835,12 +5875,29 @@ async def _resolve_elicitation_with_outcome(
     file_store: FileStore | None = None,
 ) -> Literal["won", "already_resolved"]:
     """Serialize a card's durable receipt and verdict; unused locks are collected."""
-    key = (session_id, str(data.get("elicitation_id", "")))
+    app_state = _elicitation_resolve_app_state_var.get()
+    actor_user_id = _elicitation_resolve_actor_user_id_var.get()
+    elicitation_id = str(data.get("elicitation_id", ""))
+    key = (session_id, elicitation_id)
     lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
+    wait_discussion_ask = False
     async with lock:
-        return await _resolve_elicitation_locked(
-            session_id, data, runner_router, conversation_store, file_store
+        had_pending_ask = _is_pending_discussion_ask_card(session_id, elicitation_id)
+        outcome = await _resolve_elicitation_locked(
+            session_id,
+            data,
+            runner_router,
+            conversation_store,
+            file_store,
+            app_state=app_state,
+            actor_user_id=actor_user_id,
         )
+        wait_discussion_ask = outcome == "won" and had_pending_ask
+    if wait_discussion_ask:
+        from omnigent.server.discussions.asks import wait_for_discussion_ask_card_settled
+
+        await wait_for_discussion_ask_card_settled(elicitation_id, timeout_s=5.0)
+    return outcome
 
 
 async def _resolve_elicitation(
@@ -5865,6 +5922,8 @@ async def _resolve_elicitation_locked(
     *,
     answered_by: dict[str, str] | None = None,
     skip_runner_forward: bool = False,
+    app_state: State | None = None,
+    actor_user_id: str | None = None,
 ) -> Literal["won", "already_resolved"]:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -5927,8 +5986,11 @@ async def _resolve_elicitation_locked(
     # answer path, never by a user's resolve payload or a runner's metadata.
     meta = dict(data["_meta"]) if isinstance(data.get("_meta"), dict) else {}
     meta.pop("omnigent_answered_by", None)
+    meta.pop("omnigent_discussion_actor", None)
     if answered_by is not None:
         meta["omnigent_answered_by"] = answered_by
+    if actor_user_id is not None:
+        meta["omnigent_discussion_actor"] = actor_user_id
     if meta:
         data["_meta"] = meta
     else:
@@ -5974,6 +6036,19 @@ async def _resolve_elicitation_locked(
 
         _cancel_relay_elicitation_expiry_timer(session_id, elicitation_id)
         cancel_advice_task(session_id, elicitation_id)
+
+    from omnigent.server.discussions.asks import (
+        DISCUSSION_ASK_PHASE,
+        is_known_discussion_ask_id,
+        validate_discussion_ask_resolution,
+    )
+
+    pending_params = pending_entry.get("params") if pending_entry is not None else None
+    is_discussion_ask = (
+        isinstance(pending_params, dict) and pending_params.get("phase") == DISCUSSION_ASK_PHASE
+    ) or (isinstance(elicitation_id, str) and is_known_discussion_ask_id(elicitation_id))
+    if is_discussion_ask:
+        skip_runner_forward = True
     reuse_verdict = False
     if (
         pending_entry is None
@@ -6054,6 +6129,29 @@ async def _resolve_elicitation_locked(
                     "This command approval changed. Refresh it before answering.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+    if (
+        not reuse_verdict
+        and is_discussion_ask
+        and isinstance(pending_params, dict)
+        and pending_params.get("phase") == DISCUSSION_ASK_PHASE
+    ):
+        resolved_app_state = (
+            app_state
+            if app_state is not None
+            else (
+                _get_relay_auto_rotation_app_state(conversation_store)
+                if conversation_store is not None
+                else None
+            )
+        )
+        await validate_discussion_ask_resolution(
+            session_id=session_id,
+            elicitation_id=str(elicitation_id),
+            params=pending_params,
+            action=data.get("action"),
+            content=data.get("content"),
+            app_state=resolved_app_state,
+        )
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
@@ -6161,6 +6259,7 @@ async def _resolve_elicitation_locked(
         and isinstance(elicitation_id, str)
         and elicitation_id
         and not reuse_verdict
+        and not is_discussion_ask
     ):
         # Nothing parked (severed long-poll mid-retry, or a runner-side
         # id that just ages out) — tombstone the verdict so a re-park
