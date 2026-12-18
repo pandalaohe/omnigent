@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -29,6 +30,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.inner._proc import kill_tree, remember_process_group, spawn_kwargs
+
+_LOGGER = logging.getLogger(__name__)
 
 CLAUDE_PROBE_SECONDS = 30.0
 CODEX_PROBE_SECONDS = 15.0
@@ -86,6 +89,10 @@ _AG_SIGN_IN = (
     b"not authenticated",
     b"sign in to view",
 )
+_AG_USAGE_TEMP_PREFIX = "omnigent-ag-usage-"
+_STALE_AG_USAGE_SECONDS = 3600.0
+_SCRATCH_CLEANUP_ATTEMPTS = 5
+_SCRATCH_CLEANUP_DELAY_S = 0.2
 # The supervisor inherits the captured pipes. Its control pipe keeps the process
 # group rooted while a descendant holds either output pipe open.
 _AG_SUPERVISOR = """
@@ -599,6 +606,51 @@ def _antigravity_usage_environment(scratch: Path) -> dict[str, str]:
     return env
 
 
+def _remove_tree(path: Path) -> None:
+    shutil.rmtree(path)
+
+
+def _sweep_stale_ag_usage_dirs(base: Path | None = None, *, now: float | None = None) -> None:
+    """Remove abandoned Antigravity probe dirs older than an hour, never other paths."""
+    root = Path(tempfile.gettempdir()) if base is None else base
+    cutoff = (time.time() if now is None else now) - _STALE_AG_USAGE_SECONDS
+    try:
+        with os.scandir(root) as iterator:
+            entries = list(iterator)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_AG_USAGE_TEMP_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        with contextlib.suppress(OSError):
+            _remove_tree(Path(entry.path))
+
+
+async def _cleanup_ag_usage_scratch(path: Path) -> None:
+    """Delete one probe scratch dir, retrying while a killed process releases handles."""
+    for attempt in range(_SCRATCH_CLEANUP_ATTEMPTS):
+        try:
+            _remove_tree(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 >= _SCRATCH_CLEANUP_ATTEMPTS:
+                _LOGGER.warning(
+                    "Antigravity usage scratch directory was not removed after retries"
+                )
+                return
+            await asyncio.sleep(_SCRATCH_CLEANUP_DELAY_S)
+        else:
+            return
+
+
 async def probe_antigravity(
     command: str | None, *, timeout_s: float = 20.0, max_output_bytes: int = 262_144
 ) -> list[AccountUsage]:
@@ -619,102 +671,102 @@ async def probe_antigravity(
         return any(marker in output for marker in _AG_SIGN_IN)
 
     returncode: int | None = None
+    scratch: Path | None = None
     try:
-        with tempfile.TemporaryDirectory(prefix="omnigent-ag-usage-") as cwd:
-            scratch = Path(cwd)
-            env = _antigravity_usage_environment(scratch)
-            status_file = scratch / "supervisor.code"
-            if not IS_WINDOWS:
-                env["_AG_STATUS_FILE"] = str(status_file)
-            async with timeout(timeout_s):
-                proc = await create_subprocess_exec(
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    _AG_SUPERVISOR,
-                    command,
-                    "--log-file",
-                    str(scratch / "usage.log"),
-                    "--print",
-                    "/usage",
-                    "--output-format",
-                    "json",
-                    cwd=cwd,
-                    env=env,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    **spawn_kwargs(),
-                )
-                assert (
-                    proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-                )
-                job = None
-                readers = (
-                    asyncio.create_task(read_capped(proc.stdout, stdout)),
-                    asyncio.create_task(read_capped(proc.stderr, stderr)),
-                )
-                try:
-                    if IS_WINDOWS:
-                        from omnigent.inner.windows_jobobject_sandbox import (
-                            create_kill_on_close_job,
-                        )
+        _sweep_stale_ag_usage_dirs()
+        scratch = Path(tempfile.mkdtemp(prefix=_AG_USAGE_TEMP_PREFIX))
+        env = _antigravity_usage_environment(scratch)
+        status_file = scratch / "supervisor.code"
+        if not IS_WINDOWS:
+            env["_AG_STATUS_FILE"] = str(status_file)
+        async with timeout(timeout_s):
+            proc = await create_subprocess_exec(
+                sys.executable,
+                "-I",
+                "-c",
+                _AG_SUPERVISOR,
+                command,
+                "--log-file",
+                str(scratch / "usage.log"),
+                "--print",
+                "/usage",
+                "--output-format",
+                "json",
+                cwd=str(scratch),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **spawn_kwargs(),
+            )
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            job = None
+            readers = (
+                asyncio.create_task(read_capped(proc.stdout, stdout)),
+                asyncio.create_task(read_capped(proc.stderr, stderr)),
+            )
+            try:
+                if IS_WINDOWS:
+                    from omnigent.inner.windows_jobobject_sandbox import (
+                        create_kill_on_close_job,
+                    )
 
-                        job = create_kill_on_close_job(proc.pid)
-                        if job is None:
-                            raise ProbeError("unsupported")
-                    else:
-                        remember_process_group(proc)
-                    proc.stdin.write(b"1")
-                    await proc.stdin.drain()
-                    await asyncio.gather(*readers)
-                    if IS_WINDOWS:
-                        proc.stdin.close()
-                        await proc.wait()
-                        returncode = proc.returncode
-                    elif status_file.is_file():
-                        with contextlib.suppress(ValueError):
-                            returncode = int(status_file.read_text(encoding="ascii").strip())
-                finally:
-                    # Signal the verified group or close the job synchronously before any await
-                    # in finally so a second cancellation cannot skip process cleanup.
-                    deadline = time.monotonic() + _REAP_SECONDS
-                    if job is not None:
-                        job.close()
-                    elif IS_WINDOWS:
-                        if proc.returncode is None:
-                            with contextlib.suppress(ProcessLookupError):
-                                proc.kill()
-                        proc.stdin.close()
-                    else:
-                        if proc.returncode is None:
-                            with contextlib.suppress(ProcessLookupError, PermissionError):
-                                if os.getpgid(proc.pid) == proc.pid:
-                                    os.killpg(proc.pid, signal.SIGKILL)
-                        proc.stdin.close()
-                    for reader in readers:
-                        reader.cancel()
-                    await asyncio.gather(*readers, return_exceptions=True)
-                    if job is not None:
-                        pass
-                    elif IS_WINDOWS:
+                    job = create_kill_on_close_job(proc.pid)
+                    if job is None:
+                        raise ProbeError("unsupported")
+                else:
+                    remember_process_group(proc)
+                proc.stdin.write(b"1")
+                await proc.stdin.drain()
+                await asyncio.gather(*readers)
+                if IS_WINDOWS:
+                    proc.stdin.close()
+                    await proc.wait()
+                    returncode = proc.returncode
+                elif status_file.is_file():
+                    with contextlib.suppress(ValueError):
+                        returncode = int(status_file.read_text(encoding="ascii").strip())
+            finally:
+                # Signal the verified group or close the job synchronously before any await
+                # in finally so a second cancellation cannot skip process cleanup.
+                deadline = time.monotonic() + _REAP_SECONDS
+                if job is not None:
+                    job.close()
+                elif IS_WINDOWS:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                    proc.stdin.close()
+                else:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            if os.getpgid(proc.pid) == proc.pid:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                    proc.stdin.close()
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
+                if job is not None or IS_WINDOWS:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
+                else:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    with contextlib.suppress(TimeoutError, PermissionError):
+                        await asyncio.wait_for(
+                            asyncio.to_thread(kill_tree, proc), timeout=remaining
+                        )
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if proc.returncode is None:
                         with contextlib.suppress(TimeoutError):
-                            await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
-                    else:
-                        remaining = max(0.0, deadline - time.monotonic())
-                        with contextlib.suppress(TimeoutError, PermissionError):
-                            await asyncio.wait_for(
-                                asyncio.to_thread(kill_tree, proc), timeout=remaining
-                            )
-                        remaining = max(0.0, deadline - time.monotonic())
-                        if proc.returncode is None:
-                            with contextlib.suppress(TimeoutError):
-                                await asyncio.wait_for(proc.wait(), timeout=remaining)
+                            await asyncio.wait_for(proc.wait(), timeout=remaining)
     except TimeoutError:
         # Some CLI versions print the sign-in prompt and wait despite closed stdin.
         raise ProbeError("signed_out" if signed_out() else "timeout") from None
     except (OSError, NotImplementedError):
         raise ProbeError("unsupported") from None
+    finally:
+        if scratch is not None:
+            await _cleanup_ag_usage_scratch(scratch)
     if returncode == 0:
         try:
             return normalize_antigravity_usage(bytes(stdout), datetime.now(UTC))
