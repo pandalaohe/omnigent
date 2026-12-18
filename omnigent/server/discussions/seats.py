@@ -86,6 +86,8 @@ class ResolvedSeatPlan:
     session_id: str | None
     create_spec: SeatCreateSpec | None
     focus_required: bool
+    initial_state: str = "ready"
+    join_watermark_seq: int = 0
 
 
 class _InternalSeatCreateRequest:
@@ -344,6 +346,15 @@ async def resolve_seat_plan(
                     "release obligation",
                     code=ErrorCode.CONFLICT,
                 )
+            from omnigent.server.discussions.focus import (
+                compute_join_watermark,
+                initial_reused_seat_state,
+            )
+
+            initial_state = await initial_reused_seat_state(seat_conv, app=app)
+            join_watermark = await asyncio.to_thread(
+                compute_join_watermark, conversation_store, target_session_id
+            )
             resolved.append(
                 ResolvedSeatPlan(
                     letter=letter,
@@ -352,6 +363,8 @@ async def resolve_seat_plan(
                     session_id=target_session_id,
                     create_spec=None,
                     focus_required=True,
+                    initial_state=initial_state,
+                    join_watermark_seq=join_watermark,
                 )
             )
         else:
@@ -494,9 +507,10 @@ async def create_discussion_with_seats(
             "session_id": entry.session_id,
             "role": entry.role,
             "origin": entry.origin,
-            "state": "ready",
+            "state": entry.initial_state,
             "owes_round": False,
             "focus_required": entry.focus_required,
+            "join_watermark_seq": entry.join_watermark_seq,
         }
         for entry in plan
     ]

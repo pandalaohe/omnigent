@@ -14668,6 +14668,8 @@ async def _dispatch_session_event_to_runner_impl(
                 conversation_store, session_id, wait_for_receipt=queues_message
             ):
                 return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
+            if before_forward is not None:
+                await before_forward()
             evicted_pending_ids: list[str] = []
             pending_id: str | None = (
                 pending_inputs.record(
@@ -16852,6 +16854,40 @@ async def _relay_runner_stream_once(
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id and live
                     # discussion wakes bind the runner's real response_id.
+                    if evt_type in (
+                        "response.created",
+                        "response.in_progress",
+                        "response.completed",
+                    ):
+                        if conversation_store is not None and isinstance(
+                            _slash_sid := input_attributes(event).get("input_stable_id"), str
+                        ):
+                            try:
+                                _slash_vis = await asyncio.to_thread(
+                                    conversation_store.get_item, session_id, _slash_sid
+                                )
+                                if _slash_vis is not None and _slash_vis.type == "slash_command":
+                                    from omnigent.server.discussions.focus import slash_receipt_id
+
+                                    _slash_receipt = NewConversationItem(
+                                        type="resource_event",
+                                        response_id=_slash_vis.response_id,
+                                        stable_id=slash_receipt_id(session_id, _slash_sid),
+                                        data=ResourceEventData(
+                                            event_type="session.slash.accepted",
+                                            resource_id=_slash_sid,
+                                            resource_type="slash_command",
+                                            resource={"item_id": _slash_vis.id},
+                                        ),
+                                    )
+                                    await asyncio.to_thread(
+                                        conversation_store.append, session_id, [_slash_receipt]
+                                    )
+                            except Exception:  # noqa: BLE001
+                                _logger.debug(
+                                    "Slash receipt persistence skipped for session=%s",
+                                    session_id,
+                                )
                     if evt_type in ("response.created", "response.in_progress"):
                         _wake_rid = (event.get("response") or {}).get("id")
                         if isinstance(_wake_rid, str) and _wake_rid:
@@ -18834,6 +18870,7 @@ async def _post_system_message(
     card_answer_wake: _CardAnswerWake | None = None,
     wake_generation: int | None = None,
     approval_notice_id: str | None = None,
+    hold_for_discussion: bool = False,
 ) -> bool:
     """
     Deliver a synthetic ``[System: …]`` user message to a session's runner.
@@ -18888,6 +18925,49 @@ async def _post_system_message(
         return False
     if card_answer_wake is not None and not _can_wake_for_card_answer(conv):
         return False
+    if (
+        hold_for_discussion
+        and card_answer_wake is None
+        and approval_notice_id is None
+        and not confirm_delivery
+    ):
+        disc_store = _resolve_discussion_store(conversation_store)
+        if disc_store is not None:
+            from omnigent.server.discussions.focus import hold_direct_dispatch_if_focused
+            from omnigent.server.discussions.types import HeldProducerKind
+            from omnigent.server.routes.sessions.routes_peer import effective_owner_id
+
+            app_state = _get_relay_auto_rotation_app_state(conversation_store)
+            perm_store = getattr(app_state, "permission_store", None) or getattr(
+                getattr(app_state, "discussion_coordinator", None), "_permissions", None
+            )
+            acting_user = (
+                await asyncio.to_thread(effective_owner_id, conv, conversation_store, perm_store)
+                if perm_store is not None
+                else None
+            )
+            held_body = SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                    "runtime_notice": True,
+                    "_runtime_notice": True,
+                },
+            )
+            held = await asyncio.to_thread(
+                hold_direct_dispatch_if_focused,
+                discussion_store=disc_store,
+                session_id=session_id,
+                body=held_body,
+                producer_kind=HeldProducerKind.CHILD_NOTICE,
+                acting_user_id=acting_user,
+                cancel_generation=(
+                    wake_generation if wake_generation is not None else conv.cancel_generation
+                ),
+            )
+            if held is not None:
+                return True
     runner_client = await _get_runner_client(session_id, runner_router)
     initialize_woken_runner = card_answer_wake is not None and card_answer_wake.attempted
     if (
@@ -19104,6 +19184,7 @@ async def _wake_parent_for_blocked_child(
         conversation_store=conversation_store,
         runner_router=runner_router,
         agent_store=agent_store,
+        hold_for_discussion=True,
     )
 
 

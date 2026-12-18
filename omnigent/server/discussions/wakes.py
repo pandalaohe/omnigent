@@ -24,6 +24,7 @@ from omnigent.server.managed_hosts import is_move_claim
 from omnigent.server.peer_sweeper import PeerSweeper
 from omnigent.server.routes.sessions.routes_peer import effective_owner_id
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import session_inputs
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -103,7 +104,7 @@ class DiscussionWakeDispatcher:
         # #7 Dispatch-time readiness recheck: never bypass active move/host-load/startup barriers.
         if is_move_claim(conv.runner_id) or not start_allowed(conv):
             return None
-        startup = getattr(self._app.state, "startup_inputs", None) if self._app else None
+        startup = session_inputs(self._app) if self._app else None
         if startup is not None and await startup.accepts(conv, self._app):
             return None
 
@@ -230,8 +231,12 @@ class DiscussionWakeDispatcher:
             )
             return wake
 
+        deferred = result.get("deferred") if isinstance(result, dict) else None
         forwarded = isinstance(result, dict) and result.get("forwarded") is True
         pending_id = result.get("pending_id") if isinstance(result, dict) else None
+        if deferred == "seat_not_ready":
+            # Seat has pre-focus/host-load barriers: retain INTENT without consuming an attempt.
+            return wake
         if not forwarded and not isinstance(pending_id, str):
             await asyncio.to_thread(
                 self._store.settle_wake,

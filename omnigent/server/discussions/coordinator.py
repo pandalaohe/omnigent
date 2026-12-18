@@ -969,6 +969,7 @@ class DiscussionCoordinator:
                 adj, seats, summary_dict, conversation_store=self._conversations
             )
             await self._archive_created_seats(seats)
+            self._notify_focus_release(disc=adj, seats=seats)
             return adj
 
         member_letters = {s.letter for s in seats if s.role == SeatRole.MEMBER}
@@ -1294,6 +1295,7 @@ class DiscussionCoordinator:
                         )
                         count += 1
                         await self._archive_created_seats(seats)
+                        self._notify_focus_release(disc=res, seats=seats)
             if not page.has_more:
                 break
             cursor = page.next_cursor
@@ -1433,6 +1435,7 @@ class DiscussionCoordinator:
         )
         if updated is not None:
             await self._archive_created_seats(seats)
+            self._notify_focus_release(disc=updated, seats=seats)
         return updated
 
     async def _archive_created_seats(self, seats: Sequence[DiscussionSeatRecord]) -> None:
@@ -1547,41 +1550,50 @@ class DiscussionCoordinator:
         gen: int,
         now_ms: int,
     ) -> DiscussionRecord:
+        from omnigent.server.discussions.focus import is_seat_prefocus_settled
         from omnigent.server.host_load_queue import start_allowed
 
         deadline = disc.created_at + disc.settings.seat_ready_timeout_s * 1000
-        held_updates: list[tuple[str, dict[str, Any]]] = []
+        app = self._app or getattr(self._dispatcher, "_app", None)
+        pending_updates: list[tuple[str, dict[str, Any]]] = []
         resolved_states: dict[str, SeatState] = {s.letter: s.state for s in seats}
         resolved_reasons: dict[str, str | None] = {s.letter: s.owes_reason for s in seats}
         for s in seats:
-            if s.state != SeatState.HELD:
-                continue
-            conv = (
-                await asyncio.to_thread(self._conversations.get_conversation, s.session_id)
-                if s.session_id is not None
-                else None
-            )
-            if conv is None or conv.archived:
-                resolved_states[s.letter] = SeatState.GAP
-                resolved_reasons[s.letter] = "unavailable"
-                held_updates.append(
-                    (s.letter, {"state": SeatState.GAP, "owes_reason": "unavailable"})
+            if s.state == SeatState.HELD:
+                conv = (
+                    await asyncio.to_thread(self._conversations.get_conversation, s.session_id)
+                    if s.session_id is not None
+                    else None
                 )
-            elif start_allowed(conv):
-                resolved_states[s.letter] = SeatState.READY
-                held_updates.append((s.letter, {"state": SeatState.READY}))
+                if conv is None or conv.archived:
+                    resolved_states[s.letter] = SeatState.GAP
+                    resolved_reasons[s.letter] = "unavailable"
+                    pending_updates.append(
+                        (s.letter, {"state": SeatState.GAP, "owes_reason": "unavailable"})
+                    )
+                elif start_allowed(conv):
+                    resolved_states[s.letter] = SeatState.READY
+                    pending_updates.append((s.letter, {"state": SeatState.READY}))
+            elif s.state == SeatState.JOINING and s.session_id is not None:
+                if await is_seat_prefocus_settled(
+                    s.session_id,
+                    conversation_store=self._conversations,
+                    app=app,
+                ):
+                    resolved_states[s.letter] = SeatState.READY
+                    pending_updates.append((s.letter, {"state": SeatState.READY}))
 
         pending = [
             s for s in seats if resolved_states[s.letter] in (SeatState.HELD, SeatState.JOINING)
         ]
         if pending and now_ms < deadline:
-            if held_updates:
+            if pending_updates:
                 res = await asyncio.to_thread(
                     self._store.apply_coordinator_transition,
                     disc.id,
                     expected_lease_generation=gen,
                     now_ms=now_ms,
-                    seat_updates=held_updates,
+                    seat_updates=pending_updates,
                 )
                 return res or disc
             return disc
@@ -1638,6 +1650,7 @@ class DiscussionCoordinator:
                     res, seats, summary, conversation_store=self._conversations
                 )
                 await self._archive_created_seats(seats)
+            self._notify_focus_release(disc=res or disc, seats=seats)
             return res or disc
 
         final_seat_updates = dict(seat_updates)
@@ -2226,7 +2239,25 @@ class DiscussionCoordinator:
         if res is not None:
             await route_summary_cards(res, seats, summary, conversation_store=self._conversations)
             await self._archive_created_seats(seats)
+        self._notify_focus_release(disc=res or disc, seats=seats)
         return res or disc
+
+    def _notify_focus_release(
+        self,
+        *,
+        disc: DiscussionRecord | None = None,
+        seats: tuple[DiscussionSeatRecord, ...] = (),
+    ) -> None:
+        app = self._app or getattr(self._dispatcher, "_app", None)
+        focus_mgr = (
+            getattr(app.state, "discussion_focus_manager", None) if app is not None else None
+        )
+        if focus_mgr is not None:
+            session_ids = [s.session_id for s in seats if s.session_id and s.focus_required]
+            focus_mgr.notify_active_change(
+                workspace_id=disc.workspace_id if disc is not None else None,
+                session_ids=session_ids,
+            )
 
     async def _next_attempt_no(
         self,

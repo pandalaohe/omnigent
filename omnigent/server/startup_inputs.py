@@ -311,13 +311,6 @@ async def deliver_turn(
 
     :returns: Whether the turn will be delivered, or ``None`` to retry on its owning replica.
     """
-    if not inputs.drains_here(app, conv):
-        if conv.archived or conv.agent_id is None:
-            return False
-        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
-        if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            return True
-        return None
     event = SessionEventInput(
         type="message",
         data={
@@ -326,6 +319,30 @@ async def deliver_turn(
             "content": [{"type": "input_text", "text": text}],
         },
     )
+    disc_store = getattr(app.state, "discussion_store", None)
+    if disc_store is not None:
+        from omnigent.server.discussions.focus import hold_direct_dispatch_if_focused
+        from omnigent.server.discussions.types import HeldProducerKind
+
+        held = await asyncio.to_thread(
+            hold_direct_dispatch_if_focused,
+            discussion_store=disc_store,
+            session_id=conv.id,
+            body=event,
+            producer_kind=HeldProducerKind.RUNTIME_NOTICE,
+            acting_user_id=user_id,
+            input_id=stable_id,
+            cancel_generation=conv.cancel_generation,
+        )
+        if held is not None:
+            return True
+    if not inputs.drains_here(app, conv):
+        if conv.archived or conv.agent_id is None:
+            return False
+        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+        if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
+            return True
+        return None
     try:
         await inputs.enqueue(
             conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
@@ -1313,6 +1330,26 @@ class ManagedStartupInputs:
                 dispatch_id=dispatch_id,
             )
             response = await self.dispatch(context, session_id, event)
+            if response.get("delivery_outcome") == "held_discussion":
+                # Single-owner handoff to discussion_held_inputs: clear the pending startup row.
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status=None,
+                )
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
+                )
+                await asyncio.to_thread(
+                    self.conversations.replace_label_if,
+                    session_id,
+                    STARTUP_LABEL,
+                    expected=conv.labels.get(STARTUP_LABEL),
+                    value="ready",
+                )
+                return "submitted"
             if response.get("denied"):
                 if annotation:
                     return "not_dispatched"

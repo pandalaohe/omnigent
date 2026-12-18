@@ -1344,6 +1344,13 @@ def register_peer_routes(
             return "uncertain", "not_ready"
         if isinstance(delivery, dict) and delivery.get("denied") is True:
             return "rejected", f"policy_denied:{delivery.get('reason') or 'Denied'}"
+        if isinstance(delivery, dict) and delivery.get("delivery_outcome") == "held_discussion":
+            held_id = delivery.get("held_id")
+            return "delivered", (
+                f"held_discussion:{held_id}"
+                if isinstance(held_id, str) and held_id
+                else "held_discussion"
+            )
         if isinstance(delivery, dict) and delivery.get("forwarded") is False:
             return "rejected", "not_forwarded"
         if (
@@ -1798,6 +1805,21 @@ def register_peer_routes(
                 if reply_to is not None:
                     response["reply_to"] = reply_to
                 return response
+            if (
+                terminal_verdict is None
+                and body.delivery == "steer"
+                and (
+                    disc_store := getattr(app_state, "discussion_store", None)
+                    or getattr(
+                        getattr(getattr(request, "app", None), "state", None),
+                        "discussion_store",
+                        None,
+                    )
+                )
+                is not None
+                and await asyncio.to_thread(disc_store.has_unresolved_focus, receiver_id)
+            ):
+                return _refused_steer_response("session_in_discussion")
             if (
                 terminal_verdict is None
                 and (receiver.labels or {}).get(_PEER_INBOUND_LABEL) == _PEER_INBOUND_HOLD
@@ -2530,6 +2552,8 @@ def register_peer_routes(
         except Exception:
             _logger.warning("Idle-child notice acceptance uncertain", exc_info=True)
             return "uncertain"
+        if isinstance(result, dict) and result.get("delivery_outcome") == "held_discussion":
+            return "accepted"
         if isinstance(result, dict) and result.get("forwarded") is False:
             return "rejected"
         if isinstance(result, dict) and result.get("forwarded") is True:
