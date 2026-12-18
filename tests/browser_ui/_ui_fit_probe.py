@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Locator, Page
 
 DefectKind = Literal["squeezed-input", "clipped-popup", "blind-truncation", "unbounded-card"]
@@ -58,7 +60,7 @@ _PROBE_JS = r"""async (args) => {
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
     const rootScope = scopeSelector
-        ? (document.querySelector(scopeSelector) || document.body)
+        ? document.querySelector(scopeSelector)
         : document.body;
     if (!rootScope) {
         return {
@@ -725,19 +727,27 @@ _PROBE_JS = r"""async (args) => {
                     textRange.selectNodeContents(child);
                     for (const tRect of textRange.getClientRects()) {
                         if (tRect.width <= 0 || tRect.height <= 0) continue;
+                        let stopX = false;
+                        let stopY = false;
                         for (const anc of clipAncestors(el, container)) {
-                            if (anc.sx || anc.sy) break; // Scrollable container can reveal it.
+                            if (anc.sx) stopX = true;
+                            if (anc.sy) stopY = true;
+                            if (stopX && stopY) break; // Scrollable axes revealed.
                             const ancCss = styleOf(anc.el);
-                            const wrappedOffLine = anc.cy
+                            const wrappedOffLine = !stopY
+                                && anc.cy
                                 && ancCss.display.includes('flex')
                                 && ancCss.flexWrap === 'wrap'
                                 && tRect.top >= anc.bottom - 4;
-                            if (wrappedOffLine) break;
-                            const cutX = anc.cx && (
+                            if (wrappedOffLine) {
+                                stopY = true;
+                                if (stopX) break;
+                            }
+                            const cutX = !stopX && anc.cx && (
                                 tRect.left < anc.left - tolerance
                                 || tRect.right > anc.right + tolerance
                             );
-                            const cutY = anc.cy && (
+                            const cutY = !stopY && anc.cy && (
                                 tRect.top < anc.top - tolerance
                                 || tRect.bottom > anc.bottom + tolerance
                             );
@@ -1029,7 +1039,8 @@ def probe_ui_fit(
         )
     finally:
         if isinstance(scope, Locator):
-            scope.evaluate("el => el.removeAttribute('data-ui-fit-probe-scope')")
+            with contextlib.suppress(PlaywrightError):
+                scope.evaluate("el => el.removeAttribute('data-ui-fit-probe-scope')")
 
     assert not raw_result.get("scope_missing"), (
         f"{surface} ({viewport_label}): probe scope missing"

@@ -313,6 +313,12 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "span:workstation-bravo-linux-runner.local",
     ): ("host row label span truncates long hostname without title or tooltip"),
     (
+        "settings-agents",
+        "phone-390",
+        "blind-truncation",
+        "button:example-workstation-alpha-with-exten",
+    ): ("Agents host switcher Segmented radio clips long hostname without title"),
+    (
         "settings-general",
         "desktop-1440",
         "blind-truncation",
@@ -597,6 +603,34 @@ def _check_or_record(
         _record_audit_error(surface, viewport_label, exc)
 
 
+def _write_error_record(
+    surface: str,
+    viewport_label: str,
+    output_path: str,
+    exc: BaseException,
+) -> None:
+    records_dir = Path(output_path) / "ui-fit-records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", f"{surface}__{viewport_label}")
+    (records_dir / f"{safe}.json").write_text(
+        json.dumps(
+            {
+                "surface": surface,
+                "viewport": viewport_label,
+                "count": 0,
+                "crashed": True,
+                "error": str(exc),
+                "findings": [],
+                "extra": {},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
 def _probe_and_record(
     page: Page,
     *,
@@ -612,23 +646,7 @@ def _probe_and_record(
     try:
         findings = probe_ui_fit(page, surface=surface, viewport_label=viewport_label, scope=scope)
     except AssertionError as exc:
-        records_dir = Path(output_path) / "ui-fit-records"
-        records_dir.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", f"{surface}__{viewport_label}")
-        (records_dir / f"{safe}.json").write_text(
-            json.dumps(
-                {
-                    "surface": surface,
-                    "viewport": viewport_label,
-                    "finding_count": 0,
-                    "error": str(exc),
-                    "findings": [],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        _write_error_record(surface, viewport_label, output_path, exc)
         _record_audit_error(surface, viewport_label, exc)
         return
     _check_or_record(
@@ -650,9 +668,17 @@ def _probe_popup_state(
     shot_name: str,
     close_key: str = "Escape",
     scope: Locator | str | None = None,
+    required: bool = True,
 ) -> None:
     """Click ``trigger`` when visible, probe popups/content, screenshot, then close."""
     if trigger.count() == 0 or not trigger.first.is_visible():
+        if not required:
+            return
+        exc = AssertionError(
+            f"Expected popup trigger missing or hidden for {surface} ({viewport_label})"
+        )
+        _write_error_record(surface, viewport_label, output_path, exc)
+        _record_audit_error(surface, viewport_label, exc)
         return
     trigger.first.click()
     try:
@@ -1667,6 +1693,30 @@ def test_ui_fit_probe_catches_blind_truncation(page: Page, output_path: str) -> 
     good = probe_ui_fit(page, surface="synthetic-trunc", viewport_label="390")
     assert good == []
 
+    # Horizontal clipping inside a tall vertical scroller must not be masked by overflow-y: auto.
+    page.set_content(
+        f"""
+        <div style="width:140px; height:60px; overflow-y:auto; overflow-x:hidden; padding:4px;">
+          <div style="height:220px;">
+            <span id="x-clip-in-y-scroll" style="display:inline-block; white-space:nowrap;">
+              {long_text}
+            </span>
+          </div>
+        </div>
+        """
+    )
+    y_scroll_bad = probe_ui_fit(page, surface="synthetic-trunc-y-scroll", viewport_label="390")
+    assert any(f.kind == "blind-truncation" for f in y_scroll_bad)
+
+    # Missing scope selector must raise rather than silently falling back to document.body.
+    with pytest.raises(AssertionError, match="probe scope missing"):
+        probe_ui_fit(
+            page,
+            surface="synthetic-missing-scope",
+            viewport_label="390",
+            scope="#does-not-exist",
+        )
+
 
 def test_ui_fit_probe_catches_unbounded_cards(page: Page, output_path: str) -> None:
     """Verify probe catches tall uncapped cards (even with <pre> scroll) and clears when capped."""
@@ -1776,6 +1826,7 @@ def test_ui_fit_chat_and_composer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
+        required=False,
     )
 
     # Agent/Model config gear & model picker
@@ -1798,6 +1849,7 @@ def test_ui_fit_chat_and_composer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
+        required=False,
     )
 
     # Speed menu (if shown) and Composer `+` add/attach menu
@@ -1808,6 +1860,7 @@ def test_ui_fit_chat_and_composer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
+        required=False,
     )
     add_btn = (
         page.get_by_role("button", name=re.compile("Add to message|Attach|添加|附件", re.I))
@@ -1823,7 +1876,7 @@ def test_ui_fit_chat_and_composer(
         shot_name="open",
     )
 
-    # Workspace popover / picker
+    # Workspace popover / picker (phone chip trigger)
     ws_btn = page.get_by_test_id("composer-workspace-controls").locator("button").first
     _probe_popup_state(
         page,
@@ -1832,6 +1885,7 @@ def test_ui_fit_chat_and_composer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
+        required=(vp_label == "phone-390"),
     )
 
     # Slash command popover
@@ -1947,6 +2001,7 @@ def test_ui_fit_sidebar(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
+        required=False,
     )
 
     # First session row `…` actions menu (reveal via hover first)
@@ -1955,15 +2010,14 @@ def test_ui_fit_sidebar(
         first_session_text.hover()
         page.wait_for_timeout(80)
     action_btn = page.get_by_test_id("conversation-actions").first
-    if action_btn.count() > 0 and action_btn.is_visible():
-        _probe_popup_state(
-            page,
-            action_btn,
-            surface="sidebar-session-row-menu",
-            viewport_label=vp_label,
-            output_path=output_path,
-            shot_name="open",
-        )
+    _probe_popup_state(
+        page,
+        action_btn,
+        surface="sidebar-session-row-menu",
+        viewport_label=vp_label,
+        output_path=output_path,
+        shot_name="open",
+    )
 
     # Desktop shrunk 240px sidebar check (extra width stress on 1440px)
     if vp_label == "desktop-1440":
@@ -2276,7 +2330,7 @@ def test_ui_fit_session_choice_editor(
         scope=section,
     )
 
-    # Open the Model Combobox dropdown inside ChoiceLinkEditor if present
+    # Open the Model Combobox dropdown inside ChoiceLinkEditor if present (deferred to 26SCH-007)
     model_combo = section.locator('[role="combobox"]').first
     _probe_popup_state(
         page,
@@ -2285,6 +2339,7 @@ def test_ui_fit_session_choice_editor(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="dropdown",
+        required=False,
     )
 
 
@@ -2584,6 +2639,7 @@ def test_ui_fit_usage_board(
             ready_markers[surface]()
         except AssertionError as exc:
             _save_shot(page, output_path, f"{surface}__{vp_label}")
+            _write_error_record(surface, vp_label, output_path, exc)
             _record_audit_error(surface, vp_label, exc)
             continue
         page.wait_for_timeout(150)
@@ -3064,6 +3120,7 @@ def test_ui_fit_right_panel_and_file_viewer(
         viewport_label=vp_label,
         output_path=output_path,
         shot_name="open",
+        required=False,
     )
 
     # Probe Changes / Terminals / Agents tabs in RightPanel
