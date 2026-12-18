@@ -19,7 +19,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { setEmbedRoot } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import { MermaidPreview } from "@/shell/MermaidPreview";
-import { ShellCommandContext } from "@/shell/ShellCommandContext";
+import { ShellCommandContext, shellCommandLanguages } from "@/shell/ShellCommandContext";
 import { Reasoning, ReasoningContent } from "./reasoning";
 import {
   CodeBlockSendContext,
@@ -955,7 +955,9 @@ describe("MessageResponse shell drafts", () => {
     const open = vi.fn();
     const command = "printf 'hello\\n'\npwd\n";
     const response = (allowShellCommands: boolean, language = "bash") => (
-      <ShellCommandContext.Provider value={{ open, disabled: false }}>
+      <ShellCommandContext.Provider
+        value={{ open, disabled: false, languages: shellCommandLanguages(["bash"]) }}
+      >
         <MessageResponse allowShellCommands={allowShellCommands}>
           {`\`\`\`${language}\n${command}\`\`\``}
         </MessageResponse>
@@ -987,7 +989,9 @@ describe("MessageResponse shell drafts", () => {
       [complete, false, true],
     ] as const) {
       rerender(
-        <ShellCommandContext.Provider value={{ open, disabled }}>
+        <ShellCommandContext.Provider
+          value={{ open, disabled, languages: shellCommandLanguages(["sh"]) }}
+        >
           <MessageResponse allowShellCommands isStreaming={isStreaming} mode="static">
             {source}
           </MessageResponse>
@@ -998,6 +1002,30 @@ describe("MessageResponse shell drafts", () => {
       fireEvent.click(button);
     }
     expect(open).not.toHaveBeenCalled();
+  });
+
+  it("offers PowerShell fences only to sessions whose host has PowerShell", async () => {
+    const open = vi.fn();
+    const response = (terminals: string[], language: string) => (
+      <ShellCommandContext.Provider
+        value={{ open, disabled: false, languages: shellCommandLanguages(terminals) }}
+      >
+        <MessageResponse allowShellCommands mode="static">
+          {`\`\`\`${language}\nGet-Location\n\`\`\``}
+        </MessageResponse>
+      </ShellCommandContext.Provider>
+    );
+    const { rerender } = render(response(["pwsh", "powershell", "cmd"], "ps1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Open in a new shell" }));
+    expect(open).toHaveBeenCalledExactlyOnceWith("Get-Location\n", "ps1");
+
+    rerender(response(["pwsh", "powershell", "cmd"], "bash"));
+    await screen.findByRole("button", { name: "Copy Code" });
+    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+
+    rerender(response(["zsh", "bash"], "powershell"));
+    await screen.findByRole("button", { name: "Copy Code" });
+    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
   });
 });
 

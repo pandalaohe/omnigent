@@ -38,7 +38,12 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
+import {
+  ShellCommandContext,
+  ShellCommandDraftContext,
+  shellCommandLanguages,
+  shellForCommandLanguage,
+} from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
 import { ChatPaneStrip } from "./ChatPaneStrip";
 import { HeldMessageBanner } from "@/discussion/DiscussionLinks";
@@ -3556,17 +3561,15 @@ function AppShellImpl() {
   useDesktopCommand("new-terminal", shellLaunchable ? launchShellFromShortcut : null);
 
   const shellCommandAction = useMemo(() => {
-    const commandShells = (boundAgent?.terminals ?? []).filter((name) =>
-      ["bash", "sh", "zsh", "fish", "shell"].includes(name),
-    );
-    if (!isOwnerLevel(permissionLevel) || gridRoute || commandShells.length === 0) return null;
+    const sessionShells = boundAgent?.terminals ?? [];
+    const languages = shellCommandLanguages(sessionShells);
+    if (!isOwnerLevel(permissionLevel) || gridRoute || languages.length === 0) return null;
     return {
       disabled: !shellLaunchable,
+      languages,
       open: (command: string, language: string) => {
         if (!shellLaunchable || !conversationId || !command.trim()) return;
-        const shell = commandShells.includes(language)
-          ? language
-          : resolveDefaultShell(commandShells);
+        const shell = shellForCommandLanguage(sessionShells, language);
         if (!shell) return;
         void createTerminal.mutateAsync(shell).then(
           (info) => {

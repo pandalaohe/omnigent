@@ -115,6 +115,11 @@ interface AskUserQuestionFormProps {
   onAbort?: () => void;
   /** Only detached questions can carry image answer blocks. */
   asyncTarget?: { sessionId: string; cardId: string };
+  /**
+   * Give the context's code blocks the chat's send and open-in-shell actions,
+   * acting on the session chat the card is shown in.
+   */
+  codeBlockActions?: boolean;
 }
 
 /**
@@ -261,6 +266,7 @@ function QuestionForm({
   context,
   onAbort,
   asyncTarget,
+  codeBlockActions = false,
 }: AskUserQuestionFormProps) {
   const serverInfo = useServerInfo();
   const localElicitationId = useId();
@@ -952,6 +958,9 @@ function QuestionForm({
       e.target instanceof HTMLTextAreaElement ||
       (e.target instanceof Element && composerTargetOf(e.target) !== null);
     const isButtonLike = e.target instanceof Element && e.target.closest("button, a") !== null;
+    const isContextControl =
+      isButtonLike &&
+      (e.target as Element).closest('[data-testid="ask-user-question-context"]') !== null;
     const isOptionInput =
       e.target instanceof HTMLInputElement &&
       (e.target.type === "radio" || e.target.type === "checkbox");
@@ -986,6 +995,8 @@ function QuestionForm({
     }
     // Space on a button stays native activation.
     if (isButtonLike && actionId === "questionCardSelectOption") return;
+    // Context controls (code-block actions, links) keep their own keys; only Leave applies.
+    if (isContextControl && actionId !== "questionCardLeave") return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -1193,7 +1204,12 @@ function QuestionForm({
           className="border-b border-border-strong pb-3 mb-1 text-ui text-foreground"
           data-testid="ask-user-question-context"
         >
-          <FilePathAwareMessageResponse>{context}</FilePathAwareMessageResponse>
+          <FilePathAwareMessageResponse
+            sendCodeBlocks={codeBlockActions}
+            allowShellCommands={codeBlockActions}
+          >
+            {context}
+          </FilePathAwareMessageResponse>
         </div>
       )}
 

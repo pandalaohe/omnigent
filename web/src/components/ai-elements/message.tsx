@@ -749,7 +749,7 @@ export function ChatCodeBlockPre({
     /\blanguage-(\S+)/.exec(codeProps?.className ?? "")?.[1] ??
     ""
   ).toLowerCase();
-  const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
+  const showShellAction = shellCommands && shellCommands.languages.includes(language);
   const chartFences = useContext(ChartFenceContext);
   const isChart = chartFences && isVegaLiteLanguage(language);
   // Soft-wrap long lines by default so users don't have to scroll horizontally

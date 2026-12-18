@@ -3718,6 +3718,101 @@ def test_session_approval_layout(
     page.screenshot(path=str(shot_dir / f"session-approval-{width}.png"))
 
 
+_LONG_SHELL_BLOCK = "\n".join(
+    [
+        "cd /opt/work/omnigent/fork/example && ssh -o StrictHostKeyChecking=accept-new "
+        "deploy@build.example.com 'install -d -m 700 ~/.ssh && cat >> ~/.ssh/authorized_keys'"
+        " < ~/.ssh/id_ed25519.pub",
+        *(f"echo step-{index} && test -f ~/.ssh/authorized_keys" for index in range(1, 9)),
+    ]
+)
+_LONG_SHELL_FENCE = f"```zsh\n{_LONG_SHELL_BLOCK}\n```"
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_async_question_card_code_block_actions_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    chat = chat_session_contract
+    chat.update_session(permission_level=LEVEL_OWNER)
+    agent = {
+        "id": chat.agent_id,
+        "object": "agent",
+        "name": chat.agent_id,
+        "description": "Browser-contract chat agent",
+        "harness": chat.harness,
+        "mcp_servers": [],
+        "policies": [],
+        "terminals": ["zsh"],
+    }
+    chat.contract.json(f"/v1/sessions/{chat.session_id}/agent", agent)
+    open_live(page, chat, {"width": width, "height": height})
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": "layout-card-code",
+                "params": {
+                    "mode": "form",
+                    "message": "Push the key?",
+                    "phase": "async_question",
+                    "policy_name": "claude_async_question",
+                    "async_kind": "question",
+                    "ask_user_question": {
+                        "context": f"Run this on the build host:\n\n{_LONG_SHELL_FENCE}",
+                        "questions": [
+                            {
+                                "question": "Push the key?",
+                                "options": [{"label": "Pushed", "description": ""}],
+                            }
+                        ],
+                    },
+                },
+            },
+        }
+    )
+    card = page.get_by_test_id("approval-card")
+    context = card.get_by_test_id("ask-user-question-context")
+    names = [
+        "Send as message",
+        "Toggle word wrap",
+        "Open in a new shell",
+        "Copy Code",
+        "Download file",
+    ]
+    for name in names:
+        expect(context.get_by_role("button", name=name, exact=True)).to_be_visible()
+    expect(card.get_by_test_id("ask-user-question-submit")).to_be_visible()
+    # The action row sits inside the card and its buttons do not cover each other.
+    card_box = card.bounding_box()
+    assert card_box is not None
+    card_right = card_box["x"] + card_box["width"]
+    previous_right = card_box["x"]
+    for name in names:
+        box = context.get_by_role("button", name=name, exact=True).bounding_box()
+        assert box is not None
+        assert box["x"] >= previous_right - 1, name
+        previous_right = box["x"] + box["width"]
+        assert previous_right <= card_right + 1, name
+    assert card_right <= width + 1
+    assert_layout(card, "async-card-code-actions", Path(output_path))
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    card.scroll_into_view_if_needed()
+    page.screenshot(path=str(shot_dir / f"async-card-code-actions-{width}.png"))
+
+    # Unwrapped, the long line scrolls inside the block instead of widening the card.
+    context.get_by_role("button", name="Toggle word wrap", exact=True).click()
+    body = context.locator('.chat-code-block [data-streamdown="code-block-body"]').first
+    assert body.evaluate("el => el.scrollWidth > el.clientWidth + 1")
+    assert card.evaluate("el => el.getBoundingClientRect().right <= window.innerWidth + 1")
+    page.screenshot(path=str(shot_dir / f"async-card-code-actions-nowrap-{width}.png"))
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_blind_secret_chat_layout(
     page: Page,
