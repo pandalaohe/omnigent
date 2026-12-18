@@ -2181,6 +2181,88 @@ async def test_preferences_api_accepts_the_host_colors_namespace(
 
 
 @pytest.mark.asyncio
+async def test_preferences_api_accepts_host_badges_and_file_browser_namespaces(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+) -> None:
+    """host_badges merges per-host keys and file_browser merges independent top-level keys."""
+    app = _preferences_app(db_uri, tmp_path)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        headers = {"x-test-user": "filebrowser@example.com"}
+
+        first_badge = {"host-1": {"pattern": "dashed", "label": "T"}}
+        patched = await client.patch(
+            "/v1/me/preferences/host_badges",
+            headers=headers,
+            json={"value": first_badge},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["settings"]["host_badges"] == first_badge
+
+        # Two devices editing different hosts do not overwrite each other.
+        second_badge = {"host-2": {"pattern": "dotted", "label": "HD"}}
+        patched = await client.patch(
+            "/v1/me/preferences/host_badges",
+            headers=headers,
+            json={"value": second_badge},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["settings"]["host_badges"] == {**first_badge, **second_badge}
+
+        # Reset tombstone persists cleanly.
+        reset_badge = {"host-1": {"pattern": "auto", "label": ""}}
+        patched = await client.patch(
+            "/v1/me/preferences/host_badges",
+            headers=headers,
+            json={"value": reset_badge},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["settings"]["host_badges"] == {**second_badge, **reset_badge}
+
+        # file_browser merges independent top-level keys across patches.
+        favorites_patch = {"favorites": [{"hostId": "host-1", "path": "/opt/work/project"}]}
+        patched = await client.patch(
+            "/v1/me/preferences/file_browser",
+            headers=headers,
+            json={"value": favorites_patch},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["settings"]["file_browser"] == favorites_patch
+
+        aliases_patch = {"aliases": {"host:host-1:/opt/work/project": "demo"}}
+        patched = await client.patch(
+            "/v1/me/preferences/file_browser",
+            headers=headers,
+            json={"value": aliases_patch},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["settings"]["file_browser"] == {
+            **favorites_patch,
+            **aliases_patch,
+        }
+
+        marker_patch = {"sendViewingMarker": "checked"}
+        patched = await client.patch(
+            "/v1/me/preferences/file_browser",
+            headers=headers,
+            json={"value": marker_patch},
+        )
+        assert patched.status_code == 200, patched.text
+        expected_file_browser = {**favorites_patch, **aliases_patch, **marker_patch}
+        assert patched.json()["settings"]["file_browser"] == expected_file_browser
+
+        synced_me = await client.get("/v1/me", headers=headers)
+        assert synced_me.status_code == 200, synced_me.text
+        assert synced_me.json()["preferences"]["settings"]["host_badges"] == {
+            **second_badge,
+            **reset_badge,
+        }
+        assert synced_me.json()["preferences"]["settings"]["file_browser"] == expected_file_browser
+
+
+@pytest.mark.asyncio
 async def test_preferences_api_validates_and_merges_the_task_board_namespace(
     db_uri: str, runtime_init: None, tmp_path: Path
 ) -> None:

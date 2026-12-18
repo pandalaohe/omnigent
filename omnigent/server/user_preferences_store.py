@@ -119,6 +119,8 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "calling_last",
         "session_collab",
         "host_colors",
+        "host_badges",
+        "file_browser",
         TASK_BOARD_NAMESPACE,
         "attention",
         "instruction_grid",
