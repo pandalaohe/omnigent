@@ -483,9 +483,7 @@ it("shows the task board entry only when deployment and user switches are on", (
 });
 
 it("renders conversation rows whose payload omits labels", () => {
-  mockConversations([
-    { ...conv("no-labels", "Session without labels"), labels: undefined as never },
-  ]);
+  mockConversations([{ ...conv("Session without labels", "Agent"), labels: undefined as never }]);
   renderSidebar();
   expect(screen.getByText("Session without labels")).toBeInTheDocument();
 });

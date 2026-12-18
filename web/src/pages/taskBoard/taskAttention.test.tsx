@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
+import { getCurrentUserId } from "@/lib/identity";
+import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import {
@@ -1421,8 +1423,13 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       return Response.json({});
     });
 
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     clients.push(client);
+    const scope = JSON.stringify([
+      getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`,
+      "/",
+      getCurrentUserId(),
+    ]);
     client.setQueryData(["taskBoard", "list"], {
       tasks: [task, waitingTask],
       sources: [{ id: "native", name: "Omnigent", source: null }],
@@ -1431,6 +1438,10 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     client.setQueryData(["taskBoard", "sessions"], {
       rows: [waitingSession],
       startedAt: performance.now(),
+    });
+    client.setQueryData(["taskBoard", "attention", scope, "all", ""], {
+      pages: [{ items: [watchedRecord], partial: [], has_more: false }],
+      pageParams: [undefined],
     });
 
     mocks.fetch.mockClear();
