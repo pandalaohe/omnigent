@@ -189,7 +189,9 @@ export function ApprovalTimeoutSettings() {
             onBlur={restoreMinutesDraft}
             className="h-9 w-24"
           />
-          <span className="text-sm text-muted-foreground">min</span>
+          <span className="text-sm text-muted-foreground">
+            {interfaceText("approvalTimeoutMinutesUnit")}
+          </span>
         </SettingRow>
       </div>
 
@@ -214,8 +216,8 @@ export function ApprovalTimeoutSettings() {
 
       <div className="border-t border-border pt-5">
         <SettingRow
-          label="Stop turn on timeout"
-          hint="Stop a turn when its blocking approval request times out."
+          label={interfaceText("approvalTimeoutStopLabel")}
+          hint={interfaceText("approvalTimeoutStopHint")}
         >
           <Switch
             {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "stop")}
@@ -262,8 +264,8 @@ export function ApprovalTimeoutSettings() {
 
       <div className="border-t border-border pt-5">
         <SettingRow
-          label="Async approvals"
-          hint="Let the session keep running while an eligible call awaits approval, then retry once approved. Armed one-shot grants expire with the card expiry window."
+          label={interfaceText("approvalTimeoutAsyncLabel")}
+          hint={interfaceText("approvalTimeoutAsyncHint")}
         >
           <Switch
             {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "async")}

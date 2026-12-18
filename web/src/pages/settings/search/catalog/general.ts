@@ -213,8 +213,8 @@ export const APPROVAL_TIMEOUT_ENTRY = settingsEntry({
   parts: {
     mode: "Approval mode",
     minutes: "Expiry window",
-    stop: "Stop the turn when the timeout expires",
-    async: "Async Approvals",
+    stop: interfaceText("approvalTimeoutStopLabel"),
+    async: interfaceText("approvalTimeoutAsyncLabel"),
     adviceSource: "Advice source",
     motherFirst: "Route child approvals to parent first",
     simpleTimeoutAction: "On expiry",
@@ -237,8 +237,8 @@ export const APPROVAL_TIMEOUT_ENTRY = settingsEntry({
   },
   partLabels: {
     minutes: "Expiry window",
-    stop: "Stop turn on timeout",
-    async: "Async approvals",
+    stop: interfaceText("approvalTimeoutStopLabel"),
+    async: interfaceText("approvalTimeoutAsyncLabel"),
     motherFirst: "Route child approvals to parent first",
     c4Redacted: "Also advise on C4 (redacted first)",
   },
@@ -680,7 +680,7 @@ export const AUTO_REVIEWER_ENTRY = settingsEntry({
   section: "general",
   label: "Auto reviewer",
   description:
-    "Configure the central auto-permission reviewer used by Omnigent auto (provider, model, fallback, reasoning effort, and review rules).",
+    "Configure the auto-permission reviewer for Pi's Auto mode and Antigravity's Omni auto (provider, model, fallback, reasoning effort, and review rules).",
   keywords: ["auto reviewer", "permission reviewer", "approvals", "omni auto", "pi", "自动审查员"],
   parts: {
     open: interfaceText("reviewerTitle"),
