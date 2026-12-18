@@ -635,7 +635,7 @@ def _quoted_resend_preview(
         text = _extract_user_text(data)
         if not text and isinstance(data.get("command"), str):
             text = str(data.get("command") or "")
-        snippet = redact_log_text(" ".join(text.split())[:160])
+        snippet = redact_log_text(" ".join(text.split()))[:160]
         return json.dumps(snippet, ensure_ascii=False)
     except (OmnigentError, OSError, ValueError, TypeError, UnicodeDecodeError):
         return json.dumps(f"[{held.event_type}]", ensure_ascii=False)
@@ -915,9 +915,10 @@ class DiscussionFocusManager:
                 if claimed is None:
                     continue
 
-                await self._dispatch_claimed_row(
+                if not await self._dispatch_claimed_row(
                     ob, claimed, attempt_id=attempt_id, post_fn=post_fn
-                )
+                ):
+                    return FocusState.DRAINING
 
             latest = await asyncio.to_thread(self._store.get_release_obligation, session_id)
             return None if latest is None else latest.focus_state
@@ -929,7 +930,7 @@ class DiscussionFocusManager:
         *,
         attempt_id: str,
         post_fn: Callable[..., Awaitable[dict[str, Any]]],
-    ) -> None:
+    ) -> bool:
         session_id = ob.session_id
         now = self._clock_ms()
         try:
@@ -949,7 +950,7 @@ class DiscussionFocusManager:
                 reason=f"payload_unavailable:{type(exc).__name__}",
                 now_ms=now,
             )
-            return
+            return True
 
         req = _synthetic_release_request(session_id, self._app, ob=ob, held=claimed)
         trusted_peer = bool(claimed.producer_context.get("trusted_peer"))
@@ -980,11 +981,10 @@ class DiscussionFocusManager:
                     reason=f"{exc.code}:{exc.message[:120]}",
                     now_ms=self._clock_ms(),
                 )
-                return
-            await self._handle_ambiguous_dispatch_error(
+                return True
+            return await self._handle_ambiguous_dispatch_error(
                 ob, claimed, attempt_id=attempt_id, exc=exc
             )
-            return
         except HTTPException as exc:
             if 400 <= exc.status_code < 500:
                 await self._mark_failed_with_notice(
@@ -994,21 +994,18 @@ class DiscussionFocusManager:
                     reason=f"http_{exc.status_code}",
                     now_ms=self._clock_ms(),
                 )
-                return
-            await self._handle_ambiguous_dispatch_error(
+                return True
+            return await self._handle_ambiguous_dispatch_error(
                 ob, claimed, attempt_id=attempt_id, exc=exc
             )
-            return
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-            await self._handle_ambiguous_dispatch_error(
+            return await self._handle_ambiguous_dispatch_error(
                 ob, claimed, attempt_id=attempt_id, exc=exc, pre_send_connect=True
             )
-            return
         except (httpx.HTTPError, ConnectionError, TimeoutError, OSError, RuntimeError) as exc:
-            await self._handle_ambiguous_dispatch_error(
+            return await self._handle_ambiguous_dispatch_error(
                 ob, claimed, attempt_id=attempt_id, exc=exc
             )
-            return
 
         now = self._clock_ms()
         if isinstance(result, dict):
@@ -1023,7 +1020,7 @@ class DiscussionFocusManager:
                     now_ms=now,
                     expected_fence_generation=ob.fence_generation,
                 )
-                return
+                return True
             if result.get("denied") is True:
                 await self._mark_failed_with_notice(
                     ob,
@@ -1032,7 +1029,7 @@ class DiscussionFocusManager:
                     reason=f"denied:{str(result.get('reason') or 'policy')[:120]}",
                     now_ms=now,
                 )
-                return
+                return True
             if result.get("forwarded") is True or isinstance(result.get("pending_id"), str):
                 await asyncio.to_thread(
                     self._settle_held_with_lease,
@@ -1044,7 +1041,7 @@ class DiscussionFocusManager:
                     now_ms=now,
                     expected_fence_generation=ob.fence_generation,
                 )
-                return
+                return True
             if result.get("delivery_outcome") == HELD_DISCUSSION_OUTCOME:
                 await asyncio.to_thread(
                     self._revert_held_to_held,
@@ -1054,7 +1051,7 @@ class DiscussionFocusManager:
                     expected_fence_generation=ob.fence_generation,
                     now_ms=now,
                 )
-                return
+                return False
             if result.get("forwarded") is False:
                 await self._mark_failed_with_notice(
                     ob,
@@ -1063,7 +1060,7 @@ class DiscussionFocusManager:
                     reason="not_forwarded",
                     now_ms=now,
                 )
-                return
+                return True
 
         self._uncertain_since_ms[(ob.workspace_id, session_id, claimed.seq)] = now
         await asyncio.to_thread(
@@ -1076,6 +1073,7 @@ class DiscussionFocusManager:
             now_ms=now,
             expected_fence_generation=ob.fence_generation,
         )
+        return True
 
     async def _handle_ambiguous_dispatch_error(
         self,
@@ -1085,7 +1083,7 @@ class DiscussionFocusManager:
         attempt_id: str,
         exc: Exception,
         pre_send_connect: bool = False,
-    ) -> None:
+    ) -> bool:
         now = self._clock_ms()
         session_id = ob.session_id
         _logger.warning(
@@ -1111,7 +1109,7 @@ class DiscussionFocusManager:
                     expected_fence_generation=ob.fence_generation,
                     now_ms=now,
                 )
-                return
+                return False
         self._uncertain_since_ms[(ob.workspace_id, session_id, claimed.seq)] = now
         await asyncio.to_thread(
             self._settle_held_with_lease,
@@ -1123,6 +1121,7 @@ class DiscussionFocusManager:
             now_ms=now,
             expected_fence_generation=ob.fence_generation,
         )
+        return True
 
     async def _reconcile_head_row(
         self,

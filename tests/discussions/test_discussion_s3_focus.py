@@ -957,7 +957,8 @@ async def test_s3_failed_replay_posts_quoted_notice_and_flag_off_multi_workspace
                                 "type": "input_text",
                                 "text": (
                                     "secret-free failed msg "
-                                    "Authorization: Bearer fake-fixture-token-0123456789abcdef"
+                                    + ("x" * 125)
+                                    + " https://alice:topsecretpass123@example.com/path"
                                 ),
                             }
                         ],
@@ -1050,7 +1051,7 @@ async def test_s3_failed_replay_posts_quoted_notice_and_flag_off_multi_workspace
             isinstance(it.data, ErrorData)
             and it.data.code == "discussion_held_replay_failed"
             and "secret-free failed msg" in it.data.message
-            and "fake-fixture-token-0123456789abcdef" not in it.data.message
+            and "topsecretpass123" not in it.data.message
             for it in items_s1
         )
 
