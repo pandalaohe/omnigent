@@ -32244,6 +32244,8 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "host_badges",
+                "file_browser",
                 "task_board",
                 "attention",
                 "instruction_grid",
@@ -40013,6 +40015,8 @@
                         "calling_last",
                         "child_idle",
                         "context_indicator",
+                        "file_browser",
+                        "host_badges",
                         "host_colors",
                         "instruction_grid",
                         "keep_warm",
@@ -40195,6 +40199,8 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "host_badges",
+                "file_browser",
                 "task_board",
                 "attention",
                 "instruction_grid",
@@ -62224,6 +62230,78 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path}": {
+      "post": {
+        "operationId": "upload_environment_file_v1_sessions__session_id__resources_environments__environment_id__filesystem_upload__relative_path__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "title": "Environment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "relative_path",
+            "required": true,
+            "schema": {
+              "title": "Relative Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "on_conflict",
+            "required": false,
+            "schema": {
+              "default": "skip",
+              "title": "On Conflict",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Upload Environment File V1 Sessions  Session Id  Resources Environments  Environment Id  Filesystem Upload  Relative Path  Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upload Environment File",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path}": {
       "delete": {
         "description": "Delete a file or directory in an environment.\n\n**Returns:** Delete result.",
@@ -62569,6 +62647,73 @@
           }
         },
         "summary": "Write Environment File",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem:{operation}": {
+      "post": {
+        "operationId": "mutate_environment_path_v1_sessions__session_id__resources_environments__environment_id__filesystem__operation__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "title": "Environment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mkdir",
+                "move",
+                "copy"
+              ],
+              "title": "Operation",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Mutate Environment Path V1 Sessions  Session Id  Resources Environments  Environment Id  Filesystem  Operation  Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mutate Environment Path",
         "tags": [
           "session_resources"
         ]
@@ -63210,6 +63355,52 @@
           }
         },
         "summary": "Copy Session Files",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/files:transfer": {
+      "post": {
+        "operationId": "transfer_environment_files_v1_sessions__session_id__resources_files_transfer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Transfer Environment Files V1 Sessions  Session Id  Resources Files Transfer Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Transfer Environment Files",
         "tags": [
           "session_resources"
         ]

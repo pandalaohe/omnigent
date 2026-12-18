@@ -776,6 +776,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       teardown?: () => Promise<boolean>;
       /** Releases the resource after the tab went, such as a browser view; never blocks it. */
       release?: () => Promise<boolean>;
+      /** Returns true when the close's target owner changed and work must stop. */
+      isStale?: () => boolean;
     } = {},
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: false, reason: MISSING_TAB_REASON };
@@ -786,12 +788,13 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (closeOptions.confirm && !(await closeOptions.confirm())) {
       return { ok: false, cancelled: true };
     }
-    if (stamp() !== planned || !tabs.some((tab) => tab.id === tabId)) {
+    if (stamp() !== planned || closeOptions.isStale?.() || !tabs.some((tab) => tab.id === tabId)) {
       return { ok: false, stale: true };
     }
     if (closeOptions.teardown && !(await closeOptions.teardown())) {
-      return { ok: false, cancelled: true };
+      return closeOptions.isStale?.() ? { ok: false, stale: true } : { ok: false, cancelled: true };
     }
+    if (closeOptions.isStale?.()) return { ok: false, stale: true };
     // The resource is gone now, so its tab goes even if something moved during teardown.
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: true };
     transact(() => {
@@ -813,12 +816,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       terminalKeys = [],
       confirm,
       teardownFor,
+      isStale,
     }: {
       /** Every shell the split names, ended too though it has no tab here. */
       terminalKeys?: readonly string[];
       confirm?: () => Promise<boolean>;
       /** Ends one shell; false when it couldn't. */
       teardownFor: (terminalKey: string) => Promise<boolean>;
+      /** Returns true when the close's target owner changed and remaining work must stop. */
+      isStale?: () => boolean;
     },
   ): Promise<GuardedResult | { ok: false; failed: string[]; stale?: true }> {
     const keyOf = (tabId: TabId) => {
@@ -845,9 +851,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       if (!guarded.ok) return guarded;
       if (confirm && !(await confirm())) return { ok: false, cancelled: true };
       for (const key of keys) {
-        if (stamp() !== planned) return stale();
+        if (stamp() !== planned || isStale?.()) return stale();
         // oxlint-disable-next-line no-await-in-loop -- one shell at a time, each checked after
         const ended = await teardownFor(key);
+        if (isStale?.()) return stale();
         const changedMeanwhile = stamp() !== planned;
         if (!ended) {
           failed.push(key);

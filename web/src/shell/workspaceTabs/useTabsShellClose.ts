@@ -53,6 +53,8 @@ export function useTabsShellClose({
 }): TabsShellClose {
   const latestTerminals = useRef(terminals);
   latestTerminals.current = terminals;
+  const latestSessionId = useRef(sessionId);
+  latestSessionId.current = sessionId;
   const pending = useRef<Answer | null>(null);
   const [question, setQuestion] = useState<TabsShellCloseQuestion | null>(null);
   const checkShellClose = useShellCloseCheck(sessionId);
@@ -71,6 +73,7 @@ export function useTabsShellClose({
 
   const confirmCloseShells = useCallback(
     (keys: readonly string[]) => {
+      if (latestSessionId.current !== sessionId) return Promise.resolve(false);
       // A newer close supersedes the one still asking, which keeps its shell.
       if (pending.current) settle(pending.current, false);
       // A shell that's already gone has nothing left to end.
@@ -89,7 +92,7 @@ export function useTabsShellClose({
           closing.map((terminal) => terminal.id),
           trigger,
           (check) => {
-            if (pending.current !== resolve) return;
+            if (pending.current !== resolve || latestSessionId.current !== sessionId) return;
             if (check.close === "now") settle(resolve, true);
             else setQuestion({ label, count: labels.length, busy: check.busy, answer: resolve });
           },
@@ -98,7 +101,7 @@ export function useTabsShellClose({
         );
       });
     },
-    [settle, findTerminal, checkShellClose],
+    [settle, findTerminal, checkShellClose, sessionId],
   );
   const confirmCloseShell = useCallback(
     (key: string) => confirmCloseShells([key]),
@@ -107,6 +110,7 @@ export function useTabsShellClose({
 
   const endShell = useCallback(
     async (key: string) => {
+      if (latestSessionId.current !== sessionId) return false;
       const terminal = findTerminal(key);
       if (!terminal) return true;
       try {
@@ -116,7 +120,7 @@ export function useTabsShellClose({
         return false;
       }
     },
-    [deleteTerminal, findTerminal],
+    [deleteTerminal, findTerminal, sessionId],
   );
 
   const answerQuestion = useCallback(
@@ -126,12 +130,12 @@ export function useTabsShellClose({
     [question, settle],
   );
 
-  // A close still asking when the sidebar goes keeps its shell.
+  // A close still asking when the sidebar goes or its owning session switches keeps its shell.
   useEffect(
     () => () => {
       if (pending.current) settle(pending.current, false);
     },
-    [settle],
+    [settle, sessionId],
   );
 
   return { confirmCloseShell, confirmCloseShells, endShell, question, answerQuestion };

@@ -429,6 +429,7 @@ export function useCreateTerminal(conversationId: string) {
     );
   };
   const mutation = useMutation({
+    mutationKey: ["terminals", "create", conversationId],
     mutationFn: (request: string | TerminalCreateRequest) =>
       typeof request === "string"
         ? createTerminal(conversationId, request)
@@ -621,6 +622,7 @@ export function useDeleteTerminal(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: ["terminals", "delete", conversationId],
     // A shell still being created has nothing to DELETE yet: its launch
     // deletes it once the create returns.
     mutationFn: async (terminalId: string) => {
@@ -782,17 +784,24 @@ export function useTerminals(
   //     it fires for a real stop, not for the cold-boot `undefined → false`
   //     window (where the runner is on its way up and a terminal may already
   //     have arrived via SSE).
-  const wasRunnerOnline = useRef<boolean | undefined>(undefined);
+  const wasRunnerOnline = useRef<{ conversationId: string | null; online: boolean | undefined }>({
+    conversationId: null,
+    online: undefined,
+  });
   useEffect(() => {
+    const prevOnline =
+      wasRunnerOnline.current.conversationId === conversationId
+        ? wasRunnerOnline.current.online
+        : undefined;
     if (conversationId !== null) {
-      if (runnerOnline === true && wasRunnerOnline.current !== true) {
+      if (runnerOnline === true && prevOnline !== true) {
         void queryClient.invalidateQueries({ queryKey: terminalsQueryKey(conversationId) });
-      } else if (runnerOnline === false && wasRunnerOnline.current === true) {
+      } else if (runnerOnline === false && prevOnline === true) {
         completeTerminalListAt.delete(conversationId);
         queryClient.setQueryData<TerminalInfo[]>(terminalsQueryKey(conversationId), []);
       }
     }
-    wasRunnerOnline.current = runnerOnline;
+    wasRunnerOnline.current = { conversationId, online: runnerOnline };
   }, [conversationId, runnerOnline, queryClient]);
   return {
     // SSE-primary: the list is whatever the cache holds (seed + live deltas,

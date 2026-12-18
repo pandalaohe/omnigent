@@ -160,6 +160,7 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
   useTerminals: vi.fn(() => ({ terminals: [], isLoading: false, error: null })),
+  useCreateTerminal: vi.fn(() => ({ mutate: vi.fn(), launch: vi.fn(), isPending: false })),
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
   ...(await importOriginal<typeof UseWorkspaceChangedFilesModule>()),
@@ -228,14 +229,16 @@ vi.mock("./InlineTerminalsSection", () => ({ InlineTerminalsSection: () => null 
 vi.mock("./TerminalsPanel", () => ({ TerminalsPanel: () => null }));
 
 import { useSessionAgent } from "@/hooks/useAgents";
+import { useCreateTerminal } from "@/hooks/useTerminals";
 import { useSession } from "@/hooks/useSession";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
-import { LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_READ, LEVEL_OWNER } from "@/lib/permissionsApi";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { TEMP_CONV_ID_PREFIX } from "@/lib/tempConversationId";
 import { bindConversationForTest, useChatStore } from "@/store/chatStore";
 import { openTasksTab, showTasksTabBesideChat } from "@/store/sessionTasksActions";
 import { AppShell } from "./AppShell";
+import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { setSplitOnScreen } from "./chatPaneToolbarHost";
 import { FileViewerContext, useOpenGithubTab, useShowPullRequests } from "./FileViewerContext";
 import { isMobileViewport } from "./Sidebar";
@@ -346,6 +349,7 @@ function ChatProbe() {
       <button type="button" onClick={() => openFile?.("src/app.ts", { line: 3 })}>
         Open cited file
       </button>
+      <TabsShellProbe />
       <button
         type="button"
         onClick={() =>
@@ -1360,5 +1364,132 @@ describe("showPullRequests", () => {
     expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
     expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
     expect(workspaceTabsSessions.showWorkspacePullRequests).not.toHaveBeenCalled();
+  });
+});
+
+function TabsShellProbe() {
+  const action = useContext(ShellCommandContext);
+  const drafts = useContext(ShellCommandDraftContext);
+  return (
+    <>
+      {action && (
+        <button
+          type="button"
+          disabled={action.disabled}
+          onClick={() => action.open("echo rotated-tabs", "zsh")}
+        >
+          Open rotated tabs shell
+        </button>
+      )}
+      <output data-testid="tabs-command-drafts">{JSON.stringify(drafts?.drafts)}</output>
+    </>
+  );
+}
+
+describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
+  it("targets the live successor for shell creation, drafts, and tabs-host props", async () => {
+    onTestFinished(() => {
+      useChatStore.setState({ continuousRoute: null, continuousRoutePendingId: null });
+      vi.mocked(useSessionAgent).mockReturnValue({ data: undefined } as ReturnType<
+        typeof useSessionAgent
+      >);
+      vi.mocked(useSession).mockReturnValue({ session: null, isLoading: false, error: null });
+      vi.mocked(useCreateTerminal).mockReturnValue({
+        mutate: vi.fn(),
+        launch: vi.fn(),
+        isPending: false,
+      } as unknown as ReturnType<typeof useCreateTerminal>);
+    });
+    setViewport(DESKTOP);
+    const predCreate = vi.fn();
+    const succCreate = vi.fn(async () => ({
+      id: "terminal_zsh_u-0",
+      name: "zsh",
+      session: "u-0",
+      running: true,
+    }));
+    vi.mocked(useCreateTerminal).mockImplementation(
+      (sessionId) =>
+        ({
+          mutate: vi.fn(),
+          mutateAsync: sessionId === "conv_succ" ? succCreate : predCreate,
+          launch: vi.fn(),
+          isPending: false,
+        }) as unknown as ReturnType<typeof useCreateTerminal>,
+    );
+    vi.mocked(useSessionAgent).mockImplementation(
+      (sessionId) =>
+        ({
+          data:
+            sessionId === "conv_pred"
+              ? { id: "ag_pred", name: "pred", terminals: [] }
+              : sessionId === "conv_succ"
+                ? { id: "ag_succ", name: "succ", terminals: ["zsh"] }
+                : undefined,
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    vi.mocked(useSession).mockImplementation((sessionId) => ({
+      session:
+        sessionId === "conv_succ"
+          ? ({
+              id: "conv_succ",
+              agentId: "ag_succ",
+              agentName: null,
+              runnerId: null,
+              status: "idle",
+              createdAt: 0,
+              title: null,
+              labels: {},
+              items: [],
+              pendingElicitations: [],
+              permissionLevel: LEVEL_OWNER,
+              parentSessionId: null,
+              subAgentName: null,
+              kind: "default",
+            } as unknown as ReturnType<typeof useSession>["session"])
+          : null,
+      isLoading: false,
+      error: null,
+    }));
+    useChatStore.setState({
+      continuousRoutePendingId: "conv_pred",
+    });
+
+    renderShell(withFlag(true), "/c/conv_pred");
+    await screen.findByTestId("tabs-host");
+    expect(tabs.host).toMatchObject({
+      conversationId: "conv_pred",
+      terminalSessionId: "conv_pred",
+      terminalInventoryPending: true,
+    });
+
+    act(() => {
+      useChatStore.setState({
+        continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+        continuousRoutePendingId: null,
+      });
+    });
+    await waitFor(() =>
+      expect(tabs.host).toMatchObject({
+        conversationId: "conv_pred",
+        terminalSessionId: "conv_succ",
+        terminalInventoryPending: false,
+        terminalPermissionLevel: LEVEL_OWNER,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open rotated tabs shell" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("tabs-command-drafts")).toHaveTextContent("terminal_zsh_u-0"),
+    );
+    expect(predCreate).not.toHaveBeenCalled();
+    expect(succCreate).toHaveBeenCalledExactlyOnceWith("zsh");
+    expect(JSON.parse(screen.getByTestId("tabs-command-drafts").textContent!)).toEqual({
+      "conv_succ:terminal_zsh_u-0": "echo rotated-tabs",
+    });
+    expect(workspaceTabsSessions.openWorkspaceTerminal).toHaveBeenCalledWith(
+      "conv_pred",
+      "terminal:terminal_zsh_u-0",
+    );
   });
 });
