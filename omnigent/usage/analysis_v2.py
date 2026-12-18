@@ -8,9 +8,11 @@ from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import zstandard
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.errors import OmnigentError
 from omnigent.stores.usage_agent_parts import MEASURES, split_row
 from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.usage.analysis_filters import AnalysisFilter
@@ -30,6 +32,7 @@ _PREWARM_TZ_KEY = "usage_meta.prewarm_tz"
 _PREWARM_TZ_PREFIX = "usage_meta."
 _DEFAULT_MAX_RECENT_TZS = 3
 _BEST_EFFORT_PREWARM_ERRORS = (
+    OmnigentError,
     SQLAlchemyError,
     OSError,
     RuntimeError,
@@ -38,6 +41,7 @@ _BEST_EFFORT_PREWARM_ERRORS = (
     KeyError,
     AttributeError,
     ZoneInfoNotFoundError,
+    zstandard.ZstdError,
 )
 CARD_MODEL_LIMIT = 20000
 
@@ -608,7 +612,6 @@ def cached_pool_spend(
             else read_pool_spend(service, owner, accounts, tz, evidence=evidence)
         )
         return view.model_dump(exclude={"board"} if view.board is None else None)
-    service.read_cache.remember_board_context(owner, tz, accounts, money_range)
 
     def compute() -> dict[str, Any]:
         view = (
@@ -746,7 +749,6 @@ def resolve_prewarm_tzs(
     owner: str,
     *,
     scheduled_task_store=None,
-    preferences_store=None,
     workspace_id: int | None = None,
 ) -> list[str]:
     """Return user's observed recent TZs (or explicit default TZ), never server local TZ."""
@@ -763,16 +765,6 @@ def resolve_prewarm_tzs(
             if isinstance(tz_name, str) and tz_name.strip():
                 ZoneInfo(tz_name.strip())
                 return [tz_name.strip()]
-    if preferences_store is not None:
-        with suppress(*_BEST_EFFORT_PREWARM_ERRORS):
-            prefs = preferences_store.get(owner) or {}
-            settings = prefs.get("settings") if isinstance(prefs, dict) else None
-            if isinstance(settings, dict):
-                sched = settings.get("scheduled_tasks")
-                tz_name = sched.get("default_timezone") if isinstance(sched, dict) else None
-                if isinstance(tz_name, str) and tz_name.strip():
-                    ZoneInfo(tz_name.strip())
-                    return [tz_name.strip()]
     return []
 
 
@@ -810,7 +802,6 @@ def prewarm_owner_usage_caches(
 
     ws = current_workspace_id() if workspace_id is None else workspace_id
     with workspace_scope(ws):
-        ctx = service.read_cache.board_context(owner, workspace_id=ws)
         overview = service.overview(owner, include_marks=include_board, record_evidence=False)
         if not overview.accounts:
             return
@@ -818,7 +809,6 @@ def prewarm_owner_usage_caches(
             service,
             owner,
             scheduled_task_store=scheduled_task_store,
-            preferences_store=preferences_store,
             workspace_id=ws,
         )
         if not tzs:
@@ -847,13 +837,7 @@ def prewarm_owner_usage_caches(
                             "d90",
                         }:
                             money_range = raw_range["key"]
-            visible = (
-                set(ctx[1])
-                if ctx is not None
-                else {a.id for a in overview.accounts if a.id not in hidden}
-            )
-            if ctx is not None and ctx[2] in {"today", "h24", "d7", "d30", "d90"}:
-                money_range = ctx[2]  # type: ignore[assignment]
+            visible = {a.id for a in overview.accounts if a.id not in hidden}
             if visible:
                 for tz in tzs:
                     cached_pool_spend(

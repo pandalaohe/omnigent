@@ -528,6 +528,190 @@ describe("board spend mount", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("omits money_range=period and falls back to range=period analysis without 422", async () => {
+    const requestedUrls: string[] = [];
+    const boardData = usageBoardData();
+    mocks.board.current = { ...mocks.board.current, range: { key: "period" } };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      requestedUrls.push(url);
+      if (url.includes("/usage/activity/spend")) {
+        const makeSpend = (text: string) => ({
+          state: "exact",
+          currency: "USD",
+          formatted: { low: text, high: text },
+        });
+        return new Response(
+          JSON.stringify({
+            today: makeSpend("3.50"),
+            h24: makeSpend("8.00"),
+            d7: makeSpend("41.00"),
+            d30: makeSpend("120.00"),
+            board: {
+              account_classes: { codex: "subscription", litellm: "metered" },
+              account_money: {
+                litellm: {
+                  cost_class: "metered",
+                  show_money: true,
+                  estimated: false,
+                  spend: {
+                    state: "exact",
+                    low: "41.00",
+                    high: "41.00",
+                    currency: "USD",
+                    reason: null,
+                    formatted: { low: "41.00", high: "41.00" },
+                  },
+                },
+              },
+              period_accounts: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/usage/analysis")) {
+        return new Response(
+          JSON.stringify({
+            pricing: {
+              account_money: {
+                litellm: {
+                  cost_class: "metered",
+                  show_money: true,
+                  estimated: false,
+                  spend: {
+                    state: "exact",
+                    low: "19.50",
+                    high: "19.50",
+                    currency: "USD",
+                    reason: null,
+                    formatted: { low: "19.50", high: "19.50" },
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      mocks.overview.current = { ...LOADED, data: boardData };
+      renderRoute("/usage/board");
+      await waitFor(() => {
+        expect(screen.getByText("$120.00")).toBeTruthy();
+      });
+      const board = within(screen.getByTestId("usage-overview"));
+      await waitFor(() => {
+        const litellm = board.getByRole("button", { name: "LiteLLM" }).closest("article")!;
+        expect(litellm).toHaveTextContent("$19.50");
+      });
+      expect(requestedUrls.some((url) => url.includes("money_range=period"))).toBe(false);
+      expect(
+        requestedUrls.some(
+          (url) => url.includes("/usage/activity/spend") && url.includes("include=board"),
+        ),
+      ).toBe(true);
+      expect(
+        requestedUrls.some(
+          (url) => url.includes("/usage/analysis") && url.includes("range=period"),
+        ),
+      ).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("does not display stale previous-range account money while a new range fetch is pending", async () => {
+    const boardData = usageBoardData();
+    let resolveD30: ((response: Response) => void) | undefined;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("money_range=d30")) {
+        return new Promise<Response>((resolve) => {
+          resolveD30 = resolve;
+        });
+      }
+      const makeSpend = (text: string) => ({
+        state: "exact",
+        currency: "USD",
+        formatted: { low: text, high: text },
+      });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            today: makeSpend("3.50"),
+            h24: makeSpend("8.00"),
+            d7: makeSpend("41.00"),
+            d30: makeSpend("120.00"),
+            board: {
+              account_classes: { codex: "subscription", litellm: "metered" },
+              account_money: {
+                litellm: {
+                  cost_class: "metered",
+                  show_money: true,
+                  estimated: false,
+                  spend: {
+                    state: "exact",
+                    low: "87.65",
+                    high: "87.65",
+                    currency: "USD",
+                    reason: null,
+                    formatted: { low: "87.65", high: "87.65" },
+                  },
+                },
+              },
+              period_accounts: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+
+    try {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      mocks.overview.current = { ...LOADED, data: boardData };
+      const ui = () => (
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/usage/board"]}>
+            <LocationProbe />
+            <Routes>
+              <Route path="/usage/board" element={<UsageBoardRoute view="board" />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const rendered = render(ui());
+      const board = within(screen.getByTestId("usage-overview"));
+      await waitFor(() => {
+        const litellm = board.getByRole("button", { name: "LiteLLM" }).closest("article")!;
+        expect(litellm).toHaveTextContent("$87.65");
+      });
+
+      mocks.board.current = { ...mocks.board.current, range: { key: "d30" } };
+      rendered.rerender(ui());
+
+      await waitFor(() => {
+        expect(resolveD30).toBeDefined();
+      });
+      const litellmWhilePending = board
+        .getByRole("button", { name: "LiteLLM" })
+        .closest("article")!;
+      expect(litellmWhilePending).not.toHaveTextContent("$87.65");
+      resolveD30!(new Response(JSON.stringify({}), { status: 200 }));
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe("tip card", () => {

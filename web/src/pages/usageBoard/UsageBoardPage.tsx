@@ -14,7 +14,7 @@ import { useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
-import { UsagePoolSpend, useUsageBoardSpend } from "./UsagePoolSpend";
+import { isBoardMoneyRange, UsagePoolSpend, useUsageBoardSpend } from "./UsagePoolSpend";
 import { onBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
@@ -44,7 +44,7 @@ export function UsageBoardPage() {
   const boardSummaryPending = hasPools && boardSpend.isPending;
   const boardSummaryReady = boardBundle !== undefined;
   const boardMoneyReady =
-    boardSummaryReady && boardRange.key !== "custom" && boardBundle?.account_money !== undefined;
+    boardSummaryReady && isBoardMoneyRange(boardRange) && boardBundle?.account_money !== undefined;
   const needLegacyPeriod = hasPools && !boardSpend.isPending && !boardBundle?.period_accounts;
   const period = useUsageActivity(undefined, needLegacyPeriod, { key: "period" });
   const amounts = new Map(

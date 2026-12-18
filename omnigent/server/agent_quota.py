@@ -1453,12 +1453,13 @@ class AgentQuotaService:
     ) -> None:
         """Store each official bucket in its own display slot for this authenticated host."""
         now = time.time()
+        changed = False
         with self._lock:
             for bucket, label, windows in (
                 ("gemini", "Gemini", buckets.gemini),
                 ("claude-gpt", "Claude/GPT", buckets.claude_gpt),
             ):
-                self._note_display_locked(
+                if self._note_display_locked(
                     owner,
                     host_id,
                     f"antigravity:{bucket}",
@@ -1480,7 +1481,10 @@ class AgentQuotaService:
                     now=now,
                     project=False,
                     replace_empty=True,
-                )
+                ):
+                    changed = True
+        if changed:
+            self.invalidate_read_cache(owner)
 
     def _note_display(
         self,
@@ -1493,7 +1497,7 @@ class AgentQuotaService:
         project: bool,
     ) -> None:
         with self._lock:
-            self._note_display_locked(
+            changed = self._note_display_locked(
                 owner,
                 host_id,
                 product,
@@ -1501,6 +1505,8 @@ class AgentQuotaService:
                 now=now,
                 project=project,
             )
+        if changed:
+            self.invalidate_read_cache(owner)
 
     def _note_display_locked(
         self,
@@ -1512,12 +1518,12 @@ class AgentQuotaService:
         now: float,
         project: bool,
         replace_empty: bool = False,
-    ) -> None:
+    ) -> bool:
         key = (current_workspace_id(), owner, host_id, product)
         captured = float(snapshot["captured_at"])
         previous = self._display.get(key)
         if previous is not None and captured < float(previous.get("last_attempt_at") or 0):
-            return
+            return False
         windows = _native_windows(snapshot, product)
         if windows or replace_empty:
             marks = dict((previous or {}).get("reset_marks") or {})
@@ -1580,6 +1586,7 @@ class AgentQuotaService:
             record["routing_snapshot"] = deepcopy((previous or {}).get("routing_snapshot"))
             record["project_snapshot"] = record["routing_snapshot"] is not None
         self._dirty[(key[0], owner, self._agent_key(product, host_id))] = record
+        return True
 
     @staticmethod
     def _agent_key(product: str, host_id: str | None) -> str:
@@ -5052,6 +5059,7 @@ class AgentQuotaService:
         include_archived: bool = False,
     ) -> UsageOverview:
         now = time.time() if now is None else now
+        explicit_settings = settings is not None
         tiers, quotas = self._quotas(
             QuotaContext(owner, host_id), now=now, all_hosts=host_id is None
         )
@@ -5285,11 +5293,18 @@ class AgentQuotaService:
                     )
                     return {item["account"]: item["error_mark"] for item in projected["accounts"]}
 
-                if record_evidence:
+                if record_evidence or explicit_settings:
                     marks = compute_marks()
                 else:
                     marks = self.read_cache.get_or_compute(
-                        ("marks_h24", workspace, owner, host_id, display_source_rejections),
+                        (
+                            "marks_h24",
+                            workspace,
+                            owner,
+                            host_id,
+                            display_source_rejections,
+                            bool(include_archived),
+                        ),
                         version_token=(self.read_cache.version(owner), int(now // 300)),
                         ttl_s=360.0,
                         compute=compute_marks,

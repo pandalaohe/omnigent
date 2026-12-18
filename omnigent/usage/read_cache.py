@@ -28,31 +28,64 @@ class _Inflight:
     event: threading.Event
     value: Any = None
     error: BaseException | None = None
+    superseded: bool = False
 
 
 class UsageReadCache:
     """Thread-safe bounded cache for expensive read-only usage projections."""
 
-    def __init__(self, *, max_entries: int = 256) -> None:
+    def __init__(self, *, max_entries: int = 256, max_owners: int | None = None) -> None:
         self._max_entries = max(16, max_entries)
+        self._max_owners = max(32, self._max_entries if max_owners is None else max_owners)
         self._lock = threading.Lock()
         self._global_version: int = 0
-        self._versions: dict[tuple[int, str], int] = {}
+        self._versions: OrderedDict[tuple[int, str], int] = OrderedDict()
         self._entries: OrderedDict[Any, _CacheEntry] = OrderedDict()
         self._inflight: dict[Any, _Inflight] = {}
-        self._board_contexts: dict[tuple[int, str], tuple[str, tuple[str, ...], str]] = {}
-        self._recent_tzs: dict[tuple[int, str], list[str]] = {}
-        self._tz_seeded: set[tuple[int, str]] = set()
+        self._recent_tzs: OrderedDict[tuple[int, str], list[str]] = OrderedDict()
+        self._tz_seeded: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._on_bump: Callable[[int, str], None] | None = None
 
     def set_on_bump(self, callback: Callable[[int, str], None] | None) -> None:
         with self._lock:
             self._on_bump = callback
 
+    def _evict_scope_entries_locked(self, scope: tuple[int, str]) -> None:
+        for map_obj in (self._recent_tzs, self._tz_seeded):
+            map_obj.pop(scope, None)
+        stale_keys = [
+            key
+            for key in self._entries
+            if isinstance(key, tuple) and len(key) >= 3 and key[1:3] == scope
+        ]
+        for key in stale_keys:
+            self._entries.pop(key, None)
+        stale_inflight = [
+            key
+            for key in self._inflight
+            if isinstance(key, tuple) and len(key) >= 3 and key[1:3] == scope
+        ]
+        for key in stale_inflight:
+            inf = self._inflight.pop(key)
+            inf.superseded = True
+
+    def _prune_owner_map_locked(
+        self, mapping: OrderedDict[tuple[int, str], Any], scope: tuple[int, str]
+    ) -> None:
+        if scope in mapping:
+            mapping.move_to_end(scope)
+        while len(mapping) > self._max_owners:
+            evicted_scope, _ = mapping.popitem(last=False)
+            if mapping is self._versions:
+                self._evict_scope_entries_locked(evicted_scope)
+
     def version(self, owner: str, workspace_id: int | None = None) -> int:
         ws = current_workspace_id() if workspace_id is None else workspace_id
+        scope = (ws, owner)
         with self._lock:
-            return self._global_version + self._versions.get((ws, owner), 0)
+            if scope in self._versions:
+                self._versions.move_to_end(scope)
+            return self._global_version + self._versions.get(scope, 0)
 
     def bump(self, owner: str, workspace_id: int | None = None) -> int:
         ws = current_workspace_id() if workspace_id is None else workspace_id
@@ -60,6 +93,7 @@ class UsageReadCache:
         with self._lock:
             next_ver = self._versions.get(scope, 0) + 1
             self._versions[scope] = next_ver
+            self._prune_owner_map_locked(self._versions, scope)
             stale_keys = [
                 key
                 for key in self._entries
@@ -67,6 +101,14 @@ class UsageReadCache:
             ]
             for key in stale_keys:
                 self._entries.pop(key, None)
+            stale_inflight = [
+                key
+                for key in self._inflight
+                if isinstance(key, tuple) and len(key) >= 3 and key[1:3] == scope
+            ]
+            for key in stale_inflight:
+                inf = self._inflight.pop(key)
+                inf.superseded = True
             global_ver = self._global_version
             callback = self._on_bump
         if callback is not None:
@@ -78,7 +120,8 @@ class UsageReadCache:
         with self._lock:
             self._global_version += 1
             scopes.update(self._versions)
-            scopes.update(self._board_contexts)
+            scopes.update(self._recent_tzs)
+            scopes.update(self._tz_seeded)
             for key in self._entries:
                 if (
                     isinstance(key, tuple)
@@ -87,31 +130,22 @@ class UsageReadCache:
                     and isinstance(key[2], str)
                 ):
                     scopes.add((key[1], key[2]))
+            for key in self._inflight:
+                if (
+                    isinstance(key, tuple)
+                    and len(key) >= 3
+                    and isinstance(key[1], int)
+                    and isinstance(key[2], str)
+                ):
+                    scopes.add((key[1], key[2]))
             self._entries.clear()
+            for inf in self._inflight.values():
+                inf.superseded = True
+            self._inflight.clear()
             callback = self._on_bump
         if callback is not None:
             for ws, owner in sorted(scopes):
                 callback(ws, owner)
-
-    def remember_board_context(
-        self,
-        owner: str,
-        tz: str,
-        accounts: set[str] | frozenset[str] | list[str] | tuple[str, ...],
-        money_range: str = "d7",
-        workspace_id: int | None = None,
-    ) -> None:
-        ws = current_workspace_id() if workspace_id is None else workspace_id
-        ordered = tuple(sorted(accounts))
-        with self._lock:
-            self._board_contexts[(ws, owner)] = (tz, ordered, money_range)
-
-    def board_context(
-        self, owner: str, workspace_id: int | None = None
-    ) -> tuple[str, tuple[str, ...], str] | None:
-        ws = current_workspace_id() if workspace_id is None else workspace_id
-        with self._lock:
-            return self._board_contexts.get((ws, owner))
 
     def is_tz_seeded(self, owner: str, workspace_id: int | None = None) -> bool:
         ws = current_workspace_id() if workspace_id is None else workspace_id
@@ -130,7 +164,8 @@ class UsageReadCache:
         scope = (ws, owner)
         cap = max(1, max_tzs)
         with self._lock:
-            self._tz_seeded.add(scope)
+            self._tz_seeded[scope] = None
+            self._prune_owner_map_locked(self._tz_seeded, scope)
             merged: list[str] = []
             for tz in [*self._recent_tzs.get(scope, ()), *tzs]:
                 if tz and tz not in merged:
@@ -138,6 +173,7 @@ class UsageReadCache:
                     if len(merged) >= cap:
                         break
             self._recent_tzs[scope] = merged
+            self._prune_owner_map_locked(self._recent_tzs, scope)
             return list(merged)
 
     def record_recent_tz(
@@ -154,15 +190,24 @@ class UsageReadCache:
         with self._lock:
             cur = self._recent_tzs.get(scope, [])
             if cur and cur[0] == tz:
+                self._tz_seeded[scope] = None
+                self._prune_owner_map_locked(self._recent_tzs, scope)
+                self._prune_owner_map_locked(self._tz_seeded, scope)
                 return list(cur), False
             updated = [tz, *[item for item in cur if item != tz]][:cap]
             self._recent_tzs[scope] = updated
+            self._tz_seeded[scope] = None
+            self._prune_owner_map_locked(self._recent_tzs, scope)
+            self._prune_owner_map_locked(self._tz_seeded, scope)
             return list(updated), updated != cur
 
     def recent_tzs(self, owner: str, workspace_id: int | None = None) -> list[str]:
         ws = current_workspace_id() if workspace_id is None else workspace_id
+        scope = (ws, owner)
         with self._lock:
-            return list(self._recent_tzs.get((ws, owner), ()))
+            if scope in self._recent_tzs:
+                self._recent_tzs.move_to_end(scope)
+            return list(self._recent_tzs.get(scope, ()))
 
     def get_or_compute(
         self,
@@ -192,6 +237,8 @@ class UsageReadCache:
             if inflight is not None and inflight.version_token == version_token:
                 waiter = inflight
             else:
+                if inflight is not None:
+                    inflight.superseded = True
                 leader = _Inflight(version_token=version_token, event=threading.Event())
                 self._inflight[key] = leader
 
@@ -214,16 +261,18 @@ class UsageReadCache:
             raise
 
         with self._lock:
-            if self._inflight.get(key) is leader:
+            is_current = self._inflight.get(key) is leader
+            if is_current:
                 self._inflight.pop(key, None)
-            self._entries[key] = _CacheEntry(
-                version_token=version_token,
-                expires_at=time.monotonic() + max(0.0, ttl_s),
-                value=stored,
-            )
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            if is_current and not leader.superseded:
+                self._entries[key] = _CacheEntry(
+                    version_token=version_token,
+                    expires_at=time.monotonic() + max(0.0, ttl_s),
+                    value=stored,
+                )
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
             leader.value = stored
             leader.event.set()
         return deepcopy(computed) if copy_result else computed

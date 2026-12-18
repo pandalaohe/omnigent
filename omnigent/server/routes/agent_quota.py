@@ -1279,7 +1279,8 @@ def create_agent_quota_router(
             raise HTTPException(503, "Price source is unavailable")
         try:
             saved_source = await price_source.select(body)
-            service.invalidate_read_cache(None)
+            if price_source.on_prices_changed is None:
+                service.invalidate_read_cache(None)
             return {**saved_source, "can_edit": True}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None

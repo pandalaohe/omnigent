@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ArrowRightIcon, CircleHelpIcon } from "lucide-react";
 import { useBoardPath } from "@/lib/boardFrame";
 import { Link, useSearchParams } from "@/lib/routing";
@@ -32,12 +32,18 @@ export type UsagePoolSpendResponse = Record<Period, Spend> & {
   board?: UsageBoardBundle;
 };
 
+const BOARD_MONEY_RANGES = new Set<UsageRange["key"]>(["today", "h24", "d7", "d30", "d90"]);
+
+export function isBoardMoneyRange(range?: UsageRange): boolean {
+  return !!range && BOARD_MONEY_RANGES.has(range.key);
+}
+
 export function useUsageBoardSpend(accountIds: string[], moneyRange?: UsageRange, enabled = true) {
   const params = new URLSearchParams({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
   for (const id of [...accountIds].sort()) params.append("board_account", id);
   params.set("include", "board");
-  if (moneyRange && moneyRange.key !== "custom") {
-    params.set("money_range", moneyRange.key);
+  if (isBoardMoneyRange(moneyRange)) {
+    params.set("money_range", moneyRange!.key);
   }
   return useQuery({
     queryKey: ["usageBoard", "poolSpend", params.toString()],
@@ -46,7 +52,6 @@ export function useUsageBoardSpend(accountIds: string[], moneyRange?: UsageRange
     enabled: enabled && accountIds.length > 0,
     retry: false,
     staleTime: 15_000,
-    placeholderData: keepPreviousData,
     refetchInterval: () => (document.visibilityState === "visible" ? USAGE_BOARD_POLL_MS : false),
     refetchOnWindowFocus: true,
   });

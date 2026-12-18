@@ -12,13 +12,23 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import Engine, event, insert
 
-from omnigent.db.db_models import SqlUsageHour
-from omnigent.db.utils import run_write_transaction
+from omnigent.db.db_models import SqlPreference, SqlUsageHour
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    run_write_transaction,
+)
+from omnigent.errors import OmnigentError
+from omnigent.host.frames import AntigravityQuotaWindow, AntigravityUsageBuckets
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.usage_evidence import UsageEvidenceService
-from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+from omnigent.server.usage_price_source import PriceSourceSelection, UsagePriceSource
+from omnigent.server.user_preferences_store import (
+    CollabSettings,
+    SqlAlchemyUserPreferencesStore,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -785,3 +795,463 @@ async def test_prewarm_uses_persisted_recent_user_tzs_not_server_local_tz(
         assert r_an.status_code == 200, r_an.text
         hour_sql = [q for q in hit_queries if "FROM usage_hours" in q]
         assert hour_sql == [], f"Expected prewarmed Asia/Shanghai cache hit, got SQL: {hour_sql}"
+
+
+def test_read_cache_superseded_leader_bump_all_and_bounded_owners():
+    """Superseded leaders never overwrite fresher entries; bump_all and owner caps work."""
+    cache = UsageReadCache(max_entries=16, max_owners=32)
+    old_entered = threading.Event()
+    old_release = threading.Event()
+
+    def old_compute():
+        old_entered.set()
+        assert old_release.wait(timeout=5.0)
+        return {"gen": 1}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_old = pool.submit(
+            cache.get_or_compute,
+            ("spend", 0, "owner-a", "d7"),
+            version_token=(cache.version("owner-a"), 0),
+            ttl_s=60.0,
+            compute=old_compute,
+        )
+        assert old_entered.wait(timeout=5.0)
+        bumped_scopes: list[tuple[int, str]] = []
+        cache.set_on_bump(lambda ws, owner: bumped_scopes.append((ws, owner)))
+        cache.bump("owner-a")
+        fresh = cache.get_or_compute(
+            ("spend", 0, "owner-a", "d7"),
+            version_token=(cache.version("owner-a"), 0),
+            ttl_s=60.0,
+            compute=lambda: {"gen": 2},
+        )
+        assert fresh == {"gen": 2}
+        old_release.set()
+        assert f_old.result(timeout=5.0) == {"gen": 1}
+
+    v_now = cache.version("owner-a")
+    after_old = cache.get_or_compute(
+        ("spend", 0, "owner-a", "d7"),
+        version_token=(v_now, 0),
+        ttl_s=60.0,
+        compute=lambda: {"gen": 3},
+    )
+    assert after_old == {"gen": 2}
+
+    # Replacing an inflight leader via a new version_token without bump() prevents overwrite.
+    tok_entered = threading.Event()
+    tok_release = threading.Event()
+
+    def tok_old_compute():
+        tok_entered.set()
+        assert tok_release.wait(timeout=5.0)
+        return {"tok": 1}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_tok_old = pool.submit(
+            cache.get_or_compute,
+            ("spend", 0, "owner-tok", "d7"),
+            version_token=(1, 0),
+            ttl_s=60.0,
+            compute=tok_old_compute,
+        )
+        assert tok_entered.wait(timeout=5.0)
+        assert cache.get_or_compute(
+            ("spend", 0, "owner-tok", "d7"),
+            version_token=(2, 0),
+            ttl_s=60.0,
+            compute=lambda: {"tok": 2},
+        ) == {"tok": 2}
+        tok_release.set()
+        assert f_tok_old.result(timeout=5.0) == {"tok": 1}
+    assert cache.get_or_compute(
+        ("spend", 0, "owner-tok", "d7"),
+        version_token=(2, 0),
+        ttl_s=60.0,
+        compute=lambda: {"tok": 3},
+    ) == {"tok": 2}
+
+    cache.seed_recent_tzs("owner-b", ["Asia/Shanghai"])
+    bumped_scopes.clear()
+    cache.bump_all()
+    assert cache.version("owner-a") > v_now
+    assert cache.version("owner-b") >= 1
+    assert (0, "owner-a") in bumped_scopes
+    assert (0, "owner-b") in bumped_scopes
+    assert cache.get_or_compute(
+        ("spend", 0, "owner-a", "d7"),
+        version_token=(cache.version("owner-a"), 0),
+        ttl_s=60.0,
+        compute=lambda: {"gen": 4},
+    ) == {"gen": 4}
+
+    # Owner metadata maps stay bounded at max_owners=32 and evict oldest owner's entries.
+    cache.set_on_bump(None)
+    for idx in range(40):
+        name = f"owner-{idx:02d}"
+        cache.record_recent_tz(name, "UTC")
+        cache.bump(name)
+        cache.get_or_compute(
+            ("spend", 0, name, "d7"),
+            version_token=(cache.version(name), 0),
+            ttl_s=60.0,
+            compute=lambda idx=idx: {"idx": idx},
+        )
+    assert len(cache._versions) <= 32
+    assert len(cache._recent_tzs) <= 32
+    assert len(cache._tz_seeded) <= 32
+    assert (0, "owner-00") not in cache._versions
+    assert ("spend", 0, "owner-00", "d7") not in cache._entries
+
+
+@pytest.mark.asyncio
+async def test_marks_h24_isolates_include_archived_and_explicit_settings(request, db_uri):
+    """Warm marks_h24 keeps archived marks isolated and bypasses cache for custom settings."""
+    app = request.getfixturevalue("speed_app")
+    owner = "owner@example.test"
+    _make_user(db_uri, owner, is_admin=False)
+    headers = _headers(owner)
+    now = int(time.time())
+    cur_hour = (now // 3600) * 3600
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for acct in ("acct-active", "acct-arch"):
+            res = await client.put(
+                f"/v1/me/usage/accounts/{acct}",
+                headers=headers,
+                json={
+                    "schema_version": 2,
+                    "observed_at": now,
+                    "windows": [
+                        {
+                            "id": "5h",
+                            "kind": "session",
+                            "percent_used": 10,
+                            "window_minutes": 300,
+                            "resets_at": now + 3600,
+                        }
+                    ],
+                },
+            )
+            assert res.status_code == 200, res.text
+        arch = await client.post("/v1/me/usage/accounts/acct-arch/archive", headers=headers)
+        assert arch.status_code == 204, arch.text
+
+    def _seed_hours(session):
+        for acct in ("acct-active", "acct-arch"):
+            session.execute(
+                insert(SqlUsageHour).values(
+                    workspace_id=0,
+                    owner_id=owner,
+                    account_id=acct,
+                    hour_utc=cur_hour,
+                    model="gpt-5",
+                    host_id="host-a",
+                    basis="list",
+                    priced=1,
+                    input_tokens=100,
+                    cached_tokens=0,
+                    cache_write_tokens=0,
+                    output_tokens=50,
+                    total_tokens=150,
+                    requests=30,
+                    failed=20,
+                    cost_usd=0.1,
+                    coverage="complete",
+                    updated_at=now,
+                )
+            )
+
+    maker = make_named_managed_session_maker(
+        get_or_create_engine(db_uri), query_name_prefix="test.speed.marks", immediate=True
+    )
+    run_write_transaction(maker, "seed_archived_marks_hours", _seed_hours)
+
+    service = app.state.agent_quota_service
+    default_ov = service.overview(owner, now=now, include_archived=False, record_evidence=False)
+    default_by_id = {a.id: a for a in default_ov.accounts}
+    assert "acct-active" in default_by_id
+    assert "acct-arch" not in default_by_id
+    assert default_by_id["acct-active"].mark is not None
+    assert default_by_id["acct-active"].mark["level"] == "down"
+
+    # Repeat default overview hits warm marks_h24 with zero usage_hours SQL.
+    warm_queries: list[str] = []
+    warm_listener = _capture_queries(warm_queries)
+    try:
+        warm_ov = service.overview(owner, now=now, include_archived=False, record_evidence=False)
+    finally:
+        event.remove(Engine, "before_cursor_execute", warm_listener)
+    assert "acct-active" in {a.id for a in warm_ov.accounts}
+    assert [q for q in warm_queries if "FROM usage_hours" in q] == []
+
+    # include_archived=True uses a distinct marks_h24 cache key and hits warm on repeat.
+    arch_cold_queries: list[str] = []
+    arch_cold_listener = _capture_queries(arch_cold_queries)
+    try:
+        with_arch = service.overview(owner, now=now, include_archived=True, record_evidence=False)
+    finally:
+        event.remove(Engine, "before_cursor_execute", arch_cold_listener)
+    by_id = {a.id: a for a in with_arch.accounts}
+    assert "acct-arch" in by_id
+    assert by_id["acct-active"].mark is not None
+    assert by_id["acct-active"].mark["level"] == "down"
+    assert any("FROM usage_hours" in q for q in arch_cold_queries)
+
+    arch_warm_queries: list[str] = []
+    arch_warm_listener = _capture_queries(arch_warm_queries)
+    try:
+        with_arch_2 = service.overview(
+            owner, now=now, include_archived=True, record_evidence=False
+        )
+    finally:
+        event.remove(Engine, "before_cursor_execute", arch_warm_listener)
+    assert "acct-arch" in {a.id for a in with_arch_2.accounts}
+    assert [q for q in arch_warm_queries if "FROM usage_hours" in q] == []
+
+    marks_keys = {
+        k
+        for k in service.read_cache._entries
+        if isinstance(k, tuple) and k[:3] == ("marks_h24", 0, owner)
+    }
+    assert {k[-1] for k in marks_keys} == {False, True}
+
+    # Explicit settings bypasses marks_h24 cache and computes marks freshly.
+    custom_queries: list[str] = []
+    custom_listener = _capture_queries(custom_queries)
+    try:
+        custom = service.overview(
+            owner,
+            now=now,
+            include_archived=False,
+            record_evidence=False,
+            settings=CollabSettings(),
+        )
+    finally:
+        event.remove(Engine, "before_cursor_execute", custom_listener)
+    assert "acct-active" in {a.id for a in custom.accounts}
+    assert any("FROM usage_hours" in q for q in custom_queries)
+
+
+@pytest.mark.asyncio
+async def test_display_mutations_and_price_source_refresh_invalidate_cache(
+    request, db_uri, tmp_path, monkeypatch
+):
+    """Display updates and PriceSource select/refresh_if_due invalidate read_cache."""
+    app = request.getfixturevalue("speed_app")
+    owner = "owner@example.test"
+    _make_user(db_uri, owner, is_admin=False)
+    service = app.state.agent_quota_service
+    now = time.time()
+
+    v0 = service.read_cache.version(owner)
+    service.note_reading(
+        owner,
+        "host-1",
+        "codex",
+        {"captured_at": now, "windows": [{"id": "5h", "used_percent": 10}]},
+        now=now,
+    )
+    v1 = service.read_cache.version(owner)
+    assert v1 > v0
+
+    # Rejected stale captured_at leaves cache version untouched.
+    service.note_reading(
+        owner,
+        "host-1",
+        "codex",
+        {"captured_at": now - 60, "windows": [{"id": "5h", "used_percent": 5}]},
+        now=now,
+    )
+    assert service.read_cache.version(owner) == v1
+
+    service.note_claude_usage(
+        owner,
+        "host-1",
+        {
+            "status": "available",
+            "observed_at": now + 1,
+            "windows": [{"id": "5h", "kind": "session", "percent_used": 20}],
+        },
+        now=now + 1,
+    )
+    v2 = service.read_cache.version(owner)
+    assert v2 > v1
+
+    buckets = AntigravityUsageBuckets.model_validate(
+        {
+            "gemini": {"5h": AntigravityQuotaWindow(percent_used=15.0, resets_at=now + 3600)},
+            "claude-gpt": {"5h": AntigravityQuotaWindow(percent_used=25.0, resets_at=now + 3600)},
+        }
+    )
+    service.note_antigravity_usage(owner, "host-1", buckets)
+    v3 = service.read_cache.version(owner)
+    assert v3 > v2
+
+    from omnigent.llms.context_window import ModelPricing
+    from omnigent.llms.price_source import PriceMap
+
+    src = UsagePriceSource(
+        service.snapshot_store,
+        service.hours_store,
+        tmp_path / "price-cache",
+        on_prices_changed=lambda: service.invalidate_read_cache(None),
+    )
+
+    async def _fake_fetch(_selection):
+        return PriceMap({"gpt-5": ModelPricing(1e-6, 2e-6, None, 0)}), "v-new"
+
+    monkeypatch.setattr(
+        "omnigent.server.usage_price_source.fetch_prices",
+        _fake_fetch,
+    )
+    await src.select(PriceSourceSelection(source="litellm"))
+    v4 = service.read_cache.version(owner)
+    assert v4 > v3
+
+    src.last_attempt_at = now - 90000
+    await src.refresh_if_due()
+    v5 = service.read_cache.version(owner)
+    assert v5 > v4
+
+
+@pytest.mark.asyncio
+async def test_corrupt_prewarm_tz_row_and_updated_board_prefs_prewarm(
+    request, db_uri, monkeypatch
+):
+    """Corrupt prewarm_tz rows degrade cleanly; prewarm tracks updated board hidden/range."""
+    import zstandard
+
+    app = request.getfixturevalue("speed_app")
+    owner = "owner@example.test"
+    _make_user(db_uri, owner, is_admin=False)
+    headers = _headers(owner)
+    now = int(time.time())
+    hour = (now // 3600) * 3600 - 3600
+    service = app.state.agent_quota_service
+
+    # Write malformed non-JSON preference under usage_meta.prewarm_tz.
+    maker = make_named_managed_session_maker(
+        get_or_create_engine(db_uri), query_name_prefix="test.speed.corrupt", immediate=True
+    )
+    run_write_transaction(
+        maker,
+        "seed_bad_prewarm_tz",
+        lambda s: s.execute(
+            insert(SqlPreference).values(
+                workspace_id=0, user_id=owner, key="usage_meta.prewarm_tz", value="not-json"
+            )
+        ),
+    )
+    assert resolve_prewarm_tzs(service, owner) == []
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for acct in ("acct-1", "acct-2"):
+            assert (
+                await client.put(
+                    f"/v1/me/usage/accounts/{acct}",
+                    headers=headers,
+                    json={
+                        "schema_version": 2,
+                        "observed_at": now,
+                        "activity": [
+                            {
+                                "hour": hour,
+                                "model": "gpt-5",
+                                "host": "h1",
+                                "uncached_input_tokens": 100,
+                                "output_tokens": 50,
+                                "tokens": 150,
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 200
+
+        # Simulate ZstdError / OmnigentError on usage_meta. reads during GET /analysis.
+        orig_read = service.snapshot_store.read
+        meta_read_calls: list[str] = []
+
+        def _read_zstd_fail(req_owner, *, prefix=None, **kwargs):
+            if prefix == "usage_meta.":
+                meta_read_calls.append("zstd")
+                raise zstandard.ZstdError("corrupt frame")
+            return orig_read(req_owner, prefix=prefix, **kwargs)
+
+        service.read_cache = UsageReadCache()
+        monkeypatch.setattr(service.snapshot_store, "read", _read_zstd_fail)
+        assert resolve_prewarm_tzs(service, owner) == []
+        assert meta_read_calls == ["zstd"]
+
+        def _read_omnigent_fail(req_owner, *, prefix=None, **kwargs):
+            if prefix == "usage_meta.":
+                meta_read_calls.append("omnigent")
+                raise OmnigentError("decode boom")
+            return orig_read(req_owner, prefix=prefix, **kwargs)
+
+        service.read_cache = UsageReadCache()
+        monkeypatch.setattr(service.snapshot_store, "read", _read_omnigent_fail)
+        res = await client.get(
+            "/v1/me/usage/analysis",
+            headers=headers,
+            params=[("range", "d7"), ("group", "account"), ("tz", "Asia/Shanghai")],
+        )
+        assert res.status_code == 200, res.text
+        assert "omnigent" in meta_read_calls
+
+        monkeypatch.undo()
+        assert (
+            await client.patch(
+                "/v1/me/preferences/usage_context",
+                headers=headers,
+                json={"value": {"board": {"hidden": {"acct-2": False}, "range": {"key": "d30"}}}},
+            )
+        ).status_code == 200
+
+    prefs = app.state.user_preferences_store.get(owner) or {}
+    board_pref = prefs.get("settings", {}).get("usage_context", {}).get("board", {})
+    assert board_pref.get("hidden") == ["acct-2"]
+    assert board_pref.get("range") == {"key": "d30"}
+
+    evidence = UsageEvidenceService(UsageEvidenceStore(db_uri))
+    prewarm_owner_usage_caches(
+        service,
+        owner,
+        evidence=evidence,
+        preferences_store=app.state.user_preferences_store,
+        include_board=True,
+        include_analysis=False,
+        yield_interval_s=0.0,
+    )
+    visible_ids = sorted(
+        a.id
+        for a in service.overview(owner, include_marks=False, record_evidence=False).accounts
+        if a.id != "acct-2"
+    )
+    assert "acct-1" in visible_ids and "acct-2" not in visible_ids
+    # Warm hit for updated hidden=['acct-2'] and money_range='d30' runs zero usage_hours SQL.
+    hit_queries: list[str] = []
+    listener = _capture_queries(hit_queries)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            res_spend = await client.get(
+                "/v1/me/usage/activity/spend",
+                headers=headers,
+                params=[
+                    ("tz", "Asia/Shanghai"),
+                    ("include", "board"),
+                    ("money_range", "d30"),
+                    *[("board_account", aid) for aid in visible_ids],
+                ],
+            )
+            assert res_spend.status_code == 200, res_spend.text
+    finally:
+        event.remove(Engine, "before_cursor_execute", listener)
+    assert [q for q in hit_queries if "FROM usage_hours" in q] == []
