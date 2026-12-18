@@ -513,6 +513,10 @@ async def _deliver_interrupt_once(
     runner_router: RunnerRouter | None,
     *,
     startup_cancelled_before_dispatch: bool = False,
+    expected_wake_id: str | None = None,
+    expected_turn_id: str | None = None,
+    expected_input_id: str | None = None,
+    expected_response_id: str | None = None,
 ) -> bool:
     """Forward one interrupt and publish only after the runner accepts it.
 
@@ -522,10 +526,19 @@ async def _deliver_interrupt_once(
     # Read before the forward so a message sent after Stop stays live; marked
     # only if the interrupt lands, else the turn may still run them.
     queued_pending_ids = pending_inputs.pending_ids(session_id)
+    interrupt_payload: dict[str, Any] = {"type": _INTERRUPT_TYPE}
+    if expected_wake_id is not None:
+        interrupt_payload["expected_wake_id"] = expected_wake_id
+    if expected_turn_id is not None:
+        interrupt_payload["expected_turn_id"] = expected_turn_id
+    if expected_input_id is not None:
+        interrupt_payload["expected_input_id"] = expected_input_id
+    if expected_response_id is not None:
+        interrupt_payload["expected_response_id"] = expected_response_id
     runner_result = await _forward_session_change_to_runner(
         session_id,
         runner_router,
-        {"type": _INTERRUPT_TYPE},
+        interrupt_payload,
     )
     if runner_result is None or not 200 <= runner_result.status_code < 300:
         # The turn keeps running and nothing else lifts the fence — remove it
@@ -2940,7 +2953,12 @@ def register_events_routes(
             raise OmnigentError("Startup metadata is server-owned", code=ErrorCode.FORBIDDEN)
         if any(
             key in body.data
-            for key in ("discussion_capability", "discussion_wake", "_discussion_capability")
+            for key in (
+                "discussion_capability",
+                "discussion_wake",
+                "_discussion_capability",
+                "discussion_release",
+            )
         ):
             raise OmnigentError("Discussion capability is server-owned", code=ErrorCode.FORBIDDEN)
         if not trusted_peer and (
@@ -3327,6 +3345,74 @@ def register_events_routes(
             admitted_cancel_gen = subtree_cancel_admission(conv)
             if archived_user_work and parse_cancel_generation_stamp(body.data) is None:
                 body.data["_cancel_generation"] = admitted_cancel_gen
+
+        bypass_startup_wait = False
+        bound_interrupt_wake: Any | None = None
+        discussion_store = getattr(request.app.state, "discussion_store", None)
+        if discussion_store is not None:
+            from omnigent.server.discussions.focus import (
+                evaluate_focus_ingress,
+                hold_event_for_discussion,
+            )
+
+            focus_decision = await asyncio.to_thread(
+                evaluate_focus_ingress,
+                discussion_store=discussion_store,
+                conversation_store=conversation_store,
+                request=request,
+                session_id=session_id,
+                body=body,
+            )
+            if focus_decision.action == "exempt_wake":
+                bypass_startup_wait = True
+            elif focus_decision.action == "exempt_bound_interrupt":
+                bound_interrupt_wake = focus_decision.bound_wake
+            elif focus_decision.action == "hold":
+                assert focus_decision.obligation is not None
+                if body.type == "message" and body.data.get("role", "user") == "user":
+                    from omnigent.harnesses.claude_native.bridge import is_auth_slash_command
+                    from omnigent.server.session_choice_runtime import refuse_if_stopped
+
+                    await asyncio.to_thread(refuse_if_stopped, request.app, conv)
+                    if is_auth_slash_command(_extract_user_text_from_event(body)) and (
+                        await _native_pane_harness(
+                            conv,
+                            agent_store=agent_store,
+                            agent_cache=agent_cache,
+                        )
+                        == "claude-native"
+                    ):
+                        raise OmnigentError(
+                            "Claude Code's /login and /logout commands require its terminal. "
+                            "Run omni setup on the host to sign in or out, then retry.",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if is_session_closed(conv.labels, conv.title):
+                        raise OmnigentError(
+                            "Session is closed. Start a new sub-agent session to continue.",
+                            code=ErrorCode.CONFLICT,
+                        )
+                if (
+                    body.type == "message" and body.data.get("role", "user") == "user"
+                ) or body.type == _SLASH_COMMAND_TYPE:
+                    from omnigent.server.routes.sandbox_inference import validate_saved_selection
+
+                    await validate_saved_selection(
+                        cast("Request", request), conv, conv.model_override
+                    )
+                held_ack = await asyncio.to_thread(
+                    hold_event_for_discussion,
+                    discussion_store=discussion_store,
+                    session_id=session_id,
+                    obligation=focus_decision.obligation,
+                    body=body,
+                    acting_user_id=user_id if user_id is not None else created_by,
+                    request=request,
+                    trusted_peer=trusted_peer,
+                    created_by=created_by,
+                )
+                if held_ack is not None:
+                    return held_ack
         from omnigent.server.host_load_queue import active_hold_label, start_allowed
         from omnigent.stores.conversation_store import ConversationLabelConditionFailed
 
@@ -3452,7 +3538,8 @@ def register_events_routes(
 
         startup = session_inputs(request.app)
         may_wait_for_startup = (
-            not isinstance(request, (StartupInputContext, _RunnerEventContext))
+            not bypass_startup_wait
+            and not isinstance(request, (StartupInputContext, _RunnerEventContext))
             and startup is not None
             and (
                 (body.type == "message" and body.data.get("role") == "user")
@@ -3919,6 +4006,26 @@ def register_events_routes(
                             session_id,
                             runner_router,
                             startup_cancelled_before_dispatch=startup_cancelled_before_dispatch,
+                            expected_wake_id=(
+                                bound_interrupt_wake.wake_id
+                                if bound_interrupt_wake is not None
+                                else None
+                            ),
+                            expected_turn_id=(
+                                bound_interrupt_wake.turn_id
+                                if bound_interrupt_wake is not None
+                                else None
+                            ),
+                            expected_input_id=(
+                                bound_interrupt_wake.input_id
+                                if bound_interrupt_wake is not None
+                                else None
+                            ),
+                            expected_response_id=(
+                                bound_interrupt_wake.response_id
+                                if bound_interrupt_wake is not None
+                                else None
+                            ),
                         )
                     )
                     _interrupt_delivery_tasks[session_id] = delivery

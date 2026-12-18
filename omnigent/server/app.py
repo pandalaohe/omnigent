@@ -3541,6 +3541,7 @@ def create_app(
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
         discussion_coordinator = getattr(app_inst.state, "discussion_coordinator", None)
+        discussion_focus_manager = getattr(app_inst.state, "discussion_focus_manager", None)
         unregister_discussion_hooks = None
         discussion_worker = None
         if discussion_coordinator is not None:
@@ -3560,13 +3561,20 @@ def create_app(
                     try:
                         if app_inst.state.feature_flags.enabled(_DiscFeature.DISCUSSIONS):
                             await discussion_coordinator.run_once()
+                            if discussion_focus_manager is not None:
+                                await discussion_focus_manager.run_once()
                             await discussion_coordinator.wait_for_tick(1.0)
                         else:
                             (
                                 _adj,
                                 remaining,
                             ) = await discussion_coordinator.adjourn_on_feature_disabled_pass()
-                            if remaining <= 0:
+                            remaining_focus = (
+                                await discussion_focus_manager.run_once()
+                                if discussion_focus_manager is not None
+                                else 0
+                            )
+                            if remaining <= 0 and remaining_focus <= 0:
                                 return
                             await asyncio.sleep(2.0)
                     except asyncio.CancelledError:
@@ -7028,6 +7036,7 @@ def create_app(
             tags=["session_archive"],
         )
         from omnigent.server.discussions.coordinator import DiscussionCoordinator as _DiscCoord
+        from omnigent.server.discussions.focus import DiscussionFocusManager as _DiscFocus
         from omnigent.server.discussions.routes import create_discussions_router as _disc_router
         from omnigent.server.discussions.store import SqlAlchemyDiscussionStore as _DiscStore
         from omnigent.server.discussions.wakes import DiscussionWakeDispatcher as _DiscDispatcher
@@ -7047,8 +7056,14 @@ def create_app(
             dispatcher=_disc_dispatcher,
             permission_store=permission_store,
         )
+        _disc_focus = _DiscFocus(
+            discussion_store=_disc_store,
+            conversation_store=conversation_store,
+            app=app,
+        )
         app.state.discussion_store = _disc_store
         app.state.discussion_coordinator = _disc_coordinator
+        app.state.discussion_focus_manager = _disc_focus
         app.include_router(
             _disc_router(
                 store=_disc_store,

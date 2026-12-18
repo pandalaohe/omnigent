@@ -17671,6 +17671,7 @@ async def _post_system_message(
     card_answer_wake: _CardAnswerWake | None = None,
     wake_generation: int | None = None,
     approval_notice_id: str | None = None,
+    hold_for_discussion: bool = False,
 ) -> bool:
     """
     Deliver a synthetic ``[System: …]`` user message to a session's runner.
@@ -17725,6 +17726,49 @@ async def _post_system_message(
         return False
     if card_answer_wake is not None and not _can_wake_for_card_answer(conv):
         return False
+    if (
+        hold_for_discussion
+        and card_answer_wake is None
+        and approval_notice_id is None
+        and not confirm_delivery
+    ):
+        disc_store = _resolve_discussion_store(conversation_store)
+        if disc_store is not None:
+            from omnigent.server.discussions.focus import hold_direct_dispatch_if_focused
+            from omnigent.server.discussions.types import HeldProducerKind
+            from omnigent.server.routes.sessions.routes_peer import effective_owner_id
+
+            app_state = _get_relay_auto_rotation_app_state(conversation_store)
+            perm_store = getattr(app_state, "permission_store", None) or getattr(
+                getattr(app_state, "discussion_coordinator", None), "_permissions", None
+            )
+            acting_user = (
+                await asyncio.to_thread(effective_owner_id, conv, conversation_store, perm_store)
+                if perm_store is not None
+                else None
+            )
+            held_body = SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                    "runtime_notice": True,
+                    "_runtime_notice": True,
+                },
+            )
+            held = await asyncio.to_thread(
+                hold_direct_dispatch_if_focused,
+                discussion_store=disc_store,
+                session_id=session_id,
+                body=held_body,
+                producer_kind=HeldProducerKind.CHILD_NOTICE,
+                acting_user_id=acting_user,
+                cancel_generation=(
+                    wake_generation if wake_generation is not None else conv.cancel_generation
+                ),
+            )
+            if held is not None:
+                return True
     runner_client = await _get_runner_client(session_id, runner_router)
     initialize_woken_runner = card_answer_wake is not None and card_answer_wake.attempted
     if (
@@ -17941,6 +17985,7 @@ async def _wake_parent_for_blocked_child(
         conversation_store=conversation_store,
         runner_router=runner_router,
         agent_store=agent_store,
+        hold_for_discussion=True,
     )
 
 

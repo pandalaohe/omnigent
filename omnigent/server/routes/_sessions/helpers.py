@@ -4152,6 +4152,7 @@ async def _retry_agy_parent_notice(
         f"{' → '.join(state['m'])}{earlier}. Full changes are in the child history.]",
         conversation_store=conversation_store,
         runner_router=None,
+        hold_for_discussion=True,
     )
     if delivered:
         await asyncio.to_thread(

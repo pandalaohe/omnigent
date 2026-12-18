@@ -1288,15 +1288,47 @@ class DiscussionCoordinator:
         gen: int,
         now_ms: int,
     ) -> DiscussionRecord:
+        from omnigent.server.discussions.focus import is_seat_prefocus_settled
+
         deadline = disc.created_at + disc.settings.seat_ready_timeout_s * 1000
-        pending = [s for s in seats if s.state in (SeatState.HELD, SeatState.JOINING)]
+        newly_ready: set[str] = set()
+        ready_updates: list[tuple[str, dict[str, Any]]] = []
+        for s in seats:
+            if s.state == SeatState.JOINING and s.session_id is not None:
+                if await is_seat_prefocus_settled(
+                    s.session_id,
+                    conversation_store=self._conversations,
+                    app=self._dispatcher._app,
+                ):
+                    newly_ready.add(s.letter)
+                    ready_updates.append((s.letter, {"state": SeatState.READY}))
+
+        pending = [
+            s
+            for s in seats
+            if s.state == SeatState.HELD
+            or (s.state == SeatState.JOINING and s.letter not in newly_ready)
+        ]
         if pending and now_ms < deadline:
+            if ready_updates:
+                res = await asyncio.to_thread(
+                    self._store.apply_coordinator_transition,
+                    disc.id,
+                    expected_lease_generation=gen,
+                    now_ms=now_ms,
+                    seat_updates=ready_updates,
+                )
+                return res or disc
             return disc
 
         seat_updates: list[tuple[str, dict[str, Any]]] = []
         available: list[DiscussionSeatRecord] = []
         for s in seats:
-            if s.state in (SeatState.HELD, SeatState.JOINING):
+            if s.letter in newly_ready:
+                available.append(s)
+                if s.role == SeatRole.MODERATOR:
+                    seat_updates.append((s.letter, {"state": SeatState.READY}))
+            elif s.state in (SeatState.HELD, SeatState.JOINING):
                 seat_updates.append((s.letter, {"state": SeatState.GAP, "owes_reason": "timeout"}))
             elif s.state != SeatState.GAP:
                 available.append(s)

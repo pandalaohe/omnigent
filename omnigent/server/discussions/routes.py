@@ -185,13 +185,16 @@ def create_discussions_router(
                         "All reused seats must share the starting session owner",
                         code=ErrorCode.FORBIDDEN,
                     )
+            from omnigent.server.discussions.focus import initial_reused_seat_state
+
+            seat_state = await initial_reused_seat_state(seat_conv, app=request.app)
             seat_specs.append(
                 {
                     "letter": s.letter,
                     "session_id": s.session_id,
                     "role": s.role,
                     "origin": "reused",
-                    "state": "ready",
+                    "state": seat_state,
                     "owes_round": False,
                     "focus_required": True,
                 }
@@ -207,6 +210,11 @@ def create_discussions_router(
             seat_specs=seat_specs,
         )
         coordinator.notify()
+        focus_mgr = getattr(request.app.state, "discussion_focus_manager", None)
+        if focus_mgr is not None:
+            for seat in seats:
+                if seat.session_id and seat.focus_required:
+                    await focus_mgr.reconcile_label(seat.session_id)
         return await asyncio.to_thread(
             render_discussion_record_for_viewer,
             discussion=disc,

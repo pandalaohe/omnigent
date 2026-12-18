@@ -3518,6 +3518,8 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 # A sandbox automation's prompt never goes to a runner outside its
                 # sandbox, such as a local one a hostless session may have.
                 raise RuntimeError(f"session {conv.id} is not bound to the automation's sandbox")
+            if await _maybe_hold_scheduled_for_discussion(deps, conv, task, _task_event(task)):
+                return
             try:
                 runner_client, conv = await ensure_runner_connected(
                     session_id=conv.id,
@@ -3538,6 +3540,48 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     return _dispatch
 
 
+async def _maybe_hold_scheduled_for_discussion(
+    deps: FireDeps,
+    conv: Conversation,
+    task: ScheduledTask,
+    event: SessionEventInput,
+    *,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    """Hold *event* in ``discussion_held_inputs`` if *conv* is under discussion focus."""
+    disc_store = getattr(deps.app_state, "discussion_store", None)
+    if disc_store is None:
+        return False
+    from omnigent.scheduled_context import current_scheduled_run
+    from omnigent.server.discussions.focus import (
+        hold_direct_dispatch_if_focused,
+        scheduled_input_id,
+    )
+    from omnigent.server.discussions.types import HeldProducerKind
+
+    sched = current_scheduled_run()
+    run_id = sched.run_id if sched is not None else conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+    held = await asyncio.to_thread(
+        hold_direct_dispatch_if_focused,
+        discussion_store=disc_store,
+        session_id=conv.id,
+        body=event,
+        producer_kind=HeldProducerKind.SCHEDULED_FIRE,
+        acting_user_id=task.user_id or RESERVED_USER_LOCAL,
+        input_id=scheduled_input_id(run_id, conv.id, task.id),
+        cancel_generation=conv.cancel_generation,
+        scheduled_run_override=sched,
+        headers=headers,
+    )
+    if held is None:
+        return False
+    progress = _PROMPT_SEND_PROGRESS.get()
+    if progress is not None:
+        await progress.begin()
+    log_prompt_sent(conv.id, dispatch_id=str(held.get("held_id") or ""))
+    return True
+
+
 async def _send_prompt(
     deps: FireDeps, conv: Conversation, runner_client: Any, task: ScheduledTask
 ) -> None:
@@ -3548,6 +3592,11 @@ async def _send_prompt(
         _ensure_runner_session_initialized,
     )
     from omnigent.server.session_succession import scheduled_send_lock
+
+    if task.continues_session:
+        await asyncio.to_thread(_check_continued_successor, deps, task, conv.id)
+    if await _maybe_hold_scheduled_for_discussion(deps, conv, task, _task_event(task)):
+        return
 
     with fire_stage("runner_start", session_id=conv.id):
         try:
@@ -3632,6 +3681,14 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
         if deps.startup_inputs is None:
             raise RuntimeError("managed sandboxes are not configured")
         progress = _PROMPT_SEND_PROGRESS.get()
+        if await _maybe_hold_scheduled_for_discussion(
+            deps,
+            conv,
+            task,
+            _prompt_event(run_prompt_text(task)),
+            headers={BACKGROUND_SESSION_TITLES_HEADER: "on"},
+        ):
+            return
         if progress is not None:
             # Once saved, the prompt is delivered without this executor.
             await progress.record()
