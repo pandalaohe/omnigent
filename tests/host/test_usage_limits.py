@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -157,6 +161,151 @@ async def test_antigravity_starts_windows_cli_only_inside_a_hidden_job(
         with pytest.raises(usage_limits.ProbeError, match=r"^unsupported$"):
             await usage_limits.probe_antigravity("agy.exe")
         assert events == ["job", "kill gate"]
+
+
+def test_antigravity_stale_sweep_removes_only_old_matching_dirs(tmp_path):
+    now = 2_000_000_000.0
+    old = now - usage_limits._STALE_AG_USAGE_SECONDS - 1
+    fresh = now - usage_limits._STALE_AG_USAGE_SECONDS + 60
+    for name, mtime, is_dir in (
+        ("omnigent-ag-usage-old", old, True),
+        ("omnigent-ag-usage-fresh", fresh, True),
+        ("omnigent-ag-usage", old, True),
+        ("omnigent-other-old", old, True),
+        ("omnigent-ag-usage-old-file", old, False),
+    ):
+        path = tmp_path / name
+        if is_dir:
+            path.mkdir()
+        else:
+            path.write_text("x")
+        os.utime(path, (mtime, mtime))
+    usage_limits._sweep_stale_ag_usage_dirs(tmp_path, now=now)
+    remaining = sorted(path.name for path in tmp_path.iterdir())
+    assert remaining == [
+        "omnigent-ag-usage",
+        "omnigent-ag-usage-fresh",
+        "omnigent-ag-usage-old-file",
+        "omnigent-other-old",
+    ]
+
+
+async def test_antigravity_locked_scratch_cleanup_retries_until_removed(tmp_path, monkeypatch):
+    scratch = tmp_path / "omnigent-ag-usage-locked"
+    scratch.mkdir()
+    (scratch / "usage.log").write_text("locked")
+    locked = [PermissionError("WinError 32"), PermissionError("WinError 32")]
+    calls: list[Path] = []
+
+    def flaky_remove(path: Path) -> None:
+        calls.append(path)
+        if locked:
+            raise locked.pop(0)
+        shutil.rmtree(path)
+
+    monkeypatch.setattr(usage_limits, "_SCRATCH_CLEANUP_DELAY_S", 0)
+    await usage_limits._cleanup_ag_usage_scratch(scratch, remove=flaky_remove)
+    assert calls == [scratch, scratch, scratch]
+    assert not scratch.exists()
+
+
+async def test_antigravity_scratch_cleanup_warns_once_when_locked(tmp_path, monkeypatch, caplog):
+    scratch = tmp_path / "omnigent-ag-usage-stuck"
+    scratch.mkdir()
+    calls: list[Path] = []
+
+    def deny_remove(path: Path) -> None:
+        calls.append(path)
+        raise PermissionError("WinError 32")
+
+    monkeypatch.setattr(usage_limits, "_SCRATCH_CLEANUP_DELAY_S", 0)
+    with caplog.at_level(logging.WARNING, logger=usage_limits.__name__):
+        await usage_limits._cleanup_ag_usage_scratch(scratch, remove=deny_remove)
+    assert len(calls) == usage_limits._SCRATCH_CLEANUP_ATTEMPTS
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert scratch.exists()
+
+
+def test_antigravity_stale_sweep_continues_after_locked_entry(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    old = now - usage_limits._STALE_AG_USAGE_SECONDS - 1
+    locked = tmp_path / "omnigent-ag-usage-locked"
+    free = tmp_path / "omnigent-ag-usage-free"
+    for path in (locked, free):
+        path.mkdir()
+        os.utime(path, (old, old))
+
+    real_rmtree = shutil.rmtree
+
+    def flaky_remove(path: Path) -> None:
+        if Path(path) == locked:
+            raise PermissionError("locked")
+        real_rmtree(path)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(usage_limits.shutil, "rmtree", flaky_remove)
+        usage_limits._sweep_stale_ag_usage_dirs(tmp_path, now=now)
+    assert locked.is_dir()
+    assert not free.exists()
+
+
+@pytest.mark.posix_only
+def test_antigravity_stale_sweep_does_not_follow_symlinks(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    marker = target / "keep"
+    marker.write_text("x")
+    old = time.time() - usage_limits._STALE_AG_USAGE_SECONDS - 60
+    os.utime(target, (old, old))
+    link = tmp_path / "omnigent-ag-usage-link"
+    link.symlink_to(target, target_is_directory=True)
+    usage_limits._sweep_stale_ag_usage_dirs(tmp_path)
+    assert link.is_symlink()
+    assert target.is_dir()
+    assert marker.exists()
+
+
+@pytest.mark.posix_only
+async def test_antigravity_probe_keeps_reading_when_cleanup_fails(
+    tmp_path, monkeypatch, antigravity_reply, caplog
+):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    cli = tmp_path / "agy"
+    cli.write_text(f"#!/bin/sh\nprintf '%s' '{json.dumps(antigravity_reply)}'\n")
+    cli.chmod(0o700)
+
+    def deny_remove(_path: Path) -> None:
+        raise PermissionError("WinError 32")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(usage_limits.shutil, "rmtree", deny_remove)
+        scoped.setattr(usage_limits, "_SCRATCH_CLEANUP_DELAY_S", 0)
+        with caplog.at_level(logging.WARNING, logger=usage_limits.__name__):
+            readings = await usage_limits.probe_antigravity(str(cli), timeout_s=5)
+    assert len(readings) == 2
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("omnigent-ag-usage-")]) == 1
+
+
+@pytest.mark.posix_only
+async def test_antigravity_probe_sweeps_and_cleans_scratch(
+    tmp_path, monkeypatch, antigravity_reply
+):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    stale = tmp_path / "omnigent-ag-usage-stale"
+    stale.mkdir()
+    other = tmp_path / "omnigent-other"
+    other.mkdir()
+    old = time.time() - usage_limits._STALE_AG_USAGE_SECONDS - 60
+    os.utime(stale, (old, old))
+    os.utime(other, (old, old))
+    cli = tmp_path / "agy"
+    cli.write_text(f"#!/bin/sh\nprintf '%s' '{json.dumps(antigravity_reply)}'\n")
+    cli.chmod(0o700)
+    assert len(await usage_limits.probe_antigravity(str(cli), timeout_s=5)) == 2
+    assert not stale.exists()
+    assert other.is_dir()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith("omnigent-ag-usage-")] == []
 
 
 def test_antigravity_resolves_the_vendor_install_with_no_path_fallback(monkeypatch, tmp_path):
