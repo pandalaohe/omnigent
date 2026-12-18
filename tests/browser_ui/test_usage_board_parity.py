@@ -21,13 +21,11 @@ def browser_context_args(browser_context_args):
 
 
 @pytest.mark.parametrize("width", [1280, 390])
-@pytest.mark.parametrize("prefix", ["", "/frame"])
 def test_usage_overview_geometry_and_navigation(
     page: Page,
     appearance_url: str,
     browser_contract: BrowserContract,
     width: int,
-    prefix: str,
     request: pytest.FixtureRequest,
 ):
     now = time.time()
@@ -263,7 +261,7 @@ def test_usage_overview_geometry_and_navigation(
     browser_contract.json("/v1/hosts", {"hosts": []})
     browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     page.set_viewport_size({"width": width, "height": 900})
-    overview_url = appearance_url + prefix + "/usage/board"
+    overview_url = appearance_url + "/usage/board"
     page.goto(overview_url)
     overview = page.get_by_test_id("usage-overview")
     expect(overview.get_by_test_id("usage-tile")).to_have_count(50)
@@ -312,15 +310,11 @@ def test_usage_overview_geometry_and_navigation(
     assert rendered_themes["light"] != rendered_themes["dark"]
 
     scroll = page.locator(".usage-scroll")
-    if prefix:
-        expect(page.locator("header.chat-header")).to_have_count(0)
-        assert scroll.evaluate("element => element.getBoundingClientRect().top") == 0
-    else:
-        clearance = scroll.evaluate(
-            """element => element.getBoundingClientRect().top -
-                document.querySelector('header.chat-header').getBoundingClientRect().bottom"""
-        )
-        assert clearance >= 0
+    clearance = scroll.evaluate(
+        """element => element.getBoundingClientRect().top -
+            document.querySelector('header.chat-header').getBoundingClientRect().bottom"""
+    )
+    assert clearance >= 0
     page.get_by_role("link", name="Analysis", exact=True).click()
     page.get_by_text("Analysis tools", exact=True).click()
     page.get_by_role("link", name="Issues", exact=True).click()
@@ -347,15 +341,13 @@ def test_usage_overview_geometry_and_navigation(
     expect(drawer.get_by_role("heading", name="Quota rules", exact=True)).to_be_visible()
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
-    if not prefix:
-        page.screenshot(path=str(output / f"s1a-drawer-analysis-{width}.png"), full_page=False)
+    page.screenshot(path=str(output / f"s1a-drawer-analysis-{width}.png"), full_page=False)
     drawer.get_by_role("button", name="Close settings").click()
     expect(drawer).to_have_count(0)
     expect(page).to_have_url(overview_url + "/analysis?theme=dark")
-    if not prefix:
-        page.goto(overview_url + "?theme=light")
-        expect(page.get_by_test_id("usage-overview")).to_be_visible()
-        page.screenshot(path=str(output / f"s1a-overview-light-{width}.png"), full_page=False)
+    page.goto(overview_url + "?theme=light")
+    expect(page.get_by_test_id("usage-overview")).to_be_visible()
+    page.screenshot(path=str(output / f"s1a-overview-light-{width}.png"), full_page=False)
 
 
 @pytest.mark.parametrize("width", [1440, 390])

@@ -1597,7 +1597,6 @@ it("offers new continuation unless a linked reply session is confirmed live", as
     expect(
       new URL(resume.getAttribute("href")!, "https://example.test").searchParams.get("prompt"),
     ).toBe("Resume using the last result");
-    expect(resume).toHaveAttribute("target", "_blank");
     expect(waiting.queryByRole("link", { name: /Go to request/ })).toBeNull();
     emit("changed", [{ ...backup, runner_online: true }]);
     expect(

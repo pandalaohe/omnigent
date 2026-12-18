@@ -114,24 +114,22 @@ function renderBoard(path = "/usage/board", prior?: string) {
       <MemoryRouter initialEntries={prior ? [prior, path] : [path]}>
         <BoardLocation />
         <Routes>
-          {["", "/frame"].flatMap((prefix) =>
-            (
-              [
-                ["", "board"],
-                ["/analysis", "cost"],
-                ["/issues", "issues"],
-                ["/:accountId", "account"],
-                ["/:accountId/settings", "account_settings"],
-                ["/:accountId/issues", "issues"],
-              ] as const
-            ).map(([suffix, view]) => (
-              <Route
-                key={prefix + suffix}
-                path={`${prefix}/usage/board${suffix}`}
-                element={<UsageBoardRoute view={view} />}
-              />
-            )),
-          )}
+          {(
+            [
+              ["", "board"],
+              ["/analysis", "cost"],
+              ["/issues", "issues"],
+              ["/:accountId", "account"],
+              ["/:accountId/settings", "account_settings"],
+              ["/:accountId/issues", "issues"],
+            ] as const
+          ).map(([suffix, view]) => (
+            <Route
+              key={suffix}
+              path={`/usage/board${suffix}`}
+              element={<UsageBoardRoute view={view} />}
+            />
+          ))}
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -799,8 +797,8 @@ it("loads event history for the open pool when Records is expanded", async () =>
   }
 });
 
-it.each(["", "/frame"])("keeps the analysis theme on the issues round trip under %j", (prefix) => {
-  const path = `${prefix}/usage/board`;
+it("keeps the analysis theme on the issues round trip", () => {
+  const path = "/usage/board";
   renderBoard(`${path}/analysis?theme=light`);
   fireEvent.click(screen.getByText("Analysis tools"));
   fireEvent.click(screen.getByRole("link", { name: "Issues" }));

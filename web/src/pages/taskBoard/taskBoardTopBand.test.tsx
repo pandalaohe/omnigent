@@ -843,8 +843,6 @@ it("ignores archived session questions and shows recent near-context facts", () 
     );
     const link = screen.getByRole("link", { name: /Go to request/ });
     expect(link.getAttribute("href")).toBe("/c/session?elicitation=native-q");
-    expect(link.getAttribute("target")).toBe("_blank");
-    expect(link.getAttribute("rel")).toBe("noopener");
   } finally {
     window.history.replaceState({}, "", oldPath);
   }

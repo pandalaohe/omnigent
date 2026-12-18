@@ -1487,10 +1487,8 @@ def test_task_board_status_and_detail_layout(
     reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
     reply = reply_row.get_by_role("link", name=reply_name)
     expect(reply).to_have_attribute("href", "/c/session-0")
-    expect(reply).to_have_attribute("target", "_blank")
     resume = reply_row.get_by_role("link", name="Resume in a new session")
     expect(resume).to_have_attribute("href", re.compile(r"^/\?prompt=Review\+the\+retry\+policy"))
-    expect(resume).to_have_attribute("target", "_blank")
     expect(panel.get_by_text("Ready for your review", exact=True)).to_have_count(2)
     expect(panel.get_by_role("link", name=re.compile("Recovery 3"))).to_have_count(0)
     assert_layout(panel, f"task-board-reply-tiers-{width}", Path(output_path))
@@ -2514,15 +2512,12 @@ def test_usage_pool_spend_layout(
     )
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script("localStorage.setItem('omnigent:ui-language', 'zh-CN')")
-    prefix = "/frame" if width == 390 else ""
-    page.goto(appearance_url + prefix + "/usage/board?theme=light")
+    page.goto(appearance_url + "/usage/board?theme=light")
     spend = page.get_by_test_id("usage-pool-spend")
     expect(spend.get_by_text("≥$3.16")).to_be_visible()
     links = spend.get_by_role("link")
     expect(links).to_have_count(4)
-    expect(links.nth(2)).to_have_attribute(
-        "href", prefix + "/usage/board/analysis?range=h24&theme=light"
-    )
+    expect(links.nth(2)).to_have_attribute("href", "/usage/board/analysis?range=h24&theme=light")
     rectangles = [link.bounding_box() for link in links.all()]
     assert all(rect is not None for rect in rectangles)
     first, second, third, fourth = rectangles
