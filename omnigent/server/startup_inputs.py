@@ -295,13 +295,6 @@ async def deliver_turn(
 
     :returns: Whether the turn will be delivered, or ``None`` to retry on its owning replica.
     """
-    if not inputs.drains_here(app, conv):
-        if conv.archived or conv.agent_id is None:
-            return False
-        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
-        if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            return True
-        return None
     event = SessionEventInput(
         type="message",
         data={
@@ -310,6 +303,30 @@ async def deliver_turn(
             "content": [{"type": "input_text", "text": text}],
         },
     )
+    disc_store = getattr(app.state, "discussion_store", None)
+    if disc_store is not None:
+        from omnigent.server.discussions.focus import hold_direct_dispatch_if_focused
+        from omnigent.server.discussions.types import HeldProducerKind
+
+        held = await asyncio.to_thread(
+            hold_direct_dispatch_if_focused,
+            discussion_store=disc_store,
+            session_id=conv.id,
+            body=event,
+            producer_kind=HeldProducerKind.RUNTIME_NOTICE,
+            acting_user_id=user_id,
+            input_id=stable_id,
+            cancel_generation=conv.cancel_generation,
+        )
+        if held is not None:
+            return True
+    if not inputs.drains_here(app, conv):
+        if conv.archived or conv.agent_id is None:
+            return False
+        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+        if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
+            return True
+        return None
     try:
         await inputs.enqueue(
             conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic

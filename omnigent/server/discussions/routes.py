@@ -185,9 +185,15 @@ def create_discussions_router(
                         "All reused seats must share the starting session owner",
                         code=ErrorCode.FORBIDDEN,
                     )
-            from omnigent.server.discussions.focus import initial_reused_seat_state
+            from omnigent.server.discussions.focus import (
+                compute_join_watermark,
+                initial_reused_seat_state,
+            )
 
             seat_state = await initial_reused_seat_state(seat_conv, app=request.app)
+            join_watermark = await asyncio.to_thread(
+                compute_join_watermark, conversation_store, s.session_id
+            )
             seat_specs.append(
                 {
                     "letter": s.letter,
@@ -197,6 +203,7 @@ def create_discussions_router(
                     "state": seat_state,
                     "owes_round": False,
                     "focus_required": True,
+                    "join_watermark_seq": join_watermark,
                 }
             )
 

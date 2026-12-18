@@ -11455,6 +11455,33 @@ async def _dispatch_skill_slash_command_to_runner(
     import uuid
 
     skill_name, arguments = _parse_skill_slash_command(body)
+    raw_stable = body.data.get("stable_id")
+    corr_id = (
+        startup_input.input_id
+        if startup_input is not None
+        else (
+            raw_stable
+            if isinstance(raw_stable, str) and re.fullmatch(r"[0-9a-f]{32}", raw_stable)
+            else None
+        )
+    )
+    if corr_id is not None and startup_input is None:
+        existing_vis = await asyncio.to_thread(conversation_store.get_item, session_id, corr_id)
+        if existing_vis is not None:
+            turn_items = await asyncio.to_thread(
+                conversation_store.list_items,
+                session_id,
+                response_id=existing_vis.response_id,
+                limit=10,
+            )
+            for t_item in turn_items.data:
+                if t_item.id == existing_vis.id:
+                    continue
+                if t_item.type in ("function_call", "reasoning") or (
+                    t_item.type == "message" and getattr(t_item.data, "role", None) == "assistant"
+                ):
+                    return _SessionEventDispatchResult(item_id=existing_vis.id, pending_id=None)
+
     meta_text = await _resolve_skill_meta_text_via_runner(
         session_id,
         skill_name,
@@ -11468,37 +11495,57 @@ async def _dispatch_skill_slash_command_to_runner(
         )
     startup_input_id = startup_input.input_id if startup_input is not None else None
 
-    response_id = f"turn_{uuid.uuid4().hex}"
+    persisted_items: list[ConversationItem] | None = None
+    if corr_id is not None and startup_input is None:
+        existing_vis = await asyncio.to_thread(conversation_store.get_item, session_id, corr_id)
+        if existing_vis is not None:
+            meta_id = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"omnigent:slash_meta:{session_id}:{corr_id}"
+            ).hex
+            existing_meta = await asyncio.to_thread(
+                conversation_store.get_item, session_id, meta_id
+            )
+            if existing_meta is not None:
+                persisted_items = [existing_vis, existing_meta]
+
     meta_content = [{"type": "input_text", "text": meta_text}]
-    visible_item = NewConversationItem(
-        type=_SLASH_COMMAND_TYPE,
-        response_id=response_id,
-        data=SlashCommandData(
-            agent=agent.name,
-            kind="skill",
-            name=skill_name,
-            arguments=arguments,
-        ),
-        created_by=created_by,
-        stable_id=startup_input_id,
-        replaces_pending_id=startup_input_id,
-    )
-    meta_item = NewConversationItem(
-        type="message",
-        response_id=response_id,
-        data=MessageData(
-            role="user",
-            content=meta_content,
-            is_meta=True,
-            user_authored=True,
-        ),
-        created_by=created_by,
-    )
-    persisted_items = await asyncio.to_thread(
-        conversation_store.append,
-        session_id,
-        [visible_item, meta_item],
-    )
+    if persisted_items is None:
+        response_id = f"turn_{uuid.uuid4().hex}"
+        visible_item = NewConversationItem(
+            type=_SLASH_COMMAND_TYPE,
+            response_id=response_id,
+            data=SlashCommandData(
+                agent=agent.name,
+                kind="skill",
+                name=skill_name,
+                arguments=arguments,
+            ),
+            created_by=created_by,
+            stable_id=corr_id,
+            replaces_pending_id=startup_input_id,
+        )
+        meta_stable_id = (
+            uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent:slash_meta:{session_id}:{corr_id}").hex
+            if corr_id is not None
+            else None
+        )
+        meta_item = NewConversationItem(
+            type="message",
+            response_id=response_id,
+            data=MessageData(
+                role="user",
+                content=meta_content,
+                is_meta=True,
+                user_authored=True,
+            ),
+            created_by=created_by,
+            stable_id=meta_stable_id,
+        )
+        persisted_items = await asyncio.to_thread(
+            conversation_store.append,
+            session_id,
+            [visible_item, meta_item],
+        )
     visible = persisted_items[0]
 
     # Mirror the plain-message path's title seeding: a session whose FIRST
@@ -11546,6 +11593,7 @@ async def _dispatch_skill_slash_command_to_runner(
         # Hand the runner that id so a cold-cache reload drops the
         # right persisted copy (see _forward_event_to_runner).
         "persisted_item_id": persisted_items[1].id,
+        **({"stable_id": corr_id} if corr_id is not None else {}),
     }
     from omnigent.server.runner_session_init import (
         runner_archive_states_for_conversation,

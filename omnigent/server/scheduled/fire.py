@@ -3559,6 +3559,13 @@ async def _maybe_hold_scheduled_for_discussion(
     )
     from omnigent.server.discussions.types import HeldProducerKind
 
+    if not await asyncio.to_thread(disc_store.has_unresolved_focus, conv.id):
+        return False
+    progress = _PROMPT_SEND_PROGRESS.get()
+    if progress is not None:
+        # Checkpoint dispatch ownership before inserting the held row so a crash
+        # between operations cannot leave the run looking unsent/retryable.
+        await progress.begin()
     sched = current_scheduled_run()
     run_id = sched.run_id if sched is not None else conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
     held = await asyncio.to_thread(
@@ -3575,9 +3582,6 @@ async def _maybe_hold_scheduled_for_discussion(
     )
     if held is None:
         return False
-    progress = _PROMPT_SEND_PROGRESS.get()
-    if progress is not None:
-        await progress.begin()
     log_prompt_sent(conv.id, dispatch_id=str(held.get("held_id") or ""))
     return True
 

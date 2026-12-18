@@ -3364,6 +3364,16 @@ def register_events_routes(
                 body=body,
             )
             if focus_decision.action == "exempt_wake":
+                from omnigent.server.host_load_queue import start_allowed
+                from omnigent.server.managed_hosts import is_move_claim
+
+                wake_startup = session_inputs(request.app)
+                if (
+                    is_move_claim(conv.runner_id)
+                    or not start_allowed(conv)
+                    or (wake_startup is not None and await wake_startup.accepts(conv, request.app))
+                ):
+                    return {"queued": False, "deferred": "seat_not_ready"}
                 bypass_startup_wait = True
             elif focus_decision.action == "exempt_bound_interrupt":
                 bound_interrupt_wake = focus_decision.bound_wake
@@ -3392,6 +3402,12 @@ def register_events_routes(
                             "Session is closed. Start a new sub-agent session to continue.",
                             code=ErrorCode.CONFLICT,
                         )
+                if body.type == _SLASH_COMMAND_TYPE:
+                    from omnigent.server.routes._sessions.helpers import (
+                        _parse_skill_slash_command,
+                    )
+
+                    _parse_skill_slash_command(body)
                 if (
                     body.type == "message" and body.data.get("role", "user") == "user"
                 ) or body.type == _SLASH_COMMAND_TYPE:

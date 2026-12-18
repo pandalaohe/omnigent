@@ -914,6 +914,7 @@ class DiscussionCoordinator:
             )
             if adj is None:
                 raise OmnigentError("Closing transition conflicted", code=ErrorCode.CONFLICT)
+            self._notify_focus_release()
             return adj
 
         member_letters = {s.letter for s in seats if s.role == SeatRole.MEMBER}
@@ -1224,6 +1225,8 @@ class DiscussionCoordinator:
             if not page.has_more:
                 break
             cursor = page.next_cursor
+        if count > 0:
+            self._notify_focus_release()
         rem = await asyncio.to_thread(
             self._store.sweep_discussions_all_workspaces,
             statuses=active_statuses,
@@ -1357,6 +1360,7 @@ class DiscussionCoordinator:
                 ensure_obligations=True,
                 release_active_guards=True,
             )
+            self._notify_focus_release()
             return res or disc
 
         for m in member_ok:
@@ -1930,7 +1934,16 @@ class DiscussionCoordinator:
             ensure_obligations=True,
             release_active_guards=True,
         )
+        self._notify_focus_release()
         return res or disc
+
+    def _notify_focus_release(self) -> None:
+        app = getattr(self._dispatcher, "_app", None)
+        focus_mgr = (
+            getattr(app.state, "discussion_focus_manager", None) if app is not None else None
+        )
+        if focus_mgr is not None:
+            focus_mgr.notify_active_change()
 
     async def _next_attempt_no(
         self,

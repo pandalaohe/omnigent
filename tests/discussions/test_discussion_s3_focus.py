@@ -1400,3 +1400,383 @@ async def test_s3_split_db_stale_label_retry_and_concurrent_race_and_idle_notice
         acting_user_id=None,
     )
     assert raced is None
+
+
+@pytest.mark.asyncio
+async def test_s3_codex_review_regressions(db_uri: str, tmp_path: Path) -> None:
+    """Verify Codex R1 findings: atomic leases, WRITING/duplicate held safety,
+    slash pre-validation/correlation, WRONG_REPLICA yield, retryable notices,
+    pre-focus watermark + deliver_turn gating, and wake readiness recheck.
+    """
+    from unittest.mock import patch
+
+    from sqlalchemy import update
+    from starlette.datastructures import Headers
+
+    from omnigent.db.discussion_models import SqlDiscussionHeldInput
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.discussions.focus import (
+        _HEX32_RE,
+        _validate_release_marker,
+        hold_event_for_discussion,
+    )
+    from omnigent.server.startup_inputs import deliver_turn
+
+    app, disc_store, conv_store, perm_store, _peer_store = _setup_app(
+        db_uri, tmp_path, with_auth=True, with_peer_store=False
+    )
+    did, s_a, s_b, s_c = _create_three_seat_discussion(disc_store, conv_store, perm_store)
+    ob = disc_store.get_release_obligation(s_b)
+    assert ob is not None
+
+    # 1. Malformed non-hex stable_id normalized to 32-hex; edited draft allocates fresh id;
+    # different author reusing same stable_id -> 409 CONFLICT.
+    ack1 = hold_event_for_discussion(
+        discussion_store=disc_store,
+        session_id=s_b,
+        obligation=ob,
+        body=SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": "bad/not-hex-id",
+                "content": [{"type": "input_text", "text": "first"}],
+            },
+        ),
+        acting_user_id="alice",
+        now_ms=1_000,
+    )
+    assert ack1 is not None
+    assert _HEX32_RE.fullmatch(ack1["held_id"])
+
+    same_stable = _uid()
+    ack2 = hold_event_for_discussion(
+        discussion_store=disc_store,
+        session_id=s_b,
+        obligation=ob,
+        body=SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": same_stable,
+                "content": [{"type": "input_text", "text": "draft v1"}],
+            },
+        ),
+        acting_user_id="alice",
+        now_ms=1_001,
+    )
+    assert ack2 is not None and ack2["held_id"] == same_stable
+
+    # Identical retry returns same held_id; edited draft allocates fresh 32-hex id.
+    ack2_dup = hold_event_for_discussion(
+        discussion_store=disc_store,
+        session_id=s_b,
+        obligation=ob,
+        body=SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": same_stable,
+                "content": [{"type": "input_text", "text": "draft v1"}],
+            },
+        ),
+        acting_user_id="alice",
+        now_ms=1_002,
+    )
+    assert ack2_dup is not None and ack2_dup["held_id"] == same_stable
+
+    ack2_edit = hold_event_for_discussion(
+        discussion_store=disc_store,
+        session_id=s_b,
+        obligation=ob,
+        body=SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": same_stable,
+                "content": [{"type": "input_text", "text": "draft v2 edited"}],
+            },
+        ),
+        acting_user_id="alice",
+        now_ms=1_003,
+    )
+    assert ack2_edit is not None and ack2_edit["held_id"] != same_stable
+
+    with pytest.raises(OmnigentError) as exc_author:
+        hold_event_for_discussion(
+            discussion_store=disc_store,
+            session_id=s_b,
+            obligation=ob,
+            body=SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": same_stable,
+                    "content": [{"type": "input_text", "text": "draft v1"}],
+                },
+            ),
+            acting_user_id="bob",
+            now_ms=1_004,
+        )
+    assert exc_author.value.code == ErrorCode.CONFLICT
+
+    # 2. Malformed slash_command fails before hold (400 INVALID_INPUT, not held).
+    before_count = len(disc_store.list_held_inputs(s_b).items)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_bad_slash = await client.post(
+            f"/v1/sessions/{s_b}/events",
+            headers={"X-Test-User": "alice"},
+            json={"type": "slash_command", "data": {"kind": "builtin", "name": "clear"}},
+        )
+        assert r_bad_slash.status_code == 400
+    assert len(disc_store.list_held_inputs(s_b).items) == before_count
+
+    # 3. Pre-focus join_watermark_seq rejects post-focus startup items; deliver_turn holds!
+    post_item_id = _uid()
+    conv_store.append(
+        s_b,
+        [
+            NewConversationItem(
+                stable_id=post_item_id,
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "post-focus"}]},
+            )
+        ],
+    )
+    post_ctx = StartupInputContext(
+        app=app, headers=Headers(), user_id="alice", input_id=post_item_id
+    )
+    post_dec = evaluate_focus_ingress(
+        discussion_store=disc_store,
+        conversation_store=conv_store,
+        request=post_ctx,
+        session_id=s_b,
+        body=SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "post-focus"}]},
+        ),
+    )
+    assert post_dec.action == "hold"
+
+    conv_b = conv_store.get_conversation(s_b)
+    assert conv_b is not None
+    startup_q = app.state.startup_inputs
+    assert (
+        await deliver_turn(
+            app,
+            startup_q,
+            conv_b,
+            "factory annotation during focus",
+            user_id="alice",
+            stable_id=_uid(),
+        )
+        is True
+    )
+    assert disc_store.list_held_inputs(s_b).items[-1].producer_kind == (
+        HeldProducerKind.RUNTIME_NOTICE
+    )
+
+    # 4. Wake readiness recheck at _post_event_core ingress defers when startup becomes pending.
+    conv_store.set_labels(s_c, {"omnigent.startup": "pending"})
+    gen_c = disc_store.claim_or_renew_lease(did, owner="coord-w", ttl_s=60, now_ms=2_000_000)
+    assert gen_c is not None
+    wake_c = disc_store.create_wake_intent(
+        discussion_id=did,
+        starting_session_id=s_a,
+        seat_letter="C",
+        session_id=s_c,
+        round_num=1,
+        turn_phase=WakeTurnPhase.MEMBER,
+        attempt_no=3,
+        input_id=_uid(),
+        text_only=False,
+        deadline_at=3_000_000,
+        now_ms=2_000_000,
+        expected_lease_generation=gen_c,
+    )
+    assert wake_c is not None
+    req_wake = PeerSweeper._synthetic_request(s_c, app, runtime_notice=True)
+    req_wake.state.discussion_wake = {
+        "discussion_id": did,
+        "wake_id": wake_c.wake_id,
+        "turn_token": wake_c.turn_token,
+        "generation": 1,
+    }
+    res_deferred = await app.state.discussion_post_event_impl(
+        req_wake,
+        s_c,
+        SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "wake"}]},
+        ),
+        acting_user_id="alice",
+    )
+    assert res_deferred == {"queued": False, "deferred": "seat_not_ready"}
+
+    # 5. Atomic release lease + release marker owner/attempt check + WRITING timeout +
+    # pending_inputs raw vs accepted + WRONG_REPLICA relinquish + retryable notice append!
+    did2, _s2_a, s2_b, _s2_c = _create_three_seat_discussion(
+        disc_store, conv_store, perm_store, status=DiscussionStatus.RUNNING
+    )
+    w_id = _uid()
+    row_w, _ = disc_store.enqueue_held_input(
+        session_id=s2_b,
+        discussion_id=did2,
+        input_id=w_id,
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=json.dumps(
+            SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "w"}]},
+            ).model_dump(mode="json")
+        ).encode("utf-8"),
+        producer_context={},
+        cancel_generation=0,
+        now_ms=100,
+    )
+    # Mark row WRITING (simulating crashed oversize artifact upload).
+    with disc_store._session("test_force_writing") as sess:
+        sess.execute(
+            update(SqlDiscussionHeldInput)
+            .where(SqlDiscussionHeldInput.input_id == w_id)
+            .values(
+                inline_payload=None,
+                payload_artifact_key="missing/key",
+                artifact_state=int(ArtifactState.WRITING),
+            )
+        )
+        sess.commit()
+
+    g2 = disc_store.claim_or_renew_lease(did2, owner="coord", ttl_s=60, now_ms=200)
+    assert g2 is not None
+    disc_store.apply_coordinator_transition(
+        did2,
+        expected_lease_generation=g2,
+        now_ms=200,
+        discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 200},
+        ensure_obligations=True,
+        release_active_guards=True,
+    )
+
+    clock_w = {"now": 1_000}
+    mgr_w1 = DiscussionFocusManager(
+        discussion_store=disc_store,
+        conversation_store=conv_store,
+        app=app,
+        post_event_fn=lambda *a, **kw: asyncio.sleep(0, result={"forwarded": True}),
+        worker_id="worker-1",
+        clock_ms=lambda: clock_w["now"],
+    )
+    mgr_w2 = DiscussionFocusManager(
+        discussion_store=disc_store,
+        conversation_store=conv_store,
+        app=app,
+        post_event_fn=lambda *a, **kw: asyncio.sleep(0, result={"forwarded": True}),
+        worker_id="worker-2",
+        clock_ms=lambda: clock_w["now"],
+    )
+    # < 30s WRITING yields DRAINING cleanly without spinning.
+    assert await mgr_w1.drain_session(s2_b) == FocusState.DRAINING
+    # Displaced worker cannot steal unexpired lease or forge release marker.
+    assert mgr_w2._claim_release_lease(s2_b, now_ms=1_500) is None
+    assert (
+        _validate_release_marker(
+            disc_store,
+            s2_b,
+            {
+                "session_id": s2_b,
+                "fence_generation": 2,
+                "held_seq": row_w.seq,
+                "attempt_id": _uid(),
+                "worker_id": "worker-2",
+            },
+        )
+        is False
+    )
+
+    # Past 30s WRITING timeout + transient append failure retries notice before settling FAILED.
+    clock_w["now"] = 40_000
+    orig_append = conv_store.append
+    append_fail = {"once": True}
+
+    def flaky_append(sid: str, items: Any, **kw: Any) -> Any:
+        if sid == s2_b and append_fail["once"]:
+            append_fail["once"] = False
+            raise RuntimeError("transient append failure")
+        return orig_append(sid, items, **kw)
+
+    with patch.object(conv_store, "append", side_effect=flaky_append):
+        assert await mgr_w1.drain_session(s2_b) == FocusState.DRAINING
+    assert disc_store.list_held_inputs(s2_b).items[0].replay_state != HeldReplayState.FAILED
+
+    # Subsequent tick retries notice append -> succeeds and opens obligation.
+    assert await mgr_w1.drain_session(s2_b) == FocusState.OPEN
+    assert disc_store.list_held_inputs(s2_b).items[0].replay_state == HeldReplayState.FAILED
+
+    # Test WRONG_REPLICA relinquishes lease & raw pending_inputs does NOT mark delivered.
+    did3, _s3_a, s3_b, _s3_c = _create_three_seat_discussion(
+        disc_store, conv_store, perm_store, status=DiscussionStatus.RUNNING
+    )
+    wr_id = _uid()
+    disc_store.enqueue_held_input(
+        session_id=s3_b,
+        discussion_id=did3,
+        input_id=wr_id,
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=json.dumps(
+            SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "wrong rep"}]},
+            ).model_dump(mode="json")
+        ).encode("utf-8"),
+        producer_context={},
+        cancel_generation=0,
+        now_ms=100,
+    )
+    g3 = disc_store.claim_or_renew_lease(did3, owner="coord", ttl_s=60, now_ms=200)
+    assert g3 is not None
+    disc_store.apply_coordinator_transition(
+        did3,
+        expected_lease_generation=g3,
+        now_ms=200,
+        discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 200},
+        ensure_obligations=True,
+        release_active_guards=True,
+    )
+    mgr_wr = DiscussionFocusManager(
+        discussion_store=disc_store,
+        conversation_store=conv_store,
+        app=app,
+        post_event_fn=lambda *a, **kw: (_ for _ in ()).throw(
+            OmnigentError("other replica", code=ErrorCode.WRONG_REPLICA)
+        ),
+        worker_id="wrong-worker",
+        clock_ms=lambda: 1_000,
+    )
+    assert await mgr_wr.drain_session(s3_b) == FocusState.DRAINING
+    ob_wr = disc_store.get_release_obligation(s3_b)
+    assert ob_wr is not None and ob_wr.lease_owner is None
+    assert disc_store.list_held_inputs(s3_b).items[0].replay_state == HeldReplayState.HELD
+
+    # Raw queued pending_inputs entry without forward_accepted must remain UNCERTAIN.
+    pid_raw = pending_inputs.record(s3_b, [{"type": "input_text", "text": "q"}], stable_id=wr_id)
+    assert pid_raw
+    ob_wr2 = disc_store.get_release_obligation(s3_b)
+    assert ob_wr2 is not None
+    assert mgr_wr._claim_release_lease(s3_b, now_ms=1_000) is not None
+    att_wr = _uid()
+    claimed_wr = mgr_wr._claim_next_held_with_lease(
+        s3_b, attempt_id=att_wr, expected_fence_generation=ob_wr2.fence_generation, now_ms=1_000
+    )
+    assert claimed_wr is not None
+    assert await mgr_wr._check_correlated_receipts(s3_b, claimed_wr, now_ms=50_000) is None
+    pending_inputs.mark_delivery_stage(s3_b, pid_raw, "forward_accepted")
+    assert await mgr_wr._check_correlated_receipts(s3_b, claimed_wr, now_ms=50_000) == "delivered"
