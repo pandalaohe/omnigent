@@ -429,6 +429,8 @@ function WorkspaceTabsPanelImpl({
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
   const terminalConvId = terminalSessionId ?? conversationId;
+  const latestTerminalConvIdRef = useRef(terminalConvId);
+  latestTerminalConvIdRef.current = terminalConvId;
   const terminalPermLevel =
     terminalPermissionLevel === undefined ? permissionLevel : terminalPermissionLevel;
   const terminalLive = terminalLiveness ?? liveness;
@@ -999,11 +1001,15 @@ function WorkspaceTabsPanelImpl({
   const closeStepsFor = (tab: WorkspaceTab) => {
     const binding = tab.binding;
     if (binding?.kind === "terminal") {
+      const originSessionId = terminalConvId;
+      const isStale = () => latestTerminalConvIdRef.current !== originSessionId;
       return {
         confirm: () => confirmCloseShell(binding.key),
+        isStale,
         teardown: async () => {
+          if (isStale()) return false;
           const ended = await endShell(binding.key);
-          if (!ended) reportShellsStillRunning([binding.key]);
+          if (!ended && !isStale()) reportShellsStillRunning([binding.key]);
           return ended;
         },
       };
@@ -1019,22 +1025,27 @@ function WorkspaceTabsPanelImpl({
     if (source === "pointer") stripWidth.closedByPointer();
     else stripWidth.closedByKeyboard();
     const keys = groupKeys(entry.group);
+    const originSessionId = terminalConvId;
+    const isStale = () => latestTerminalConvIdRef.current !== originSessionId;
     let release: (() => void) | null = null;
     const closing = store
       .closeTerminalGroup(entry.memberIds, {
         terminalKeys: keys,
+        isStale,
         // Once confirmed, the split takes no changes until its shells have ended. A split that
         // changed while asking closes nothing: the answer was about other shells.
         confirm: async () => {
+          if (isStale()) return false;
           if (!(await confirmCloseShells(keys))) return false;
+          if (isStale()) return false;
           if (!sameShellGroup(liveShellGroups(), entry.group.id, keys)) return false;
-          release = beginClosingShells(terminalConvId, keys);
+          release = beginClosingShells(originSessionId, keys);
           return release !== null;
         },
-        teardownFor: endShell,
+        teardownFor: async (key) => (isStale() ? false : endShell(key)),
       })
       .then((result) => {
-        if (!result.ok && "failed" in result) reportShellsStillRunning(result.failed);
+        if (!result.ok && "failed" in result && !isStale()) reportShellsStillRunning(result.failed);
         return result;
       })
       .finally(() => release?.());

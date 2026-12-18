@@ -1236,14 +1236,13 @@ function AppShellImpl() {
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
   );
-  const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const shellLabels = useMemo(() => {
     if (!shellRotated || (rotatedShellConv === null && rotatedShellSession === null)) {
       return sessionLabels;
     }
     return { ...rotatedShellConv?.labels, ...rotatedShellSession?.labels };
   }, [shellRotated, rotatedShellConv, rotatedShellSession, sessionLabels]);
-  const shellTerminalFirst = shellLabels["omnigent.ui"] === "terminal";
+  const terminalFirst = shellLabels["omnigent.ui"] === "terminal";
   const {
     terminals,
     agentTerminal,
@@ -1258,7 +1257,7 @@ function AppShellImpl() {
     terminalSessionId: shellSessionId,
     permissionLevel: activeSession?.permissionLevel ?? activeConv?.permission_level ?? null,
     shareWorkspaceFiles: activeSession?.shareWorkspaceFiles,
-    terminalFirst: shellTerminalFirst,
+    terminalFirst,
     terminalPending,
   });
   const isClaudeNative = shellLabels["omnigent.wrapper"] === "claude-code-native-ui";
@@ -3601,11 +3600,25 @@ function AppShellImpl() {
     openTerminalTab,
     openTerminalsPanel,
   ]);
+  const latestShellLaunchRef = useRef({
+    sessionId: shellSessionId,
+    launchable: shellLaunchable,
+    launch: launchDefaultShell,
+  });
+  latestShellLaunchRef.current = {
+    sessionId: shellSessionId,
+    launchable: shellLaunchable,
+    launch: launchDefaultShell,
+  };
   // A new shell replaces the file on screen, so its viewer confirms unsaved edits first.
-  const launchShellFromShortcut = useCallback(
-    () => guardFileNavigation(null, undefined, launchDefaultShell),
-    [guardFileNavigation, launchDefaultShell],
-  );
+  const launchShellFromShortcut = useCallback(() => {
+    const originSessionId = shellSessionId;
+    guardFileNavigation(null, undefined, () => {
+      const current = latestShellLaunchRef.current;
+      if (!current.launchable || current.sessionId !== originSessionId) return;
+      current.launch();
+    });
+  }, [guardFileNavigation, shellSessionId]);
   useNewShellHotkey(launchShellFromShortcut, shellLaunchable);
   useDesktopCommand("new-terminal", shellLaunchable ? launchShellFromShortcut : null);
 
@@ -4119,7 +4132,7 @@ function AppShellImpl() {
         return;
       }
       if (agentTerminal === null) {
-        if (shellTerminalFirst) setPanelInitialKey(PANEL_NO_TERMINAL_KEY);
+        if (terminalFirst) setPanelInitialKey(PANEL_NO_TERMINAL_KEY);
         return;
       }
       // The pill targets only the agent's REPL/vendor pane. A user shell may
@@ -4127,7 +4140,7 @@ function AppShellImpl() {
       // rail and must never become the main Terminal view.
       setPanelInitialKey(terminalTabKey(agentTerminal));
     },
-    [shellTerminalFirst, agentTerminal, setPanelInitialKey],
+    [terminalFirst, agentTerminal, setPanelInitialKey],
   );
 
   // Shells do not make the Terminal-view toggle available: that control owns
@@ -4176,7 +4189,7 @@ function AppShellImpl() {
     if (agentTerminal) hadPtyForConvRef.current = shellSessionId ?? null;
   }, [shellSessionId, agentTerminal]);
   const freshOnlineGrace =
-    shellTerminalFirst &&
+    terminalFirst &&
     shellLiveness.kind === "online" &&
     hadPtyForConvRef.current !== (shellSessionId ?? null) &&
     typeof createdAtS === "number" &&
@@ -4210,8 +4223,7 @@ function AppShellImpl() {
   // is true, and MainTerminalView renders the shell with its own close
   // affordance. The PANEL_NO_TERMINAL_KEY sentinel ("") is falsy, so
   // "open with no target" keeps the switcher.
-  const isShellView =
-    shellTerminalFirst && !!panelInitialKey && !isAgentTerminalKey(panelInitialKey);
+  const isShellView = terminalFirst && !!panelInitialKey && !isAgentTerminalKey(panelInitialKey);
   // With floating panes a split on screen draws cards of its own, so the session's column is no
   // card then; marking it "terminal" takes the chat card's styling off, as the Terminal view's does.
   const panesDrawCards = floatingPanesShown && panesView && splitOnScreen;
@@ -4249,7 +4261,7 @@ function AppShellImpl() {
       ? { conversationId: shellSessionId, key: panelInitialKey }
       : null;
     if (
-      shellTerminalFirst &&
+      terminalFirst &&
       panelOpen &&
       isShellView &&
       previous !== null &&
@@ -4264,7 +4276,7 @@ function AppShellImpl() {
   }, [
     shellSessionId,
     panelInitialKey,
-    shellTerminalFirst,
+    terminalFirst,
     panelOpen,
     isShellView,
     shellViewTargetAvailable,
@@ -4279,7 +4291,7 @@ function AppShellImpl() {
     () => ({
       isClaudeNative,
       isNativeWrapper,
-      isTerminalFirst: shellTerminalFirst,
+      isTerminalFirst: terminalFirst,
       isShellView,
       view: panelOpen ? "terminal" : "chat",
       terminalViewKey: panelInitialKey,
@@ -4290,7 +4302,7 @@ function AppShellImpl() {
     [
       isClaudeNative,
       isNativeWrapper,
-      shellTerminalFirst,
+      terminalFirst,
       isShellView,
       panelOpen,
       panelInitialKey,
@@ -4879,7 +4891,7 @@ function AppShellImpl() {
                           shellConv != null || shellSession != null ? openTerminals : null
                         }
                         appPaneAgentKey={
-                          shellTerminalFirst && agentTerminal ? terminalTabKey(agentTerminal) : null
+                          terminalFirst && agentTerminal ? terminalTabKey(agentTerminal) : null
                         }
                         autoFocusTerminalKey={
                           autoFocusTerminalRef.current?.conversationId === conversationId
@@ -5019,7 +5031,7 @@ function AppShellImpl() {
               <AppShellWorkspacePanels
                 conversationId={conversationId}
                 terminalSessionId={shellSessionId}
-                terminalFirst={shellTerminalFirst}
+                terminalFirst={terminalFirst}
                 panelOpen={panelOpen}
                 panelInitialKey={panelInitialKey}
                 setPanelInitialKey={setPanelInitialKey}

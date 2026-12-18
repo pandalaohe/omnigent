@@ -138,9 +138,10 @@ export function useContinuousChat(openedId: string | undefined) {
         .catch((error: unknown) => {
           if (controller.signal.aborted) return;
           // A transport error is not proof of a different write target.
-          if (error instanceof ApiError && [401, 403, 404].includes(error.status))
+          if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
             setResolved(null);
-          setSettledOpenedId(openedId);
+            setSettledOpenedId(openedId);
+          }
           if (hint && retry < 3) timer = setTimeout(() => refresh(retry + 1), 500 * 2 ** retry);
         });
     }

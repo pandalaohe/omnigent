@@ -2543,6 +2543,10 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     const shell = await screen.findByRole("menuitem", { name: /shell/i });
     expect(shell).toHaveTextContent(/offline/i);
     expect(shell).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("menuitem", { name: "Options" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
     fireEvent.click(shell);
     expect(launch).not.toHaveBeenCalled();
   });

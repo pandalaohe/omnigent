@@ -134,12 +134,12 @@ it("responds to a saved preference change and focus", async () => {
   expect(useChatStore.getState().continuousRoute).toBeNull();
 });
 
-it("marks continuousRoutePendingId while initial lineage resolves and clears on settle or error", async () => {
-  let resolve!: (value: ReturnType<typeof page>) => void;
+it("marks continuousRoutePendingId while initial lineage resolves and keeps it on transient errors", async () => {
+  let resolve!: (value: Response) => void;
   let reject!: (error: Error) => void;
   read.mockImplementationOnce(
     () =>
-      new Promise<ReturnType<typeof page>>((res, rej) => {
+      new Promise<Response>((res, rej) => {
         resolve = res;
         reject = rej;
       }),
@@ -159,9 +159,10 @@ it("marks continuousRoutePendingId while initial lineage resolves and clears on 
   expect(useChatStore.getState().continuousRoutePendingId).toBeNull();
   expect(useChatStore.getState().continuousRoute).toBeNull();
 
+  // Transient transport failure preserves continuousRoutePendingId until a later refresh settles.
   read.mockImplementationOnce(
     () =>
-      new Promise<ReturnType<typeof page>>((res, rej) => {
+      new Promise<Response>((res, rej) => {
         resolve = res;
         reject = rej;
       }),
@@ -171,5 +172,26 @@ it("marks continuousRoutePendingId while initial lineage resolves and clears on 
   await act(async () => {
     reject(new Error("network down"));
   });
+  await act(async () => {});
+  expect(useChatStore.getState().continuousRoutePendingId).toBe("a");
+
+  read.mockImplementationOnce(() => Promise.resolve(page(["c", "a"])));
+  act(() => window.dispatchEvent(new Event("focus")));
+  await waitFor(() => {
+    expect(useChatStore.getState().continuousRoutePendingId).toBeNull();
+    expect(useChatStore.getState().continuousRoute).toEqual({ openedId: "a", activeId: "c" });
+  });
+
+  cleanup();
+  read.mockImplementationOnce(() =>
+    Promise.resolve(
+      new Response(JSON.stringify({ detail: "Not found" }), {
+        status: 404,
+        statusText: "Not Found",
+        headers: { "Content-Type": "application/json" },
+      }),
+    ),
+  );
+  mount();
   await waitFor(() => expect(useChatStore.getState().continuousRoutePendingId).toBeNull());
 });

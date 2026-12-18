@@ -226,4 +226,17 @@ describe("useTabsShellClose with the runner's reading", () => {
     expect(result.current.question).toBeNull();
     expect(deleteTerminal).not.toHaveBeenCalled();
   });
+
+  it("refuses endShell when called from a stale session closure after rotation", async () => {
+    const deleteTerminal = vi.fn(async () => undefined);
+    const { result, rerender } = renderHook(
+      ({ sessionId, terminals }) => useTabsShellClose({ sessionId, terminals, deleteTerminal }),
+      { initialProps: { sessionId: "conv_a", terminals: [shell("t1", "zsh")] } },
+    );
+    const staleEndShell = result.current.endShell;
+    rerender({ sessionId: "conv_b", terminals: [shell("t1", "zsh")] });
+
+    await expect(staleEndShell("terminal:t1")).resolves.toBe(false);
+    expect(deleteTerminal).not.toHaveBeenCalled();
+  });
 });

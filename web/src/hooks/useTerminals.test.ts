@@ -49,6 +49,11 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionRunnerOnline: vi.fn(() => undefined),
 }));
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import {
+  linkedTerminalsKey,
+  useCreateLinkedTerminal,
+  type LinkedTerminal,
+} from "./useLinkedTerminals";
 import type * as LinkedTerminals from "./useLinkedTerminals";
 
 const runnerOnlineMock = vi.mocked(useSessionRunnerOnline);
@@ -1163,6 +1168,34 @@ describe("useTerminals — SSE-primary list, poll corrects on edges", () => {
     await act(async () => void rerender());
     expect(result.current.terminals).toEqual([TERMINAL]);
   });
+
+  it("does not clear a successor's cached terminals when switching from an online predecessor to an offline successor", async () => {
+    const { client, wrapper } = makeClientWrapper();
+    const succTerminal: TerminalInfo = {
+      id: "terminal_zsh_succ",
+      name: "zsh",
+      session: "succ",
+      running: true,
+    };
+    client.setQueryData<TerminalInfo[]>(terminalsQueryKey("conv_succ"), [succTerminal]);
+    fetchMock.mockResolvedValue(oneTerminal());
+    runnerOnlineMock.mockImplementation((sessionId) => sessionId === "conv_pred");
+
+    const { rerender } = renderHook(({ id }) => useTerminals(id), {
+      initialProps: { id: "conv_pred" },
+      wrapper,
+    });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+
+    // Switch to conv_succ whose initial runner health reads offline: must NOT wipe conv_succ cache.
+    rerender({ id: "conv_succ" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(client.getQueryData<TerminalInfo[]>(terminalsQueryKey("conv_succ"))).toEqual([
+      succTerminal,
+    ]);
+  });
 });
 
 describe("terminalTabKey", () => {
@@ -1519,5 +1552,56 @@ describe("useDeleteTerminal", () => {
     expect(
       client.getQueryData<TerminalInfo[]>(terminalsQueryKey("conv_succ"))?.map((t) => t.id),
     ).toEqual([succTerminal.id]);
+  });
+
+  it("isolates linked-terminal creation cache updates across session rotation", async () => {
+    let resolveLinked: ((response: Response) => void) | null = null;
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveLinked = resolve;
+        });
+      }
+      return Promise.resolve(mockResponse({ terminals: [], complete: true }));
+    });
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+
+    const hook = renderHook(({ id }) => useCreateLinkedTerminal(id), {
+      initialProps: { id: "conv_pred" },
+      wrapper,
+    });
+    let linkedPromise!: Promise<TerminalInfo>;
+    act(() => {
+      linkedPromise = hook.result.current.mutateAsync({
+        host_id: "host-b",
+        elevated: false,
+        agent_tier: "read_write",
+      });
+    });
+    await vi.waitFor(() => expect(resolveLinked).not.toBeNull());
+    expect(hook.result.current.isPending).toBe(true);
+
+    hook.rerender({ id: "conv_succ" });
+    expect(hook.result.current.isPending).toBe(false);
+
+    const payload: LinkedTerminal = {
+      terminal_id: "0123456789abcdef0123456789abcdef",
+      host_id: "host-b",
+      host_name: "Other machine",
+      elevated: false,
+      instance_id: "inst-1",
+      agent_tier: "read_write",
+    };
+    await act(async () => {
+      resolveLinked!(mockResponse(payload));
+      await linkedPromise;
+    });
+
+    expect(
+      client.getQueryData<TerminalInfo[]>(linkedTerminalsKey("conv_pred"))?.map((t) => t.id),
+    ).toEqual(["host:host-b:0123456789abcdef0123456789abcdef"]);
+    expect(client.getQueryData<TerminalInfo[]>(linkedTerminalsKey("conv_succ"))).toBeUndefined();
   });
 });

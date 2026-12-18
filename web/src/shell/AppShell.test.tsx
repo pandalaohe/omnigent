@@ -9141,6 +9141,51 @@ describe("shell command drafts across continuous-chat rotation", () => {
     // Editor may create shells, while code-block send-to-shell stays restricted to owner level.
     expect(screen.queryByRole("button", { name: "Open rotated command" })).toBeNull();
   });
+
+  it("aligns terminal-first layout, push drawer suppression, and main view on rotated successor labels", () => {
+    onTestFinished(() =>
+      useChatStore.setState({ continuousRoute: null, continuousRoutePendingId: null }),
+    );
+    const baseMatchMedia = window.matchMedia;
+    const viewport = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...baseMatchMedia(query),
+      matches: query === "(min-width: 1181px)" ? true : baseMatchMedia(query).matches,
+    }));
+    onTestFinished(() => viewport.mockRestore());
+
+    useSessionAgentMock.mockImplementation(
+      (sessionId) =>
+        ({
+          data: sessionId
+            ? { id: `ag_${sessionId}`, name: sessionId, terminals: ["tui", "zsh"] }
+            : undefined,
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    mockConversations([
+      { id: "conv_pred", permission_level: 4, labels: {} },
+      { id: "conv_succ_term", permission_level: 4, labels: { "omnigent.ui": "terminal" } },
+      { id: "conv_pred_term", permission_level: 4, labels: { "omnigent.ui": "terminal" } },
+      { id: "conv_succ_chat", permission_level: 4, labels: {} },
+    ]);
+    useChatStore.setState({
+      continuousRoute: { openedId: "conv_pred", activeId: "conv_succ_term" },
+    });
+
+    const first = render(sessionShellTree(new QueryClient(), "/c/conv_pred"));
+    expect(screen.getByTestId("view-probe")).toHaveAttribute("data-is-terminal-first", "true");
+    expect(screen.queryByTestId("terminals-panel")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+    expect(screen.getByTestId("view-probe")).toHaveAttribute("data-view", "terminal");
+    expect(first.container.querySelector("[data-main-view]")).not.toHaveClass("md:hidden");
+
+    cleanup();
+    useChatStore.setState({
+      continuousRoute: { openedId: "conv_pred_term", activeId: "conv_succ_chat" },
+    });
+    render(sessionShellTree(new QueryClient(), "/c/conv_pred_term"));
+    expect(screen.getByTestId("view-probe")).toHaveAttribute("data-is-terminal-first", "false");
+    expect(screen.getByTestId("terminals-panel")).toBeInTheDocument();
+  });
 });
 
 describe("new-session browser shortcut", () => {
@@ -9229,6 +9274,53 @@ describe("AppShell desktop Close", () => {
     expect(createShell).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
     expect(createShell).toHaveBeenCalledWith("zsh", expect.anything());
+  });
+
+  it("cancels a deferred New Terminal launch if the session rotates before leaving is allowed", () => {
+    onTestFinished(() => {
+      useChatStore.setState({ continuousRoute: null, continuousRoutePendingId: null });
+      vi.mocked(useCreateTerminal).mockImplementation(
+        () =>
+          ({
+            mutate: vi.fn(),
+            launch: vi.fn(),
+            isPending: false,
+          }) as unknown as ReturnType<typeof useCreateTerminal>,
+      );
+    });
+    const predLaunch = vi.fn();
+    const succLaunch = vi.fn();
+    vi.mocked(useCreateTerminal).mockImplementation(
+      (sessionId) =>
+        ({
+          launch: sessionId === "conv_succ" ? succLaunch : predLaunch,
+          isPending: false,
+        }) as unknown as ReturnType<typeof useCreateTerminal>,
+    );
+    useSessionAgentMock.mockImplementation(
+      (sessionId) =>
+        ({
+          data: {
+            id: `ag_${sessionId}`,
+            name: "polly",
+            terminals: [sessionId === "conv_succ" ? "bash" : "zsh"],
+          },
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    mockConversations([
+      { id: "conv_pred", permission_level: 4 },
+      { id: "conv_succ", permission_level: 4 },
+    ]);
+    renderShell("/c/conv_pred", undefined, { dirtyFileViewer: true });
+
+    act(() => sendCommand({ command: "new-terminal", browserViewId: null, closingQuits: false }));
+    act(() => {
+      useChatStore.setState({ continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" } });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+
+    expect(predLaunch).not.toHaveBeenCalled();
+    expect(succLaunch).not.toHaveBeenCalled();
   });
 
   it.each(["docked", "fullscreen", "collapsed"])(
