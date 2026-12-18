@@ -624,17 +624,22 @@ class SqlAlchemyDiscussionStore:
         def write(
             session: Session,
         ) -> tuple[DiscussionRecord, tuple[DiscussionSeatRecord, ...]] | None:
-            disc = session.get(SqlDiscussion, (ws, norm_did))
-            if (
-                disc is None
-                or disc.delete_fenced_at is not None
-                or int(disc.status) != int(DiscussionStatus.SETUP)
-            ):
+            # Win against archive or expiry before changing any seat.
+            promoted = session.execute(
+                update(SqlDiscussion)
+                .where(
+                    SqlDiscussion.workspace_id == ws,
+                    SqlDiscussion.id == norm_did,
+                    SqlDiscussion.status == int(DiscussionStatus.SETUP),
+                    SqlDiscussion.delete_fenced_at.is_(None),
+                )
+                .values(status=int(DiscussionStatus.STARTING), updated_at=now_ms)
+            )
+            if getattr(promoted, "rowcount", 0) != 1:
                 return None
+            disc = session.get(SqlDiscussion, (ws, norm_did))
+            assert disc is not None
             _apply_seat_updates_in_tx(session, ws, norm_did, seat_updates, now_ms=now_ms)
-            disc.status = int(DiscussionStatus.STARTING)
-            disc.updated_at = now_ms
-            session.flush()
             seats = session.scalars(
                 select(SqlDiscussionSeat)
                 .where(
@@ -647,6 +652,27 @@ class SqlAlchemyDiscussionStore:
 
         return run_write_transaction(self._session, "promote_setup_to_starting", write)
 
+    def expired_reused_setups(
+        self, *, created_before_ms: int, limit: int
+    ) -> list[tuple[int, str]]:
+        """Find abandoned post-barrier setups without claiming a live creator's lease."""
+        created_seat = select(SqlDiscussionSeat.letter).where(
+            SqlDiscussionSeat.workspace_id == SqlDiscussion.workspace_id,
+            SqlDiscussionSeat.discussion_id == SqlDiscussion.id,
+            SqlDiscussionSeat.origin == int(SeatOrigin.CREATED),
+        )
+        with self._session("expired_reused_setups") as session:
+            rows = session.execute(
+                select(SqlDiscussion.workspace_id, SqlDiscussion.id)
+                .where(
+                    SqlDiscussion.status == int(DiscussionStatus.SETUP),
+                    SqlDiscussion.created_at <= created_before_ms,
+                    ~created_seat.exists(),
+                )
+                .limit(limit)
+            )
+            return [(int(ws), str(did)) for ws, did in rows]
+
     def abort_setup_discussion(
         self, discussion_id: str, *, now_ms: int | None = None
     ) -> list[tuple[str, int]]:
@@ -656,8 +682,16 @@ class SqlAlchemyDiscussionStore:
         eff_now = int(time.time() * 1000) if now_ms is None else now_ms
 
         def write(session: Session) -> list[tuple[str, int]]:
-            disc = session.get(SqlDiscussion, (ws, norm_did))
-            if disc is None or int(disc.status) != int(DiscussionStatus.SETUP):
+            # Claim rollback in this transaction. A concurrent promotion or
+            # adjournment that won the race keeps its guards and obligations.
+            removed = session.execute(
+                delete(SqlDiscussion).where(
+                    SqlDiscussion.workspace_id == ws,
+                    SqlDiscussion.id == norm_did,
+                    SqlDiscussion.status == int(DiscussionStatus.SETUP),
+                )
+            )
+            if getattr(removed, "rowcount", 0) != 1:
                 return []
             # Lock ACTIVE obligations first so concurrent held-input enqueue cannot interleave.
             # Transition obligations with incomplete held rows to DRAINING (never OPEN) so those
@@ -702,6 +736,9 @@ class SqlAlchemyDiscussionStore:
                         SqlDiscussionHeldInput.session_id == sid,
                         SqlDiscussionHeldInput.replay_state.in_(_INCOMPLETE_REPLAY_STATES),
                     )
+                    # MySQL repeatable-read snapshots predate the obligation
+                    # lock. A current read sees the enqueue that just committed.
+                    .with_for_update()
                     .limit(1)
                 )
                 next_state = (
@@ -733,12 +770,6 @@ class SqlAlchemyDiscussionStore:
                 delete(SqlDiscussionSeat).where(
                     SqlDiscussionSeat.workspace_id == ws,
                     SqlDiscussionSeat.discussion_id == norm_did,
-                )
-            )
-            session.execute(
-                delete(SqlDiscussion).where(
-                    SqlDiscussion.workspace_id == ws,
-                    SqlDiscussion.id == norm_did,
                 )
             )
             return affected

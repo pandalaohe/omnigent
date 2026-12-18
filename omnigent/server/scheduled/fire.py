@@ -4683,18 +4683,11 @@ class ClaimedRunExecutor:
 
             def _lookup_held() -> Any:
                 with workspace_scope(run.workspace_id):
-                    rec = get_held_input_by_id(
+                    return get_held_input_by_id(
                         disc_store,
                         conv.id,
                         scheduled_input_id(run.id, conv.id, run.scheduled_task_id),
                     )
-                    if rec is None:
-                        rec = get_held_input_by_id(
-                            disc_store,
-                            conv.id,
-                            scheduled_input_id(None, conv.id, run.scheduled_task_id),
-                        )
-                    return rec
 
             held_rec = await asyncio.to_thread(_lookup_held)
             if held_rec is not None:
@@ -4710,6 +4703,10 @@ class ClaimedRunExecutor:
                 if not evidence.delivered and conv.live_status not in ("running", "waiting"):
                     return "failed"
                 return _delivered_run_outcome(conv, evidence)
+            # Attaching a continued session precedes enqueue. Its transcript
+            # and live status can belong entirely to earlier occurrences.
+            if run.prompt_dispatch == "not_started":
+                return "unsent"
         if managed:
             return await self._inspect_managed_startup(run, conv)
         evidence = await self._transcript_evidence(conv.id)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -40,6 +41,7 @@ def _create_basic(
     starter_id: str | None = None,
     seat_b_id: str | None = None,
     now_ms: int = 1_000_000,
+    status: DiscussionStatus = DiscussionStatus.RUNNING,
 ) -> tuple[str, str, str]:
     did = _uid()
     s_a = starter_id or _uid()
@@ -81,7 +83,7 @@ def _create_basic(
             },
         ],
         now_ms=now_ms,
-        initial_status=DiscussionStatus.RUNNING,
+        initial_status=status,
     )
     return did, s_a, s_b
 
@@ -953,3 +955,68 @@ def test_db_store_batched_starters_and_fence_skips_active(db_uri: str, tmp_path:
         store.claim_or_renew_lease(did_adj, owner="coord", ttl_s=30, now_ms=201, force=True)
         is None
     )
+
+
+@pytest.mark.parametrize("abort", [True, False], ids=["enqueue", "adjourn"])
+def test_setup_concurrent_commit(db_uri: str, tmp_path: Path, abort: bool) -> None:
+    store = _make_store(db_uri, tmp_path)
+    if store._dialect_name != "mysql":
+        pytest.skip("Requires two MySQL transactions at REPEATABLE READ")
+    did, starter, sid = _create_basic(store, status=DiscussionStatus.SETUP)
+    target = "discussion_release_obligations" if abort else "discussions"
+    injected = False
+
+    def interleave(conn: sa.Connection, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal injected
+        if injected or not statement.lower().startswith(f"update {target} "):
+            return
+        injected = True
+        assert conn.get_isolation_level() == "REPEATABLE READ"
+        # The first transaction still owns its connection. Commit a second
+        # transaction immediately before the first one's write hits MySQL.
+        if abort:
+            _, created = store.enqueue_held_input(
+                session_id=sid,
+                discussion_id=did,
+                input_id="during-setup",
+                producer_kind=HeldProducerKind.COMPOSER,
+                acting_user_id="user_a",
+                event_type="message",
+                payload_bytes=b"hello",
+                producer_context={},
+                cancel_generation=0,
+                now_ms=1_000_001,
+            )
+            assert created
+        else:
+            gen = store.claim_or_renew_lease(did, owner="archive", ttl_s=30, now_ms=1_000_001)
+            assert gen is not None
+            assert (
+                store.apply_coordinator_transition(
+                    did,
+                    expected_lease_generation=gen,
+                    now_ms=1_000_002,
+                    discussion_updates={"status": DiscussionStatus.ADJOURNED},
+                    release_active_guards=True,
+                    ensure_obligations=True,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "before_cursor_execute", interleave)
+    try:
+        if abort:
+            store.abort_setup_discussion(did, now_ms=1_000_003)
+        else:
+            promoted = store.promote_setup_to_starting(did, now_ms=1_000_003)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", interleave)
+    assert injected
+    if abort:
+        obligation = store.get_release_obligation(sid)
+        assert obligation is not None and obligation.focus_state == FocusState.DRAINING
+    else:
+        assert store.list_active_starters_for_sessions([starter]) == []
+        disc = store.get_discussion(did)
+        assert disc is not None and disc.status == DiscussionStatus.ADJOURNED
+        assert promoted is None
